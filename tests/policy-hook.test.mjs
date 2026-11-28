@@ -1302,6 +1302,11 @@ describe("policy hook", () => {
       `timeout --foreground --kill-after=5s -s TERM 60s codex exec - <<'BRIEF'${body}`,
       "codex exec --unknown -m gpt-6-luna 'Inspect.'",
       "codex exec <<'BRIEF'\nInspect.\n",
+      "codex exec -m gpt-6-luna <<'BRIEF'\nInspect.\n",
+      "codex exec -m gpt-6-luna 'Inspect.'; codex exec 'Other task.'",
+      "codex exec -m gpt-6-luna <<'BRIEF'\nInspect.\nBRIEF\ncodex exec 'Other task.'",
+      "cd /tmp || codex exec -m gpt-6-luna 'Inspect.'",
+      "codex exec -m gpt-6-luna 'Unfinished",
     ]) {
       assert.match(shell(command).permissionDecisionReason, /Set an explicit Worker model/, command);
     }
@@ -1313,6 +1318,20 @@ describe("policy hook", () => {
     ]) assert.equal(shell(command), null, command);
     const offLadder = shell(`codex -m gpt-6-luna exec -m gpt-6.2-astra <<'BRIEF'${body}`);
     assert.match(offLadder.permissionDecisionReason, /gpt-6.2-astra is not in the ladder/);
+  });
+
+  test("codex exec resolves the Worker ladder from the declared working directory", () => {
+    const restricted = path.join(directory, "restricted");
+    fs.mkdirSync(restricted);
+    const profile = structuredClone(bundle.profiles.codex);
+    profile.ladder[0].approval = "required";
+    bundle.profiles.restricted = profile;
+    bundle.select = [{ path: restricted, profile: "restricted" }];
+    fs.writeFileSync(workers, JSON.stringify(bundle));
+    const shell = (command) => invoke(JSON.stringify({ cwd: directory, tool_name: "Bash", tool_input: { command } }));
+    assert.equal(shell("codex exec -m gpt-6-luna 'Inspect.'"), null);
+    assert.match(shell("cd restricted && codex exec -m gpt-6-luna 'Inspect.'").permissionDecisionReason, /needs the user's approval/);
+    assert.match(shell("codex exec --cd=restricted -m gpt-6-luna 'Inspect.'").permissionDecisionReason, /needs the user's approval/);
   });
 
   test("named Claude dispatch checks a local definition before the configured user directory", () => {

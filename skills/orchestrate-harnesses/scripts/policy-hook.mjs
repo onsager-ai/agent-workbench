@@ -247,14 +247,12 @@ const WORDCHARS = new Set(
   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" +
   "ßàáâãäåæçèéêëìíîïðñòóôõöøùúûüýþÿÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞ" + "~-./*?=");
 
-function shlex(text, whitespaceSplit, redirects = false, skipHeredocs = false) {
+function shlex(text, whitespaceSplit, redirects = false) {
   const punctuation = redirects ? PUNCTUATION + "<>" : PUNCTUATION;
   const chars = Array.from(text);
   const pushback = [];
   let position = 0;
   const tokens = [];
-  const heredocs = [];
-  let heredocTabs;
   const read = () => (pushback.length ? pushback.pop() : position < chars.length ? chars[position++] : "");
   const skipLine = () => {
     let character;
@@ -378,27 +376,6 @@ function shlex(text, whitespaceSplit, redirects = false, skipHeredocs = false) {
     }
     if (eof && !token && !quoted) return tokens;
     tokens.push(redirects ? { token, operator, leadingTilde, escaped, substitutionRedirect } : token);
-    if (skipHeredocs) {
-      if (operator && token === "<<") {
-        const next = read();
-        heredocTabs = next === "-";
-        if (next && !heredocTabs) pushback.push(next);
-      } else if (heredocTabs !== undefined && !operator) {
-        heredocs.push([token, heredocTabs]);
-        heredocTabs = undefined;
-      }
-      if (operator && token.includes("\n")) {
-        for (const [delimiter, stripTabs] of heredocs.splice(0)) {
-          for (;;) {
-            let line = "";
-            let next;
-            while ((next = read()) && next !== "\n") line += next;
-            if ((stripTabs ? line.replace(/^\t+/, "") : line) === delimiter) break;
-            if (!next) throw new Error("Missing here-document delimiter");
-          }
-        }
-      }
-    }
     if (eof) return tokens;
   }
 }
@@ -466,12 +443,11 @@ function pollsGithub(command) {
   return null;
 }
 
-function shellCommands(command, redirects = false, skipHeredocs = false) {
+function shellCommands(command) {
   if (typeof command !== "string") throw new TypeError("command must be a string");
   const raw = [];
-  for (const word of shlex(command, true, redirects, skipHeredocs)) {
-    const token = redirects ? word.token : word;
-    if (token && (redirects ? word.operator && punctuationOnly(token) : punctuationOnly(token))) raw.push(...token);
+  for (const token of shlex(command, true)) {
+    if (token && punctuationOnly(token)) raw.push(...token);
     else raw.push(token);
   }
   const tokens = [];
@@ -689,7 +665,7 @@ function endsWithUserQuestion(text) {
 
 function installedClaudeModel(cwd, named, expected) {
   if (!expected || !/^[a-z][a-z0-9-]*$/.test(named)) return undefined;
-  const home = os.homedir();
+  const home = resolvePath(os.homedir());
   const configDir = process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude");
   const relativeAgent = path.join("agents", `${named}.md`);
   let directory = cwd;
@@ -890,14 +866,10 @@ function afterCdPrefix(words) {
   return words[0] === "cd" && ["&&", "||"].includes(words[2]) ? words.slice(3) : words;
 }
 
-const CODEX_EXEC_EXPLICIT_MODEL = "Set an explicit Worker model with codex exec -m <model> before the brief.";
+const CODEX_EXEC_EXPLICIT_MODEL = "Set an explicit Worker model with standalone codex exec -m <model> before the brief.";
 const CODEX_VALUE_FLAGS = new Set(["-c", "--config", "-s", "--sandbox", "-p", "--profile", "-C", "--cd", "-o",
-  "--output-last-message", "--add-dir", "--color", "--output-schema", "--enable", "--disable", "--remote",
-  "--remote-auth-token-env", "--local-provider", "--thread-source", "--cyber-access-program", "-a", "--ask-for-approval",
-  "-i", "--image"]);
-const CODEX_SWITCHES = new Set(["--strict-config", "--oss", "--approve-for-me", "--dangerously-bypass-approvals-and-sandbox",
-  "--dangerously-bypass-hook-trust", "--worktree", "--skip-git-repo-check", "--trust", "--ephemeral", "--ignore-user-config",
-  "--ignore-rules", "--json", "--search", "--no-alt-screen", "--no-daemon"]);
+  "--output-last-message", "--add-dir", "--enable", "--disable", "-a", "--ask-for-approval"]);
+const CODEX_SWITCHES = new Set(["--strict-config", "--skip-git-repo-check", "--ephemeral", "--json"]);
 const CODEX_INFO_FLAGS = new Set(["-h", "--help", "-V", "--version"]);
 
 function withoutTimeout(words) {
@@ -909,11 +881,12 @@ function withoutTimeout(words) {
     if (["-k", "--kill-after", "-s", "--signal"].includes(flag)) index++;
     else if (!/^(?:--(?:foreground|preserve-status|verbose)|-v|--(?:kill-after|signal)=.+|-[ks].+)$/.test(flag)) return words;
   }
-  return /^(?:\d+(?:\.\d*)?|\.\d+)[smhd]?$/.test(words[index] ?? "") ? commandWords(words.slice(index + 1)) : words;
+  return /^(?:\d+(?:\.\d*)?|\.\d+)[smhd]?$/.test(words[index] ?? "") ? words.slice(index + 1) : words;
 }
 
 function codexFlags(args) {
   let model;
+  let cwd;
   let uncertain = false;
   let info = false;
   let index = 0;
@@ -922,52 +895,78 @@ function codexFlags(args) {
     if (arg === "--" || !arg.startsWith("-") || arg === "-") break;
     if (arg === "-m" || arg === "--model") model = args[++index] ?? "";
     else if (arg.startsWith("--model=")) model = arg.slice("--model=".length);
-    else if (arg.startsWith("-m")) model = arg.slice(arg.startsWith("-m=") ? 3 : 2);
+    else if (arg === "-C" || arg === "--cd") cwd = args[++index] ?? "";
+    else if (arg.startsWith("--cd=")) cwd = arg.slice("--cd=".length);
     else if (CODEX_VALUE_FLAGS.has(arg)) index++;
     else if (CODEX_INFO_FLAGS.has(arg)) info = true;
-    else if (!CODEX_SWITCHES.has(arg) && !CODEX_VALUE_FLAGS.has(arg.split("=", 1)[0]) &&
-      !/^-[cspCoai].+/.test(arg)) uncertain = true;
+    else if (!CODEX_SWITCHES.has(arg) && !CODEX_VALUE_FLAGS.has(arg.split("=", 1)[0])) uncertain = true;
   }
-  return { model, uncertain, info, rest: args.slice(index) };
+  return { model, cwd, uncertain, info, rest: args.slice(index) };
 }
 
-function readCodexExec(words) {
-  const [program, ...args] = withoutTimeout(commandWords(afterCdPrefix(words)));
-  if (path.basename(program ?? "") !== "codex") return undefined;
-  const isExec = (arg) => arg === "exec" || arg === "e";
+function readCodexExec(tokens) {
+  const words = tokens.map(({ token }) => token);
+  const cdPrefix = words[0] === "cd" && tokens[2]?.operator;
+  const offset = cdPrefix ? 3 : 0;
+  const [program, ...args] = withoutTimeout(commandWords(words.slice(offset)));
+  const isExec = (word) => word === "exec" || word === "e";
+  if (path.basename(program ?? "") !== "codex") {
+    if (path.basename(program ?? "") === "timeout" && args.some((word) => path.basename(word) === "codex") &&
+        args.some(isExec)) return { uncertain: true };
+    return undefined;
+  }
   const root = codexFlags(args);
   if (!isExec(root.rest[0])) {
     return root.uncertain && args.some(isExec) ? { uncertain: true } : undefined;
   }
   const child = codexFlags(root.rest.slice(1));
-  const prompt = child.rest[child.rest[0] === "--" ? 1 : 0];
-  return { model: child.model ?? root.model, uncertain: root.uncertain || child.uncertain,
-    info: root.info || child.info, brief: prompt?.startsWith("<") ? undefined : prompt };
+  const prompt = child.rest[0] === "--" ? child.rest.slice(1) : child.rest;
+  return { model: child.model ?? root.model, brief: prompt[0], cliCwd: child.cwd ?? root.cwd,
+    shellCwd: cdPrefix ? words[1] : undefined, info: root.info || child.info,
+    uncertain: root.uncertain || child.uncertain || prompt.length > 1 ||
+      (cdPrefix && words[2] !== "&&") || tokens.slice(offset).some(({ operator }) => operator) };
 }
 
 function codexExecDispatch(command, workers, event) {
   if (!command.includes("codex")) return [];
-  let statements;
+  const ambiguous = ["deny", CODEX_EXEC_EXPLICIT_MODEL, RULE.inheritedModel];
+  const source = command.trimStart().replace(/\n+$/, "");
+  const [header, ...body] = source.split("\n");
+  let call;
   try {
-    statements = shellCommands(command, true, true);
-  } catch {
-    // The first line can still identify a direct invocation when the rest cannot be parsed.
-    try {
-      if (!shellCommands(command.split("\n", 1)[0], true).some(readCodexExec)) return [];
-    } catch {
-      return [];
+    const tokens = shlex(header, true, true);
+    const redirect = tokens.findIndex(({ operator, token }) => operator && token === "<<");
+    if (redirect !== -1) {
+      call = readCodexExec(tokens.slice(0, redirect));
+      if (!call) return [];
+      const delimiter = tokens[redirect + 1]?.token;
+      if (tokens.length !== redirect + 2 || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(delimiter ?? "") ||
+          body.indexOf(delimiter) !== body.length - 1 || body.length === 0) return ambiguous;
     }
-    return ["deny", CODEX_EXEC_EXPLICIT_MODEL, RULE.inheritedModel];
+  } catch {
+    // A positional brief can span lines. The standalone lexer below handles it.
   }
-  for (const statement of statements) {
-    const call = readCodexExec(statement);
-    if (!call || call.info) continue;
-    if (call.uncertain) return ["deny", CODEX_EXEC_EXPLICIT_MODEL, RULE.inheritedModel];
-    const result = workerDispatch(workers, event, { model: call.model,
-      brief: call.brief, requiredModel: CODEX_EXEC_EXPLICIT_MODEL });
-    if (result[0]) return result;
+  if (!call) {
+    try {
+      call = readCodexExec(shlex(source, true, true));
+    } catch {
+      // The executable and subcommand can still be clear before a malformed brief.
+      return /^(?:cd [^\n;&|]+ && )?(?:timeout [^\n;&|]+ )?(?:[^\s;&|]+\/)?codex\b[^\n;&|]*\b(?:exec|e)\b/.test(source)
+        ? ambiguous : [];
+    }
   }
-  return [];
+  if (!call) return [];
+  if (call.uncertain) return ambiguous;
+  if (call.info) return [];
+  let cwd = event.cwd || process.cwd();
+  for (const directory of [call.shellCwd, call.cliCwd]) {
+    if (directory === undefined) continue;
+    if (!directory || /[$~*?[\x60]/.test(directory)) return ambiguous;
+    cwd = path.resolve(cwd, directory);
+  }
+  return workerDispatch(workers, { ...event, cwd }, {
+    model: call.model, brief: call.brief, requiredModel: CODEX_EXEC_EXPLICIT_MODEL,
+  });
 }
 
 function isAutomationShellCommand(command) {
@@ -1870,7 +1869,7 @@ async function main() {
       return;
     }
     if (!decision && shellTool && !managerGoalCommand) {
-      [decision, reason, rule] = codexExecDispatch(shellCommand, workers, event);
+      [decision, reason, rule] = codexExecDispatch(shellCommand, workers, { ...event, cwd: callCwd });
     }
     if (!decision && isDelegateTask) {
       const input = isDict(args) ? args : {};
