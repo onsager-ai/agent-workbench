@@ -142,6 +142,17 @@ State-of-work: open PRs <#n@sha>, ...; holds none | <item>; next action <one lin
   The infra lane also checks freshness on a schedule. For each active Manager on its host in the peers directory, it reads the newest `kind=status` block in that Manager's thread and its `Report: next by` line; the Chief PM checks lanes on other hosts at check-in. When that `Report` time has passed by more than 1 hour, or a service a lane depends on is down, it sends the Chief PM one `kind=alert` naming the lane, the `sent` time of the last status and what is late or down. It alerts once per missed time or outage.
 - Governance, meaning who may decide what and the caps themselves, is set separately; this section only reports against it.
 
+### Idle compaction
+
+The Infra `lane-freshness` job is the sole idle `/compact` sender. It may send once per idle period to an enrolled Manager only when all of these conditions hold.
+
+- The Manager has been idle for at least 30 minutes.
+- The latest known context size for that session is above 100,000 tokens and the reading is current.
+- There is no running turn, pending question, or queued message.
+- The target's native harness supports compaction through the command being sent.
+
+Leave native threshold compaction, restart behavior, and explicit manual owner commands in place. An unknown or stale context size, elapsed time alone, and cost alerts do not authorize a send.
+
 ### Choose the T3 delivery mode
 
 Relay is near-realtime by default. Choose `mode` on `t3_thread_send` per message:
