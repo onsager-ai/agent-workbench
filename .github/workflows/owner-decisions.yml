@@ -1,0 +1,47 @@
+name: Owner decisions
+
+on:
+  pull_request_target:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+
+permissions:
+  pull-requests: read
+
+concurrency:
+  group: owner-decisions-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  record:
+    name: Policy decision record
+    runs-on: ubuntu-latest
+    steps:
+      # This runs the base-branch workflow. Do not check out or execute PR code.
+      - uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            const pull = { ...context.repo, pull_number: context.payload.pull_request.number };
+            const { data: pr } = await github.rest.pulls.get(pull);
+            const files = await github.paginate(github.rest.pulls.listFiles, { ...pull, per_page: 100 });
+            const policyPath = /^(?:skills|hooks|\.githooks|\.github\/hooks)\/|(?:^|\/)(?:AGENTS\.md|hooks\.json|policy-hook(?:\.[^/]+)?|workers\.ya?ml|team-policy\.md|manager-sync\.md)$/i;
+            if (!files.some(({ filename, previous_filename }) =>
+              policyPath.test(filename) || (previous_filename && policyPath.test(previous_filename)))) {
+              if (files.length !== pr.changed_files) {
+                core.setFailed("GitHub did not return every changed path. The policy check cannot determine this PR's scope.");
+              }
+              return;
+            }
+
+            const body = (pr.body ?? "").replace(/<!--[\s\S]*?-->/g, "");
+            const decisions = body.split(/\r?\n/).map((line) => line.trim())
+              .filter((line) => /^Owner decisions:/i.test(line));
+            const change = /^Owner decisions: (?:change|drop) (\S.*?)\s+\[[^\]\r\n]+\]\(((?:https:\/\/|t3-thread:\/\/)[^\s)<>]+)\)(?:\s+.*)?$/i;
+            const validChange = (line) => {
+              const match = change.exec(line);
+              if (!match) return false;
+              try { return Boolean(new URL(match[2]).hostname); }
+              catch { return false; }
+            };
+            if (decisions.length === 1 && /^Owner decisions: none$/i.test(decisions[0])) return;
+            if (decisions.length && decisions.every(validChange)) return;
+            core.setFailed("Add 'Owner decisions: none' or one 'Owner decisions: change/drop <description> [owner approval](<link>)' line per decision. Chief PM verifies the linked answer.");
