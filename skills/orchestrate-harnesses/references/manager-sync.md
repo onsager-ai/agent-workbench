@@ -59,7 +59,7 @@ For a peer listed natively in the same harness and machine, use native messaging
 
 ### Tiny binary handoffs between linked environments
 
-Prefer native attachments for same-host handoffs. While linked-environment attachments are unavailable, send a binary handoff only when the user explicitly authorized the content and the recipient. Verify the recipient's linked environment and thread. Normal permissions apply to reading the source and writing the destination. Send only payloads without secrets because Base64 text stays in T3 history. [T3 #44877](https://github.com/pingdotgg/t3code/issues/44877)
+Prefer native attachments for same-host handoffs. While linked-environment attachments are unavailable, send a binary handoff only when the user explicitly authorized the content and the recipient. Verify the recipient's linked environment and thread. Normal permissions apply to reading the source and writing the destination. Send only payloads without secrets because Base64 text stays in T3 history.
 
 Use one `t3_thread_send` message to one recipient. Name the authorization and include a filename (basename only), raw byte count, SHA-256 of the raw bytes, and standard Base64 of those bytes. Put the usual `WB_MSG` footer last and follow the [T3 delivery rules](#choose-the-t3-delivery-mode), including queue mode for a pending user question.
 
