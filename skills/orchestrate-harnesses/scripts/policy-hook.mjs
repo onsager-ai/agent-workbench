@@ -1345,18 +1345,28 @@ function containsPath(root, file) {
   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
-function isStartupSkillRead(tool, args, cwd, agy) {
-  if (!agy && tool === "Skill") return !(isDict(args) && args.skill === "loop");
-  if ((!agy && tool !== "Read") || (agy && tool !== "read_file")) return false;
-  const filePath = isDict(args) ? (agy ? args.Path : args.file_path) : undefined;
-  if (typeof filePath !== "string" || !filePath.trim() || filePath.includes("\0")) return false;
+function isStartupSkillRead(tool, args, cwd, host) {
+  if (host === "claude" && tool === "Skill") return !(isDict(args) && args.skill === "loop");
+  let resolvedTarget;
+  const filePath = isDict(args) ? args[host === "claude" ? "file_path" : "Path"] : undefined;
+  if (host === "claude" && tool === "Read") {
+    if (typeof filePath !== "string" || !filePath.trim() || filePath.includes("\0")) return false;
+    const expanded = filePath.startsWith("~/") ? path.join(os.homedir(), filePath.slice(2)) : filePath;
+    resolvedTarget = resolvePath(path.resolve(cwd, expanded));
+  } else if (host === "antigravity" && tool === "read_file") {
+    if (typeof filePath !== "string" || !filePath.trim() || filePath.includes("\0") || !path.isAbsolute(filePath)) return false;
+    resolvedTarget = resolvePath(filePath);
+  } else return false;
   const home = os.homedir();
-  const resolvedTarget = registeredPath(filePath, cwd);
+  const envDir = (name, fallback) => {
+    const value = process.env[name];
+    return typeof value === "string" && value.trim() && !value.includes("\0") && path.isAbsolute(value) ? value : fallback;
+  };
   const roots = [
-    path.resolve(home, ".agents/skills"),
-    path.resolve(home, process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude"), "skills"),
-    path.resolve(home, process.env.CODEX_HOME || path.join(home, ".codex"), "skills"),
-  ].map(resolvePath);
+    resolvePath(path.join(home, ".agents", "skills")),
+    resolvePath(path.join(envDir("CLAUDE_CONFIG_DIR", path.join(home, ".claude")), "skills")),
+    resolvePath(path.join(envDir("CODEX_HOME", path.join(home, ".codex")), "skills")),
+  ];
   return roots.some((root) => resolvedTarget !== root && containsPath(root, resolvedTarget));
 }
 
@@ -1827,7 +1837,7 @@ async function main() {
       [decision, reason, rule] = ["deny", "Codex hook events do not expose reliable standalone Manager/Worker role metadata; ambiguous automation creation is denied here.", RULE.unknownAutomation];
     }
     if (!decision && mainLoop && !managerState.worker && !workApproved() && typeof tool === "string" &&
-        !isStartupSkillRead(tool, args, callCwd, agy) &&
+        !isStartupSkillRead(tool, args, typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd(), host) &&
         !isScheduleTask && !COUNT_EXEMPT.test(codex ? canonicalTool : tool) &&
         !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite)) {
       try {

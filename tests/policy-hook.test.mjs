@@ -724,9 +724,38 @@ describe("policy hook", () => {
       assert.equal(denialEntries(stateHome).at(-1).rule, "manager-work-limit");
     }
 
+    const assertCounted = (session_id, file_path, extraEnv = {}, extras = {}) => {
+      prompt(session_id);
+      const read = () => invoke(JSON.stringify({ hook_event_name: "PreToolUse", session_id, tool_name: "Read",
+        tool_input: { file_path, ...extras }, cwd: repo }), { ...env, ...extraEnv });
+      for (let index = 0; index < 5; index++) assert.equal(read(), null);
+      const sixth = read();
+      assert.equal(sixth.permissionDecision, "deny", session_id);
+      assert.equal(denialEntries(stateHome).at(-1).rule, "manager-work-limit");
+    };
+    assertCounted("root-directory-read", agentsSkills);
+    for (const [label, file_path] of [["nul-path", `${agentsSkills}/x\0y`], ["non-string-path", 42], ["whitespace-path", "   "]]) {
+      assertCounted(label, file_path);
+    }
+    for (const [label, value] of [["relative-dot", "."], ["relative-parent", ".."], ["blank", "   "]]) {
+      assertCounted(`bad-claude-config-${label}`, `${home}/skills/policy.md`, { ...env, CLAUDE_CONFIG_DIR: value });
+      assertCounted(`bad-codex-home-${label}`, `${home}/skills/policy.md`, { ...env, CODEX_HOME: value });
+    }
+    for (const value of ["$HOME/.agents/skills/orchestrate-harnesses/SKILL.md", "${HOME}/.agents/skills/orchestrate-harnesses/SKILL.md"]) {
+      assertCounted(`literal-home-${value}`, value);
+    }
+    assertCounted("spoofed-read-cwd", "orchestrate-harnesses/SKILL.md", env, {
+      workdir: agentsSkills, Cwd: agentsSkills,
+    });
+
     prompt("loop-skill");
-    for (let index = 0; index < 5; index++) assert.equal(call("loop-skill", "Skill", { skill: "loop" }), null);
-    assert.equal(call("loop-skill", "Skill", { skill: "loop" }).permissionDecision, "deny");
+    for (let index = 0; index < 7; index++) assert.equal(call("loop-skill", "Skill", { skill: "loop" }), null);
+    invoke(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "worker-loop-skill",
+      prompt: "Manager work approval: https://example.test/approval\nRole: Worker\nCheck status." }), env);
+    const workerLoop = invoke(JSON.stringify({ hook_event_name: "PreToolUse", session_id: "worker-loop-skill",
+      tool_name: "Skill", tool_input: { skill: "loop" } }), env);
+    assert.equal(workerLoop.permissionDecision, "deny");
+    assert.equal(denialEntries(stateHome).at(-1).rule, "worker-automation");
     prompt("ssh-write-check");
     const ssh = call("ssh-write-check", "Bash", { command: 'ssh host "grep foo bar"' });
     assert.equal(ssh.permissionDecision, "deny");
@@ -1722,11 +1751,22 @@ describe("policy hook", () => {
       fs.writeFileSync(skill, "skill");
       fs.writeFileSync(outside, "outside");
       const scopedEnv = { ...env, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CODEX_HOME: path.join(home, ".codex") };
-      const read = (Path) => antigravity(call("read_file", { Path }), scopedEnv, { lastUserInput: "Inspect installed policy." });
-      for (let index = 0; index < 7; index++) assert.equal(read("~/.agents/skills/policy/SKILL.md")?.decision, "allow");
-      for (let index = 0; index < 5; index++) assert.equal(read(outside)?.decision, "allow");
-      assert.equal(read(outside)?.decision, "deny");
-      assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
+      const read = (Path) => antigravity({ name: "read_file", args: { Path } }, scopedEnv, { lastUserInput: "Inspect installed policy." });
+      for (let index = 0; index < 7; index++) assert.equal(read(skill)?.decision, "allow");
+      const escaped = path.join(home, ".agents/secret.md");
+      fs.writeFileSync(escaped, "secret");
+      fs.symlinkSync(escaped, path.join(home, ".agents/skills/escape"));
+      for (const [label, Path] of [
+        ["outside", outside], ["traversal", `${home}/.agents/skills/../secret.md`],
+        ["symlink", path.join(home, ".agents/skills/escape")], ["root", path.join(home, ".agents/skills")],
+        ["relative-tilde", "~/.agents/skills/policy/SKILL.md"],
+      ]) {
+        const scenarioRead = (target) => antigravity({ name: "read_file", args: { Path: target } }, scopedEnv,
+          { lastUserInput: `Inspect ${label}.` });
+        for (let index = 0; index < 5; index++) assert.equal(scenarioRead(Path)?.decision, "allow", `${label} #${index + 1}`);
+        assert.equal(scenarioRead(Path).decision, "deny", label);
+        assert.equal(denialEntries().at(-1).rule, "manager-work-limit", label);
+      }
     });
 
     test("unenrolled top-level threads report the enrolment hint and an unknown role", () => {
