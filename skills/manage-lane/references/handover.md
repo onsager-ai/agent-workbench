@@ -13,6 +13,7 @@ This is an agent-authored resume note for the current user-facing Manager, not n
 ## T3 continuity
 
 - Source/receiving Manager session IDs, canonical project/task scope and acting owner: **[T3 thread references; explicit handover and settled old work]**
+- Manager enrolment and hook trust: **[receiving thread or session enrolled in `codex-managers.json` or `antigravity-managers.json` where used, peer directory entry updated if present, and hooks applied and trusted as verified with `agent-workbench status` on the receiving host]**
 - Latest important peer messages: **[decision `id`s with original user sources, requests sent and still awaiting a `result`, requests received and not yet answered]**
 - Portable artifacts: **[remote/PR/revision/CI and accessible originals; identify machine-local files that need transfer]**
 
@@ -33,5 +34,7 @@ Reuse existing records rather than copying entire transcripts or creating anothe
 ## Instructions for resuming
 
 Read applicable repository instructions and manage-lane. Load orchestrate-harnesses for an orchestrated task and only the role references needed for the next action. Consult a historical ruling only when a specific task hold cites it. Keep the existing interactive model and permission policy; Worker routing comes from the orchestration skill's current configuration.
+
+Get explicit user approval before weakening an approved security or architecture specification.
 
 Follow `host-ops` for host resource rules and carry applicable limits into delegations and resumes. Carry current host and repository verification rules into delegations and resumes with their source. Do not assume a local-check restriction or telemetry path from a prior task. Keep local parsing and searches bounded to the limits in force for the current task.

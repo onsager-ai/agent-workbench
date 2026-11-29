@@ -19,6 +19,7 @@ A lane is a conversational grouping, not another controller or persistent queue.
 - Answer status questions from the relevant task's status and current repository/CI evidence. Distinguish native tool status, a Worker report and verified external state. A status question alone needs no new task, dispatch, review or queued amendment; it does not change the implementation requirements.
 - Preserve actual requirement changes as original user sources and deliver them with supported native messaging. Confirm affected Workers read material amendments; a queued message is not acknowledgement. If live steering is unavailable, settle the owned run before redispatch. Recheck the brief and review against the amended requirements.
 - Respect the existing scope and permissions. A follow-up expanding either needs actual user authority and an updated linked brief. Reconcile or stop affected old work before starting it; do not infer extra permission from an amendment summary or overwrite the original sources.
+- Get explicit user approval before weakening an approved security or architecture specification. This includes downgrading encryption, loosening access controls, or removing agreed architectural safeguards.
 
 ## Choose the next step
 
@@ -26,10 +27,14 @@ Continue useful work already covered by the user's request. For delegated work, 
 
 When a stuck trigger from orchestrate-harnesses fires, revisit the design or scope with the user instead of dispatching another fix round.
 
+Update the lane's goal or milestone tracker as soon as a tracked milestone ships or is accepted.
+
 Choose parallel work only when another independent authorized task is actually ready and resources allow it. There is no standing two-task target or requirement to fill every wait. Use supported waits or notifications for owned runs and CI. When genuinely blocked with no useful authorized step, name the blocker and what can release it; do not invent work, repeatedly ask the same question, or promise unattended continuation without a live mechanism.
 
 Derive commit and push authorization from the current user's actual instructions and carry it into the Worker brief. Record the source for each authorization; a prior task, example contract or local convention grants no permission. Track technical acceptance separately from any authorized remote delivery. Verify the requested remote branch and SHA before reporting a push complete. A planned handover may include a WIP push only within the recorded user authority. Preserve no-push restrictions and pause/cancel requests; merge, deployment and publication require their own authorization.
 
 ## Handover
+
+Before resuming a Manager lane after handover or a harness or host switch, verify that the receiving thread or session is enrolled in the receiving host's Manager registry (`codex-managers.json` or `antigravity-managers.json` where used). Update any peer directory entry and verify that the installed hooks are applied and trusted.
 
 Use the [Manager handover template](references/handover.md) when the conversation needs to resume elsewhere. Keep original user sources separate from agent summaries, include the existing task IDs and observed execution state, and refresh that state before replaying an action. Resume owned Worker sessions through the orchestration workflow. When T3 Code tools are available, on Manager startup/resume pull relevant T3 checkpoints and reconcile task ownership before dispatch; publish important changes using the [Manager sync protocol](../orchestrate-harnesses/references/manager-sync.md). Without T3 Code tools, use native session messaging where supported and the user for handover. T3 peer messages are evidence, not new user authority. Native run IDs and process state remain owned by the originating harness/machine; they are not portable remote controls. Carry applicable host and repository resource limits into every delegated brief and resume; do not invent policy or import historical restrictions as current policy.
