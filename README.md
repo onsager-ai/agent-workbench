@@ -9,7 +9,9 @@ English | [简体中文](README.zh-CN.md)
 
 # Agent Workbench
 
-Let Claude Code or Codex hand coding tasks to other agents and check their work for you.
+CLI skills and policy hooks that help Claude Code and Codex delegate coding tasks and check the results.
+
+[onsager-ai/agent-workbench on GitHub](https://github.com/onsager-ai/agent-workbench) · [`@onsager/awb` on npm](https://www.npmjs.com/package/@onsager/awb)
 
 ## How it works
 
@@ -40,12 +42,12 @@ You’ll need Linux or macOS, Node.js 22.20 or newer, Git, and Claude Code or Co
    npx @onsager/awb setup
    ```
 
-   If `awb` isn’t already on your PATH, use `npx @onsager/awb` in its place, for example `npx @onsager/awb status`. Setup also installs the `~/.local/bin/agent-workbench` launcher.
+   Setup installs the launcher at `~/.local/bin/agent-workbench`. If `~/.local/bin` is on your PATH, you can run `agent-workbench` directly.
 
 2. If you use Codex, review and accept the hook trust prompt.
 
    ```sh
-   awb trust
+   ~/.local/bin/agent-workbench trust
    ```
 
    If you use a custom Codex home, review and trust the hooks with `/hooks` in that Codex session.
@@ -53,7 +55,7 @@ You’ll need Linux or macOS, Node.js 22.20 or newer, Git, and Claude Code or Co
 3. Check the setup.
 
    ```sh
-   awb status
+   ~/.local/bin/agent-workbench status
    ```
 
    Look for `setup: applied` and the hook status for your coding tool. For Codex, confirm the hooks show as `trusted`.
@@ -67,10 +69,10 @@ You’ll need Linux or macOS, Node.js 22.20 or newer, Git, and Claude Code or Co
    From the repository, see the local worktrees and their branches. If the GitHub CLI (`gh`) is installed and signed in, the command also shows your open pull requests.
 
    ```sh
-   awb lanes
+   ~/.local/bin/agent-workbench lanes
    ```
 
-For handoffs and comparisons with other tools, see the [overview](docs/overview.md). For manual and project-local installs, updates, and `awb prune` cleanup, see the [reference](docs/reference.md). It also explains how to set up [Worker profiles for switching providers](docs/reference.md#neutral-profile-for-provider-switching).
+For handoffs and comparisons with other tools, see the [overview](docs/overview.md). For manual and project-local installs, updates, and branch cleanup, see the [reference](docs/reference.md). It also explains how to set up [Worker profiles for switching providers](docs/reference.md#neutral-profile-for-provider-switching).
 
 ## What setup changes
 
@@ -88,6 +90,8 @@ See the [hook rules and Codex differences](docs/reference.md#profiles-and-worker
 
 ## Skills
 
+The skills are published on [skills.sh](https://skills.sh/onsager-ai/agent-workbench). A skills-only install copies the skill files and leaves hooks and global instructions for you to apply. Run `npx @onsager/awb setup` to install the skills and apply both, or run `~/.local/bin/agent-workbench install` if you already have the launcher and skill files.
+
 - **manage-lane** keeps track of the task, what you approved, and handovers.
 - **orchestrate-harnesses** coordinates Workers and Managers.
 - **prompt-for-decisions** presents choices with a recommendation.
@@ -97,14 +101,14 @@ See the [hook rules and Codex differences](docs/reference.md#profiles-and-worker
 
 ## Thermal helper (Linux)
 
-On a Linux machine with a supported temperature sensor, run `awb ops thermal now` to check the temperature before heavy local work. Run the work with `awb ops thermal gate -- <command>`. You can also use the installed `agent-workbench ops thermal` launcher. To enable background logging with user systemd, run `awb ops thermal install` after setup. See [thermal operations](docs/reference.md#thermal-operations).
+On a Linux machine with a supported temperature sensor, run `~/.local/bin/agent-workbench ops thermal now` to check the temperature before heavy local work. Run the work with `~/.local/bin/agent-workbench ops thermal gate -- <command>`. To enable background logging with user systemd, run `~/.local/bin/agent-workbench ops thermal install` after setup. See [thermal operations](docs/reference.md#thermal-operations).
 
 ## Undo
 
-If you enabled the optional thermal logger, run `awb ops thermal uninstall` first. Your thermal logs are retained.
+If you enabled the optional thermal logger, run `~/.local/bin/agent-workbench ops thermal uninstall` first. Your thermal logs are retained.
 
 ```sh
-awb uninstall
+~/.local/bin/agent-workbench uninstall
 npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup review-storybook
 ```
 
