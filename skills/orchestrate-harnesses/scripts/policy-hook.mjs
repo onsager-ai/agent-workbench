@@ -1345,6 +1345,21 @@ function containsPath(root, file) {
   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
+function isStartupSkillRead(tool, args, cwd, agy) {
+  if (!agy && tool === "Skill") return !(isDict(args) && args.skill === "loop");
+  if ((!agy && tool !== "Read") || (agy && tool !== "read_file")) return false;
+  const filePath = isDict(args) ? (agy ? args.Path : args.file_path) : undefined;
+  if (typeof filePath !== "string" || !filePath.trim() || filePath.includes("\0")) return false;
+  const home = os.homedir();
+  const resolvedTarget = registeredPath(filePath, cwd);
+  const roots = [
+    path.resolve(home, ".agents/skills"),
+    path.resolve(home, process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude"), "skills"),
+    path.resolve(home, process.env.CODEX_HOME || path.join(home, ".codex"), "skills"),
+  ].map(resolvePath);
+  return roots.some((root) => resolvedTarget !== root && containsPath(root, resolvedTarget));
+}
+
 function protectedJobPath(workers) {
   const home = os.homedir();
   const config = process.env.XDG_CONFIG_HOME;
@@ -1812,6 +1827,7 @@ async function main() {
       [decision, reason, rule] = ["deny", "Codex hook events do not expose reliable standalone Manager/Worker role metadata; ambiguous automation creation is denied here.", RULE.unknownAutomation];
     }
     if (!decision && mainLoop && !managerState.worker && !workApproved() && typeof tool === "string" &&
+        !isStartupSkillRead(tool, args, callCwd, agy) &&
         !isScheduleTask && !COUNT_EXEMPT.test(codex ? canonicalTool : tool) &&
         !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite)) {
       try {
