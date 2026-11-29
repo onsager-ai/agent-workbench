@@ -710,7 +710,8 @@ function workerDispatch(file, event, { model, named, providerTier, brief, requir
     const id = model.replace(/\[1m\]$/, "");
     const selected = named ?? providerTier ?? Object.keys(config.tiers).find((name) => {
       const tier = config.tiers[name];
-      return !tier.provider && ([name, tier.model, tier.claude_route].includes(id) ||
+      const routes = [name, tier.model, tier.claude_route].map((route) => route?.replace(/\[1m\]$/, ""));
+      return !tier.provider && (routes.includes(id) ||
         (tier.harness === "codex" && id === `codex/${tier.model}`));
     });
     const subjects = role && Object.hasOwn(config.tiers, role) && role !== selected ? [role, selected] : [selected];
@@ -867,7 +868,7 @@ function afterCdPrefix(words) {
 }
 
 const CODEX_EXEC_EXPLICIT_MODEL = "Set an explicit Worker model with standalone codex exec -m <model> before the brief.";
-const CODEX_VALUE_FLAGS = new Set(["-c", "--config", "-s", "--sandbox", "-p", "--profile", "-C", "--cd", "-o",
+const CODEX_VALUE_FLAGS = new Set(["-c", "--config", "-s", "--sandbox", "-p", "--profile", "-o",
   "--output-last-message", "--add-dir", "--enable", "--disable", "-a", "--ask-for-approval"]);
 const CODEX_SWITCHES = new Set(["--strict-config", "--skip-git-repo-check", "--ephemeral", "--json"]);
 const CODEX_INFO_FLAGS = new Set(["-h", "--help", "-V", "--version"]);
@@ -896,7 +897,7 @@ function codexFlags(args) {
     if (arg === "-m" || arg === "--model") model = args[++index] ?? "";
     else if (arg.startsWith("--model=")) model = arg.slice("--model=".length);
     else if (arg === "-C" || arg === "--cd") cwd = args[++index] ?? "";
-    else if (arg.startsWith("--cd=")) cwd = arg.slice("--cd=".length);
+    else if (arg.startsWith("--cd=") || arg.startsWith("-C=")) cwd = arg.startsWith("--cd=") ? arg.slice(5) : arg.slice(3);
     else if (CODEX_VALUE_FLAGS.has(arg)) index++;
     else if (CODEX_INFO_FLAGS.has(arg)) info = true;
     else if (!CODEX_SWITCHES.has(arg) && !CODEX_VALUE_FLAGS.has(arg.split("=", 1)[0])) uncertain = true;
@@ -961,7 +962,7 @@ function codexExecDispatch(command, workers, event) {
   let cwd = event.cwd || process.cwd();
   for (const directory of [call.shellCwd, call.cliCwd]) {
     if (directory === undefined) continue;
-    if (!directory || /[$~*?[\x60]/.test(directory)) return ambiguous;
+    if (!directory || directory === "-" || /[$~*?[\x60]/.test(directory)) return ambiguous;
     cwd = path.resolve(cwd, directory);
   }
   return workerDispatch(workers, { ...event, cwd }, {
@@ -1014,10 +1015,9 @@ function hasPrWatchTarget(input) {
 }
 
 // Full-access sessions accept "ask" without showing a prompt, so an approval-gated dispatch is denied
-// until its brief records where the approval came from. Missing configuration still asks.
+// until its brief records where the approval came from.
 function gate(approval, brief) {
   if (!approval) return [undefined, undefined];
-  if (approval === CONFIG_MISSING) return ["ask", approval, RULE.workerConfig];
   if (hasL3Approval(String(brief ?? ""))) return [undefined, undefined];
   return ["deny", `${approval} ${APPROVAL_LINE}`, RULE.dispatchApproval];
 }

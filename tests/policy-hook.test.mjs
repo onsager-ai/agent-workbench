@@ -1282,6 +1282,16 @@ describe("policy hook", () => {
     }
   });
 
+  test("configured Claude routes with the long-context suffix resolve their Worker tier", () => {
+    const tier = bundle.profiles.codex.tiers.luna;
+    tier.claude_route += "[1m]";
+    fs.writeFileSync(workers, JSON.stringify(bundle));
+    const result = invoke(JSON.stringify({ tool_name: "spawn_agent", tool_input: {
+      model: tier.claude_route, message: "Inspect.",
+    } }));
+    assert.equal(result, null);
+  });
+
   test("the codex exec gate matches the invocation and requires a model flag", () => {
     const shell = (command) => invoke(JSON.stringify({ tool_name: "Bash", tool_input: { command } }));
     for (const command of ["codex exec 'Inspect.'", "cd /tmp && codex exec 'Inspect.'", "codex exec -c model=gpt-6-luna 'Inspect.'",
@@ -1332,6 +1342,9 @@ describe("policy hook", () => {
     assert.equal(shell("codex exec -m gpt-6-luna 'Inspect.'"), null);
     assert.match(shell("cd restricted && codex exec -m gpt-6-luna 'Inspect.'").permissionDecisionReason, /needs the user's approval/);
     assert.match(shell("codex exec --cd=restricted -m gpt-6-luna 'Inspect.'").permissionDecisionReason, /needs the user's approval/);
+    assert.match(shell("codex exec -C=restricted -m gpt-6-luna 'Inspect.'").permissionDecisionReason, /needs the user's approval/);
+    assert.match(shell("codex -C=restricted exec -m gpt-6-luna 'Inspect.'").permissionDecisionReason, /needs the user's approval/);
+    assert.match(shell("cd - && codex exec -m gpt-6-luna 'Inspect.'").permissionDecisionReason, /Set an explicit Worker model/);
   });
 
   test("named Claude dispatch checks a local definition before the configured user directory", () => {
