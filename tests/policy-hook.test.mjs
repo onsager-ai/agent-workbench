@@ -1697,6 +1697,23 @@ describe("policy hook", () => {
       assert.match(antigravity(edit(), env, { lastUserInput: "Review only." }).reason, /Manager work approval/);
     });
 
+    test("Antigravity native schedule is denied for Managers and Workers", () => {
+      const schedule = { name: "schedule", args: {} };
+      const denied = antigravity(schedule, env);
+      assert.equal(denied.decision, "deny");
+      assert.match(denied.reason, /schedule_task/);
+      assert.doesNotMatch(denied.reason, /Manager work approval/);
+
+      const approved = antigravity(schedule, env, { lastUserInput: approval });
+      assert.equal(approved.decision, "deny");
+      assert.match(approved.reason, /schedule_task/);
+      assert.doesNotMatch(approved.reason, /Manager work approval/);
+
+      const worker = antigravity(schedule, { ...env, T3CODE_THREAD_ID: child });
+      assert.equal(worker.decision, "deny");
+      assert.match(worker.reason, /schedule_task/);
+    });
+
     test("a registered one-shot accepts only the eligible T3 Worker and the exact foreground command", () => {
       bundle.base.policy.one_shot_jobs = [{
         id: "example-once", host: os.hostname().split(".")[0], parent_thread: manager, cwd: directory,

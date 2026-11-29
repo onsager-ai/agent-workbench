@@ -1579,6 +1579,11 @@ async function main() {
           `To use Manager rules, ask the harness owner to enrol thread ${thread}.`;
       }
       role = agyManager ? "manager" : agyThread?.relationship ? "worker" : "unknown";
+      if (tool === "schedule") {
+        emitPreToolUse("deny", "Antigravity's native schedule tool keeps T3 turns running until the timer fires and bypasses the automation registry; use a registered T3 schedule_task instead.",
+          agyManager ? RULE.schedule : RULE.workerAutomation);
+        return;
+      }
       if (AGY_SUBAGENTS.has(tool)) {
         emitPreToolUse("deny", "Antigravity's own subagent tools skip the Worker ladder; dispatch Workers with T3 delegate_task.", RULE.nativeSubagent);
         return;
@@ -1708,7 +1713,7 @@ async function main() {
     const agyManagementRead = agyActions.length === 1 &&
       (agyAction === "list" || (tool === "manage_task" && agyAction === "status"));
     const agyManagementWrite = agyManagementTool && !agyManagementRead;
-    const agyStateWrite = agyManagementWrite || (agy && tool === "schedule");
+    const agyStateWrite = agyManagementWrite;
     const isPatch = codex && tool === "apply_patch";
     const shellWrite = (isShell || (codex && tool === "exec_command")) && mutatingBash(shellCommand);
     if ((isEdit || agyStateWrite || isPatch || shellWrite) &&
