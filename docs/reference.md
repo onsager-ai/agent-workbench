@@ -120,7 +120,7 @@ An optional `fresh_session` boolean defaults to `false`. If a create supplies `f
 
 In a current Manager turn, the bound Manager can update an existing registered `interval` task's prompt with exactly `scheduledTaskId` and a nonblank `prompt`. Use the registered `task_id` and call from the bound thread in the local T3 environment. T3 keeps the stored interval, enabled state, and fresh-session setting.
 
-A bound Manager can update an existing registered task's cadence in place by passing exactly `scheduledTaskId` and `schedule`. The schedule must exactly match the entry's registered schedule in `policy.schedules`. Codex Managers can use this only for registered `fixed_time` and `once` schedules.
+A bound Manager in a current turn can update an existing registered task's schedule in place by passing exactly `scheduledTaskId` and `schedule`, matching the registered `task_id` and `schedule` in `policy.schedules` from the bound thread in the local T3 environment. Codex Managers can use this only for registered `fixed_time` and `once` schedules.
 
 To let an enrolled Codex Manager re-enable an existing interval, set `allow_interval_enable: true` on its registered entry after approval. Pass only the matching `scheduledTaskId` and `enabled: true` from the bound thread in the local environment. This update keeps the stored prompt and cadence.
 

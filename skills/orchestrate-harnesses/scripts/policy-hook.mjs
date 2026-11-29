@@ -43,7 +43,8 @@ const THREAD_LAUNCH = "Managers may launch a top-level T3 thread only when the u
 const SCHEDULE_TASK = "This schedule_task call does not meet the registered schedule rules. " +
   "Use the personal automation registry before activating automation. A Claude Manager or an enrolled Antigravity or Codex Manager " +
   "can create or re-enable a schedule that matches an entry in policy.schedules for the current T3 thread. " +
-  "Codex can create fixed_time and once schedules. A registered schedule update takes only scheduledTaskId and schedule matching policy.schedules. " +
+  "Codex can create or update fixed_time and once schedules. " +
+  "A registered interval prompt update takes only scheduledTaskId and prompt. A registered schedule update takes only scheduledTaskId and schedule matching policy.schedules. " +
   "To re-enable a Codex interval, opt in with allow_interval_enable and pass only scheduledTaskId and enabled: true. " +
   "Identified schedules can be paused.";
 const BROWSER_TOOL = /^mcp__t3_code(?:_direct)?__(preview_.+|t3_preview_.+)$/;

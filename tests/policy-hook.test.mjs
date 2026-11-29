@@ -1003,7 +1003,11 @@ describe("policy hook", () => {
       ["prompt-update-remote", { ...promptUpdate, environmentId: "env-1" }],
       ["schedule-update-wrong-schedule", { ...scheduleUpdate, schedule: { type: "interval", everyMs: 3600000 } }],
       ["schedule-update-extra-schedule-field", { ...scheduleUpdate, schedule: { ...scheduleUpdate.schedule, extra: true } }],
-      ["schedule-update-wrong-task", { ...scheduleUpdate, schedule: scheduleUpdate.schedule, scheduledTaskId: "other" }],
+      ["schedule-update-wrong-task", { ...scheduleUpdate, scheduledTaskId: "other" }],
+      ["schedule-update-fresh-session", { ...scheduleUpdate, freshSession: true }],
+      ["schedule-update-title", { ...scheduleUpdate, title: "other" }],
+      ["schedule-update-pause", { ...scheduleUpdate, enabled: false }],
+      ["schedule-update-blank-id", { ...scheduleUpdate, scheduledTaskId: " " }],
       ["schedule-update-wrong-thread", scheduleUpdate, {}, t3Env("wrong-thread")],
       ["schedule-update-prompt-key", { ...scheduleUpdate, prompt: "Replace." }],
       ["schedule-update-enabled-key", { ...scheduleUpdate, enabled: true }],
@@ -1021,11 +1025,15 @@ describe("policy hook", () => {
     deny(call("schedule-worker", onceInput), "Worker main loop cannot create a one-shot schedule");
     deny(call("schedule-worker", reenable), "re-enable from Worker main loop");
     deny(call("schedule-worker", promptUpdate), "prompt update from Worker main loop");
+    deny(call("schedule-worker", scheduleUpdate, { agent_id: "worker-1" }), "schedule update from subagent");
+    deny(call("schedule-worker", scheduleUpdate), "schedule update from Worker main loop");
     deny(call("schedule-no-state", input), "missing state");
     deny(call("schedule-no-state", reenable), "re-enable with missing state");
+    deny(call("schedule-no-state", scheduleUpdate), "schedule update with missing state");
     fs.writeFileSync(path.join(managerTurns, "schedule-invalid-state.json"), "not JSON");
     deny(call("schedule-invalid-state", input), "invalid state");
     deny(call("schedule-invalid-state", reenable), "re-enable with invalid state");
+    deny(call("schedule-invalid-state", scheduleUpdate), "schedule update with invalid state");
 
     assert.equal(call("schedule-pause", { scheduledTaskId: "existing", enabled: false }), null);
     deny(call("schedule-pause", { ...reenable, enabled: false }), "pause with freshSession");
@@ -2903,7 +2911,7 @@ describe("policy hook", () => {
         assert.equal(JSON.parse(fs.readFileSync(stateFile(session), "utf8")).count, 0);
       };
       const denied = (session, details) => {
-        for (const payload of [input, reenable, intervalPromptUpdate, optedInReenable]) {
+        for (const payload of [input, reenable, intervalPromptUpdate, optedInReenable, onceScheduleUpdate, fixedScheduleUpdate]) {
           const decision = tool(session, tools[0], payload, details);
           assert.equal(decision?.permissionDecision, "deny", session);
           assert.match(decision.permissionDecisionReason, /policy\.schedules/);
