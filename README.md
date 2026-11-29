@@ -7,99 +7,108 @@ English | [简体中文](README.zh-CN.md)
   </picture>
 </p>
 
-# Agent Workbench Skills
+# Agent Workbench
 
-Agent Workbench is a set of portable skills for Codex and Claude Code that helps a Manager plan and delegate engineering work to Workers, then track handoffs across sessions and machines.
+Let Claude Code or Codex hand coding tasks to other agents and check their work for you.
 
-## Why use it
+## How it works
 
-Coding agents work best when one session keeps the plan and cheaper ones do the work. Without rules, an agent picks the most expensive model for small jobs, loses track of what you approved, and leaves half-finished branches behind. Agent Workbench gives your session a working routine:
+The session you talk to is the **Manager**. It plans the task, gives a **Worker** a specific job, then checks the diff and any test results before reporting back. Workers are subagents built into Claude Code or Codex. Small tasks can start on a faster, cheaper model. The most capable Worker tier needs your approval each time.
 
-- **Your session plans, Workers build.** The session you talk to is the Manager. It splits the task, sends each piece to a Worker subagent and checks the result before telling you it's done.
-- **Start small, escalate when needed.** L1 uses a small, fast, low-cost model for bounded work. L2 uses a capable general model for research, spikes, and architecture. L3 uses the strongest model and needs your approval for each task. The default Claude mapping is Haiku, Sonnet, and Opus; an optional Codex profile maps Luna + Haiku to L1, Sol + Sonnet to L2, and Opus to L3. You can map any models from a gateway or another harness in `workers.yml`.
-- **Questions you can answer quickly.** When the agent needs a decision, it asks with your harness's question tool and puts its recommended option first.
-- **Handoffs survive.** The Manager records what you asked for and what you approved, so a later session or another machine can pick up the task.
+A **policy hook** is a script that checks an agent’s actions, such as file edits, shell commands, and Worker launches. If a Claude Code Manager tries to edit a source file without approval, the hook blocks the edit and tells it to delegate to a Worker in one of the first two model tiers (L1 or L2). For a small bug fix, the Manager can ask a Haiku Worker to make the change on a task branch, then review the result.
+
+[Read how we run 12 AI managers with this setup.](https://www.marvinzhang.dev/blog/from-five-ai-managers-to-twelve)
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/media/how-it-works-dark.svg">
-    <img src="docs/media/how-it-works-light.svg" alt="You talk to a Manager session. It sends work to Haiku, Sonnet or Opus Workers, checks their results and hands tasks over to other Managers. A policy hook checks every step." width="720">
+    <img src="docs/media/how-it-works-light.svg" alt="The Manager delegates to Workers, checks their results, and can hand work over to another Manager. The policy hook checks actions along the way." width="720">
   </picture>
 </p>
 
-For what you get, how it works and how it compares with similar projects, see the [overview](docs/overview.md).
+Watch a Claude Code Manager delegate an off-by-one fix to a Haiku Worker, then verify the diff, commit, and tests.
 
-A real Claude Code session after setup: the Manager sends a bug fix to a Haiku Worker, then checks the diff, the commit and the tests itself before reporting.
+<img src="docs/media/session.gif" alt="A Claude Code Manager gives a Haiku Worker a bug to fix on a task branch, then checks the Worker’s changes." width="720">
 
-<img src="docs/media/session.gif" alt="Claude Code session: asked to have a Worker fix an off-by-one bug, the Manager writes a brief, a Haiku Worker commits the fix on a task branch, and the Manager verifies the diff, commit and tests before reporting." width="720">
+## Get started in five minutes
 
-## Quick start
+You’ll need Linux or macOS, Node.js 22.20 or newer, Git, and Claude Code or Codex CLI already installed and signed in. For Codex hooks, use Codex CLI 0.141 or newer.
 
-1. Set up Agent Workbench:
+1. Install the skills and apply the shared setup.
 
    ```sh
    npx @onsager/awb setup
    ```
 
-   This installs the skills and applies the shared global instructions and setup tools.
+   If `awb` isn’t already on your PATH, use `npx @onsager/awb` in its place, for example `npx @onsager/awb status`. Setup also installs the `~/.local/bin/agent-workbench` launcher.
 
-   <img src="docs/media/demo.svg" alt="Terminal demo: setup installs the skills, Worker subagents and policy hook. In an agent session the hook then blocks a commit on main and CI polling, asks before an Opus Worker, and sends a prose question back." width="720">
-
-2. If you use Codex, review and trust its hooks once:
+2. If you use Codex, review and accept the hook trust prompt.
 
    ```sh
    awb trust
    ```
 
-3. Start a new Manager session. Use the native subagent tools in your harness to delegate work; setup details and configuration are in the [reference](docs/reference.md).
+   If you use a custom Codex home, review and trust the hooks with `/hooks` in that Codex session.
 
-Run `awb lanes` to see your open PRs and local worktrees.
+3. Check the setup.
 
-For manual skill installation, updates, project-local installs, `awb prune` cleanup, and detailed configuration, see the [reference](docs/reference.md). Setup does not install agent tools or authenticate harnesses.
+   ```sh
+   awb status
+   ```
 
-Gateway and CC Switch users can copy the [neutral Worker profile](docs/reference.md#neutral-profile-for-provider-switching) to use plain Worker names and follow provider model aliases.
+   Look for `setup: applied` and the hook status for your coding tool. For Codex, confirm the hooks show as `trusted`.
+
+4. Open a new Claude Code or Codex session in a Git repository with a small fix you can review. Try this prompt.
+
+   > Delegate a small fix to a Worker. Have it fix a typo in this repository’s README on a new task branch. Review the diff and tell me what changed.
+
+   In Codex, enable the built-in subagent tools if needed. To apply the same per-turn Manager limits as Claude Code, follow the [Codex Manager setup](docs/reference.md#enrol-a-native-codex-manager).
+
+   From the repository, see the local worktrees and their branches. If the GitHub CLI (`gh`) is installed and signed in, the command also shows your open pull requests.
+
+   ```sh
+   awb lanes
+   ```
+
+For handoffs and comparisons with other tools, see the [overview](docs/overview.md). For manual and project-local installs, updates, and `awb prune` cleanup, see the [reference](docs/reference.md). It also explains how to set up [Worker profiles for switching providers](docs/reference.md#neutral-profile-for-provider-switching).
 
 ## What setup changes
 
-Setup writes only to your home directory and never to your repositories.
+Setup writes to your home directory. It installs the skills and launcher, adds shared instructions while preserving your own text, and registers the policy hook. It configures a default 300,000-token target for automatically summarizing long conversations and adds Haiku, Sonnet, and Opus Worker definitions for Claude Code. See the [list of files and settings](docs/reference.md#apply-shared-global-instructions).
 
-| Path | Change |
-| --- | --- |
-| `~/.agents/skills`, `~/.claude/skills` | The skills listed below |
-| `~/.agents/AGENTS.md` | [Shared instructions](skills/workbench-setup/assets/AGENTS.md), imported from `~/.claude/CLAUDE.md` and added as a marked block to `~/.codex/AGENTS.md`. Your own text in those files stays. |
-| `~/.claude/settings.json`, `~/.codex/hooks.json` | A policy hook (see below) and a 300,000-token auto-compact window |
-| `~/.claude/agents` | `haiku`, `sonnet` and `opus` Worker subagents |
-| `~/.local/bin` | The `agent-workbench` launcher |
+## What the policy hook enforces
 
-Once installed, the policy hook will:
+- Blocks agent commands that check out, commit to, or push a local `main` or `master` branch.
+- Requires approval before dispatching an L3 Worker, which is Opus in the default profile.
+- Blocks GitHub polling, `while` or `until` loops with `sleep`, and `for` loops with both `sleep` and `gh`.
+- Limits an unapproved Claude Code or enrolled Codex Manager to five counted work calls per turn. The Manager can make a one-off CI log read within that limit and delegate longer investigations.
+- Sends a final reply back when it ends in a question the agent should ask through the coding tool’s question interface.
 
-- block checking out, committing to or pushing a local `main` or `master` branch, so work happens on task branches;
-- ask before dispatching an L3 Worker (Opus by default);
-- block GitHub polling, `while` or `until` loops with `sleep`, and `for` loops with both `sleep` and `gh`;
-- let Managers read failed CI logs once within the five-call limit and delegate longer investigations;
-- send the agent back when it ends a turn with a question written as prose, so it asks with the question tool.
-
-On Linux machines with a supported sensor, use `awb ops thermal now` before heavy local work and `awb ops thermal gate -- <command>` to run it. Use the installed `agent-workbench ops thermal` launcher for frequent calls without `npx`. To enable background logging on a machine with user systemd, run `awb ops thermal install` after setup.
-
-## Undo
-
-If you enabled the optional logger, run `awb ops thermal uninstall` before removing the skills. Your thermal logs are retained.
-
-```sh
-awb uninstall                       # restore instructions, settings and hooks; keep your own edits
-npx skills remove -g --all          # remove installed skills (this removes every global skill)
-```
-
-To remove only these skills, name them: `npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup review-storybook`.
+See the [hook rules and Codex differences](docs/reference.md#profiles-and-worker-ladder).
 
 ## Skills
 
-- **manage-lane** — maintain task intent, authorization, and handovers.
-- **orchestrate-harnesses** — coordinate native Workers and T3 Code Managers.
-- **prompt-for-decisions** — surface unresolved choices with evidence and trade-offs.
-- **host-ops** — gate CPU-heavy work on supported machines and inspect or reclaim local disk space.
-- **workbench-setup** — apply shared global instructions while preserving personal text.
-- **review-storybook** is optional.
+- **manage-lane** keeps track of the task, what you approved, and handovers.
+- **orchestrate-harnesses** coordinates Workers and Managers.
+- **prompt-for-decisions** presents choices with a recommendation.
+- **host-ops** manages CPU-heavy work and disk space.
+- **workbench-setup** applies shared instructions while preserving your own text.
+- **review-storybook** is optional and covers reviewing Storybook previews on mobile.
+
+## Thermal helper (Linux)
+
+On a Linux machine with a supported temperature sensor, run `awb ops thermal now` to check the temperature before heavy local work. Run the work with `awb ops thermal gate -- <command>`. You can also use the installed `agent-workbench ops thermal` launcher. To enable background logging with user systemd, run `awb ops thermal install` after setup. See [thermal operations](docs/reference.md#thermal-operations).
+
+## Undo
+
+If you enabled the optional thermal logger, run `awb ops thermal uninstall` first. Your thermal logs are retained.
+
+```sh
+awb uninstall
+npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup review-storybook
+```
+
+The first command rolls back managed setup and preserves your own edits. The second removes the Agent Workbench skills. To remove every global skill, use `npx skills remove -g --all`.
 
 ## License
 
