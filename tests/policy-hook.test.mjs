@@ -1809,7 +1809,6 @@ describe("policy hook", () => {
         name, args: { Path: "/workspace/src/file.mjs", TargetFile: memory },
       }));
       const stateChanges = [
-        { name: "schedule", args: { DurationSeconds: 60, Prompt: "Continue the task" } },
         { name: "manage_task", args: { Action: "send_input", TaskId: "task", Input: "continue" } },
         { name: "manage_task", args: { Action: "kill", TaskId: "task" } },
         { name: "manage_subagents", args: { Action: "kill", ConversationIds: ["agent"] } },
@@ -1824,6 +1823,16 @@ describe("policy hook", () => {
         assert.equal(worker.decision, "deny", tool.name);
         assert.match(worker.reason, readOnlyDenial, tool.name);
       }
+    });
+
+    test("Antigravity native schedule is denied to Managers and Workers", () => {
+      const schedule = { name: "schedule", args: { DurationSeconds: 60, Prompt: "Continue the task" } };
+      assert.equal(antigravity(schedule, env).decision, "deny");
+      assert.equal(antigravity(schedule, { ...env, T3CODE_THREAD_ID: writer }).decision, "deny");
+      assert.deepEqual(denialEntries().slice(-2).map(({ host, tool, rule, role }) => ({ host, tool, rule, role })), [
+        { host: "antigravity", tool: "schedule", rule: "schedule", role: "manager" },
+        { host: "antigravity", tool: "schedule", rule: "worker-automation", role: "worker" },
+      ]);
     });
 
     test("Antigravity management tools gate missing, unknown, differently cased, and ambiguous actions", () => {
