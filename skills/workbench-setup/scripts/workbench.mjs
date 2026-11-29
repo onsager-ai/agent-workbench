@@ -1708,7 +1708,7 @@ export class Setup {
     });
   }
 
-  install() {
+  install({ skipWorkspace } = {}) {
     this.preflight();
     let changed = false;
     let desired;
@@ -1867,7 +1867,7 @@ export class Setup {
     console.log(`claude agents: ${names.join(", ") || "none"}`);
     if (!names.length) console.log("no Claude agents generated: orchestrate-harnesses is not installed");
     for (const message of trustMessages) console.log(message);
-    refreshAntigravityWorkspaces(this);
+    refreshAntigravityWorkspaces(this, { skipWorkspace });
   }
 
   status({ json = false } = {}) {
@@ -2096,7 +2096,7 @@ function validAntigravityGroup(group) {
   }
 }
 
-function antigravityWorkspace(workspace, setup, remove = false) {
+function antigravityWorkspace(workspace, setup, remove = false, { requireOwned = false } = {}) {
   const root = path.resolve(workspace);
   const hooksFile = path.join(root, ".agents/hooks.json");
   const ownershipDir = path.join(setup.root, "antigravity-workspaces");
@@ -2110,6 +2110,7 @@ function antigravityWorkspace(workspace, setup, remove = false) {
     if (!["absent", "file"].includes(hooksBefore[0]) || !["absent", "file"].includes(ownershipBefore[0])) {
       throw new Conflict("Antigravity hook or ownership path changed to an unsafe file type; resolve it manually before retrying");
     }
+    if (!remove && requireOwned && ownershipBefore[0] !== "file") return;
     let owned;
     if (ownershipBefore[0] === "file") {
       let record;
@@ -2182,7 +2183,7 @@ function antigravityWorkspace(workspace, setup, remove = false) {
   });
 }
 
-function refreshAntigravityWorkspaces(setup) {
+function refreshAntigravityWorkspaces(setup, { skipWorkspace } = {}) {
   const ownershipDir = path.join(setup.root, "antigravity-workspaces");
   if (!present(ownershipDir)) return;
   let entries;
@@ -2194,13 +2195,17 @@ function refreshAntigravityWorkspaces(setup) {
     console.warn(`warning: could not read Antigravity workspace records in ${ownershipDir}: ${error.message}`);
     return;
   }
+  const skipName = skipWorkspace === undefined ? undefined : `${digest(Buffer.from(path.resolve(skipWorkspace)))}.json`;
   for (const name of entries) {
+    if (name === skipName) continue;
     const ownershipFile = path.join(ownershipDir, name);
     try {
       inspect(ownershipFile, setup.home);
       const record = JSON.parse(utf8(read(ownershipFile)));
-      if (!isDict(record) || record.schema !== 1 || typeof record.workspace !== "string" ||
-          !path.isAbsolute(record.workspace) || !validAntigravityGroup(record.group)) {
+      if (!isDict(record) || Object.keys(record).sort().join(",") !== "group,schema,workspace" ||
+          record.schema !== 1 || typeof record.workspace !== "string" || !path.isAbsolute(record.workspace) ||
+          record.workspace !== path.resolve(record.workspace) || name !== `${digest(Buffer.from(record.workspace))}.json` ||
+          !validAntigravityGroup(record.group)) {
         throw new Conflict(`invalid Antigravity workspace ownership record: ${ownershipFile}; preserve it and resolve it manually`);
       }
       const workspace = fs.lstatSync(record.workspace, { throwIfNoEntry: false });
@@ -2211,7 +2216,7 @@ function refreshAntigravityWorkspaces(setup) {
       if (!workspace.isDirectory() || workspace.isSymbolicLink()) {
         throw new Conflict(`Antigravity workspace is not a real directory: ${record.workspace}; resolve it manually`);
       }
-      antigravityWorkspace(record.workspace, setup);
+      antigravityWorkspace(record.workspace, setup, false, { requireOwned: true });
     } catch (error) {
       console.warn(`warning: could not refresh Antigravity workspace record ${ownershipFile}: ${error.message}`);
     }
@@ -2325,6 +2330,7 @@ export function main(argv = process.argv.slice(2)) {
     if (args.command === "workers") setup.workers(args.cwd);
     else if (args.command === "update") return setup.update(args.skillsCmd);
     else if (args.command === "status") setup.status({ json: args.json });
+    else if (args.command === "install") setup.install({ skipWorkspace: args.workspace });
     else setup[args.command]();
     if (args.workspace !== undefined) antigravityWorkspace(args.workspace, setup);
     return 0;

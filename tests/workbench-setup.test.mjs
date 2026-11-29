@@ -318,6 +318,77 @@ describe("workbench setup", () => {
     assert.equal(exists(workspace), false);
   });
 
+  test("explicit workspace conflict is reported once during install refresh", () => {
+    const f = new Fixture();
+    const workspace = path.join(f.temporary, "workspace");
+    fs.mkdirSync(workspace);
+    f.installOrchestration();
+    f.write(path.join(workspace, ".agents/hooks.json"), JSON.stringify({ "agent-workbench": { enabled: true, PreToolUse: [] } }));
+    const result = f.run("install", ["--antigravity", "--workspace", workspace], false);
+    assert.match(result.stderr, /unowned agent-workbench group/);
+    assert.doesNotMatch(result.stderr, /could not refresh Antigravity workspace record/);
+  });
+
+  test("refresh rejects an ownership record renamed to an unregistered workspace", () => {
+    const f = new Fixture();
+    const workspaceA = path.join(f.temporary, "workspace-a");
+    const workspaceB = path.join(f.temporary, "workspace-b");
+    fs.mkdirSync(workspaceA);
+    fs.mkdirSync(workspaceB);
+    f.installOrchestration();
+    f.run("install", ["--antigravity", "--workspace", workspaceA]);
+    const ownershipDir = path.join(f.state, "antigravity-workspaces");
+    const recordFile = path.join(ownershipDir, fs.readdirSync(ownershipDir)[0]);
+    const record = f.json(recordFile);
+    f.write(recordFile, JSON.stringify({ ...record, workspace: workspaceB }));
+    const result = f.run("install");
+    const hashB = crypto.createHash("sha256").update(workspaceB).digest("hex");
+    assert.match(result.stderr, /could not refresh Antigravity workspace record/);
+    assert.ok(!exists(path.join(workspaceB, ".agents/hooks.json")));
+    assert.ok(!exists(path.join(ownershipDir, `${hashB}.json`)));
+  });
+
+  test("refresh warns and preserves a legacy registration when its policy adapter is unavailable", () => {
+    const f = new Fixture();
+    const workspace = path.join(f.temporary, "workspace");
+    fs.mkdirSync(workspace);
+    f.installOrchestration();
+    f.run("install", ["--antigravity", "--workspace", workspace]);
+    const ownershipDir = path.join(f.state, "antigravity-workspaces");
+    const ownershipFile = path.join(ownershipDir, fs.readdirSync(ownershipDir)[0]);
+    const ownership = f.json(ownershipFile);
+    const legacy = { ...ownership.group, PreToolUse: [{ ...ownership.group.PreToolUse[0], matcher: legacyAntigravityMatcher }] };
+    f.write(ownershipFile, JSON.stringify({ ...ownership, group: legacy }));
+    const hooksFile = path.join(workspace, ".agents/hooks.json");
+    f.write(hooksFile, JSON.stringify({ "agent-workbench": legacy }));
+    const hooksBefore = read(hooksFile);
+    const ownershipBefore = read(ownershipFile);
+    fs.chmodSync(f.hook, 0o600);
+    const result = f.run("install");
+    assert.equal(result.status, 0);
+    assert.match(result.stderr, /policy adapter is not installed or executable/);
+    assert.deepEqual(read(hooksFile), hooksBefore);
+    assert.deepEqual(read(ownershipFile), ownershipBefore);
+  });
+
+  test("refresh warns and skips a symlinked ownership record", () => {
+    const f = new Fixture();
+    const workspace = path.join(f.temporary, "workspace");
+    fs.mkdirSync(workspace);
+    f.installOrchestration();
+    f.run("install", ["--antigravity", "--workspace", workspace]);
+    const ownershipDir = path.join(f.state, "antigravity-workspaces");
+    const name = fs.readdirSync(ownershipDir)[0];
+    const ownershipFile = path.join(ownershipDir, name);
+    const target = path.join(f.temporary, "ownership-target.json");
+    fs.renameSync(ownershipFile, target);
+    fs.symlinkSync(target, ownershipFile);
+    const hooksBefore = read(path.join(workspace, ".agents/hooks.json"));
+    const result = f.run("install");
+    assert.match(result.stderr, /could not refresh Antigravity workspace record/);
+    assert.deepEqual(read(path.join(workspace, ".agents/hooks.json")), hooksBefore);
+  });
+
   test("workspace refresh leaves an unowned agent-workbench hook untouched", () => {
     const f = new Fixture();
     const workspace = path.join(f.temporary, "workspace");
