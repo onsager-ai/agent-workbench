@@ -43,7 +43,7 @@ const THREAD_LAUNCH = "Managers may launch a top-level T3 thread only when the u
 const SCHEDULE_TASK = "This schedule_task call does not meet the registered schedule rules. " +
   "Use the personal automation registry before activating automation. A Claude Manager or an enrolled Antigravity or Codex Manager " +
   "can create or re-enable a schedule that matches an entry in policy.schedules for the current T3 thread. " +
-  "Codex can create fixed_time and once schedules. A registered interval prompt update takes only scheduledTaskId and prompt. " +
+  "Codex can create fixed_time and once schedules. A registered schedule update takes only scheduledTaskId and schedule matching policy.schedules. " +
   "To re-enable a Codex interval, opt in with allow_interval_enable and pass only scheduledTaskId and enabled: true. " +
   "Identified schedules can be paused.";
 const BROWSER_TOOL = /^mcp__t3_code(?:_direct)?__(preview_.+|t3_preview_.+)$/;
@@ -825,10 +825,12 @@ function registeredScheduleAllowed(file, event, input, { thread, codex }) {
   const update = Object.hasOwn(input, "scheduledTaskId");
   const promptOnly = update && Object.hasOwn(input, "prompt") && Object.keys(input).length === 2 &&
     typeof input.prompt === "string" && Boolean(input.prompt.trim());
+  const scheduleOnly = update && Object.hasOwn(input, "schedule") && Object.keys(input).length === 2 &&
+    isDict(input.schedule) && ["interval", "fixed_time", "once"].includes(input.schedule.type);
   const enableOnly = update && input.enabled === true && Object.keys(input).length === 2;
   if (update) {
     if (typeof input.scheduledTaskId !== "string" || !input.scheduledTaskId.trim()) return false;
-    if (!promptOnly && (input.enabled !== true ||
+    if (!promptOnly && !scheduleOnly && (input.enabled !== true ||
         !Object.keys(input).every((key) => SCHEDULE_UPDATE_KEYS.has(key)) ||
         (input.environmentId !== undefined && (typeof input.environmentId !== "string" || !input.environmentId.trim())))) return false;
   } else if (input.bindToCurrentThread !== true || typeof input.prompt !== "string" || !input.prompt.trim() ||
@@ -842,6 +844,9 @@ function registeredScheduleAllowed(file, event, input, { thread, codex }) {
     const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(file, "utf8")), event);
     if (promptOnly) return config.policy.schedules?.some((entry) => entry.thread === thread &&
       entry.schedule?.type === "interval" && entry.task_id === input.scheduledTaskId) ?? false;
+    if (scheduleOnly) return config.policy.schedules?.some((entry) => entry.thread === thread &&
+      (!codex || ["fixed_time", "once"].includes(entry.schedule?.type)) &&
+      entry.task_id === input.scheduledTaskId && isDeepStrictEqual(entry.schedule, input.schedule)) ?? false;
     if (enableOnly && config.policy.schedules?.some((entry) => entry.thread === thread &&
         entry.schedule?.type === "interval" && entry.task_id === input.scheduledTaskId && entry.allow_interval_enable === true)) return true;
     return config.policy.schedules?.some((entry) => entry.thread === thread &&

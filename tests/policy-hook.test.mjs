@@ -904,6 +904,7 @@ describe("policy hook", () => {
     const onceInput = { ...input, title: "One-time health check", schedule: once };
     const reenable = { scheduledTaskId: "task-1", enabled: true, freshSession: true };
     const promptUpdate = { scheduledTaskId: "task-1", prompt: "Review the current health report." };
+    const scheduleUpdate = { scheduledTaskId: "task-4", schedule: { type: "interval", everyMs: 7200000 } };
     const env = t3Env(thread);
     const tool_name = "mcp__t3-code__schedule_task";
     const direct = { tool_name: "mcp__t3_code_direct__schedule_task" };
@@ -932,6 +933,7 @@ describe("policy hook", () => {
     const overlay = path.join(directory, "schedule-workers.yml");
     fs.writeFileSync(overlay, JSON.stringify({ policy: { schedules: [
       { name: title, thread, schedule: interval, task_id: reenable.scheduledTaskId, fresh_session: true },
+      { name: title, thread, schedule: scheduleUpdate.schedule, task_id: scheduleUpdate.scheduledTaskId },
       { name: "Scheduled review", thread, schedule: fixed, task_id: "task-2" },
       { name: onceInput.title, thread, schedule: once },
     ] } }));
@@ -941,6 +943,7 @@ describe("policy hook", () => {
     assert.equal(call("schedule-interval", input), null);
     assert.equal(call("schedule-interval", { ...input, freshSession: true }), null);
     assert.equal(call("schedule-interval", promptUpdate), null);
+    assert.equal(call("schedule-interval", scheduleUpdate), null);
     assert.equal(JSON.parse(fs.readFileSync(path.join(managerTurns, "schedule-interval.json"), "utf8")).count, 0);
 
     prompt("schedule-no-environment-id");
@@ -998,6 +1001,16 @@ describe("policy hook", () => {
       ["prompt-update-enable", { ...promptUpdate, enabled: true }],
       ["prompt-update-pause", { ...promptUpdate, enabled: false }],
       ["prompt-update-remote", { ...promptUpdate, environmentId: "env-1" }],
+      ["schedule-update-wrong-schedule", { ...scheduleUpdate, schedule: { type: "interval", everyMs: 3600000 } }],
+      ["schedule-update-extra-schedule-field", { ...scheduleUpdate, schedule: { ...scheduleUpdate.schedule, extra: true } }],
+      ["schedule-update-wrong-task", { ...scheduleUpdate, schedule: scheduleUpdate.schedule, scheduledTaskId: "other" }],
+      ["schedule-update-wrong-thread", scheduleUpdate, {}, t3Env("wrong-thread")],
+      ["schedule-update-prompt-key", { ...scheduleUpdate, prompt: "Replace." }],
+      ["schedule-update-enabled-key", { ...scheduleUpdate, enabled: true }],
+      ["schedule-update-environment-key", { ...scheduleUpdate, environmentId: "env-1" }],
+      ["schedule-update-null", { ...scheduleUpdate, schedule: null }],
+      ["schedule-update-non-object", { ...scheduleUpdate, schedule: "interval" }],
+      ["schedule-update-unsupported-type", { ...scheduleUpdate, schedule: { type: "webhook" } }],
     ]) {
       const session = `schedule-${label}`;
       prompt(session);
@@ -2113,16 +2126,19 @@ describe("policy hook", () => {
       const input = { title: "Daily review", prompt: "Review updates.", schedule, bindToCurrentThread: true };
       const overlay = path.join(directory, "schedule-workers.yml");
       const promptUpdate = { scheduledTaskId: "interval-task", prompt: "Review the current health report." };
+      const scheduleUpdate = { scheduledTaskId: "cadence-task", schedule: { type: "interval", everyMs: 7200000 } };
       fs.writeFileSync(overlay, JSON.stringify({ policy: { schedules: [{
         name: input.title, thread: manager, schedule, task_id: promptUpdate.scheduledTaskId,
-      }] } }));
+      }, { name: input.title, thread: manager, schedule: scheduleUpdate.schedule, task_id: scheduleUpdate.scheduledTaskId }] } }));
       fs.writeFileSync(workers, JSON.stringify(workerBundle(WORKERS, [overlay])));
       assert.deepEqual(antigravity(call("schedule_task", input), env), { decision: "allow" });
       assert.deepEqual(antigravity(call("schedule_task", promptUpdate), env), { decision: "allow" });
+      assert.deepEqual(antigravity(call("schedule_task", scheduleUpdate), env), { decision: "allow" });
       assert.equal(antigravity(call("schedule_task", { ...input, title: "Other review" }), env).decision, "deny");
       const worker = { ...env, T3CODE_THREAD_ID: child };
       assert.equal(antigravity(call("schedule_task", input), worker).decision, "deny");
       assert.equal(antigravity(call("schedule_task", promptUpdate), worker).decision, "deny");
+      assert.equal(antigravity(call("schedule_task", scheduleUpdate), worker).decision, "deny");
       assert.deepEqual(antigravity(call("schedule_task", { scheduledTaskId: "existing", enabled: false }), worker), { decision: "allow" });
     });
   });
@@ -2841,6 +2857,9 @@ describe("policy hook", () => {
       const intervalReenable = { ...reenable, scheduledTaskId: "task-3" };
       const optedInReenable = { ...reenable, scheduledTaskId: "task-4" };
       const intervalPromptUpdate = { scheduledTaskId: "task-3", prompt: "Review the current health report." };
+      const onceScheduleUpdate = { scheduledTaskId: reenable.scheduledTaskId, schedule };
+      const fixedScheduleUpdate = { scheduledTaskId: fixedReenable.scheduledTaskId, schedule: fixedInput.schedule };
+      const intervalScheduleUpdate = { scheduledTaskId: intervalReenable.scheduledTaskId, schedule: intervalInput.schedule };
       const overlay = path.join(directory, "schedule-workers.yml");
       fs.writeFileSync(overlay, JSON.stringify({ policy: { schedules: [
         { name: input.title, thread, schedule, task_id: reenable.scheduledTaskId },
@@ -2876,6 +2895,9 @@ describe("policy hook", () => {
             assert.equal(tool(session, name, { ...optedInReenable, ...extra })?.permissionDecision, "deny");
           }
           assert.equal(tool(session, name, intervalPromptUpdate), null);
+          assert.equal(tool(session, name, onceScheduleUpdate), null);
+          assert.equal(tool(session, name, fixedScheduleUpdate), null);
+          assert.equal(tool(session, name, intervalScheduleUpdate)?.permissionDecision, "deny");
           assert.equal(tool(session, name, { ...intervalPromptUpdate, freshSession: true })?.permissionDecision, "deny");
         }
         assert.equal(JSON.parse(fs.readFileSync(stateFile(session), "utf8")).count, 0);

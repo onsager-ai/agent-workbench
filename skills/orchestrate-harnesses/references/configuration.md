@@ -55,6 +55,8 @@ Unknown keys and invalid configuration fail installation without changing manage
 
 The bound Manager can update a registered `interval` task's prompt in its own environment by passing only the registered `scheduledTaskId` and a nonblank `prompt`.
 
+A bound Manager can update an existing registered task's cadence in place by passing only `scheduledTaskId` and `schedule`, exactly matching the entry in `policy.schedules`. Codex Managers can update only `fixed_time` and `once` schedules this way.
+
 ### Context windows
 
 Installation uses the base `policy.context` because native harness settings are shared across directories. `max_tokens` sets Claude Code's `autoCompactWindow` and Codex's `model_auto_compact_token_limit`. `gateway_window` still sets the assumed window for unknown Claude gateway IDs without `[1m]`. `codex_window` optionally sets Codex's `model_context_window`.
