@@ -1867,6 +1867,7 @@ export class Setup {
     console.log(`claude agents: ${names.join(", ") || "none"}`);
     if (!names.length) console.log("no Claude agents generated: orchestrate-harnesses is not installed");
     for (const message of trustMessages) console.log(message);
+    refreshAntigravityWorkspaces(this);
   }
 
   status({ json = false } = {}) {
@@ -2179,6 +2180,42 @@ function antigravityWorkspace(workspace, setup, remove = false) {
       atomic(ownershipFile, record, 0o600);
     });
   });
+}
+
+function refreshAntigravityWorkspaces(setup) {
+  const ownershipDir = path.join(setup.root, "antigravity-workspaces");
+  if (!present(ownershipDir)) return;
+  let entries;
+  try {
+    inspect(ownershipDir, setup.home, { directory: true });
+    entries = fs.readdirSync(ownershipDir).filter((name) => name.endsWith(".json")).sort();
+  }
+  catch (error) {
+    console.warn(`warning: could not read Antigravity workspace records in ${ownershipDir}: ${error.message}`);
+    return;
+  }
+  for (const name of entries) {
+    const ownershipFile = path.join(ownershipDir, name);
+    try {
+      inspect(ownershipFile, setup.home);
+      const record = JSON.parse(utf8(read(ownershipFile)));
+      if (!isDict(record) || record.schema !== 1 || typeof record.workspace !== "string" ||
+          !path.isAbsolute(record.workspace) || !validAntigravityGroup(record.group)) {
+        throw new Conflict(`invalid Antigravity workspace ownership record: ${ownershipFile}; preserve it and resolve it manually`);
+      }
+      const workspace = fs.lstatSync(record.workspace, { throwIfNoEntry: false });
+      if (!workspace) {
+        console.warn(`warning: registered Antigravity workspace is missing; skipped: ${record.workspace}`);
+        continue;
+      }
+      if (!workspace.isDirectory() || workspace.isSymbolicLink()) {
+        throw new Conflict(`Antigravity workspace is not a real directory: ${record.workspace}; resolve it manually`);
+      }
+      antigravityWorkspace(record.workspace, setup);
+    } catch (error) {
+      console.warn(`warning: could not refresh Antigravity workspace record ${ownershipFile}: ${error.message}`);
+    }
+  }
 }
 
 const COMMANDS = {

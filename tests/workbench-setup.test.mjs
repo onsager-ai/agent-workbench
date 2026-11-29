@@ -265,6 +265,78 @@ describe("workbench setup", () => {
     });
   }
 
+  test("plain install and update refresh registered Antigravity workspaces", () => {
+    for (const command of ["install", "update"]) {
+      const f = new Fixture();
+      const workspace = path.join(f.temporary, `workspace-${command}`);
+      fs.mkdirSync(workspace);
+      f.installOrchestration();
+      f.run("install", ["--antigravity", "--workspace", workspace]);
+      const ownershipDir = path.join(f.state, "antigravity-workspaces");
+      const ownershipFile = path.join(ownershipDir, fs.readdirSync(ownershipDir)[0]);
+      const ownership = f.json(ownershipFile);
+      const current = ownership.group;
+      const legacy = { ...current, PreToolUse: [{ ...current.PreToolUse[0], matcher: legacyAntigravityMatcher }] };
+      f.write(ownershipFile, JSON.stringify({ ...ownership, group: legacy }));
+      f.write(path.join(workspace, ".agents/hooks.json"), JSON.stringify({ "agent-workbench": legacy }));
+      if (command === "update") {
+        f.nativeLock();
+        f.run("update", ["--skills-cmd", f.fakeCommand("process.exit(0);")]);
+      } else f.run("install");
+      assert.deepEqual(f.json(path.join(workspace, ".agents/hooks.json"))["agent-workbench"], current);
+      assert.deepEqual(f.json(ownershipFile).group, current);
+    }
+  });
+
+  test("workspace refresh skips missing paths, current hooks, and ownership or hook conflicts", () => {
+    const f = new Fixture();
+    const workspace = path.join(f.temporary, "workspace");
+    fs.mkdirSync(workspace);
+    f.installOrchestration();
+    f.run("install", ["--antigravity", "--workspace", workspace]);
+    const ownershipDir = path.join(f.state, "antigravity-workspaces");
+    const ownershipFile = path.join(ownershipDir, fs.readdirSync(ownershipDir)[0]);
+    const hooksFile = path.join(workspace, ".agents/hooks.json");
+    const currentHooks = read(hooksFile);
+    const currentOwnership = read(ownershipFile);
+    f.run("install");
+    assert.deepEqual(read(hooksFile), currentHooks);
+    assert.deepEqual(read(ownershipFile), currentOwnership);
+
+    const changed = { ...f.json(hooksFile)["agent-workbench"], enabled: false };
+    f.write(hooksFile, JSON.stringify({ "agent-workbench": changed }));
+    const conflictedHooks = read(hooksFile);
+    const result = f.run("install");
+    assert.match(result.stderr, /conflicts with its ownership record/);
+    assert.deepEqual(read(hooksFile), conflictedHooks);
+    assert.deepEqual(read(ownershipFile), currentOwnership);
+
+    f.write(hooksFile, JSON.stringify({ "agent-workbench": f.json(ownershipFile).group }));
+    fs.rmSync(workspace, { recursive: true });
+    const missing = f.run("install");
+    assert.match(missing.stderr, /workspace is missing; skipped/);
+    assert.equal(exists(workspace), false);
+  });
+
+  test("workspace refresh leaves an unowned agent-workbench hook untouched", () => {
+    const f = new Fixture();
+    const workspace = path.join(f.temporary, "workspace");
+    fs.mkdirSync(workspace);
+    f.installOrchestration();
+    f.run("install", ["--antigravity", "--workspace", workspace]);
+    const ownershipDir = path.join(f.state, "antigravity-workspaces");
+    const ownershipFile = path.join(ownershipDir, fs.readdirSync(ownershipDir)[0]);
+    const owned = f.json(ownershipFile);
+    const hooksFile = path.join(workspace, ".agents/hooks.json");
+    const hooks = { ...owned.group, enabled: false };
+    f.write(ownershipFile, "{}");
+    f.write(hooksFile, JSON.stringify({ "agent-workbench": hooks }));
+    const before = read(hooksFile);
+    const result = f.run("install");
+    assert.match(result.stderr, /invalid Antigravity workspace ownership record/);
+    assert.deepEqual(read(hooksFile), before);
+  });
+
   test("identical preexisting Antigravity hook is never adopted or removed", () => {
     const f = new Fixture();
     const workspace = path.join(f.temporary, "workspace");
