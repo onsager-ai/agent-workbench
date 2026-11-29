@@ -323,9 +323,12 @@ describe("workbench setup", () => {
     const workspace = path.join(f.temporary, "workspace");
     fs.mkdirSync(workspace);
     f.installOrchestration();
-    f.write(path.join(workspace, ".agents/hooks.json"), JSON.stringify({ "agent-workbench": { enabled: true, PreToolUse: [] } }));
+    f.run("install", ["--antigravity", "--workspace", workspace]);
+    const hooksFile = path.join(workspace, ".agents/hooks.json");
+    const changed = { ...f.json(hooksFile)["agent-workbench"], enabled: false };
+    f.write(hooksFile, JSON.stringify({ "agent-workbench": changed }));
     const result = f.run("install", ["--antigravity", "--workspace", workspace], false);
-    assert.match(result.stderr, /unowned agent-workbench group/);
+    assert.match(result.stderr, /conflicts with its ownership record/);
     assert.doesNotMatch(result.stderr, /could not refresh Antigravity workspace record/);
   });
 
