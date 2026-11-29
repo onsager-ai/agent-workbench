@@ -737,12 +737,33 @@ describe("policy hook", () => {
     for (const [label, file_path] of [["nul-path", `${agentsSkills}/x\0y`], ["non-string-path", 42], ["whitespace-path", "   "]]) {
       assertCounted(label, file_path);
     }
-    for (const [label, value] of [["relative-dot", "."], ["relative-parent", ".."], ["blank", "   "]]) {
-      assertCounted(`bad-claude-config-${label}`, `${home}/skills/policy.md`, { ...env, CLAUDE_CONFIG_DIR: value });
-      assertCounted(`bad-codex-home-${label}`, `${home}/skills/policy.md`, { ...env, CODEX_HOME: value });
+    for (const [label, value, file_path] of [
+      ["relative-dot", ".", path.join(home, "skills/policy.md")],
+      ["relative-parent", "..", path.join(path.dirname(home), "skills/policy.md")],
+      ["blank", "   ", path.join(home, "   ", "skills/policy.md")],
+    ]) {
+      assertCounted(`bad-claude-config-${label}`, file_path, { ...env, CLAUDE_CONFIG_DIR: value });
+      assertCounted(`bad-codex-home-${label}`, file_path, { ...env, CODEX_HOME: value });
     }
-    for (const value of ["$HOME/.agents/skills/orchestrate-harnesses/SKILL.md", "${HOME}/.agents/skills/orchestrate-harnesses/SKILL.md"]) {
-      assertCounted(`literal-home-${value}`, value);
+    for (const [label, value] of [
+      ["dollar", "$HOME/.agents/skills/orchestrate-harnesses/SKILL.md"],
+      ["braced", "${HOME}/.agents/skills/orchestrate-harnesses/SKILL.md"],
+    ]) assertCounted(`literal-home-${label}`, value);
+
+    for (const [label, value] of [["relative-dot", "."], ["relative-parent", ".."], ["blank", "   "]]) {
+      const claudeSession = `fallback-claude-${label}`;
+      prompt(claudeSession);
+      for (let index = 0; index < 7; index++) assert.equal(invoke(JSON.stringify({
+        hook_event_name: "PreToolUse", session_id: claudeSession, tool_name: "Read",
+        tool_input: { file_path: "~/.claude/skills/orchestrate-harnesses/SKILL.md" }, cwd: repo,
+      }), { ...env, CLAUDE_CONFIG_DIR: value }), null);
+
+      const codexSession = `fallback-codex-${label}`;
+      prompt(codexSession);
+      for (let index = 0; index < 7; index++) assert.equal(invoke(JSON.stringify({
+        hook_event_name: "PreToolUse", session_id: codexSession, tool_name: "Read",
+        tool_input: { file_path: "~/.codex/skills/policy/manager.md" }, cwd: repo,
+      }), { ...env, CODEX_HOME: value }), null);
     }
     assertCounted("spoofed-read-cwd", "orchestrate-harnesses/SKILL.md", env, {
       workdir: agentsSkills, Cwd: agentsSkills,
