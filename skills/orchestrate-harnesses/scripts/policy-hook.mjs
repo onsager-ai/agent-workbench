@@ -1468,21 +1468,65 @@ function shellWritesJobPath(command, cwd, isProtected) {
   }
 }
 
-function readOnlyGithubApi(args) {
-  let method;
-  let hasFields = false;
-  for (let index = 0; index < args.length && args[index] !== "--"; index++) {
-    const word = args[index];
-    if (word === "-X" || word === "--method") method = args[++index] ?? "";
-    else if (word.startsWith("--method=")) method = word.slice(9);
-    else if (word.startsWith("-X") && word.length > 2) method = word.slice(2).replace(/^=/, "");
-    else if (/^(?:--(?:raw-)?field|-[fF])$/.test(word)) { hasFields = true; index++; }
-    else if (/^(?:--(?:raw-)?field=|-[fF])/.test(word)) hasFields = true;
-    else if (word === "--input" || word.startsWith("--input=")) return false;
-    else if (/^(?:--(?:header|cache|hostname|jq|template)|-[Hqt])$/.test(word)) index++;
-    else if (/^-[i]+[XfF]/.test(word)) return false;
+const GITHUB_API_READ_FLAGS = new Set(["--paginate", "--slurp", "--include", "-i", "--silent"]);
+const GITHUB_API_ACCEPT_TYPES = new Set([
+  "application/vnd.github+json",
+  "application/vnd.github.raw+json",
+  "application/vnd.github.v3+json",
+  "application/vnd.github.diff",
+  "application/vnd.github.patch",
+  "application/json",
+]);
+
+function readOnlyGithubApiHeader(header) {
+  const match = /^([A-Za-z-]+): ?(\S+)$/.exec(header);
+  if (!match) return false;
+  const [, name, value] = match;
+  switch (name.toLowerCase()) {
+    case "accept": return GITHUB_API_ACCEPT_TYPES.has(value);
+    case "x-github-api-version": return /^\d{4}-\d{2}-\d{2}$/.test(value);
+    default: return false;
   }
-  return method === undefined ? !hasFields : method === "GET";
+}
+
+function readOnlyGithubApi(args) {
+  if (args.includes("--")) return false;
+  let hasPath = false;
+  for (let index = 0; index < args.length; index++) {
+    const word = args[index];
+    if (!word.startsWith("-")) {
+      if (hasPath || !/^\/?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/.test(word) ||
+          word.split("/").some((segment) => segment === "." || segment === "..")) return false;
+      hasPath = true;
+      continue;
+    }
+    if (GITHUB_API_READ_FLAGS.has(word)) continue;
+
+    // Only long options may use the --flag=value form.
+    const equals = word.startsWith("--") ? word.indexOf("=") : -1;
+    const flag = equals === -1 ? word : word.slice(0, equals);
+    const value = equals === -1 ? args[++index] : word.slice(equals + 1);
+    if (!value || value.startsWith("-")) return false;
+    switch (flag) {
+      case "-X": case "--method":
+        if (value !== "GET") return false;
+        break;
+      case "--jq": case "-q": case "--template": case "-t":
+        break;
+      case "--hostname":
+        if (!/^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(value)) return false;
+        break;
+      case "--cache":
+        if (!/^(?:[0-9]+(?:ns|us|ms|s|m|h))+$/.test(value)) return false;
+        break;
+      case "-H": case "--header":
+        if (!readOnlyGithubApiHeader(value)) return false;
+        break;
+      default:
+        return false;
+    }
+  }
+  return hasPath;
 }
 
 function isOneShotGithubRead(command) {

@@ -213,6 +213,74 @@ describe("policy hook", () => {
     "gh api repos/o/r/actions/runs/123/logs",
     "gh api --method GET repos/o/r",
   ];
+  const githubApiReads = [
+    "repos/owner/repo",
+    "repos/o/r/issues --paginate --slurp",
+    "repos/o/r --include",
+    "repos/o/r -i",
+    "repos/o/r --silent",
+    "repos/o/r --jq .name",
+    "repos/o/r --jq=.name",
+    "repos/o/r -q .name",
+    "repos/o/r --template .name",
+    "repos/o/r --template=.name",
+    "repos/o/r -t .name",
+    "repos/o/r -H Accept:application/vnd.github+json",
+    'repos/o/r --header "accept: application/vnd.github.raw+json"',
+    "repos/o/r --header=X-GitHub-Api-Version:2022-11-28",
+    "-X GET /repos/o/r",
+    "--method GET repos/o/r",
+    "--method=GET repos/o/r",
+    "repos/o/r --cache 5m",
+    "repos/o/r --cache=1h30m",
+    "repos/o/r --hostname api.github.com",
+    "repos/o/r --hostname=api.github.com",
+  ].map((args) => `gh api ${args}`);
+  const rejectedGithubApiCommands = [
+    "-- repos/o/r",
+    "repos/o/r --",
+    "repos/o/r --jq -- -X POST",
+    "repos/o/r --unknown -- -X POST",
+    "repos/o/r --jq=--",
+    "repos/o/r --unknown",
+    "repos/o/r -Z",
+    "repos/o/r -iX POST",
+    "repos/o/r -iq .name",
+    "repos/o/r --include=true",
+    "repos/o/r -X POST",
+    "repos/o/r -XPOST",
+    "repos/o/r -XGET",
+    "repos/o/r -X=get",
+    "repos/o/r --method DELETE",
+    "repos/o/r --method=PATCH",
+    "repos/o/r --method get",
+    "repos/o/r --method",
+    "repos/o/r --method=GET -X POST",
+    "repos/o/r -X POST --method GET",
+    "repos/o/r -f a=b",
+    "repos/o/r -F a=b",
+    "repos/o/r --field a=b --method GET",
+    "repos/o/r --raw-field a=b",
+    "repos/o/r --input file",
+    "repos/o/r -H Authorization:token",
+    "repos/o/r -H X-Custom:1",
+    "repos/o/r --header=Accept:text/plain",
+    "repos/o/r --header=X-GitHub-Api-Version:2022-1-1",
+    'repos/o/r --header "Accept:  application/json"',
+    "repos/o/r --jq",
+    "repos/o/r -q -name",
+    "repos/o/r --template=",
+    "repos/o/r -t ''",
+    "repos/o/r --cache 5",
+    "repos/o/r --cache=2d",
+    "repos/o/r --hostname https://example.test",
+    "repos/o/r --hostname=example.test:443",
+    "--paginate",
+    "''",
+    "repos/o/r extra",
+    "https://example.test/repos/o/r",
+    "repos/../rate_limit",
+  ].map((args) => `gh api ${args}`);
   const readOnlyTask = "Role: Worker\nThis Worker is read-only: no file writes or edits (including write_file and edit_file), commits, pushes, PRs, or other state changes. " +
     "Do not use heredocs, python3 or node scripts, git fetch, or shell redirections. " +
     "Use native read tools or simple read-only commands. Return drafted text or reports in your reply without writing them to disk.\nReview this change.";
@@ -252,6 +320,10 @@ describe("policy hook", () => {
       assert.equal(call("Bash", { command }, "standard"), null, command);
     }
     for (const command of shellReads) assert.equal(call("Bash", { command }, "fast"), null, command);
+    for (const command of githubApiReads) assert.equal(call("Bash", { command }, "fast"), null, command);
+    for (const command of rejectedGithubApiCommands) {
+      assert.match(call("Bash", { command }, "fast").permissionDecisionReason, readOnlyDenial, command);
+    }
   });
 
   for (const [host, tool, input, rule, role] of [
@@ -2920,6 +2992,17 @@ describe("policy hook", () => {
         "gh pr list --label bug --web", "gh pr list\n", "gh issue view 1\ngh pr list", "gh pr list\r",
         "gh pr list --label $LABEL", 'gh pr list --label "$LABEL"', "gh pr list --label `pwd`",
         "gh api 'repos/o/r/issues?per_page=1'"]) {
+        assert.match(bash("manager", command).permissionDecisionReason, /Manager work approval/, command);
+      }
+    });
+
+    test("approval-free GitHub API reads require an allowlisted endpoint and options", () => {
+      enrol("manager");
+      for (const command of githubApiReads) {
+        prompt("manager");
+        assert.equal(bash("manager", command), null, command);
+      }
+      for (const command of rejectedGithubApiCommands) {
         assert.match(bash("manager", command).permissionDecisionReason, /Manager work approval/, command);
       }
     });
