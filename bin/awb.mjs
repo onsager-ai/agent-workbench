@@ -53,11 +53,6 @@ for (let i = 0; i < argv.length; i += 1) {
 }
 
 const command = args[0] ?? "help";
-if (command === "help" && args[1] === "prune") process.exit(runPrune(["--help"]));
-if (command === "help" || command === "--help" || command === "-h") {
-  console.log(usage);
-  process.exit(0);
-}
 if (command === "version" || command === "--version") {
   console.log(JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version);
   process.exit(0);
@@ -74,8 +69,22 @@ const run = (executable, parameters, options = {}) => {
 };
 const runWorkbench = (parameters) => run(process.execPath, [script, "--home", home, ...parameters]);
 
-if (command === "ops" && (!pathExists(script) || [undefined, "help", "--help", "-h", "thermal"].includes(args[1]))) {
-  process.exit(runOps(args.slice(1), home));
+const topic = command === "help" ? args[1] : undefined;
+if (command === "ops" || topic === "ops") {
+  const opsArgs = topic === "ops" ? ["--help"] : args.slice(1);
+  if (!pathExists(script) || opsArgs[0] === "thermal") process.exit(runOps(opsArgs, home));
+  if ([undefined, "help", "--help", "-h"].includes(opsArgs[0])) {
+    process.exit(runWorkbench(["help", "ops"]));
+  }
+}
+
+if (command === "help" || command === "--help" || command === "-h") {
+  if (topic === "prune") process.exit(runPrune(["--help"]));
+  if ([...commands, "setup", "version"].includes(topic) && pathExists(script)) {
+    process.exit(runWorkbench([topic, "--help"]));
+  }
+  console.log(usage);
+  process.exit(0);
 }
 
 if (command === "setup") {

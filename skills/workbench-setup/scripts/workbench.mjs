@@ -607,6 +607,30 @@ function isAwbScript(script) {
   }
 }
 
+// Recognize the shell statements emitted by cmd-shim without running the file.
+const shimBoilerplate = new Set([
+  'basedir=$(dirname "$(echo "$0" | sed -e \'s,\\\\,/,g\')")',
+  'link="$0"', 'case "$link" in', '*/*|*\\\\*) ;;',
+  '*) link="./$link" ;;', 'hops=0', 'while [ -L "$link" ] && [ "$hops" -lt 40 ]; do',
+  'hops=$((hops+1))', 'target=$(command -p readlink "$link")', 'case "$target" in',
+  '/*) link="$target" ;;', '*)  link="${link%/*}/$target" ;;', 'done',
+  'basedir=$(echo "$link" | command -p sed -e \'s,\\\\,/,g\')', 'basedir="${basedir%/*}"',
+  'basedir_win="$basedir"', 'exe=""', 'msys=""',
+  'case `command -p uname -a` in', 'case `uname -a` in', 'case `uname` in', 'case $(uname) in',
+  '*CYGWIN*|*MINGW*|*MSYS*)', '*CYGWIN*) basedir=`cygpath -w "$basedir"`;;',
+  'if command -v cygpath > /dev/null 2>&1; then', 'basedir_win=`cygpath -w "$basedir"`',
+  'basedir=`cygpath -w "$basedir"`',
+  'exe=".exe"', 'msys="true"', '*WSL2*)',
+  'if command -v wslpath > /dev/null 2>&1; then',
+  'basedir_win="$(wslpath -w "$basedir" 2> /dev/null)"',
+  'if [ $? -ne 0 ] || [ -z "$basedir_win" ]; then',
+  'if [ -z "$NODE_PATH" ]; then', 'if [ -x "$basedir/node" ]; then',
+  'if [ -x "$basedir/node.exe" ]; then', 'if [ -n "$exe" ] && [ -x "$basedir/node.exe" ]; then',
+  'elif [ -x "$basedir/node" ]; then', 'elif command -v node >/dev/null 2>&1; then',
+  'elif [ -n "$exe" ] && command -v node.exe >/dev/null 2>&1; then',
+  ';;', 'esac', 'else', 'fi', 'ret=$?', 'exit $ret',
+]);
+
 function isOwnAwbBin(commandPath) {
   try {
     const file = fs.realpathSync(commandPath);
@@ -620,11 +644,16 @@ function isOwnAwbBin(commandPath) {
     if (!followsLinks && !legacy) return false;
     const directory = followsLinks ? path.dirname(file) : fs.realpathSync(path.dirname(commandPath));
     // Check every exec branch, including the Windows branches in newer pnpm shims.
-    const commands = shim.match(/^[ \t]*exec[ \t]+.*$/gm) ?? [];
-    return commands.length > 0 && commands.every((line) => {
-      const target = line.match(/^[ \t]*exec[ \t]+(?:node(?:\.exe)?|"\$basedir\/node(?:\.exe)?")[ \t]+"\$basedir(?:_win)?\/((?:[^"$`\\]+\/)?@onsager\/awb\/bin\/awb\.mjs)" "\$@"$/)?.[1];
-      return target !== undefined && isAwbScript(fs.realpathSync(path.resolve(directory, target)));
-    });
+    let foundTarget = false;
+    for (const rawLine of shim.split("\n")) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#") || shimBoilerplate.has(line)) continue;
+      if (/^export NODE_PATH="(?:\$NODE_PATH:)?[^"$`\\]+(?::\$NODE_PATH)?"$/.test(line)) continue;
+      const target = line.match(/^exec[ \t]+(?:node(?:\.exe)?|"\$basedir\/node(?:\.exe)?")[ \t]+"\$basedir(?:_win)?\/((?:[^"$`\\]+\/)?@onsager\/awb\/bin\/awb\.mjs)" "\$@"$/)?.[1];
+      if (target === undefined || !isAwbScript(fs.realpathSync(path.resolve(directory, target)))) return false;
+      foundTarget = true;
+    }
+    return foundTarget;
   } catch {
     return false;
   }
@@ -2494,6 +2523,10 @@ export function main(argv = process.argv.slice(2)) {
     if (args.command === "prune") return runPrune(args.subcommandArgs);
     if (args.command === "ops") {
       const home = path.resolve(args.home);
+      if ([undefined, "help", "--help", "-h"].includes(args.subcommandArgs[0])) {
+        printHelp("ops");
+        return 0;
+      }
       if (args.subcommandArgs[0] === "run-once") return runOnceCommand(args.subcommandArgs.slice(1), home);
       return runOps(args.subcommandArgs, home);
     }
