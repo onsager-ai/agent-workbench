@@ -1629,7 +1629,6 @@ async function main() {
       const { toolSummary: ignored, ...args } = isDict(toolCall.args) ? toolCall.args : {};
       const tool = typeof toolCall.name === "string" ? toolCall.name.replace(/^mcp_t3-code_/, "mcp__t3_code__") : undefined;
       logTool = toolCall.name;
-      if (tool === "run_command" && typeof args.Cwd === "string") logCwd = args.Cwd;
       if (tool === "mcp__t3_code__delegate_task" && !isDict(args.target)) args.target = {};
       agyThread = await t3Thread(thread);
       logModel ??= agyThread?.model;

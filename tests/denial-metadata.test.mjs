@@ -4,7 +4,7 @@ import { test } from "node:test";
 
 import { denialLane, denialModel } from "../skills/orchestrate-harnesses/scripts/denial-metadata.mjs";
 
-test("denial models match configured IDs and known family or provider prefixes", () => {
+test("denial models match configured IDs and known model formats", () => {
   const effectiveWorkers = {
     tiers: { worker: { model: "Catalog/Example-Worker" } },
     policy: {
@@ -16,14 +16,18 @@ test("denial models match configured IDs and known family or provider prefixes",
   for (const model of ["catalog/example-worker", "manager-model", "paired-model", "context-model"]) {
     assert.equal(denialModel(` ${model.toUpperCase()} `, effectiveWorkers), model);
   }
-  assert.equal(denialModel("  GPT-6-Test  "), "gpt-6-test");
-  assert.equal(denialModel("OpenRouter/Vendor/Example"), "openrouter/vendor/example");
-  assert.equal(denialModel("o3-mini"), "o3-mini");
+  for (const model of [
+    "gpt-6.2-sol", "onsager/codex/gpt-6.2-astra", "claude-sonnet-5-5", "gemini-4-neon", "o3-mini",
+    "openrouter/deepseek/deepseek-v4.1-flash-1017",
+  ]) {
+    assert.equal(denialModel(` ${model.toUpperCase()} `), model);
+  }
 });
 
 test("denial models reject unknown IDs and invalid syntax", () => {
   const invalid = [
     null, "", "   ", "not a model", "secret-token-12345", "alpha/beta/gamma/delta", "foo:bar/baz",
+    "openai/private/notes.txt", "o3secret123", "codex/anything-random", "claude-evil-token", "gpt-6.2-sol-secret",
     "/gpt-test", "~/gpt-test", "gpt-test\\variant", "gpt-test..variant", "openai//model", "openai/gpt test",
     `gpt-${"a".repeat(37)}`, `openrouter/${"a".repeat(40)}/${"b".repeat(40)}`,
   ];

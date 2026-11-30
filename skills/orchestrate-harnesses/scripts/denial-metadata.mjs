@@ -1,10 +1,15 @@
 import path from "node:path";
 
-const MODEL_PREFIXES = [
-  "claude-", "gpt-", "gemini-", "o1", "o3", "o4", "codex/", "onsager/", "anthropic/",
-  "openai/", "google/", "openrouter/", "deepseek", "qwen", "llama", "mistral", "cursor/",
-];
 const MODEL_SEGMENT = /^[a-z0-9][a-z0-9._-]{0,39}$/i;
+const MODEL_PROVIDER = "(?:(?:onsager/)?(?:codex|claude|anthropic|openai|google)|openrouter/(?:deepseek|anthropic|openai|google))";
+const MODEL_FAMILIES = [
+  String.raw`claude-(?:opus|sonnet|haiku)-[0-9]+(?:[.-][0-9]+)*(?:-[0-9]{8})?`,
+  String.raw`gpt-[0-9]+(?:\.[0-9]+)?(?:-(?:luna|sol|astra|terra|mini|nano|turbo|codex|pro|preview|latest|[0-9]{4}-[0-9]{2}-[0-9]{2}))*`,
+  String.raw`gemini-[0-9]+(?:\.[0-9]+)?(?:-(?:neon|hydrogen|carbon|pro|flash|ultra|lite|preview|exp|latest|[0-9]{2,8}))*`,
+  String.raw`o[134](?:-(?:mini|pro|preview|[0-9]{4}-[0-9]{2}-[0-9]{2}))*`,
+  String.raw`deepseek-(?:r[0-9]+|v[0-9]+(?:\.[0-9]+)?|chat|reasoner)(?:-(?:flash|pro|lite|instruct|base|[0-9]{4}))*`,
+];
+const KNOWN_MODEL_ID = new RegExp(`^(?:${MODEL_PROVIDER}/)?(?:${MODEL_FAMILIES.join("|")})$`);
 
 export function denialModel(raw, effectiveWorkers) {
   if (typeof raw !== "string") return null;
@@ -14,7 +19,7 @@ export function denialModel(raw, effectiveWorkers) {
       !segments.every((segment) => MODEL_SEGMENT.test(segment))) return null;
 
   const model = trimmed.toLowerCase();
-  if (MODEL_PREFIXES.some((prefix) => model.startsWith(prefix))) return model;
+  if (KNOWN_MODEL_ID.test(model)) return model;
 
   const policy = effectiveWorkers?.policy;
   const configured = [

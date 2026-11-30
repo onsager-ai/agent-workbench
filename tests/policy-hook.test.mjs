@@ -260,7 +260,7 @@ describe("policy hook", () => {
       fs.writeFileSync(workers, JSON.stringify(bundle));
       const cases = [
         { model: " CATALOG/Example-Manager ", cwd: path.join(directory, "--Mixed Case__"), expectedModel: "catalog/example-manager", lane: "mixed-case" },
-        { model: "  GPT-6-Test ", cwd: path.parse(directory).root, expectedModel: "gpt-6-test", lane: null },
+        { model: "  GPT-6.2-Sol ", cwd: path.parse(directory).root, expectedModel: "gpt-6.2-sol", lane: null },
         { model: "secret-token-12345", cwd: os.homedir(), expectedModel: null, lane: null },
       ];
       for (const [index, { model, cwd }] of cases.entries()) {
@@ -2352,6 +2352,16 @@ describe("policy hook", () => {
 
   test("Antigravity retains empty successful output on invalid hook JSON", () => {
     assert.equal(run("{invalid", { args: ["--host", "antigravity"] }).stdout, "");
+  });
+
+  test("Antigravity logs the workspace lane when a denied command supplies a different cwd", () => {
+    const result = antigravity({
+      name: "run_command", args: { CommandLine: "gh run watch 123", Cwd: path.join(directory, "Other Checkout") },
+    }, t3Env("denial-antigravity-command"), { cwd: path.join(directory, "Workspace Checkout") });
+    assert.equal(result.decision, "deny");
+    assert.deepEqual(denialEntries(), [{
+      host: "antigravity", tool: "run_command", rule: "github-polling", role: "unknown", model: null, lane: "workspace-checkout",
+    }]);
   });
 
   test("Antigravity PreToolUse adapter shares Bash classification without role metadata", () => {
