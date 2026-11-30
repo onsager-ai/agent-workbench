@@ -162,13 +162,18 @@ Automatic Manager model fallback is allowed only after a terminal failed run in 
 
 Recovered retries, rate-limit backoffs, and user cancellations never trigger failover. Live switching requires an explicit opt-in rollback gate, off by default. Run the scratch-thread drill before enabling live failover. After the primary provider passes two consecutive health checks, fail back automatically once the Manager is idle.
 
-Before enabling live failover, enrol each participating thread in `policy.manager_threads`, authorize its fallback in `policy.manager_models` or `policy.manager_model_pairs`, and add the thread to the applicable host enrollment files (`codex-managers.json` and `antigravity-managers.json`) so hooks recognize it as a Manager on either route. If the fallback route also hits a hard outage, leave the Manager on that route, log `blocked`, and alert `policy.chief_pm` with both errors. If the Chief PM is down, alert an independent-provider backup Manager.
+Before enabling live failover, pre-enrol both the primary and fallback model/routes for each participating Manager so hook authorization permits both failover and automatic failback. Authorize the participating thread through `policy.manager_threads` and both models through `policy.manager_models`, or add explicit `policy.manager_model_pairs` entries for both directions. Add the thread to the applicable host enrollment files (`codex-managers.json` and `antigravity-managers.json`) so hooks recognize it as a Manager on either route. If the fallback route also hits a hard outage, leave the Manager on that route, log `blocked`, and alert `policy.chief_pm` with both errors. If the Chief PM is down, alert an independent-provider backup Manager.
 
 Record each event in `failover-events.jsonl` with `ts`, `action` (`failover`, `failback`, or `blocked`), `window_id`, `environment_id`, `thread_id`, `lane`, `from_model`, `to_model`, `trigger_class`, and `failed_run_id`. Exclude the window from the routine model scorecards, from failover until failback, including any time spent blocked.
 
 The T3 CLI has no thread-configure command, so a deterministic monitor sends `[FAILOVER-REQUEST]` or `[FAILBACK-REQUEST]` with a JSON payload to a live Manager on an independent provider. The payload contains `request_id`, `action`, `window_id`, `environment_id`, `thread_id`, `lane`, `from`, `to`, `trigger_class`, `failed_run_id`, and `scratch_drill`.
 
-The receiving Manager deduplicates by `request_id` and rechecks that the target is idle and still on the requested `from` route. Verify that the exact target thread and model are authorized by `policy.manager_threads` with `policy.manager_models`, or by `policy.manager_model_pairs`. Call `t3_thread_configure` on that thread with the exact `to` provider `instanceId`, `model`, and `options`. After the switch succeeds, send `[FAILOVER]` or `[FAILBACK]` to the switched thread. Use `mode: "queue"` for native Antigravity threads while T3 #44729 is open.
+Before calling `t3_thread_configure`, the receiving Manager deduplicates by `request_id`, rechecks that the target is idle and still on the requested `from` route, and verifies both authority and opt-in state:
+
+- The request matches an active registered monitor claim or a live hard-outage or recovery state. A peer message alone never grants authority to switch.
+- The target host's `failover-enabled` rollback gate is active. For `scratch_drill: true`, the target must instead be an authorized throwaway non-Manager scratch thread; never switch a live Manager while the gate is off.
+
+Then verify that the exact target thread and model are authorized by `policy.manager_threads` with `policy.manager_models`, or by `policy.manager_model_pairs`. Call `t3_thread_configure` on that thread with the exact `to` provider `instanceId`, `model`, and `options`. After the switch succeeds, send `[FAILOVER]` or `[FAILBACK]` to the switched thread. Use `mode: "queue"` for native Antigravity threads while T3 #44729 is open.
 
 ### Choose the T3 delivery mode
 
