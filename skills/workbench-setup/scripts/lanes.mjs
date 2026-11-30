@@ -69,6 +69,9 @@ function formatAge(seconds) {
 }
 
 export function showLanes({ cwd, json }) {
+  const repository = git(cwd, "rev-parse", "--git-dir");
+  if (repository.error) throw repository.error;
+  if (repository.status !== 0) throw new Error("not inside a Git repository; cd into a repo or pass --cwd <path>");
   const worktrees = readWorktrees(cwd);
   const { pullRequests, note } = readPullRequests(cwd);
   const prByBranch = new Map(pullRequests.filter((pr) => !pr.crossRepository).map((pr) => [pr.branch, pr.number]));

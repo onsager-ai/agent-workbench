@@ -163,7 +163,7 @@ describe("workbench setup", () => {
     const error = new Error("unknown keys in policy: stop_classifier; remove or correct those keys in workers.yml, then rerun the command");
     const message = cliErrorMessage(error, "update");
     assert.ok(message.startsWith(error.message));
-    assert.match(message, /mixed versions; run agent-workbench install/);
+    assert.match(message, /mixed versions; run awb install/);
     assert.match(message, /settings do not need to be deleted/);
     assert.equal(cliErrorMessage(error, "workers"), error.message);
     assert.equal(cliErrorMessage(new Error("invalid YAML in workers.yml"), "update"), "invalid YAML in workers.yml");
@@ -529,6 +529,10 @@ describe("workbench setup", () => {
     const help = spawnSync(process.execPath, [f.script, "help"], { encoding: "utf8" });
     assert.equal(help.status, 0);
     assert.match(help.stdout, /trust\s+Trust installed Codex policy hooks/);
+    const invalid = spawnSync(process.execPath, [f.script, "unknown"], { encoding: "utf8" });
+    assert.equal(invalid.status, 2);
+    assert.match(invalid.stderr, /^usage: awb [^\n]+\nawb: error: /);
+    assert.equal(f.run("status", [], false).stderr, "awb: not installed; run awb setup (or npx @onsager/awb setup)\n");
     assert.match(spawnSync(process.execPath, [f.script, "status", "--help"], { encoding: "utf8" }).stdout, /--json/);
     f.run("install");
     assert.equal(f.private().length, 0);
@@ -979,7 +983,7 @@ describe("workbench setup", () => {
     fs.writeFileSync(f.shared, cat(Buffer.from([0x70, 0x80]), read(f.shared), "suffix"));
     f.write(path.join(f.skill, "assets/AGENTS.md"), "updated public\n");
     const status = f.run("status", [], false);
-    assert.match(status.stdout, /instruction update is available; run agent-workbench install/);
+    assert.match(status.stdout, /instruction update is available; run awb install/);
     f.run("install");
     const data = read(f.shared);
     assert.ok(data.subarray(0, 2 + BEGIN.length).equals(cat(Buffer.from([0x70, 0x80]), BEGIN)));
@@ -1004,6 +1008,34 @@ describe("workbench setup", () => {
     assert.ok(!exists(f.launcher));
     assert.ok(exists(path.join(f.state, "backups/codex.json")));
     f.run("uninstall");
+  });
+
+  test("uninstall removes only empty instruction files created by setup", () => {
+    for (const prior of ["absent", "empty", "legacy state"]) {
+      const f = new Fixture();
+      const files = [f.shared, f.codex, f.claude];
+      if (prior === "empty") files.forEach((file) => f.write(file, ""));
+      f.run("install");
+      const awb = path.join(path.dirname(f.launcher), "awb");
+      if (prior === "legacy state") {
+        const state = f.stateJson();
+        delete state.created;
+        delete state.awb_launcher_hash;
+        fs.unlinkSync(awb);
+        f.write(path.join(f.state, "state.json"), JSON.stringify(state));
+        f.run("install");
+        fs.writeFileSync(awb, "a replacement command");
+      }
+      f.run("uninstall");
+      for (const file of files) {
+        if (prior === "absent") assert.equal(exists(file), false);
+        else {
+          assert.ok(fs.lstatSync(file).isFile());
+          assert.equal(read(file).length, 0);
+        }
+      }
+      if (prior === "legacy state") assert.equal(read(awb).toString(), "a replacement command");
+    }
   });
 
   test("uninstall foreign replaced link is preserved", () => {
@@ -1825,6 +1857,8 @@ describe("workbench setup", () => {
     assert.ok(toml.includes(`${f.codexHooksPath}:user_prompt_submit:0:0`));
     assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length);
     assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("trusted"));
+    const readable = spawnSync(process.execPath, [f.script, "--home", f.home, "status"], { encoding: "utf8" });
+    assert.ok(readable.stdout.split("\n").includes(`ok  Codex hook trust: ${CODEX_LABELS.length}/${CODEX_LABELS.length} trusted`));
     // A second install neither prompts nor changes anything.
     const before = f.snapshot();
     const second = new Setup(f.home);
@@ -1844,7 +1878,7 @@ describe("workbench setup", () => {
     const result = spawnSync("script", ["-qec", command, "/dev/null"],
       { input: "y\n", encoding: "utf8", env: { ...process.env, XDG_CONFIG_HOME: "" } });
     assert.equal(result.status, 0, result.stdout + result.stderr);
-    assert.match(result.stdout, /Trust agent-workbench's Codex hooks now\? \[y\/N\]/);
+    assert.match(result.stdout, /Trust awb's Codex hooks now\? \[y\/N\]/);
     assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length);
     assert.equal(JSON.parse(f.run("status").stdout).codex_trust.Bash, "trusted");
   });
@@ -1853,13 +1887,10 @@ describe("workbench setup", () => {
     const f = new Fixture();
     f.installOrchestration();
     const installed = f.run("install");
-    assert.match(installed.stdout, /Run \/hooks in Codex once to trust agent-workbench's hooks: /);
-    for (const label of CODEX_MATCHERS.slice(-2).concat("UserPromptSubmit")) {
-      assert.ok(installed.stdout.includes(label), label);
-    }
+    assert.equal(installed.stdout.match(/^Run awb trust \(or \/hooks in Codex once\) to trust awb's Codex hooks\.$/gm)?.length, 1);
     assert.deepEqual(f.stateJson().codex_trust, []);
     const result = f.run("trust");
-    assert.match(result.stdout, /Run \/hooks in Codex once to trust agent-workbench's hooks\./);
+    assert.match(result.stdout, /Run \/hooks in Codex once to trust awb's Codex hooks\./);
     assert.deepEqual(f.stateJson().codex_trust, []);
   });
 
@@ -1867,10 +1898,23 @@ describe("workbench setup", () => {
     const f = new Fixture();
     f.installOrchestration();
     const result = f.run("install");
-    assert.match(result.stdout, /Run \/hooks in Codex once to trust agent-workbench's hooks: /);
+    assert.match(result.stdout, /Run awb trust \(or \/hooks in Codex once\)/);
     assert.ok(!exists(path.join(f.home, ".codex/config.toml")) || !read(path.join(f.home, ".codex/config.toml")).includes("hooks.state"));
     assert.deepEqual(f.stateJson().codex_trust, []);
-    assert.equal(JSON.parse(f.run("status").stdout).codex_trust.Bash, "untrusted");
+    assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("untrusted"));
+    const readable = spawnSync(process.execPath, [f.script, "--home", f.home, "status"], { encoding: "utf8" });
+    const trustLines = readable.stdout.split("\n").filter((line) => line.includes("Codex hook trust:"));
+    assert.deepEqual(trustLines, [`missing  Codex hook trust: ${CODEX_LABELS.length}/${CODEX_LABELS.length} untrusted; run awb trust (or /hooks in Codex)`]);
+  });
+
+  test("fresh home gets Claude compaction settings during the first install", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    fs.rmdirSync(path.dirname(f.claude));
+    fs.rmdirSync(path.dirname(f.codex));
+    f.run("install");
+    assert.equal(f.json(path.join(f.home, ".claude/settings.json")).autoCompactWindow, 300000);
+    assert.equal(JSON.parse(f.run("status").stdout).native_settings.claude.autoCompactWindow, "applied");
   });
 
   test("codex trust leaves foreign and edited tables alone", () => {

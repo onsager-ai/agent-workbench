@@ -20,13 +20,13 @@ Workers use a configurable ladder. L1 is for bounded work with a small, fast, lo
 
 Model IDs, efforts, timeouts, optional monetary caps, rework policy, and context targets live in [workers.yml](../skills/orchestrate-harnesses/workers.yml). There is no fixed amount ceiling; `budget_usd: null` adds no monetary cap. See [local model configuration](../skills/orchestrate-harnesses/references/configuration.md) for partial per-user overrides. When the `magpie` CLI is installed, see [Magpie guidance](../skills/orchestrate-harnesses/references/magpie.md) for quota-aware tier choices, catalog warnings, and usage reporting.
 
-Worker configuration is YAML loaded with the vendored `yaml` package without `npm install` or network access. Put partial overrides in `~/.config/agent-workbench/workers.yml` (or the absolute `$XDG_CONFIG_HOME` equivalent). Mappings merge, lists replace, and null tiers are deleted. Run `agent-workbench workers --cwd PATH` to inspect the selected profile and resolved configuration, then `agent-workbench install` to apply agent and hook changes.
+Worker configuration is YAML loaded with the vendored `yaml` package without `npm install` or network access. Put partial overrides in `~/.config/agent-workbench/workers.yml` (or the absolute `$XDG_CONFIG_HOME` equivalent). Mappings merge, lists replace, and null tiers are deleted. Run `awb workers --cwd PATH` to inspect the selected profile and resolved configuration, then `awb install` to apply agent and hook changes.
 
 A tier with `provider` uses T3 `delegate_task` only. Set `target.providerInstanceId` to the tier's `provider`, `target.model` to its exact `model`, and `target.options` to its `options` map. `harness` is optional for these tiers and does not select their route. No native agent or CLI route is generated. Provider tiers are not valid for top-level thread launch or model configuration. The hook checks the provider and exact model, not whether `target.options` matches the tier. Supply the provider instance ID explicitly; `driverKind` alone does not select a tier. Other providers keep the existing lookup.
 
 `access` defaults to `write`. The `isolation` list defaults to `[shared, worktree]` for write tiers and `[shared]` for read-only tiers. A read-only tier cannot list `worktree`. Shared is the default when a dispatch omits `isolation`. `stamp`, if set, must be nonblank and adds text to the Worker brief; read-only tiers get a default no-changes line if `stamp` is unset.
 
-Optional `routing` maps job kinds to lists of tier names in fallback order. Managers follow the effective order printed by `agent-workbench workers`. The hook does not enforce this order, and existing ladder approval and opt-in rules still apply.
+Optional `routing` maps job kinds to lists of tier names in fallback order. Managers follow the effective order printed by `awb workers`. The hook does not enforce this order, and existing ladder approval and opt-in rules still apply.
 
 For a corporate setup, add a profile and select it for your work directory:
 
@@ -69,13 +69,13 @@ Check the route's model metadata and effective context window: an unknown ID can
 
 Workbench has no custom orchestration runtime, task database, or process supervisor. Native runs use their tool IDs, briefs, and existing task/PR evidence; they do not create another task record.
 
-Codex CLI 0.141 or newer (hooks are on by default) gets the same policy hook through `~/.codex/hooks.json` when `~/.codex` exists. Codex hooks cannot ask, so the interactive L3 and approval-required tier approvals become denials that tell the model to get your approval and retry, and the built-in-agent model inheritance rule is not applied. Codex runs hooks only after you trust them. Install leaves them untrusted and says so; run `agent-workbench trust` (it asks before recording trust hashes in `~/.codex/config.toml`) or run `/hooks` in Codex once. `agent-workbench status` shows `codex_hooks` and `codex_trust`.
+Codex CLI 0.141 or newer (hooks are on by default) gets the same policy hook through `~/.codex/hooks.json` when `~/.codex` exists. Codex hooks cannot ask, so the interactive L3 and approval-required tier approvals become denials that tell the model to get your approval and retry, and the built-in-agent model inheritance rule is not applied. Codex runs hooks only after you trust them. Install leaves them untrusted and says so; run `awb trust` (it asks before recording trust hashes in `~/.codex/config.toml`) or run `/hooks` in Codex once. `awb status` shows `codex_hooks` and `codex_trust`.
 
 Antigravity CLI can use a workspace `PreToolUse` hook with the installed `policy-hook --host antigravity` adapter. Its [documented hook payload](https://antigravity.google/docs/hooks) uses `toolCall.name` and `toolCall.args`. For every role, the hook checks shell calls for protected branches and GitHub polling, checks T3 delegation against the Worker ladder (including exact provider and model matching for provider tiers), and stamps Worker briefs and WB_MSG footers. It returns changed arguments in `overwrite`. Antigravity's native `invoke_subagent`, `define_subagent`, `swarm`, and `run_workflow` tools are denied because they bypass the Worker ladder.
 
 A corrupt WB_MSG send-counter file causes Antigravity to deny a `t3_thread_send` that needs a stamp rather than send it unstamped.
 
-To register it in one workspace, run `agent-workbench install --antigravity --workspace PATH` and select the hook in Antigravity before activation. The same command upgrades unchanged, previously owned registrations, including the earlier Manager matcher that lacks ACP file tool names. If the registration is missing `--workers` or its `workers.json` cannot be read, T3 delegation is denied; rerun the workspace install command. Plain install and update do not register or upgrade workspace hooks. Remove the workspace registration with `agent-workbench uninstall --antigravity --workspace PATH`.
+To register it in one workspace, run `awb install --antigravity --workspace PATH` and select the hook in Antigravity before activation. The same command upgrades unchanged, previously owned registrations, including the earlier Manager matcher that lacks ACP file tool names. If the registration is missing `--workers` or its `workers.json` cannot be read, T3 delegation is denied; rerun the workspace install command. Plain install and update do not register or upgrade workspace hooks. Remove the workspace registration with `awb uninstall --antigravity --workspace PATH`.
 
 
 ### Read-only Worker hooks
@@ -96,19 +96,19 @@ The shell classifier recognizes patterns such as output redirection, mutating Gi
 
 ### Manager models for T3 thread creation
 
-Set `policy.manager_models` in your `workers.yml` override to a list of exact, nonblank model IDs, for example `[example/manager-model]`, then rerun `agent-workbench install`. Managers can launch or create threads with those models by including `L3 approval: <link to the approval>` on its own line in the launch text or each applicable thread prompt. The default `[]` grants no exception. Profiles can replace the list. Model changes require an explicit `threadId`. For targets in the optional `policy.manager_threads` list, Managers can select a model from `policy.manager_models` in addition to eligible L1/L2 models. This also works across hosts. This list does not enrol callers as Codex Managers. For this exception, with provider `codex`, model IDs match with or without a single `codex/` prefix.
+Set `policy.manager_models` in your `workers.yml` override to a list of exact, nonblank model IDs, for example `[example/manager-model]`, then rerun `awb install`. Managers can launch or create threads with those models by including `L3 approval: <link to the approval>` on its own line in the launch text or each applicable thread prompt. The default `[]` grants no exception. Profiles can replace the list. Model changes require an explicit `threadId`. For targets in the optional `policy.manager_threads` list, Managers can select a model from `policy.manager_models` in addition to eligible L1/L2 models. This also works across hosts. This list does not enrol callers as Codex Managers. For this exception, with provider `codex`, model IDs match with or without a single `codex/` prefix.
 
 For an exception limited to one target and model, set `policy.manager_model_pairs`, for example `[{thread: example-t3-thread, model: example/trial-model}]`. Each entry matches the exact `threadId` and `modelSelection.model` of a Manager configure call. To keep the exception scoped to that pair, leave its model and target out of the separate `manager_models` and `manager_threads` lists.
 
 ### Chief PM inbox
 
-Set `policy.chief_pm: {environment: example-env, thread: example-thread}` in the base private `workers.yml` and rerun `agent-workbench install`. A Manager's `t3_thread_send` to that exact T3 environment and thread requires a single final `WB_MSG` footer with `kind=decision-request`, `kind=blocked`, or `kind=alert`. For `kind=result`, the hook checks that `re` has the registered Chief PM thread's last eight characters, a colon, and a positive decimal ordinal. Copy the ID from the original request. The hook checks syntax without opening message history. Scheduled turns use the same rule. Send routine lane status and heartbeats to Ostrom.
+Set `policy.chief_pm: {environment: example-env, thread: example-thread}` in the base private `workers.yml` and rerun `awb install`. A Manager's `t3_thread_send` to that exact T3 environment and thread requires a single final `WB_MSG` footer with `kind=decision-request`, `kind=blocked`, or `kind=alert`. For `kind=result`, the hook checks that `re` has the registered Chief PM thread's last eight characters, a colon, and a positive decimal ordinal. Copy the ID from the original request. The hook checks syntax without opening message history. Scheduled turns use the same rule. Send routine lane status and heartbeats to Ostrom.
 
 The hook covers the matched T3 send tools, including the Codex direct alias once its new hook is trusted. It does not cover human messages, attachment sends, or changes to already queued messages.
 
 ### Registered T3 schedules
 
-For an automation already listed in the private registry, put its `name`, T3 `thread` ID, and exact `schedule` in `policy.schedules` in your `workers.yml` override, then rerun `agent-workbench install`. No schedules are allowlisted by default, and the hook does not read the registry. A Claude Manager main loop or an enrolled Antigravity or Codex Manager can create or re-enable schedules only from that T3 thread and within a current Manager turn. Codex uses the T3 thread mapped to its native session and denies the call if there is no unique top-level match. Codex can create `fixed_time` and `once` schedules. Workers cannot create or re-enable schedules.
+For an automation already listed in the private registry, put its `name`, T3 `thread` ID, and exact `schedule` in `policy.schedules` in your `workers.yml` override, then rerun `awb install`. No schedules are allowlisted by default, and the hook does not read the registry. A Claude Manager main loop or an enrolled Antigravity or Codex Manager can create or re-enable schedules only from that T3 thread and within a current Manager turn. Codex uses the T3 thread mapped to its native session and denies the call if there is no unique top-level match. Codex can create `fixed_time` and `once` schedules. Workers cannot create or re-enable schedules.
 
 To create a schedule, use the entry's `name` as `title`, supply a nonblank `prompt`, and set `bindToCurrentThread: true` to run on the thread's current model. Match the configured `schedule` object exactly:
 
@@ -143,11 +143,11 @@ The file contains only these fields. Command text, tool arguments, full paths, a
 
 ### Enrol a native Codex Manager
 
-After upgrading, run `agent-workbench install` and trust the new hook entries with `/hooks` or, for the default Codex home, `agent-workbench trust`. If the previous install still had the managed `Read|Grep|Glob` entry, removing it shifts later entries. Use `/hooks` to re-trust all entries, including hooks installed by other tools.
+After upgrading, run `awb install` and trust the new hook entries with `/hooks` or, for the default Codex home, `awb trust`. If the previous install still had the managed `Read|Grep|Glob` entry, removing it shifts later entries. Use `/hooks` to re-trust all entries, including hooks installed by other tools.
 
 This opt-in was designed for T3's native Codex provider on Codex 0.172. A top-level Codex session enrolled by T3 thread ID or native session ID gets the same per-turn Manager workflow as Claude: each new prompt resets the count and approval, and a `Role: Worker` brief marks the session as a Worker. An enrolled Codex Manager can use one-shot `gh pr view`, `gh pr checks`, `gh run view` (including CI logs), `gh run list`, and GET `gh api` shell calls without approval. Put `Manager work approval: <link>` at the start of the turn to enable other shell work. The edit gate still applies to native `apply_patch`, and the sixth counted work call in an unapproved turn is blocked. Delegation lifecycle calls (`orchestrator_capabilities`, `task_status`, `task_cancel`, `t3_thread_wait`, `SendMessage`, and `TaskStop`) do not count toward the Manager work limit on Claude or enrolled Codex, so Managers can inspect and coordinate delegated work after reaching the limit. Only tools matched by the installed hooks count. T3 thread launch, creation and model changes follow the shared allowlist and quoted `L3 approval:` rules. [Browser rules](#t3-bot-browser-profiles) also apply. Other Codex sessions keep the ordinary Codex policy.
 
-1. Install the current Workbench hooks on the host running T3's Codex provider. Review and trust them with `/hooks` in Codex using that provider's Codex home (including the new `UserPromptSubmit` and `PreToolUse` entries). For the default home, `agent-workbench trust` is the alternative; `agent-workbench status` reports what is trusted.
+1. Install the current Workbench hooks on the host running T3's Codex provider. Review and trust them with `/hooks` in Codex using that provider's Codex home (including the new `UserPromptSubmit` and `PreToolUse` entries). For the default home, `awb trust` is the alternative; `awb status` reports what is trusted.
 2. Copy the **T3 thread ID** from the top-level thread's T3 link. It stays the same when Codex starts a new native session in that thread.
 3. Add it under `threads` in `agent-workbench/codex-managers.json` under the hook's state root (`AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`). The operator maintains this file; install does not create it. Start a new turn to record that turn's state.
 
@@ -190,7 +190,7 @@ This is a cooperative guardrail, not a sandbox. It trusts the provider's thread 
 
 A bot profile keeps a dedicated account's browser sign-in separate from your personal profile. In T3, the owner opens **Settings → Browser profiles → Add profile → Blank profile**, then signs in once in a T3 preview tab using that profile. As a one-time host step, the owner runs `chmod 700 ~/.t3/userdata/server-browser/profiles`.
 
-No bot profiles are enabled by default. List the profile ID and its allowed HTTPS URL prefixes in your `workers.yml` override, then rerun `agent-workbench install` to apply it:
+No bot profiles are enabled by default. List the profile ID and its allowed HTTPS URL prefixes in your `workers.yml` override, then rerun `awb install` to apply it:
 
 ```yaml
 policy:
@@ -237,7 +237,7 @@ If your provider has a fallback, define a tier such as `fast-backup` or `standar
 
 In Claude Code frontmatter, aliases follow the provider's `ANTHROPIC_DEFAULT_HAIKU_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`, and `ANTHROPIC_DEFAULT_OPUS_MODEL` settings. A full model ID pins the route Claude Code requests. The provider may still choose its own upstream for that ID.
 
-When migrating an existing configuration, update the tier keys, ladder entries, and any dispatch references such as `subagent_type` together. Run `agent-workbench install`, then start a new Claude Code session. Use `agent-workbench workers --cwd PATH` to confirm which ladder applies to a directory.
+When migrating an existing configuration, update the tier keys, ladder entries, and any dispatch references such as `subagent_type` together. Run `awb install`, then start a new Claude Code session. Use `awb workers --cwd PATH` to confirm which ladder applies to a directory.
 
 ## Context windows
 
@@ -247,11 +247,14 @@ When `manager_window` is set, for a Codex Manager pass `-c model_auto_compact_to
 
 ## Install and update
 
-Install all skills globally with the bootstrap command:
+Install the CLI, distribute the skills, and apply setup.
 
 ```sh
-npx @onsager/awb setup
+npm install -g @onsager/awb
+awb setup
 ```
+
+For setup without a global npm install, run `npx @onsager/awb setup` and follow the PATH hint if shown. `agent-workbench` remains available as a compatibility alias. If setup detects another `awb` on PATH or at `~/.local/bin/awb`, it leaves that command in place and you can use `agent-workbench`.
 
 For manual skill installation, use the native skills CLI:
 
@@ -290,17 +293,17 @@ npx skills remove -g thermal-guard disk-cleanup
 npx skills add onsager-ai/agent-workbench -g -a codex -a claude-code --skill host-ops -y
 ```
 
-Run `agent-workbench update` to refresh the installed skills and setup. If update reports `unknown keys in policy: stop_classifier`, the distributed skills and setup command may be on mixed versions; run `agent-workbench install` to refresh setup. This does not require deleting user settings. A command already running from an older installed script cannot display this newer recovery guidance; run the updated command again after refreshing the skills. If you manage skills directly, update `workbench-setup` and `host-ops` through the skills CLI. Update `@onsager/awb` too if you use the npm CLI.
+Run `awb update` to refresh the installed skills and setup. If update reports `unknown keys in policy: stop_classifier`, the distributed skills and setup command may be on mixed versions; run `awb install` to refresh setup. This does not require deleting user settings. A command already running from an older installed script cannot display this newer recovery guidance; run the updated command again after refreshing the skills. If you manage skills directly, update `workbench-setup` and `host-ops` through the skills CLI. Update `@onsager/awb` too if you use the npm CLI.
 
 ## Thermal operations
 
-Use `awb ops thermal now`, `awb ops thermal gate -- <command>` and `awb ops thermal status` on supported Linux machines. For frequent calls, use `agent-workbench ops thermal` through `~/.local/bin` without `npx`. See the [thermal rules](../skills/host-ops/references/thermal.md) for thresholds and exit codes.
+Use `awb ops thermal now`, `awb ops thermal gate -- <command>` and `awb ops thermal status` on supported Linux machines. See the [thermal rules](../skills/host-ops/references/thermal.md) for thresholds and exit codes.
 
 After setup, run `awb ops thermal install` only on machines where you want the background logger. It uses the installed Workbench skill and enables `host-ops-thermal.service` when a supported sensor and user systemd are available. Run `awb ops thermal uninstall` to remove the service. Existing logs and the admission lock stay in `${XDG_STATE_HOME:-$HOME/.local/state}/thermal-guard` across the upgrade.
 
 ### Registered foreground jobs
 
-Record the owner's approval and the job ID, host, owning parent thread, exact command, cgroup quota, time limit, and expiry in the corresponding private automation inventory entry. Apply the approved job in the base `workers.yml` policy and regenerate the installed configuration with `agent-workbench install`. For example:
+Record the owner's approval and the job ID, host, owning parent thread, exact command, cgroup quota, time limit, and expiry in the corresponding private automation inventory entry. Apply the approved job in the base `workers.yml` policy and regenerate the installed configuration with `awb install`. For example:
 
 ```yaml
 policy:
@@ -338,10 +341,10 @@ Install it once per machine, then apply it:
 
 ```sh
 npx skills add <you>/<repo> -g -a codex -a claude-code -y
-agent-workbench install
+awb install
 ```
 
-Private repos work through `gh` authentication or SSH. To change shared personal settings, edit the package, push, and run `agent-workbench update` on each machine. Worker configuration layers distributed defaults, `~/.agents/skills/workbench-personal/workers.yml`, then `~/.config/agent-workbench/workers.yml` (or the absolute `$XDG_CONFIG_HOME` equivalent); the last file remains for machine-specific settings and overrides the package.
+Private repos work through `gh` authentication or SSH. To change shared personal settings, edit the package, push, and run `awb update` on each machine. Worker configuration layers distributed defaults, `~/.agents/skills/workbench-personal/workers.yml`, then `~/.config/agent-workbench/workers.yml` (or the absolute `$XDG_CONFIG_HOME` equivalent); the last file remains for machine-specific settings and overrides the package.
 
 ## Apply shared global instructions
 
@@ -351,17 +354,17 @@ After distributing the skills globally, apply their public instruction template:
 
 ```sh
 node ~/.agents/skills/workbench-setup/scripts/workbench.mjs install
-~/.local/bin/agent-workbench status
+~/.local/bin/awb status
 ```
 
-Use `agent-workbench` directly when `~/.local/bin` is already on your PATH. The installer creates these entries:
+When `~/.local/bin` is on your PATH, use `awb` directly. The installer creates these entries.
 
 | Path | Purpose |
 | --- | --- |
 | `~/.agents/AGENTS.md` | Shared public block, optional personal package block, and private text outside both |
 | `~/.codex/AGENTS.md` | Native Codex symlink to the shared file |
 | `~/.claude/CLAUDE.md` | Existing Claude text plus native `@~/.agents/AGENTS.md` import |
-| `~/.local/bin/agent-workbench` | Thin launcher for the installed setup skill |
+| `~/.local/bin/awb`, `~/.local/bin/agent-workbench` | Launcher for the installed setup skill and its compatibility alias |
 | `~/.local/state/agent-workbench/workers.json` | Generated base and profile policy used by the dispatch hook |
 | `~/.claude/agents/<tier>.md` | Generated Claude Code subagents, one per routable Worker tier when `orchestrate-harnesses` is installed; each blocks `AskUserQuestion`, and optional `worker_window` sets a minimum-only compaction target for these subagents |
 | `~/.claude/settings.json` → `autoCompactWindow`, `modelSettings.<model>.autoCompactWindow`, and optional `env.CLAUDE_CODE_MAX_CONTEXT_TOKENS` | Shared and per-model compaction windows and optional gateway context size |
@@ -372,13 +375,13 @@ Use `agent-workbench` directly when `~/.local/bin` is already on your PATH. The 
 
 ## Managed files and ownership
 
-Install and update regenerate missing or edited `workers.json` from the YAML sources. Setup saves edits in a private `workers.json.edited-<UTC timestamp>` file and prints the path. Use `agent-workbench status` to see whether the file needs regeneration.
+Install and update regenerate missing or edited `workers.json` from the YAML sources. Setup saves edits in a private `workers.json.edited-<UTC timestamp>` file and prints the path. Use `awb status` to see whether the file needs regeneration.
 
 The package's `AGENTS.md` is applied immediately after the public block, inside `<!-- BEGIN agent-workbench personal -->` and `<!-- END agent-workbench personal -->`. Keep machine-local private text outside both blocks. Edit personal instructions in the package; edits inside either installed managed instruction block cause a conflict. Install removes the owned personal block if the package or its `AGENTS.md` disappears. Status reports package presence and applied personal files.
 
 The exact public markers are `<!-- BEGIN agent-workbench -->` and `<!-- END agent-workbench -->`. Put machine-local personal rules outside both managed blocks in `~/.agents/AGENTS.md`. On first installation, existing Codex regular-file bytes are kept outside the block unchanged. Existing Claude text stays in place. Neither npx distribution nor this setup changes project instructions, agent settings outside the managed entries, credentials, or native permissions.
 
-Generated agents let a Claude Manager dispatch each tier as `subagent_type: haiku`, `sonnet`, and so on. A tier with no `provider` is generated if it has `harness: claude` or a non-null `claude_route`. Setup generates the union across profiles. The shipped configuration generates `haiku`, `sonnet`, and `opus`. A Claude Manager uses `codex exec` for Codex tiers whose routes are null. Gateway prefixes are installation-specific; set `profiles.codex.tiers.luna.claude_route: <your-gateway>/gpt-6-luna` and `policy.context.gateway_window` in your partial override to generate that route. Rerun `agent-workbench install` after editing the override. Generated files are owned by hash: setup refuses to overwrite a foreign or edited file, leaves other files in `~/.claude/agents` alone, and `uninstall` removes only unmodified owned files.
+Generated agents let a Claude Manager dispatch each tier as `subagent_type: haiku`, `sonnet`, and so on. A tier with no `provider` is generated if it has `harness: claude` or a non-null `claude_route`. Setup generates the union across profiles. The shipped configuration generates `haiku`, `sonnet`, and `opus`. A Claude Manager uses `codex exec` for Codex tiers whose routes are null. Gateway prefixes are installation-specific; set `profiles.codex.tiers.luna.claude_route: <your-gateway>/gpt-6-luna` and `policy.context.gateway_window` in your partial override to generate that route. Rerun `awb install` after editing the override. Generated files are owned by hash: setup refuses to overwrite a foreign or edited file, leaves other files in `~/.claude/agents` alone, and `uninstall` removes only unmodified owned files.
 
 Setup applies the configured compaction target to owned Claude and Codex config keys when their config directories exist, preserving existing provider routing. Compaction is advisory, not a hard request-token cap; restart running sessions to pick up changes. Setup preserves personal text outside its managed block.
 
@@ -390,19 +393,21 @@ Workers use a [report checklist](../skills/orchestrate-harnesses/references/work
 
 ```sh
 # Reapply already distributed public assets (idempotent).
-agent-workbench install
+awb install
 # Update this repository's installed skills and workbench-personal, then apply setup.
-agent-workbench update
+awb update
 # Inspect hashes, versions, native paths, managed edits and masking overrides.
-agent-workbench status [--json]
+awb status [--json]
 # Show open PRs and local worktrees for the current repository or PATH.
-awb lanes [--cwd PATH] [--json]  # also agent-workbench lanes
+awb lanes [--cwd PATH] [--json]
+# Print effective Worker configuration.
+awb workers [--cwd PATH]
 # Trust Codex policy hooks after reviewing the prompt.
-agent-workbench trust
+awb trust
 # Roll back setup while preserving current personal edits.
-agent-workbench uninstall
+awb uninstall
 # Print the installed release.
-agent-workbench --version
+awb --version
 # Report local worktrees/branches whose merged PRs qualify for cleanup, plus
 # PR-less branches with no commits beyond the default branch.
 awb prune [--repo PATH] [--json]
@@ -412,9 +417,9 @@ awb prune --apply
 
 `lanes` makes one `gh pr list` call for up to 100 of your open PRs. It shows the check rollup for each head without required-check metadata. The displayed age is the time since the PR was last updated. Worktrees match same-repository PRs by branch name and count commits ahead of the matching `origin` branch, or `origin/HEAD` when there is no remote branch. Worktrees still appear if GitHub is unavailable. Semon ASI will supply Worker state and session stats.
 
-`update` reads native version-3 skills lock ownership (`~/.agents/.skill-lock.json`, or `$XDG_STATE_HOME/skills/.skill-lock.json` when configured) and delegates to `skills@1.7.4 update` with this repository's installed skill names plus `workbench-personal` when present in the lock, regardless of its source. Owned lock entries whose skill directory under `~/.agents/skills` is gone (skills removed upstream and deleted locally) are dropped from the lock first, so the native update stops warning about them. A failed native update leaves global instruction files unchanged. Updates honor the installed native skill source/ref metadata. `npx skills update -g -y` remains available for ordinary updates across all skills; use `agent-workbench install` afterward to apply any newly distributed instruction template.
+`update` reads native version-3 skills lock ownership (`~/.agents/.skill-lock.json`, or `$XDG_STATE_HOME/skills/.skill-lock.json` when configured) and delegates to `skills@1.7.4 update` with this repository's installed skill names plus `workbench-personal` when present in the lock, regardless of its source. Owned lock entries whose skill directory under `~/.agents/skills` is gone (skills removed upstream and deleted locally) are dropped from the lock first, so the native update stops warning about them. A failed native update leaves global instruction files unchanged. Updates honor the installed native skill source/ref metadata. `npx skills update -g -y` remains available for ordinary updates across all skills; use `awb install` afterward to apply any newly distributed instruction template.
 
-`agent-workbench update` and `awb setup` refresh the installed personal skill before validating Worker configuration. This lets you recover from a bad installed `workers.yml` by pushing a corrected personal package and rerunning either command. Like its `skills add` step, `awb setup` refreshes the personal skill without the symlink and ownership checks that `agent-workbench update` runs before fetching, so rerun `awb setup` if the refresh fails.
+`awb update` and `awb setup` refresh the installed personal skill before validating Worker configuration. This lets you recover from a bad installed `workers.yml` by pushing a corrected personal package and rerunning either command. Like its `skills add` step, `awb setup` refreshes the personal skill without the symlink and ownership checks that `awb update` runs before fetching, so rerun `awb setup` if the refresh fails.
 
 Setup refuses foreign links or same-name commands, masking Codex overrides, duplicate or broken markers, and edits inside either managed instruction block. Resolve the reported conflict before retrying. State and backups are private to your user. Backups are historical snapshots; uninstall keeps current private text and restores Codex to a regular file containing it, removes the owned Claude import and launcher, and retains backups. It never replaces later personal edits with stale backup content. For historical recovery, inspect those backups yourself and restore only the intended text. Inspect status after interrupted or partially failed operations before retrying.
 
@@ -435,7 +440,7 @@ Install Node.js 22.20 or newer, then run the global install command above. To ke
 
 ## Releasing @onsager/awb
 
-The npm package holds only the `awb` wrapper, so release it only when `bin/awb.mjs` or `package.json` changes. Skill changes reach users through `npx skills update` and need no release.
+The npm package includes the bootstrap CLI and its bundled commands. Skill changes outside the packaged files reach users through `npx skills update` and need no npm release.
 
 1. Bump `version` in `package.json` in a PR and merge it.
 2. Create a GitHub release for the merge commit: `gh release create v0.1.1 --target <merge sha> --generate-notes`. This creates the version tag and triggers the Release workflow.

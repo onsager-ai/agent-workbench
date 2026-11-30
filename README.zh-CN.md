@@ -38,10 +38,11 @@ Agent Workbench 为 Codex 和 Claude Code 提供一组可移植的 skill，帮�
 1. 设置 Agent Workbench：
 
    ```sh
-   npx @onsager/awb setup
+   npm install -g @onsager/awb
+   awb setup
    ```
 
-   这会安装 skill，并应用共享全局说明和设置工具。
+   这会安装 skill 并应用共享全局设置。也可以直接运行 `npx @onsager/awb setup`，无需全局安装 npm 包。如果命令提示设置 PATH，按提示操作即可。旧命令 `agent-workbench` 仍可使用。
 
    <img src="docs/media/demo.svg" alt="终端演示：setup 安装 skill、Worker subagent 和策略 hook。在智能体会话中，hook 会阻止在 main 上提交和轮询 CI，在启动 Opus Worker 前询问，并让它改用提问工具，而不是在正文里提问。" width="720">
 
@@ -51,7 +52,7 @@ Agent Workbench 为 Codex 和 Claude Code 提供一组可移植的 skill，帮�
    awb trust
    ```
 
-3. 启动新的 Manager 会话。使用 harness 自带的 subagent 工具分配工作；设置和配置说明见[参考文档](docs/reference.md)。
+3. 运行 `awb status` 检查设置，再启动新的 Manager 会话。使用 harness 自带的 subagent 工具分配工作。设置和配置说明见[参考文档](docs/reference.md)。
 
 运行 `awb lanes` 查看你发起且仍处于打开状态的 PR，以及本地 worktree。
 
@@ -69,7 +70,7 @@ Agent Workbench 为 Codex 和 Claude Code 提供一组可移植的 skill，帮�
 | `~/.agents/AGENTS.md` | [共享说明](skills/workbench-setup/assets/AGENTS.md)，从 `~/.claude/CLAUDE.md` 导入，并以标记区块添加到 `~/.codex/AGENTS.md`。这些文件中你自己的文本会保留。 |
 | `~/.claude/settings.json`、`~/.codex/hooks.json` | 策略 hook（见下文）和 300,000 token 的自动压缩上下文窗口 |
 | `~/.claude/agents` | `haiku`、`sonnet` 和 `opus` Worker subagent |
-| `~/.local/bin` | `agent-workbench` 启动器 |
+| `~/.local/bin` | `awb` 启动器和兼容命令 `agent-workbench` |
 
 安装后，策略 hook 会：
 
@@ -79,7 +80,7 @@ Agent Workbench 为 Codex 和 Claude Code 提供一组可移植的 skill，帮�
 - 要求 Claude Code 的 Manager 把 CI 日志交给 Worker 读取；
 - 如果智能体在正文里提问就结束当前轮次，会让它改用提问工具。
 
-在装有受支持传感器的 Linux 机器上，进行高负载本地工作前运行 `awb ops thermal now`，并用 `awb ops thermal gate -- <command>` 执行任务。频繁调用时，可使用已安装的 `agent-workbench ops thermal` 启动器，无需运行 `npx`。如果机器使用用户级 systemd，完成设置后可运行 `awb ops thermal install` 启用后台日志记录。
+在装有受支持传感器的 Linux 机器上，进行高负载本地工作前运行 `awb ops thermal now`，并用 `awb ops thermal gate -- <command>` 执行任务。如果机器使用用户级 systemd，完成设置后可运行 `awb ops thermal install` 启用后台日志记录。
 
 ## 撤销
 
@@ -91,6 +92,8 @@ npx skills remove -g --all          # 移除已安装的所有全局 skill
 ```
 
 若只想移除这些 skill，请明确列出名称：`npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup review-storybook`。
+
+如果全局安装了 npm 包，可用 `npm uninstall -g @onsager/awb` 移除。
 
 ## Skills
 

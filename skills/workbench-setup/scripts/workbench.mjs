@@ -11,10 +11,12 @@ import { isDeepStrictEqual } from "node:util";
 import { runOps, opsHelp } from "./ops.mjs";
 import { runOnceCommand, validOneShotJob } from "./run-once.mjs";
 import { showLanes } from "./lanes.mjs";
+import { NOT_INSTALLED } from "./cli.mjs";
+import { runPrune } from "./prune.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
-  console.error(`agent-workbench: Node 22.20 or newer is required (found ${process.versions.node}).`);
+  console.error(`awb: Node 22.20 or newer is required (found ${process.versions.node}).`);
   process.exit(1);
 }
 const { isScalar, parseDocument, visit } = await import("../vendor/yaml/index.js");
@@ -573,15 +575,30 @@ function resolvePath(target) {
   }
 }
 
-function which(name) {
-  for (const directory of (process.env.PATH ?? "").split(":")) {
+function which(name, { skip = null } = {}) {
+  for (const directory of (process.env.PATH ?? "").split(path.delimiter)) {
     const candidate = path.join(directory || ".", name);
+    if (path.resolve(candidate) === skip) continue;
     try {
       fs.accessSync(candidate, fs.constants.X_OK);
-      if (fs.statSync(candidate).isFile()) return candidate;
+      if (!fs.statSync(candidate).isFile()) continue;
+      // npm exec (including npx) adds a temporary PATH entry for the command it runs.
+      if (isOwnAwbBin(candidate) && /\/_npx\/[^/]+\/node_modules\/\.bin$/.test(path.resolve(directory))) continue;
+      return path.resolve(candidate);
     } catch {}
   }
   return null;
+}
+
+function isOwnAwbBin(commandPath) {
+  try {
+    const script = fs.realpathSync(commandPath);
+    if (!script.endsWith("/bin/awb.mjs")) return false;
+    const manifest = path.resolve(path.dirname(script), "../package.json");
+    return JSON.parse(fs.readFileSync(manifest, "utf8")).name === "@onsager/awb";
+  } catch {
+    return false;
+  }
 }
 
 // Never traverse symlink parents or read a foreign-owned entry.
@@ -687,7 +704,7 @@ const isAgyIncludeLine = (line) => {
 function removeAgyInclude(data, separator) {
   const lines = splitByteLines(data);
   const index = lines.findIndex(isAgyIncludeLine);
-  if (index === -1) throw new Conflict("managed Antigravity include missing or modified; left unchanged; restore it in ~/.gemini/AGENTS.md, then rerun agent-workbench install");
+  if (index === -1) throw new Conflict("managed Antigravity include missing or modified; left unchanged; restore it in ~/.gemini/AGENTS.md, then rerun awb install");
   const start = lines.slice(0, index).reduce((total, line) => total + line.length, 0);
   const end = start + lines[index].length;
   const removeStart = separator && end === data.length && start > 0 && data[start - 1] === 0x0a ? start - 1 : start;
@@ -917,6 +934,7 @@ export class Setup {
     this.codex = at(".codex/AGENTS.md");
     this.claude = at(".claude/CLAUDE.md");
     this.launcher = at(".local/bin/agent-workbench");
+    this.awbLauncher = at(".local/bin/awb");
     this.root = at(".local/state/agent-workbench");
     this.statePath = path.join(this.root, "state.json");
     this.script = at(".agents/skills/workbench-setup/scripts/workbench.mjs");
@@ -948,6 +966,31 @@ export class Setup {
       `exec node ${shellQuote(this.script)} --home ${shellQuote(this.home)} "$@"\n`);
   }
 
+  awbLauncherKind(state) {
+    try {
+      inspect(this.awbLauncher, this.home, { link: true });
+    } catch (error) {
+      if (error instanceof Conflict) return "foreign";
+      throw error;
+    }
+    if (!present(this.awbLauncher)) return "missing";
+    if (isSymlink(this.awbLauncher)) return isOwnAwbBin(this.awbLauncher) ? "npm" : "foreign";
+    return state?.awb_launcher_hash && digest(read(this.awbLauncher)) === state.awb_launcher_hash
+      && (fs.statSync(this.awbLauncher).mode & 0o100) ? "managed" : "foreign";
+  }
+
+  awbOnPath() {
+    const command = which("awb");
+    return command !== null && (isOwnAwbBin(command) || command === this.awbLauncher && this.awbLauncherKind(this.load()) === "managed");
+  }
+
+  printPathHint() {
+    const shell = path.basename(process.env.SHELL ?? "");
+    const fix = shell === "fish" ? "fish_add_path ~/.local/bin" :
+      `printf '%s\\n' 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.${shell === "zsh" ? "zshrc" : "bashrc"}`;
+    console.log(`Add awb to PATH and open a new shell: ${fix}\nAlternatively, run npm install -g @onsager/awb.`);
+  }
+
   agentPath(name) {
     return path.join(this.agents, name + ".md");
   }
@@ -970,7 +1013,7 @@ export class Setup {
 
   workers(cwd) {
     const bundle = this.workersBundle();
-    if (bundle === null) throw new Conflict("missing workers.yml; distribute orchestrate-harnesses first, then rerun agent-workbench workers");
+    if (bundle === null) throw new Conflict("missing workers.yml; distribute orchestrate-harnesses first, then rerun awb workers");
     console.log(dumps(effectiveWorkers(bundle, cwd), { indent: 2 }));
   }
 
@@ -1067,10 +1110,10 @@ export class Setup {
     return values;
   }
 
-  nativeConfig(kind, settingKeys = []) {
+  nativeConfig(kind, settingKeys = [], { createDirectory = false } = {}) {
     const file = kind === "claude" ? this.claudeSettings : this.codexSettings;
     inspect(path.dirname(file), this.home, { directory: true });
-    if (!present(path.dirname(file))) return [null, null];
+    if (!present(path.dirname(file)) && !createDirectory) return [null, null];
     inspect(file, this.home);
     const data = read(file);
     try {
@@ -1153,14 +1196,17 @@ export class Setup {
       const old = owned[kind] ?? {};
       const wanted = uninstall || desired === null ? {} : desired[kind];
       const settingKeys = [...new Set([...Object.keys(old), ...Object.keys(wanted)])].sort();
-      const [data, current] = this.nativeConfig(kind, settingKeys);
+      // Install creates the Claude instruction directory and can apply settings in the same transaction.
+      const [data, current] = this.nativeConfig(kind, settingKeys, {
+        createDirectory: kind === "claude" && !status && !uninstall && settingKeys.length > 0,
+      });
       if (data === null) {
         report[kind] = "skipped: config directory missing";
         if (has(owned, kind)) record[kind] = owned[kind];
         continue;
       }
       if (status && !has(owned, kind) && (kind !== "claude" || !settingKeys.length)) {
-        report[kind] = "skipped: not applied; run install if config directory is available";
+        report[kind] = "skipped: not applied; run awb install if config directory is available";
         continue;
       }
       const changes = {};
@@ -1175,7 +1221,7 @@ export class Setup {
         if (status) continue;
         if (conflict) {
           if (uninstall) continue;
-          throw new Conflict(`foreign or edited ${kind} setting: ${key}; resolve that value, then run agent-workbench install`);
+          throw new Conflict(`foreign or edited ${kind} setting: ${key}; resolve that value, then run awb install`);
         }
         if (has(wanted, key)) {
           // An identical user-set window already works and remains user-owned.
@@ -1200,7 +1246,7 @@ export class Setup {
     const owned = state?.hooks ?? [];
     let [data] = this.nativeConfig("claude");
     if (data === null) {
-      if (owned.length) throw new Conflict("owned Claude hooks are missing; restore settings.json, then rerun agent-workbench install");
+      if (owned.length) throw new Conflict("owned Claude hooks are missing; restore settings.json, then rerun awb install");
       data = Buffer.alloc(0);
     }
     if (plans.has(this.claudeSettings)) data = plans.get(this.claudeSettings)[1];
@@ -1208,13 +1254,13 @@ export class Setup {
     const hooks = has(parsed, "hooks") ? parsed.hooks : {};
     const events = Object.entries(CLAUDE_HOOK_MATCHERS);
     if (!isDict(hooks) || events.some(([event]) => has(hooks, event) && !Array.isArray(hooks[event]))) {
-      throw new Conflict("invalid Claude hooks.PreToolUse, hooks.PostToolUse, or hooks.Stop configuration; correct settings.json, then rerun agent-workbench install");
+      throw new Conflict("invalid Claude hooks.PreToolUse, hooks.PostToolUse, or hooks.Stop configuration; correct settings.json, then rerun awb install");
     }
     let command = null;
     if (!uninstall && present(this.models) && present(this.worker)) {
       inspect(this.policyHook, this.home);
       if (!isFile(this.policyHook)) {
-        throw new Conflict("missing canonical policy hook; distribute orchestrate-harnesses first, then rerun agent-workbench install");
+        throw new Conflict("missing canonical policy hook; distribute orchestrate-harnesses first, then rerun awb install");
       }
       command = [this.policyHook, "--workers", this.workersPath].map(shellQuote).join(" ");
     }
@@ -1231,7 +1277,7 @@ export class Setup {
       const updated = [...current];
       for (const { key, ...entry } of previous) {
         const matches = current.filter((item) => isDeepStrictEqual(item, entry));
-        if (matches.length > 1) throw new Conflict("owned Claude hook is duplicated; remove the duplicate entry, then rerun agent-workbench install");
+        if (matches.length > 1) throw new Conflict("owned Claude hook is duplicated; remove the duplicate entry, then rerun awb install");
         const label = event === "PreToolUse" ? entry.matcher : key;
         report[label] = matches.length ? "applied" : "missing";
         if (!status && matches.length && !contains(desired, entry)) {
@@ -1261,23 +1307,23 @@ export class Setup {
     inspect(directory, this.home, { directory: true });
     inspect(this.codexHooks, this.home);
     const available = present(directory);
-    if (!available && owned.length) throw new Conflict("owned Codex hooks are missing; restore hooks.json, then rerun agent-workbench install");
+    if (!available && owned.length) throw new Conflict("owned Codex hooks are missing; restore hooks.json, then rerun awb install");
     const data = read(this.codexHooks);
     let parsed;
     try {
       parsed = data.length ? JSON.parse(utf8(data)) : {};
     } catch {
-      throw new Conflict(`invalid Codex hooks configuration: ${this.codexHooks}; correct hooks.json, then rerun agent-workbench install`);
+      throw new Conflict(`invalid Codex hooks configuration: ${this.codexHooks}; correct hooks.json, then rerun awb install`);
     }
     const hooks = isDict(parsed) && has(parsed, "hooks") ? parsed.hooks : {};
     if (!isDict(parsed) || !isDict(hooks) || CODEX_POLICY_EVENTS.some((event) => has(hooks, event) && !Array.isArray(hooks[event]))) {
-      throw new Conflict("invalid Codex hooks.PreToolUse, hooks.Stop or hooks.UserPromptSubmit configuration; correct hooks.json, then rerun agent-workbench install");
+      throw new Conflict("invalid Codex hooks.PreToolUse, hooks.Stop or hooks.UserPromptSubmit configuration; correct hooks.json, then rerun awb install");
     }
     let handler = null;
     if (!uninstall && available && present(this.models) && present(this.worker)) {
       inspect(this.policyHook, this.home);
       if (!isFile(this.policyHook)) {
-        throw new Conflict("missing canonical policy hook; distribute orchestrate-harnesses first, then rerun agent-workbench install");
+        throw new Conflict("missing canonical policy hook; distribute orchestrate-harnesses first, then rerun awb install");
       }
       const command = [this.policyHook, "--host", "codex", "--workers", this.workersPath].map(shellQuote).join(" ");
       handler = { type: "command", command, timeout: CODEX_HOOK_TIMEOUT };
@@ -1295,7 +1341,7 @@ export class Setup {
       const updated = [...current];
       for (const { event: _event, ...entry } of previous) {
         const matches = current.filter((item) => isDeepStrictEqual(item, entry));
-        if (matches.length > 1) throw new Conflict("owned Codex hook is duplicated; remove the duplicate entry, then rerun agent-workbench install");
+        if (matches.length > 1) throw new Conflict("owned Codex hook is duplicated; remove the duplicate entry, then rerun awb install");
         report[entry.matcher ?? event] = matches.length ? "applied" : "missing";
         if (!status && matches.length && !contains(desired, entry)) {
           updated.splice(updated.indexOf(matches[0]), 1);
@@ -1343,7 +1389,7 @@ export class Setup {
   confirmCodexTrust() {
     // tty.isatty, not process.stdin.isTTY: creating the stdin stream makes fd 0 non-blocking, so readSync gets EAGAIN.
     if (!tty.isatty(0) || !tty.isatty(1)) return false;
-    process.stdout.write("Trust agent-workbench's Codex hooks now? [y/N] ");
+    process.stdout.write("Trust awb's Codex hooks now? [y/N] ");
     const buffer = Buffer.alloc(256);
     let answer = "";
     try {
@@ -1357,7 +1403,7 @@ export class Setup {
     const owned = state?.codex_trust ?? [];
     const [data] = this.nativeConfig("codex");
     if (data === null) {
-      if (owned.length) throw new Conflict("owned Codex trust entries are missing; restore config.toml, then rerun agent-workbench trust");
+      if (owned.length) throw new Conflict("owned Codex trust entries are missing; restore config.toml, then rerun awb trust");
       return [[], []];
     }
     const original = (plans.has(this.codexSettings) ? plans.get(this.codexSettings)[1] : data).toString("utf8");
@@ -1400,10 +1446,10 @@ export class Setup {
           text = edited;
           record.push(...added);
         } catch {
-          messages.push("could not add Codex hook trust safely; run /hooks in Codex to trust agent-workbench's hooks.");
+          messages.push("could not add Codex hook trust safely; run /hooks in Codex to trust awb's Codex hooks.");
         }
       } else {
-        messages.push("Run /hooks in Codex once to trust agent-workbench's hooks.");
+        messages.push("Run /hooks in Codex once to trust awb's Codex hooks.");
       }
     }
     if (text !== original) plans.set(this.codexSettings, ["file", Buffer.from(text, "utf8"), 0o600]);
@@ -1430,8 +1476,8 @@ export class Setup {
       const file = this.agentPath(name);
       inspect(file, this.home);
       if (!present(file)) continue;
-      if (!has(owned, name)) throw new Conflict(`foreign Claude agent file; left unchanged: ${file}; move it aside or remove it before rerunning agent-workbench install`);
-      if (digest(read(file)) !== owned[name].hash) throw new Conflict(`owned Claude agent file was edited; left unchanged: ${file}; restore its generated contents or move it aside, then rerun agent-workbench install`);
+      if (!has(owned, name)) throw new Conflict(`foreign Claude agent file; left unchanged: ${file}; move it aside or remove it before rerunning awb install`);
+      if (digest(read(file)) !== owned[name].hash) throw new Conflict(`owned Claude agent file was edited; left unchanged: ${file}; restore its generated contents or move it aside, then rerun awb install`);
     }
   }
 
@@ -1447,7 +1493,11 @@ export class Setup {
           || !isDict(need(state, "native")) || !Array.isArray(need(state, "hooks"))
           || (has(state, "post_hooks") && !Array.isArray(state.post_hooks))
           || !isDict(need(state, "agents")) || need(state, "target") !== this.target
-          || typeof need(state, "launcher_hash") !== "string" || typeof need(state, "version") !== "string"
+          || (need(state, "launcher_hash") !== null && typeof state.launcher_hash !== "string")
+          || (has(state, "awb_launcher_hash") && state.awb_launcher_hash !== null && typeof state.awb_launcher_hash !== "string")
+          || (has(state, "created") && (!isDict(state.created) ||
+            ["shared", "codex", "claude"].some((name) => typeof state.created[name] !== "boolean")))
+          || typeof need(state, "version") !== "string"
           || typeof need(state, "template_hash") !== "string"
           || digest(Buffer.from(need(state, "block_text"), "utf8")) !== state.block_hash
           || typeof need(state, "import_added") !== "boolean"
@@ -1538,7 +1588,7 @@ export class Setup {
       }
       return state;
     } catch {
-      throw new Conflict("invalid setup state; retain backups, repair state, then rerun agent-workbench install");
+      throw new Conflict("invalid setup state; retain backups, repair state, then rerun awb install");
     }
   }
 
@@ -1553,12 +1603,15 @@ export class Setup {
 
   preflight({ uninstall = false, status = false, config = true } = {}) {
     const state = this.load();
-    for (const file of [this.shared, this.claude, this.launcher]) inspect(file, this.home);
+    for (const file of [this.shared, this.claude]) inspect(file, this.home);
+    inspect(this.launcher, this.home, { link: true });
+    const npmAlias = isSymlink(this.launcher) && isOwnAwbBin(this.launcher);
+    if (!npmAlias) inspect(this.launcher, this.home);
     inspect(this.codex, this.home, { link: true });
     if (this.antigravity || state?.antigravity_import?.selected || state?.antigravity_import?.owned) inspect(this.gemini, this.home);
     inspect(this.lockPath, this.home, { directory: true });
     inspect(path.join(this.root, "backups"), this.home, { directory: true });
-    for (const name of ["shared", "codex", "claude", "launcher", "claude_settings", "codex_settings", "codex_hooks"]) {
+    for (const name of ["shared", "codex", "claude", "launcher", "awb_launcher", "claude_settings", "codex_settings", "codex_hooks"]) {
       inspect(path.join(this.root, "backups", name + ".json"), this.home);
     }
     const override = path.join(this.home, ".codex/AGENTS.override.md");
@@ -1566,7 +1619,7 @@ export class Setup {
     if (present(override)) throw new Conflict("Codex AGENTS.override.md masks AGENTS.md; remove or update the override, then rerun the command");
     if (this.isRealHome) {
       const command = which("agent-workbench");
-      if (command && path.resolve(command) !== this.launcher) {
+      if (command && command !== this.launcher && !isOwnAwbBin(command)) {
         throw new Conflict("another agent-workbench command is on PATH; remove it from PATH or resolve the collision, then rerun the command");
       }
       for (const [variable, expected] of [["CODEX_HOME", path.join(this.home, ".codex")],
@@ -1581,48 +1634,48 @@ export class Setup {
       }
     }
     if (isSymlink(this.codex) && fs.readlinkSync(this.codex) !== this.target) {
-      throw new Conflict("foreign Codex link; left unchanged; restore the managed link target, then rerun agent-workbench install");
+      throw new Conflict("foreign Codex link; left unchanged; restore the managed link target, then rerun awb install");
     }
-    if (!state && isSymlink(this.codex)) throw new Conflict("unowned Codex link; remove it or restore the original file, then rerun agent-workbench install");
-    if (state && !isSymlink(this.codex)) throw new Conflict("owned Codex link is missing or replaced; restore the managed link target, then rerun agent-workbench install");
+    if (!state && isSymlink(this.codex)) throw new Conflict("unowned Codex link; remove it or restore the original file, then rerun awb install");
+    if (state && !isSymlink(this.codex)) throw new Conflict("owned Codex link is missing or replaced; restore the managed link target, then rerun awb install");
     // A launcher whose bytes match the recorded hash is owned, including a pre-Node Python launcher.
-    if (present(this.launcher)) {
+    if (!npmAlias && present(this.launcher)) {
       if (!state || digest(read(this.launcher)) !== state.launcher_hash) {
-        throw new Conflict("foreign or edited agent-workbench command; leave it unchanged or move it aside, then rerun agent-workbench install");
+        throw new Conflict("foreign or edited agent-workbench command; leave it unchanged or move it aside, then rerun awb install");
       }
-      if (!(fs.statSync(this.launcher).mode & 0o100)) throw new Conflict("owned launcher is not executable; restore its executable mode, then rerun agent-workbench install");
-    } else if (state) {
-      throw new Conflict("owned launcher is missing; restore it from backup, then rerun agent-workbench install");
+      if (!(fs.statSync(this.launcher).mode & 0o100)) throw new Conflict("owned launcher is not executable; restore its executable mode, then rerun awb install");
+    } else if (!npmAlias && state?.launcher_hash) {
+      throw new Conflict("owned launcher is missing; restore it from backup, then rerun awb install");
     }
     if (state?.antigravity_import?.owned && splitByteLines(read(this.gemini)).filter(isAgyIncludeLine).length !== 1) {
-      throw new Conflict("managed Antigravity include missing or modified; restore it in ~/.gemini/AGENTS.md, then rerun agent-workbench install");
+      throw new Conflict("managed Antigravity include missing or modified; restore it in ~/.gemini/AGENTS.md, then rerun awb install");
     }
     const data = read(this.shared);
     const [block, afterBlock] = splitBlock(data);
     const [personalBlock, private_] = splitBlock(afterBlock, PERSONAL_BEGIN, PERSONAL_END);
     if (state) {
       if (block === null || digest(block) !== state.block_hash) {
-        throw new Conflict("managed block drift; restore the public block recorded in state.json, then rerun agent-workbench install");
+        throw new Conflict("managed block drift; restore the public block recorded in state.json, then rerun awb install");
       }
       const ownedPersonal = state.personal_block;
       if (ownedPersonal !== null) {
         if (personalBlock === null || digest(personalBlock) !== ownedPersonal.hash) {
-          throw new Conflict("personal managed block drift; restore the personal block recorded in state.json, then rerun agent-workbench install");
+          throw new Conflict("personal managed block drift; restore the personal block recorded in state.json, then rerun awb install");
         }
       } else if (personalBlock !== null) {
-        throw new Conflict("personal managed markers have no ownership record; remove them or repair setup state, then rerun agent-workbench install");
+        throw new Conflict("personal managed markers have no ownership record; remove them or repair setup state, then rerun awb install");
       }
     } else if (block !== null || personalBlock !== null) {
-      throw new Conflict("managed markers have no ownership record; remove them or restore setup state, then rerun agent-workbench install");
+      throw new Conflict("managed markers have no ownership record; remove them or restore setup state, then rerun awb install");
     }
     const claude = read(this.claude);
     const lines = importLines(claude, this.home, path.dirname(this.claude), this.shared);
-    if (lines.length > 1) throw new Conflict("duplicate Claude imports; keep one import, then rerun agent-workbench install");
-    if (state && lines.length !== 1) throw new Conflict("managed Claude import is missing or modified; restore the import line from state.json, then rerun agent-workbench install");
+    if (lines.length > 1) throw new Conflict("duplicate Claude imports; keep one import, then rerun awb install");
+    if (state && lines.length !== 1) throw new Conflict("managed Claude import is missing or modified; restore the import line from state.json, then rerun awb install");
     if (state) {
       const imported = Setup.claudeImportRecord(state);
       if (imported.owned && !lines[0].equals(imported.line)) {
-        throw new Conflict("managed Claude import missing or modified; restore the import line recorded in state.json, then rerun agent-workbench install");
+        throw new Conflict("managed Claude import missing or modified; restore the import line recorded in state.json, then rerun awb install");
       }
     }
     if (!status) this.checkAgents(state);
@@ -1630,14 +1683,14 @@ export class Setup {
     if (uninstall) {
       const current = present(this.workersPath) ? read(this.workersPath) : null;
       const drift = this.resolvedWorkersDrift(state, current);
-      if (drift) throw new Conflict(`resolved Worker configuration is ${drift}: ${this.workersPath}; run agent-workbench install to regenerate it, then retry uninstall`);
+      if (drift) throw new Conflict(`resolved Worker configuration is ${drift}: ${this.workersPath}; run awb install to regenerate it, then retry uninstall`);
     }
     if (!uninstall) {
       this.desiredAgents({ warn: false, config });
       inspect(this.script, this.home);
       inspect(this.template, this.home);
       if (!isFile(this.script) || !isFile(this.template)) {
-        throw new Conflict("missing canonical setup resources; distribute workbench-setup globally first, then rerun agent-workbench install");
+        throw new Conflict("missing canonical setup resources; distribute workbench-setup globally first, then rerun awb install");
       }
       const template = read(this.template);
       utf8(template);
@@ -1661,7 +1714,7 @@ export class Setup {
       } catch (error) {
         if (error.code !== "EEXIST") throw error;
         if (attempt > 0 || !reclaimStaleLock(this.lockPath)) {
-          throw new Conflict("another agent-workbench operation holds the lock; wait for it to finish, then rerun the command");
+          throw new Conflict("another awb operation holds the lock; wait for it to finish, then rerun the command");
         }
       }
     }
@@ -1691,7 +1744,7 @@ export class Setup {
     let trusted = false;
     this.withLock(() => {
       const [state] = this.preflight({ status: true });
-      if (!state) throw new Conflict("not installed; run agent-workbench install first");
+      if (!state) throw new Conflict(NOT_INSTALLED);
       const [owned, , lists] = this.codexHookPlans(state, new Map(), { status: true });
       const plans = new Map();
       const [record, messages] = this.codexTrustPlans(state, plans, this.codexTrustItems(owned, lists));
@@ -1708,14 +1761,22 @@ export class Setup {
     });
   }
 
-  install({ skipWorkspace } = {}) {
+  install({ skipWorkspace, fromSetup = false } = {}) {
     this.preflight();
     let changed = false;
     let desired;
-    let trustMessages = [];
+    let trustItems;
+    let collision;
+    let installAwb;
     let workersAside;
     this.withLock(() => {
       const [state, oldBlock, private_] = this.preflight();
+      const maintainAlias = !(isSymlink(this.launcher) && isOwnAwbBin(this.launcher));
+      const awbKind = this.awbLauncherKind(state);
+      const command = which("awb", { skip: awbKind === "managed" ? this.awbLauncher : null });
+      collision = awbKind === "foreign" ? this.awbLauncher : command && !isOwnAwbBin(command) ? command : null;
+      installAwb = !collision && ["managed", "missing"].includes(awbKind);
+      const removeAwb = collision && awbKind === "managed";
       let privateText = private_;
       const template = read(this.template);
       const block = Buffer.concat([BEGIN, Buffer.from("\n"), stripTrailingNewlines(template), Buffer.from("\n"), END, Buffer.from("\n")]);
@@ -1770,11 +1831,9 @@ export class Setup {
       const [nativePlans, nativeRecord] = this.nativePlans(state, this.contextValues());
       const [hookRecord] = this.hookPlans(state, nativePlans);
       const [codexHookRecord, , codexLists] = this.codexHookPlans(state, nativePlans);
+      trustItems = this.codexTrustItems(codexHookRecord, codexLists);
       const codexTrustRecord = (state?.codex_trust ?? []).filter((entry) =>
-        this.codexTrustItems(codexHookRecord, codexLists).some((item) => item.key === entry.key && item.hash === entry.hash));
-      trustMessages = this.codexTrustItems(codexHookRecord, codexLists)
-        .filter((item) => !codexTrustRecord.some((entry) => entry.key === item.key && entry.hash === item.hash))
-        .map((item) => `Run /hooks in Codex once to trust agent-workbench's hooks: ${item.label}`);
+        trustItems.some((item) => item.key === entry.key && item.hash === entry.hash));
       desired = this.desiredAgents();
       this.checkAgents(state, Object.keys(desired));
       const bundle = this.workersBundle();
@@ -1786,6 +1845,7 @@ export class Setup {
       }
       if (workersDrift === "edited") workersAside = `${this.workersPath}.edited-${new Date().toISOString()}`;
       for (const name of ["shared", "codex", "claude", "launcher"]) this.backup(name, this[name]);
+      if (installAwb) this.backup("awb_launcher", this.awbLauncher);
       for (const file of nativePlans.keys()) this.backup(this.backupName(file), file);
       const launcher = this.launcherBytes();
       const record = {
@@ -1796,7 +1856,11 @@ export class Setup {
         personal_files: [...(bundle && present(this.personalWorkers) ? ["workers.yml"] : []),
           ...(personalBlock !== null ? ["AGENTS.md"] : [])],
         block_hash: digest(block), block_text: block.toString("utf8"), target: this.target,
-        launcher_hash: digest(launcher), import_added: Boolean(added),
+        launcher_hash: maintainAlias ? digest(launcher) : null,
+        awb_launcher_hash: installAwb ? digest(launcher) : null,
+        created: Object.fromEntries(["shared", "codex", "claude"].map((name) =>
+          [name, state ? state.created?.[name] ?? false : !present(this[name])])),
+        import_added: Boolean(added),
         import_suffix: suffix,
         claude_import: Setup.encodeClaudeImport(imported.owned, imported.line),
         antigravity_import: { created: agyCreated, owned: agyOwned, selected: agySelected, separator: agySeparator },
@@ -1815,8 +1879,14 @@ export class Setup {
       }
       const stateBytes = Buffer.from(dumps(record, { indent: 2, sortKeys: true }) + "\n");
       const plans = new Map([[this.shared, ["file", shared, 0o600]], [this.codex, ["link", this.target, null]],
-        [this.claude, ["file", claude, 0o600]], [this.launcher, ["file", launcher, 0o700]],
-        [this.statePath, ["file", stateBytes, 0o600]]]);
+        [this.claude, ["file", claude, 0o600]], [this.statePath, ["file", stateBytes, 0o600]]]);
+      if (maintainAlias) plans.set(this.launcher, ["file", launcher, 0o700]);
+      let publishedAwb;
+      if (installAwb) plans.set(this.awbLauncher, ["file", launcher, 0o700, awbKind === "missing" ? () => {
+        const current = fs.lstatSync(this.awbLauncher, { throwIfNoEntry: false });
+        return publishedAwb && current?.dev === publishedAwb.dev && current.ino === publishedAwb.ino;
+      } : null]);
+      if (removeAwb) plans.set(this.awbLauncher, ["absent", null, null]);
       if (agySelected || agyOwned || state?.antigravity_import?.owned) plans.set(this.gemini, ["file", gemini, 0o600]);
       const agents = new Map();
       for (const name of new Set([...Object.keys(state ? state.agents : {}), ...Object.keys(desired)])) {
@@ -1838,14 +1908,26 @@ export class Setup {
           try { fs.linkSync(temporary, aside); }
           catch (error) {
             if (error.code !== "EEXIST") throw error;
-            throw new Conflict(`resolved Worker configuration backup already exists: ${aside}; rerun agent-workbench install`);
+            throw new Conflict(`resolved Worker configuration backup already exists: ${aside}; rerun awb install`);
           }
           publishedAside = info;
         });
         changed = atomic(this.shared, shared);
         changed = atomicLink(this.codex, this.target) || changed;
         changed = atomic(this.claude, claude) || changed;
-        changed = atomic(this.launcher, launcher, 0o700) || changed;
+        if (maintainAlias) changed = atomic(this.launcher, launcher, 0o700) || changed;
+        if (installAwb) {
+          // A concurrently created executable must never be replaced by a new launcher.
+          changed = atomic(this.awbLauncher, launcher, 0o700, awbKind === "missing" ? (temporary, target) => {
+            const info = fs.lstatSync(temporary);
+            fs.linkSync(temporary, target);
+            publishedAwb = info;
+          } : null) || changed;
+        } else if (removeAwb) {
+          fs.unlinkSync(this.awbLauncher);
+          syncDir(path.dirname(this.awbLauncher));
+          changed = true;
+        }
         for (const [file, plan] of agents) {
           if (plan[0] === "absent") {
             if (present(file)) {
@@ -1866,13 +1948,17 @@ export class Setup {
     const names = Object.keys(desired).sort();
     console.log(`claude agents: ${names.join(", ") || "none"}`);
     if (!names.length) console.log("no Claude agents generated: orchestrate-harnesses is not installed");
-    for (const message of trustMessages) console.log(message);
+    if (collision) console.warn(`warning: foreign awb found at ${collision}; use agent-workbench instead.`);
+    if (!fromSetup && trustItems.length && Object.values(this.codexTrustStatus(trustItems)).some((status) => status !== "trusted")) {
+      console.log("Run awb trust (or /hooks in Codex once) to trust awb's Codex hooks.");
+    }
+    if (this.isRealHome && installAwb && !this.awbOnPath()) this.printPathHint();
     refreshAntigravityWorkspaces(this, { skipWorkspace });
   }
 
   status({ json = false } = {}) {
     const [state, , private_] = this.preflight({ status: true });
-    if (!state) throw new Conflict("not installed; run agent-workbench install first");
+    if (!state) throw new Conflict(NOT_INSTALLED);
     const template = read(this.template);
     let nativeStatus = {};
     try { [, , nativeStatus] = this.nativePlans(state, this.contextValues(), { status: true }); }
@@ -1904,16 +1990,16 @@ export class Setup {
     };
     const errors = [];
     for (const [name, result] of [["native_settings", nativeStatus], ["hooks", hookStatus], ["codex_hooks", codexHookStatus]]) {
-      if (Object.hasOwn(result, "error")) errors.push(new Conflict(`${result.error}; run agent-workbench install after resolving the configuration`));
+      if (Object.hasOwn(result, "error")) errors.push(new Conflict(`${result.error}; run awb install after resolving the configuration`));
     }
     if (!Object.hasOwn(codexHookStatus, "error")) {
       try { report.codex_trust = this.codexTrustStatus(this.codexTrustItems(codexOwned, codexLists)); }
-      catch (error) { report.codex_trust_error = error.message; errors.push(new Conflict(`${error.message}; resolve Codex config.toml, then run agent-workbench status --json`)); }
+      catch (error) { report.codex_trust_error = error.message; errors.push(new Conflict(`${error.message}; resolve Codex config.toml, then run awb status --json`)); }
     } else report.codex_trust_error = codexHookStatus.error;
     try { this.checkAgents(state, Object.keys(this.desiredAgents())); }
     catch (error) { report.agents_error = error.message; errors.push(error); }
     if (state.template_hash !== digest(template) || state.version !== VERSION) {
-      report.update_error = "instruction update is available; run agent-workbench install to apply distributed assets";
+      report.update_error = "instruction update is available; run awb install to apply distributed assets";
       errors.push(new Conflict(report.update_error));
     }
     if (json) console.log(dumps(report, { sortKeys: true }));
@@ -1922,33 +2008,39 @@ export class Setup {
         const label = status === "applied" || status === "trusted" || status === "not installed" || status.startsWith("skipped:") ? "ok" : status === "missing" || status.startsWith("missing (") || status === "untrusted" ? "missing" : "conflict";
         console.log(`${label}  ${name}: ${status}${label === "ok" || !fix ? "" : `; ${fix}`}`);
       };
-      line("setup", state.version === VERSION ? "applied" : "missing", "run agent-workbench install to apply update");
+      line("setup", state.version === VERSION ? "applied" : "missing", "run awb install to apply update");
       line("resolved Worker configuration", workersStatus);
       for (const [kind, settings] of Object.entries(nativeStatus)) {
-        if (kind === "error") line("configuration", "conflict", `resolve: ${settings}; run agent-workbench install`);
-        else if (typeof settings === "string") line(`${kind} settings`, settings, "run agent-workbench install if needed");
-        else for (const [key, status] of Object.entries(settings)) line(`${kind} setting ${key}`, status, status === "conflict" ? "resolve the value, then run agent-workbench install" : "run agent-workbench install to apply");
+        if (kind === "error") line("configuration", "conflict", `resolve: ${settings}; run awb install`);
+        else if (typeof settings === "string") line(`${kind} settings`, settings, "run awb install if needed");
+        else for (const [key, status] of Object.entries(settings)) line(`${kind} setting ${key}`, status, status === "conflict" ? "resolve the value, then run awb install" : "run awb install to apply");
       }
-      for (const [name, status] of Object.entries(hookStatus)) line(`Claude hook ${name}`, status, "run agent-workbench install to restore");
-      for (const [name, status] of Object.entries(codexHookStatus)) line(`Codex hook ${name}`, status, "run agent-workbench install to restore");
-      for (const [name, status] of Object.entries(report.codex_trust)) line(`Codex trust ${name}`, status, status === "trusted" ? "" : "run /hooks in Codex once");
+      for (const [name, status] of Object.entries(hookStatus)) line(`Claude hook ${name}`, status, "run awb install to restore");
+      for (const [name, status] of Object.entries(codexHookStatus)) line(`Codex hook ${name}`, status, "run awb install to restore");
+      const trust = Object.values(report.codex_trust);
+      if (trust.length) {
+        const untrusted = trust.filter((status) => status !== "trusted").length;
+        if (untrusted) console.log(`missing  Codex hook trust: ${untrusted}/${trust.length} untrusted; run awb trust (or /hooks in Codex)`);
+        else console.log(`ok  Codex hook trust: ${trust.length}/${trust.length} trusted`);
+      }
       line("personal package", report.personal_package.present ? "applied" : "not installed", "install workbench-personal if needed");
-      line("instruction template", state.template_hash === report.available_template_hash && state.version === VERSION ? "applied" : "missing", "run agent-workbench install to apply update");
+      line("instruction template", state.template_hash === report.available_template_hash && state.version === VERSION ? "applied" : "missing", "run awb install to apply update");
       line(`private instructions (${private_.length} bytes)`, "applied", "");
-      for (const [name, file] of Object.entries(report.agents)) line(`Claude agent ${name}`, fs.existsSync(file) ? "applied" : "missing", "run agent-workbench install to restore");
-      if (report.agents_error) console.log(`conflict  Claude agents: ${report.agents_error}; resolve the file conflict, then run agent-workbench install`);
-      if (report.codex_trust_error) console.log(`conflict  Codex trust: ${report.codex_trust_error}; resolve Codex config.toml, then run agent-workbench status --json`);
+      for (const [name, file] of Object.entries(report.agents)) line(`Claude agent ${name}`, fs.existsSync(file) ? "applied" : "missing", "run awb install to restore");
+      if (report.agents_error) console.log(`conflict  Claude agents: ${report.agents_error}; resolve the file conflict, then run awb install`);
+      if (report.codex_trust_error) console.log(`conflict  Codex trust: ${report.codex_trust_error}; resolve Codex config.toml, then run awb status --json`);
     }
     if (errors.length) {
       if (!json) for (const error of errors) console.log(`conflict  status: ${error.message}`);
       throw errors[0];
     }
+    return report;
   }
 
   uninstall() {
     const [first] = this.preflight({ uninstall: true });
     if (!first) {
-      console.log("no-op: not installed");
+      console.log(`no-op: ${NOT_INSTALLED}`);
       return;
     }
     this.withLock(() => {
@@ -1974,9 +2066,14 @@ export class Setup {
       // Keep current personal bytes, never restore an old snapshot over them.
       const agents = new Map(Object.keys(state.agents).map((name) => [this.agentPath(name), ["absent", null, null]]));
       if (state.workers_hash) agents.set(this.workersPath, ["absent", null, null]);
-      const plans = new Map([...agents, [this.shared, ["file", private_, 0o600]], [this.codex, ["file", private_, 0o600]],
-        [this.claude, ["file", claude, 0o600]], [this.launcher, ["absent", null, null]],
-        [this.statePath, ["absent", null, null]], ...nativePlans]);
+      const instructions = new Map([["shared", private_], ["codex", private_], ["claude", claude]]
+        .map(([name, bytes]) => [this[name], state.created?.[name] && bytes.length === 0
+          ? ["absent", null, null] : ["file", bytes, 0o600]]));
+      const launchers = [];
+      if (state.launcher_hash && !isSymlink(this.launcher)) launchers.push(this.launcher);
+      if (this.awbLauncherKind(state) === "managed") launchers.push(this.awbLauncher);
+      const plans = new Map([...agents, ...instructions, [this.statePath, ["absent", null, null]], ...nativePlans]);
+      for (const file of launchers) plans.set(file, ["absent", null, null]);
       if (state.antigravity_import?.owned) plans.set(this.gemini,
         state.antigravity_import.created && gemini.length === 0 ? ["absent", null, null] : ["file", gemini, 0o600]);
       transaction(plans, () => {
@@ -1987,16 +2084,22 @@ export class Setup {
             syncDir(path.dirname(this.gemini));
           } else atomic(this.gemini, gemini);
         }
-        atomic(this.shared, private_);
-        atomic(this.codex, private_);
-        atomic(this.claude, claude);
+        for (const [file, plan] of instructions) {
+          if (plan[0] === "file") atomic(file, plan[1]);
+          else {
+            fs.unlinkSync(file);
+            syncDir(path.dirname(file));
+          }
+        }
         for (const file of agents.keys()) if (present(file)) fs.unlinkSync(file);
-        fs.unlinkSync(this.launcher);
+        for (const file of launchers) fs.unlinkSync(file);
         fs.unlinkSync(this.statePath);
         syncDir(this.root);
       });
     });
     console.log("uninstalled; current private instructions and private backups retained");
+    const removeNpm = isOwnAwbBin(which("awb")) ? "; remove the npm CLI with npm uninstall -g @onsager/awb" : "";
+    console.log(`Optional: remove the skills with npx skills remove -g host-ops manage-lane orchestrate-harnesses prompt-for-decisions review-storybook workbench-setup${removeNpm}`);
   }
 
   update(command) {
@@ -2011,7 +2114,7 @@ export class Setup {
     } else {
       inspect(lockFile, this.home);
     }
-    if (!present(lockFile)) throw new Conflict("native skills lock is missing; install global skills first, then rerun agent-workbench update");
+    if (!present(lockFile)) throw new Conflict("native skills lock is missing; install global skills first, then rerun awb update");
     let names;
     let native;
     const personalName = path.basename(this.personal);
@@ -2027,7 +2130,7 @@ export class Setup {
         throw new TypeError("setup ownership is missing or names are invalid");
       }
     } catch {
-      throw new Conflict("unsupported native skills lock or missing repository ownership; restore a supported native skills lock, then rerun agent-workbench update");
+      throw new Conflict("unsupported native skills lock or missing repository ownership; restore a supported native skills lock, then rerun awb update");
     }
     // Skills removed upstream and already deleted locally would make the native update warn every run.
     const stale = names.filter((name) => name !== "workbench-setup" && name !== personalName &&
@@ -2047,7 +2150,7 @@ export class Setup {
       const result = spawnSync(args[0], [...args.slice(1), "update", ...names, "-g", "-y"], { stdio: "inherit" });
       if (result.error) throw result.error;
       if (result.status !== 0) {
-        throw new Conflict(`native skills update failed (${result.status ?? result.signal}); global instructions unchanged; correct the skills update error, then rerun agent-workbench update`);
+        throw new Conflict(`native skills update failed (${result.status ?? result.signal}); global instructions unchanged; correct the skills update error, then rerun awb update`);
       }
       // Revalidate updated canonical resource paths without executing replaced symlinks.
       // Config is left to the fresh install process: this process may predate new keys.
@@ -2224,6 +2327,7 @@ function refreshAntigravityWorkspaces(setup, { skipWorkspace } = {}) {
 }
 
 const COMMANDS = {
+  setup: "Show how to install or refresh skills and setup",
   install: "Apply shared instructions, hooks and settings and regenerate missing or edited workers.json (use --antigravity to include instructions in Antigravity)",
   update: "Update distributed skills, then apply them and regenerate missing or edited workers.json",
   status: "Check installed files and settings, including whether workers.json needs regeneration (supports --json)",
@@ -2231,16 +2335,17 @@ const COMMANDS = {
   trust: "Trust installed Codex policy hooks",
   uninstall: "Remove managed setup while keeping private files",
   workers: "Show effective worker configuration",
+  prune: "Remove local worktrees and branches with merged PRs",
   ops: "Run host operations",
   version: "Print the installed Agent Workbench version",
 };
-const USAGE = "usage: workbench.mjs [--home HOME] [--skills-cmd SKILLS_CMD] [--cwd CWD] " +
+const USAGE = "usage: awb [--home HOME] [--skills-cmd SKILLS_CMD] [--cwd CWD] " +
   `{${Object.keys(COMMANDS).join(",")}}`;
 
 function parseArguments(argv) {
   const options = { home: os.homedir(), skillsCmd: undefined, cwd: process.cwd(), workspace: undefined, command: undefined, json: false, antigravity: false, help: false, helpCommand: undefined };
   const fail = (message) => {
-    console.error(`${USAGE}\nworkbench.mjs: error: ${message}`);
+    console.error(`${USAGE}\nawb: error: ${message}`);
     process.exit(2);
   };
   const flags = { "--home": "home", "--skills-cmd": "skillsCmd", "--cwd": "cwd", "--workspace": "workspace" };
@@ -2251,6 +2356,7 @@ function parseArguments(argv) {
       continue;
     }
     if (argv[index] === "--json") { options.json = true; continue; }
+    if (argv[index] === "--from-setup" && options.command === "install") { options.fromSetup = true; continue; }
     if (argv[index] === "--antigravity") { options.antigravity = true; continue; }
     if (argv[index] === "--version" && options.command === undefined) { options.command = "version"; continue; }
     const [flag, inline] = argv[index].startsWith("--") && argv[index].includes("=") ?
@@ -2263,8 +2369,8 @@ function parseArguments(argv) {
       fail(`unrecognized arguments: ${argv[index]}`);
     } else if (options.command === undefined) {
       options.command = flag;
-      if (flag === "ops") {
-        options.ops = argv.slice(index + 1);
+      if (flag === "ops" || flag === "prune") {
+        options.subcommandArgs = argv.slice(index + 1);
         break;
       }
     } else if (options.command === "help") {
@@ -2293,20 +2399,22 @@ function parseArguments(argv) {
 function printHelp(command) {
   if (command === "ops") {
     console.log(`${opsHelp}\n       agent-workbench ops run-once <job-id>`);
+  } else if (command === "prune") {
+    runPrune(["--help"]);
   } else if (!command) {
     console.log(`${USAGE}\n\nCommands:`);
     for (const [name, description] of Object.entries(COMMANDS)) console.log(`  ${name.padEnd(10)} ${description}`);
-    console.log("\nUse workbench.mjs help <command> for command options.");
+    console.log("\nUse awb help <command> for command options.");
   } else {
     const args = command === "lanes" ? " [--cwd CWD] [--json]" : command === "workers" ? " [--cwd CWD]" : command === "update" ? " [--skills-cmd SKILLS_CMD]" : command === "status" ? " [--json]" : command === "install" ? " [--antigravity] [--workspace PATH]" : command === "uninstall" ? " [--antigravity] [--workspace PATH]" : "";
-    console.log(`usage: workbench.mjs [--home HOME]${args} ${command}\n\n${COMMANDS[command]}`);
+    console.log(`usage: awb ${command}${args} [--home HOME]\n\n${COMMANDS[command]}`);
   }
 }
 
 export function cliErrorMessage(error, command) {
   const message = error.message;
   if (command === "update" && /^unknown keys in policy: stop_classifier(?:;|$)/.test(message)) {
-    return `${message}\nThe installed skills may be on mixed versions; run agent-workbench install to refresh setup. Your settings do not need to be deleted.`;
+    return `${message}\nThe installed skills may be on mixed versions; run awb install to refresh setup. Your settings do not need to be deleted.`;
   }
   return message;
 }
@@ -2316,10 +2424,11 @@ export function main(argv = process.argv.slice(2)) {
   if (args.help) { printHelp(args.helpCommand ?? (args.command === "help" ? undefined : args.command)); return 0; }
   try {
     if (args.command === "version") { console.log(RELEASE); return 0; }
+    if (args.command === "prune") return runPrune(args.subcommandArgs);
     if (args.command === "ops") {
       const home = path.resolve(args.home);
-      if (args.ops[0] === "run-once") return runOnceCommand(args.ops.slice(1), home);
-      return runOps(args.ops, home);
+      if (args.subcommandArgs[0] === "run-once") return runOnceCommand(args.subcommandArgs.slice(1), home);
+      return runOps(args.subcommandArgs, home);
     }
     if (args.command === "lanes") { showLanes(args); return 0; }
     if (args.workspace !== undefined && args.command === "uninstall") {
@@ -2327,15 +2436,31 @@ export function main(argv = process.argv.slice(2)) {
       return 0;
     }
     const setup = new Setup(args.home, { antigravity: args.antigravity });
-    if (args.command === "workers") setup.workers(args.cwd);
+    if (args.command === "setup") {
+      if (!setup.load()) throw new Conflict(NOT_INSTALLED);
+      console.log("Setup is already installed. Run awb update or npx @onsager/awb setup to refresh it.");
+    } else if (args.command === "workers") setup.workers(args.cwd);
     else if (args.command === "update") return setup.update(args.skillsCmd);
     else if (args.command === "status") setup.status({ json: args.json });
-    else if (args.command === "install") setup.install({ skipWorkspace: args.workspace });
+    else if (args.command === "install") {
+      setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup });
+      if (args.fromSetup) {
+        const report = setup.status();
+        if (Object.values(report.codex_trust).some((status) => status !== "trusted")) {
+          const launcher = setup.awbLauncherKind(setup.load()) === "foreign" || !present(setup.awbLauncher)
+            ? "agent-workbench" : "awb";
+          const command = setup.awbOnPath() ? "awb" : setup.isRealHome
+            ? `~/.local/bin/${launcher}` : shellQuote(path.join(setup.home, ".local/bin", launcher));
+          console.log(`Next: run ${command} trust to review and trust Codex hooks.`);
+        }
+      }
+    }
     else setup[args.command]();
     if (args.workspace !== undefined) antigravityWorkspace(args.workspace, setup);
     return 0;
   } catch (error) {
-    console.error(`agent-workbench: ${cliErrorMessage(error, args.command)}`);
+    const prefix = args.command === "lanes" ? "awb lanes" : "awb";
+    console.error(`${prefix}: ${cliErrorMessage(error, args.command)}`);
     return 1;
   }
 }

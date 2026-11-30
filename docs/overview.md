@@ -2,11 +2,14 @@
 
 Agent Workbench turns the coding agent you already use, Claude Code or Codex, into a small team. The session you talk to plans the work and checks it. Cheaper subagents do the building. A few hooks keep the agent from doing the expensive or risky things it tends to do on its own.
 
-It installs with one command and adds no app, server or dashboard:
+Install the CLI and apply setup.
 
 ```sh
-npx @onsager/awb setup
+npm install -g @onsager/awb
+awb setup
 ```
+
+Run `awb trust` to review Codex hooks and `awb status` to check setup. For setup without a global npm install, run `npx @onsager/awb setup`. `agent-workbench` remains available as a compatibility alias.
 
 ## What you get
 

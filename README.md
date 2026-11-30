@@ -39,15 +39,16 @@ You’ll need Linux or macOS, Node.js 22.20 or newer, Git, and Claude Code or Co
 1. Install the skills and apply the shared setup.
 
    ```sh
-   npx @onsager/awb setup
+   npm install -g @onsager/awb
+   awb setup
    ```
 
-   Setup installs the launcher at `~/.local/bin/agent-workbench`. If `~/.local/bin` is on your PATH, you can run `agent-workbench` directly.
+   For setup without a global npm install, run `npx @onsager/awb setup` and follow the PATH hint if shown. `agent-workbench` remains available as a compatibility alias.
 
 2. If you use Codex, review and accept the hook trust prompt.
 
    ```sh
-   ~/.local/bin/agent-workbench trust
+   awb trust
    ```
 
    If you use a custom Codex home, review and trust the hooks with `/hooks` in that Codex session.
@@ -55,7 +56,7 @@ You’ll need Linux or macOS, Node.js 22.20 or newer, Git, and Claude Code or Co
 3. Check the setup.
 
    ```sh
-   ~/.local/bin/agent-workbench status
+   awb status
    ```
 
    Look for `setup: applied` and the hook status for your coding tool. For Codex, confirm the hooks show as `trusted`.
@@ -69,7 +70,7 @@ You’ll need Linux or macOS, Node.js 22.20 or newer, Git, and Claude Code or Co
    From the repository, see the local worktrees and their branches. If the GitHub CLI (`gh`) is installed and signed in, the command also shows your open pull requests.
 
    ```sh
-   ~/.local/bin/agent-workbench lanes
+   awb lanes
    ```
 
 For handoffs and comparisons with other tools, see the [overview](docs/overview.md). For manual and project-local installs, updates, and branch cleanup, see the [reference](docs/reference.md). It also explains how to set up [Worker profiles for switching providers](docs/reference.md#neutral-profile-for-provider-switching).
@@ -90,7 +91,7 @@ See the [hook rules and Codex differences](docs/reference.md#profiles-and-worker
 
 ## Skills
 
-The skills are published on [skills.sh](https://skills.sh/onsager-ai/agent-workbench). A skills-only install copies the skill files and leaves hooks and global instructions for you to apply. Run `npx @onsager/awb setup` to install the skills and apply both, or run `~/.local/bin/agent-workbench install` if you already have the launcher and skill files.
+The skills are published on [skills.sh](https://skills.sh/onsager-ai/agent-workbench). A skills-only install copies the skill files and leaves hooks and global instructions for you to apply. Run `npx @onsager/awb setup` to install the skills and apply both, or run `awb install` if you already have the launcher and skill files.
 
 - **manage-lane** keeps track of the task, what you approved, and handovers.
 - **orchestrate-harnesses** coordinates Workers and Managers.
@@ -101,18 +102,20 @@ The skills are published on [skills.sh](https://skills.sh/onsager-ai/agent-workb
 
 ## Thermal helper (Linux)
 
-On a Linux machine with a supported temperature sensor, run `~/.local/bin/agent-workbench ops thermal now` to check the temperature before heavy local work. Run the work with `~/.local/bin/agent-workbench ops thermal gate -- <command>`. To enable background logging with user systemd, run `~/.local/bin/agent-workbench ops thermal install` after setup. See [thermal operations](docs/reference.md#thermal-operations).
+On a Linux machine with a supported temperature sensor, run `awb ops thermal now` to check the temperature before heavy local work. Run the work with `awb ops thermal gate -- <command>`. To enable background logging with user systemd, run `awb ops thermal install` after setup. See [thermal operations](docs/reference.md#thermal-operations).
 
 ## Undo
 
-If you enabled the optional thermal logger, run `~/.local/bin/agent-workbench ops thermal uninstall` first. Your thermal logs are retained.
+If you enabled the optional thermal logger, run `awb ops thermal uninstall` first. Your thermal logs are retained.
 
 ```sh
-~/.local/bin/agent-workbench uninstall
+awb uninstall
 npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup review-storybook
 ```
 
 The first command rolls back managed setup and preserves your own edits. The second removes the Agent Workbench skills. To remove every global skill, use `npx skills remove -g --all`.
+
+If you installed the npm CLI globally, remove it with `npm uninstall -g @onsager/awb`.
 
 ## License
 
