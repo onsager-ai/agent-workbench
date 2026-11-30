@@ -21,12 +21,14 @@ describe("worker configuration", () => {
 
   test("distributed ladder and tiers", () => {
     assert.deepEqual(config.ladder.map((entry) => [entry.level, entry.tiers]),
-      [["L1", ["haiku"]], ["L2", ["sonnet"]], ["L3", ["opus"]]]);
+      [["L1", ["haiku", "haiku-review"]], ["L2", ["sonnet", "sonnet-review"]], ["L3", ["opus"]]]);
     assert.deepEqual(config.ladder[1].start_for, ["spike", "research", "architecture"]);
     assert.equal(config.ladder[2].approval, "required");
     const expected = {
       haiku: ["claude", "claude-haiku-5-5", "medium"],
+      "haiku-review": ["claude", "claude-haiku-5-5", "medium"],
       sonnet: ["claude", "claude-sonnet-5-5", "medium"],
+      "sonnet-review": ["claude", "claude-sonnet-5-5", "medium"],
       opus: ["claude", "claude-opus-5-5", "medium"],
     };
     assert.deepEqual(new Set(Object.keys(config.tiers)), new Set(Object.keys(expected)));
@@ -42,8 +44,8 @@ describe("worker configuration", () => {
     assert.deepEqual(config.policy.context.manager_models, ["claude-opus-5-5"]);
     assert.equal(config.policy.stop_classifier, null);
     const codex = bundle.profiles.codex;
-    assert.deepEqual(new Set(Object.keys(codex.tiers)), new Set(["haiku", "sonnet", "opus", "luna", "sol", "terra"]));
-    assert.deepEqual(codex.ladder.map((entry) => entry.tiers), [["luna", "haiku"], ["sol", "sonnet"], ["opus"]]);
+    assert.deepEqual(new Set(Object.keys(codex.tiers)), new Set(["haiku", "haiku-review", "sonnet", "sonnet-review", "opus", "luna", "sol", "terra"]));
+    assert.deepEqual(codex.ladder.map((entry) => entry.tiers), [["luna", "haiku", "haiku-review"], ["sol", "sonnet", "sonnet-review"], ["opus"]]);
     assert.equal(Object.values(codex.tiers).some((tier) => tier.model.toLowerCase().includes("neon")), false);
     for (const [name, model] of [["luna", "gpt-6-luna"], ["sol", "gpt-6.2-sol"], ["terra", "gpt-6.1-terra"]]) {
       assert.equal(codex.tiers[name].harness, "codex");
@@ -70,6 +72,7 @@ describe("worker configuration", () => {
       { level: "L3", tiers: ["expert"], approval: "required" },
     ]);
     assert.deepEqual(Object.fromEntries(Object.entries(neutral.tiers).map(([name, tier]) => [name, [tier.harness, tier.model]])), {
+      "haiku-review": ["claude", "claude-haiku-5-5"], "sonnet-review": ["claude", "claude-sonnet-5-5"],
       fast: ["claude", "haiku"], standard: ["claude", "sonnet"], expert: ["claude", "opus"],
     });
   });

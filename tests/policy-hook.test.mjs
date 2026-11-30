@@ -47,7 +47,9 @@ describe("policy hook", () => {
       tier.claude_route = `onsager/codex/${tier.model}`;
       installClaudeTier(name, tier.claude_route);
     }
-    for (const name of ["haiku", "sonnet", "opus"]) installClaudeTier(name, bundle.base.tiers[name].model);
+    for (const name of ["haiku", "haiku-review", "sonnet", "sonnet-review", "opus"]) {
+      installClaudeTier(name, bundle.base.tiers[name].model);
+    }
     fs.writeFileSync(workers, JSON.stringify(bundle));
   });
 
@@ -188,6 +190,19 @@ describe("policy hook", () => {
   const BOT_URL = "https://example.test/org/project/settings";
   const APPROVED = "Manager work approval: https://example.test/approval";
   const BROWSER_TASK = `Browser task: ${BOT} https://example.test/task`;
+  const disableCodexMcpFeatures = "--disable apps --disable plugins --disable skill_mcp_dependency_install";
+  const readOnlyCodexCommands = [
+    `codex exec -m gpt-6-luna -s read-only ${disableCodexMcpFeatures} -c mcp_servers.sample_one.enabled=false 'Review > and git push in the patch.'`,
+    `cd . && timeout 60 /usr/local/bin/codex exec -C . --model=gpt-6.2-sol --sandbox=read-only ${disableCodexMcpFeatures} -c model_reasoning_effort=medium --config=mcp_servers.sample-two.enabled=false 'Review.'`,
+    `codex exec -m gpt-6-luna -s=read-only ${disableCodexMcpFeatures} - <<'BRIEF'\nrm sample; git push > example\n$(literal)\nBRIEF\n`,
+  ];
+  const ordinaryCodexCommands = [
+    "codex --disable apps exec -m gpt-6-luna -s read-only --disable plugins --disable skill_mcp_dependency_install 'Review.'",
+    `codex -s read-only exec -m gpt-6-luna ${disableCodexMcpFeatures} 'Review.'`,
+    "codex exec -m gpt-6-luna -s workspace-write 'Review.'",
+    "codex exec -m gpt-6-luna -s workspace-write -c sandbox_workspace_write.network_access=true 'Review.'",
+    "codex -c sandbox_workspace_write.network_access=true exec -m gpt-6-luna --sandbox=workspace-write 'Review.'",
+  ];
 
   function configureBrowser(extra = "") {
     const overlay = path.join(directory, "browser-workers.yml");
@@ -1598,6 +1613,20 @@ describe("policy hook", () => {
     for (const name of ["fork", "sonnet", "custom-agent"]) assert.equal(dispatch(name).permissionDecision, "deny");
   });
 
+  test("Claude read-only agents can only use shared isolation", () => {
+    for (const tool_name of ["Agent", "Task"]) {
+      for (const subagent_type of ["haiku-review", "sonnet-review"]) {
+        const dispatch = (isolation) => invoke(JSON.stringify({ tool_name, tool_input: { subagent_type, isolation } }));
+        assert.equal(dispatch(undefined), null, subagent_type);
+        assert.equal(dispatch("shared"), null, subagent_type);
+        assert.match(dispatch("worktree").permissionDecisionReason, /does not allow worktree isolation/, subagent_type);
+      }
+    }
+    assert.equal(invoke(JSON.stringify({ tool_name: "Agent", tool_input: {
+      subagent_type: "sonnet", isolation: "worktree",
+    } })), null);
+  });
+
   test("Worker dispatch requires approval for an explicit model outside the active ladder", () => {
     const approved = "Inspect.\nL3 approval: https://example.test/a";
     const model = "gpt-6.2-astra";
@@ -1661,6 +1690,51 @@ describe("policy hook", () => {
     ]) assert.equal(shell(command), null, command);
     const offLadder = shell(`codex -m gpt-6-luna exec -m gpt-6.2-astra <<'BRIEF'${body}`);
     assert.match(offLadder.permissionDecisionReason, /gpt-6.2-astra is not in the ladder/);
+    assert.equal(shell(`codex exec -m gpt-6.2-astra - <<'BRIEF'${body}`), null);
+    const expanding = shell("codex exec -m gpt-6-luna -s read-only - <<BRIEF\n$(printf prompt)\nBRIEF");
+    assert.equal(expanding.permissionDecision, "deny");
+  });
+
+  test("codex exec denies unsafe sandbox and approval flags", () => {
+    const shell = (command) => invoke(JSON.stringify({ tool_name: "Bash", tool_input: { command } }));
+    for (const flags of [
+      "--dangerously-bypass-approvals-and-sandbox", "--full-auto",
+      "-s danger-full-access", "-s=danger-full-access", "--sandbox danger-full-access",
+      "--sandbox=danger-full-access", "-s danger-full-access -s read-only", "-s custom", "--sandbox=", "-s ''",
+      "-s workspace-write -s read-only",
+    ]) {
+      const command = `codex exec -m gpt-6-luna ${flags} 'Review.'`;
+      assert.match(shell(command).permissionDecisionReason, /Codex exec sandbox policy/, command);
+    }
+    for (const command of [
+      "codex --full-auto exec -m gpt-6-luna 'Review.'",
+      "codex -s custom exec -s read-only -m gpt-6-luna 'Review.'",
+    ]) {
+      assert.match(shell(command).permissionDecisionReason, /Codex exec sandbox policy/, command);
+    }
+  });
+
+  test("codex exec enforces the configured Sol effort", () => {
+    const shell = (command) => invoke(JSON.stringify({ tool_name: "Bash", tool_input: { command } }));
+    for (const flags of ["", "-c model_reasoning_effort=low",
+      "--config model_reasoning_effort=medium --config=model_reasoning_effort=low"]) {
+      const command = `codex exec -m gpt-6.2-sol -s read-only ${flags} 'Review.'`;
+      assert.match(shell(command).permissionDecisionReason, /Sol requires medium effort/, command);
+    }
+    assert.equal(shell("codex --config 'model_reasoning_effort=\"high\"' exec -m gpt-6.2-sol -s read-only 'Review.'"), null);
+  });
+
+  test("Claude Manager read-only Codex dispatches count toward the work limit", () => {
+    const call = (command) => browserCall("manager-codex-review", "Bash", { command }, { cwd: directory });
+    for (const command of readOnlyCodexCommands) assert.equal(call(command), null, command);
+    for (let i = 0; i < 2; i++) assert.equal(call("git status"), null);
+    assert.match(call(readOnlyCodexCommands[0]).permissionDecisionReason, /sixth counted work call/);
+  });
+
+  test("Claude Managers can use ordinary Codex dispatches within the work limit", () => {
+    const call = (command) => browserCall("manager-ordinary-codex", "Bash", { command }, { cwd: directory });
+    for (const command of ordinaryCodexCommands) assert.equal(call(command), null, command);
+    assert.match(call(ordinaryCodexCommands[0]).permissionDecisionReason, /sixth counted work call/);
   });
 
   test("codex exec resolves the Worker ladder from the declared working directory", () => {
@@ -2274,6 +2348,26 @@ describe("policy hook", () => {
       assert.equal(result.decision, "deny");
       assert.match(result.reason, readOnlyDenial);
       assert.deepEqual(run("git status"), { decision: "allow" });
+    });
+
+    test("read-only Antigravity Workers retain the v0.2.55 shell and Codex dispatch checks", () => {
+      const readOnly = { ...env, T3CODE_THREAD_ID: child };
+      const run = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine } }, readOnly);
+      assert.deepEqual(run("git status"), { decision: "allow" });
+      assert.deepEqual(run("codex exec -m gpt-6.2-sol -s read-only 'Review.'"), { decision: "allow" });
+      assert.deepEqual(run("codex exec -m gpt-6.2-sol -s read-only -c model_reasoning_effort=low 'Review.'"), { decision: "allow" });
+      assert.deepEqual(run("codex exec -m gpt-6-luna -c sandbox_mode=danger-full-access 'Review.'"), { decision: "allow" });
+      assert.match(run("git status > report").reason, readOnlyDenial);
+      assert.match(run(readOnlyCodexCommands[2]).reason, readOnlyDenial);
+      assert.match(run("codex exec 'Review.'").reason, /Set an explicit Worker model/);
+    });
+
+    test("Antigravity Manager read-only Codex dispatches count toward the work limit", () => {
+      const prompt = { lastUserInput: "Review the change." };
+      const run = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine } }, env, { ...prompt, cwd: directory });
+      for (const command of readOnlyCodexCommands) assert.deepEqual(run(command), { decision: "allow" }, command);
+      for (let i = 0; i < 2; i++) assert.deepEqual(run("git status"), { decision: "allow" });
+      assert.match(run(readOnlyCodexCommands[0]).reason, /sixth counted work call/);
     });
 
     test("T3-delegated Claude and Codex sessions can resolve tier without native subagent fields", () => {
@@ -2962,6 +3056,50 @@ describe("policy hook", () => {
       assert.match(reason, /awb or agent-workbench with workers, status \[--json\], version, lanes \[--json\], or ops thermal now/);
       assert.match(reason, /gh pr view\/checks\/list, gh issue view\/list, gh run view\/list, or read-only gh api/);
       assert.match(reason, /without pipes or &&.*rg or git.*L1\/L2 Worker/);
+    });
+
+    test("unapproved Codex Managers can only dispatch a literal read-only codex exec", () => {
+      enrol("manager");
+      prompt("manager");
+      const run = (command) => tool("manager", "exec_command", { command, workdir: directory });
+      for (const command of readOnlyCodexCommands) assert.equal(run(command), null, command);
+      for (let i = 0; i < 2; i++) assert.equal(run("pwd"), null);
+      assert.match(run(readOnlyCodexCommands[0]).permissionDecisionReason, /sixth counted work call/);
+
+      const base = `codex exec -m gpt-6-luna -s read-only ${disableCodexMcpFeatures}`;
+      for (const flags of ["--sandbox=danger-full-access", "--dangerously-bypass-approvals-and-sandbox", "--full-auto"]) {
+        assert.match(run(`codex exec -m gpt-6-luna ${flags} 'Review.'`).permissionDecisionReason, /Codex exec sandbox policy/);
+      }
+      for (const command of [
+        ...ordinaryCodexCommands,
+        "codex exec -m gpt-6-luna 'Review.'",
+        "codex exec -m gpt-6-luna -s read-only 'Review.'",
+        `${base} --ignore-user-config 'Review.'`,
+        "codex exec -m gpt-6-luna -s read-only --disable apps --disable plugins 'Review.'",
+        `codex exec -s read-only ${disableCodexMcpFeatures} 'Review.'`,
+        `codex exec -m gpt-6-luna -s workspace-write ${disableCodexMcpFeatures} 'Review.'`,
+        `codex exec -m gpt-6.2-sol -s read-only ${disableCodexMcpFeatures} -c model_reasoning_effort=low 'Review.'`,
+        `${base} - <<BRIEF\n$(printf prompt)\nBRIEF`,
+        `${base} - <<BRIEF\nReview.\nBRIEF`,
+        `${base} 'Review.' && pwd`,
+        `${base} 'Review.' > output`,
+        `${base} -o output 'Review.'`,
+        `${base} -c approval_policy=never 'Review.'`,
+        `${base} -c model_reasoning_effort=unknown 'Review.'`,
+        `${base} -c mcp_servers.sample.enabled=true 'Review.'`,
+        `${base} -c 'mcp_servers.sample.enabled="false"' 'Review.'`,
+        `${base} -c mcp_servers.sample.child.enabled=false 'Review.'`,
+        `${base} -c mcp_servers.sample.command=other 'Review.'`,
+        `${base} -c sandbox_mode=workspace-write 'Review.'`,
+        `${base} --unknown 'Review.'`,
+        `${base} "$(pwd)"`,
+        `${base} "$PROMPT"`,
+        `${base} *`,
+        `${base} --help`,
+        `./${base} 'Review.'`,
+        `/tmp/${base} 'Review.'`,
+        `./timeout 60 ${base} 'Review.'`,
+      ]) assert.match(run(command).permissionDecisionReason, /Manager work approval/, command);
     });
 
     test("enrolled Codex Managers can record goals with standalone counted commands", () => {

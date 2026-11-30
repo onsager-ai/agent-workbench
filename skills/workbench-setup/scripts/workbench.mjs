@@ -1145,17 +1145,24 @@ export class Setup {
     for (const config of [bundle.base, ...Object.values(bundle.profiles)]) {
       for (const [name, tier] of Object.entries(config.tiers)) {
         const model = tier.provider ? null : tier.harness === "claude" ? tier.model : tier.claude_route ?? null;
-        const signature = JSON.stringify([tier.model, model, tier.effort]);
+        const signature = JSON.stringify([tier.model, model, tier.effort, tier.access ?? null]);
         if (has(signatures, name) && signatures[name] !== signature) {
-          throw new Conflict(`tier ${name} has different model/route/effort across profiles; rename it in workers.yml, then rerun the command`);
+          throw new Conflict(`tier ${name} has different model/route/effort/access across profiles; rename it in workers.yml, then rerun the command`);
         }
         signatures[name] = signature;
         if (model === null) continue;
         const via = tier.harness === "claude" ? "" : " via configured gateway";
         const description = `Agent Workbench Worker (${tier.model}${via})`;
+        const readOnly = tier.access === "read-only";
+        const reviewerTools = readOnly ? "tools: Read, Grep, Glob, " + [
+          "pull_request_read", "pull_request_list", "read_pull_request_guide", "list_thread_pull_requests",
+          "ci_logs", "read_issue", "list_issues", "list_thread_issues",
+          "t3_project_read", "t3_project_list", "t3_worktree_status", "t3_worktree_list",
+        ].map((tool) => `mcp__t3-code__${tool}`).join(", ") + "\n" : "";
+        const deniedTools = readOnly ? "AskUserQuestion, Bash, Write, Edit, NotebookEdit, MultiEdit" : "AskUserQuestion";
         agents[name] = Buffer.from("---\n" + `name: ${name}\n` + `description: ${dumps(description)}\n` +
           `model: ${dumps(model)}\n` + `effort: ${dumps(tier.effort)}\n` +
-          "disallowedTools: AskUserQuestion\n" +
+          reviewerTools + `disallowedTools: ${deniedTools}\n` +
           (workerWindow == null ? "" : `autoCompactWindow: ${workerWindow}\n`) +
           "---\n" + "<!-- Managed by agent-workbench; ownership is recorded in state.json. -->\n\n" + body);
         // A frontmatter alias resolves in the Claude session, so catalog checks use literal IDs only.

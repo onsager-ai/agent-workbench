@@ -6,8 +6,8 @@ Choose a level by the work it handles:
 
 | Level | Use for | Default Claude mapping |
 | --- | --- | --- |
-| L1 | Bounded work; use a small, fast, low-cost model. | luna / gpt-6-luna / medium; haiku / claude-haiku-5-5 / medium |
-| L2 | Research, spikes, and architecture; use a capable general model. | sol / gpt-6.2-sol / medium; sonnet / claude-sonnet-5-5 / medium |
+| L1 | Bounded work; use a small, fast, low-cost model. | luna / gpt-6-luna / medium; haiku and haiku-review / claude-haiku-5-5 / medium |
+| L2 | Research, spikes, and architecture; use a capable general model. | sol / gpt-6.2-sol / medium; sonnet and sonnet-review / claude-sonnet-5-5 / medium |
 | L3 | Work that needs the strongest model; user approval is required. | opus / claude-opus-5-5 / medium |
 
 Haiku, Sonnet, and Opus are Anthropic's small, mid-size, and largest Claude models. The Codex tiers are the default Worker choice, with haiku and sonnet as fallbacks. Map any models from a gateway or another harness to levels in `workers.yml`.
@@ -16,7 +16,9 @@ Always use the resolved ladder from effective configuration. If `routing` does n
 
 Reader-facing prose drafting and rewriting (including novels, blogs, and other copy) must be done by Neon. This is a Manager policy, not automatic dispatch: an existing Neon Manager can write it; another Manager may assign it only to a verified available, authorized native Neon Worker. If no such Worker is available, report the capability gap rather than treating a prompt or model name as a route. Mechanical builds, layout, checks, and fact-checking stay on the existing L1/L2 ladder.
 
-The optional `codex` profile maps Luna then Haiku to L1, Sol then Sonnet to L2, and Opus to L3 with approval. Terra is opt-in outside that ladder for explicit bounded assignments. The maintainer's evaluation history is in [evaluation notes](../../../docs/notes.md).
+The `codex` profile adds Luna to the front of L1 and Sol to the front of L2. Terra is opt-in outside that ladder for explicit bounded assignments. The maintainer's evaluation history is in [evaluation notes](../../../docs/notes.md).
+
+For read-only Claude work, select the generated `haiku-review` or `sonnet-review` agent with shared isolation. Its tools are `Read`, `Grep`, `Glob`, and an exact list of T3 read-only tools. For Codex review or research, select Luna or Sol and use [`codex exec -s read-only`](codex-workers.md) with pre-fetched refs or a PR diff. Antigravity read-only Workers keep their hook-checked `run_command` until T3 supports native read-only delegation. [pingdotgg/t3code#46115](https://github.com/pingdotgg/t3code/issues/46115)
 
 Use `routing` from the effective configuration for job kinds it lists. Otherwise, try tiers in listed order within each level. Move to the next tier only with a recorded reason, such as unavailable route, exhausted quota, or failed attempt. Escalation starts at the next level's first tier. Ask the user before dispatching a tier in a level with `approval: required`, give evidence for escalation, and continue below that level or hand back until approved. Approval covers that task only. When dispatching an approved tier, whether with `Agent`/`Task`, Codex `spawn_agent` or T3 `delegate_task`, put a line `L3 approval: <link to the approval>` in the brief. The policy hook denies the dispatch without it, because full-access sessions accept permission prompts without showing them. A tier outside the active ladder and not marked `opt_in` needs user approval. In the codex profile, Terra needs an explicit bounded assignment.
 
@@ -36,7 +38,7 @@ A same-harness native Worker needs no justification beyond its brief. A cross-ha
 
 When T3 Code tools are available, use `delegate_task` for cross-harness or other-machine Workers. Call `orchestrator_capabilities` once per thread before first delegation; put settings in `target.options`, `target.environmentId` for another machine, and `isolation: "worktree"` for a separate checkout. Follow the delegate's `next` rather than polling `task_status` or sleeping. Cancel unneeded delegates with `task_cancel`. Use native subagents for same-provider Workers unless the tier sets `provider`, which requires `delegate_task`. Only create top-level threads when the user asks. For a Claude Manager, use the [Codex Worker procedure](codex-workers.md) for Codex tiers without a `claude_route`.
 
-For a Codex Manager, choose its native subagent tool when available. If it cannot select the required model, use the user's authorized cross-harness path or report the capability gap. Do not silently use a new CLI process.
+For a Codex Manager, choose the native subagent tool for writable work when it can select the required model. Use the sandboxed CLI procedure for read-only review or research.
 
 Sol uses the active tier's effort, normally `medium`. For native Codex `spawn_agent`, set `reasoning_effort` and select Sol explicitly where the tool permits a model override. For T3 targeting native Codex, select the Codex provider and set `target.options.reasoningEffort`, or use `{id: "reasoningEffort", value: "medium"}` in the options list. Both paths accept an explicit higher effort. The hook fills the omitted value when it can rewrite the call and rejects an explicit value below the configured minimum. From Antigravity, pass the T3 effort explicitly.
 

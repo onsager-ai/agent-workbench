@@ -1233,21 +1233,49 @@ describe("workbench setup", () => {
     f.installOrchestration();
     f.run("install");
     const names = (directory) => fs.readdirSync(directory).map((name) => path.basename(name, ".md")).sort();
-    assert.deepEqual(names(path.dirname(f.agent("x"))), ["haiku", "opus", "sonnet"]);
+    const writable = ["haiku", "opus", "sonnet"];
+    const generated = ["haiku", "haiku-review", "opus", "sonnet", "sonnet-review"];
+    assert.deepEqual(names(path.dirname(f.agent("x"))), generated);
     const text = fs.readFileSync(f.agent("haiku"), "utf8");
     const worker = fs.readFileSync(path.join(ORCHESTRATION, "references/worker.md"), "utf8");
     assert.ok(text.startsWith("---\nname: haiku\n"));
     assert.ok(text.includes('model: "claude-haiku-5-5"\neffort: "medium"\ndisallowedTools: AskUserQuestion\n---\n'));
     assert.ok(text.includes("Managed by agent-workbench"));
-    for (const name of names(path.dirname(f.agent("x")))) {
+    for (const name of writable) {
       const agent = fs.readFileSync(f.agent(name), "utf8");
       assert.ok(agent.includes("disallowedTools: AskUserQuestion\n"));
+      assert.doesNotMatch(agent, /^tools:/m);
       assert.ok(!agent.includes("autoCompactWindow:"));
     }
+    const tools = [
+      "Read", "Grep", "Glob", "mcp__t3-code__pull_request_read", "mcp__t3-code__pull_request_list",
+      "mcp__t3-code__read_pull_request_guide", "mcp__t3-code__list_thread_pull_requests", "mcp__t3-code__ci_logs",
+      "mcp__t3-code__read_issue", "mcp__t3-code__list_issues", "mcp__t3-code__list_thread_issues",
+      "mcp__t3-code__t3_project_read", "mcp__t3-code__t3_project_list",
+      "mcp__t3-code__t3_worktree_status", "mcp__t3-code__t3_worktree_list",
+    ];
+    const effective = JSON.parse(f.run("workers").stdout);
+    for (const model of ["haiku", "sonnet"]) {
+      const name = `${model}-review`;
+      const agent = fs.readFileSync(f.agent(name), "utf8");
+      assert.ok(agent.includes(`model: "claude-${model}-5-5"\neffort: "medium"\n`));
+      assert.equal(agent.match(/^tools: .*$/m)?.[0], `tools: ${tools.join(", ")}`);
+      assert.equal(agent.match(/^disallowedTools: .*$/m)?.[0], "disallowedTools: AskUserQuestion, Bash, Write, Edit, NotebookEdit, MultiEdit");
+      assert.equal(effective.tiers[name].access, "read-only");
+      assert.deepEqual(effective.tiers[name].isolation, ["shared"]);
+    }
     assert.ok(text.endsWith(worker));
-    assert.deepEqual(Object.keys(f.stateJson().agents).sort(), ["haiku", "opus", "sonnet"]);
+    assert.deepEqual(Object.keys(f.stateJson().agents).sort(), generated);
     assert.ok("haiku" in JSON.parse(f.run("status").stdout).agents);
     assert.match(f.run("install").stdout, /no-op/);
+  });
+
+  test("Claude agent access cannot conflict across profiles", () => {
+    const f = new Fixture();
+    f.installOrchestration({ profiles: { codex: { tiers: { haiku: { access: "read-only" } } } } });
+    const before = f.snapshot();
+    assert.match(f.run("install", [], false).stderr, /tier haiku has different model\/route\/effort\/access across profiles/);
+    assert.deepEqual(f.snapshot(), before);
   });
 
   test("worker_window is added to every generated Claude subagent", () => {
@@ -1255,10 +1283,9 @@ describe("workbench setup", () => {
     f.installOrchestration({ policy: { context: { worker_window: 150000 } } });
     f.run("install");
     const names = fs.readdirSync(path.dirname(f.agent("x"))).filter((name) => name.endsWith(".md"));
-    assert.equal(names.length, 3);
+    assert.equal(names.length, 5);
     for (const name of names) {
       const text = fs.readFileSync(path.join(path.dirname(f.agent("x")), name), "utf8");
-      assert.ok(text.includes("disallowedTools: AskUserQuestion\n"));
       assert.ok(text.includes("autoCompactWindow: 150000\n"));
     }
   });
@@ -1357,7 +1384,7 @@ describe("workbench setup", () => {
     for (const [name, alias] of Object.entries(aliases)) {
       assert.ok(fs.readFileSync(f.agent(name), "utf8").includes(`model: "${alias}"\neffort: "medium"\n`));
     }
-    assert.deepEqual(Object.keys(f.stateJson().agents).sort(), ["expert", "fast", "haiku", "opus", "sonnet", "standard"]);
+    assert.deepEqual(Object.keys(f.stateJson().agents).sort(), ["expert", "fast", "haiku", "haiku-review", "opus", "sonnet", "sonnet-review", "standard"]);
     const { warnings } = inspectCatalog(f, { stdout: ["haiku", "sonnet", "opus"]
       .map((alias) => `auto/claude-${alias}-5-5  Claude ${alias}  low/medium`).join("\n") });
     assert.equal(warnings, "");
@@ -1564,7 +1591,7 @@ describe("workbench setup", () => {
     f.installOrchestration({ profile: "codex" });
     f.run("install");
     const names = () => fs.readdirSync(path.dirname(f.agent("x"))).map((name) => path.basename(name, ".md")).sort();
-    assert.deepEqual(names(), ["haiku", "opus", "sonnet"]);
+    assert.deepEqual(names(), ["haiku", "haiku-review", "opus", "sonnet", "sonnet-review"]);
     const route = "gateway/gpt-6-luna";
     f.write(f.overridePath, JSON.stringify({ profile: "codex", profiles: { codex: { tiers: { luna: { claude_route: route } } } } }));
     f.run("install");
@@ -2252,7 +2279,7 @@ select:
     assert.deepEqual(resolved.ladder.map((entry) => entry.level), ["junior", "senior", "expert"]);
     const fallback = JSON.parse(f.run("workers", ["--cwd", path.dirname(f.home)]).stdout);
     assert.equal(fallback.profile, "codex");
-    assert.deepEqual(Object.keys(fallback.tiers).sort(), ["haiku", "luna", "opus", "sol", "sonnet", "terra"]);
+    assert.deepEqual(Object.keys(fallback.tiers).sort(), ["haiku", "haiku-review", "luna", "opus", "sol", "sonnet", "sonnet-review", "terra"]);
     f.run("install");
     assert.ok(exists(f.agent("glm")));
     assert.ok(!exists(f.agent("terra")));
