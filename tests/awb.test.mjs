@@ -74,7 +74,8 @@ test("setup and version help exit without running setup or printing the version"
   const version = run(f.home, ["version", "--help"], f.env);
   assert.equal(version.status, 0, version.stderr);
   assert.match(version.stdout, /Usage: awb version/);
-  assert.doesNotMatch(version.stdout, /^\d+\.\d+\.\d+\s*$/);
+  const packageVersion = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
+  assert.doesNotMatch(version.stdout, new RegExp(packageVersion.replaceAll(".", "\\.")));
 });
 
 test("prune reports merged PR cleanup and removes eligible local worktrees on apply", (t) => {
@@ -427,6 +428,23 @@ test("setup classifies a pnpm shim with an early exit before AWB exec as foreign
   const command = localBin(f.home, "awb");
   const target = path.relative(bin, fs.realpathSync(command));
   const shim = `#!/bin/sh\nbasedir=$(dirname "$(echo "$0" | sed -e 's,\\\\,/,g')")\nret=$?\nexit $ret\nexec node "$basedir/${target}" "$@"\n`;
+  fs.unlinkSync(command);
+  fs.writeFileSync(command, shim, { mode: 0o755 });
+  const env = { ...f.env, HOME: f.home, PATH: [bin, path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter) };
+  const setup = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], env);
+  assert.equal(setup.status, 0, setup.stderr);
+  assert.equal(setup.stderr, `warning: foreign awb found at ${command}; use agent-workbench instead.\n`);
+  assert.equal(fs.readFileSync(command, "utf8"), shim);
+});
+
+test("setup classifies a pnpm shim with an earlier exit after AWB exec and a final exit as foreign", (t) => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+  const bin = path.dirname(localBin(f.home, "awb"));
+  installNpmBins(bin);
+  const command = localBin(f.home, "awb");
+  const target = path.relative(bin, fs.realpathSync(command));
+  const shim = `#!/bin/sh\nbasedir=$(dirname "$(echo "$0" | sed -e 's,\\\\,/,g')")\nexec node "$basedir/${target}" "$@"\nexit $ret\nexit $ret\n`;
   fs.unlinkSync(command);
   fs.writeFileSync(command, shim, { mode: 0o755 });
   const env = { ...f.env, HOME: f.home, PATH: [bin, path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter) };

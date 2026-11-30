@@ -645,14 +645,11 @@ function isOwnAwbBin(commandPath) {
     const directory = followsLinks ? path.dirname(file) : fs.realpathSync(path.dirname(commandPath));
     // Check every exec branch, including the Windows branches in newer pnpm shims.
     let foundTarget = false;
-    const lines = shim.split("\n");
-    const statements = lines.map((rawLine) => rawLine.trim()).filter((line) => line && !line.startsWith("#"));
-    for (let index = 0; index < lines.length; index += 1) {
-      const rawLine = lines[index];
-      const line = rawLine.trim();
-      if (!line || line.startsWith("#")) continue;
+    const statements = shim.split("\n").map((rawLine) => rawLine.trim()).filter((line) => line && !line.startsWith("#"));
+    for (let index = 0; index < statements.length; index += 1) {
+      const line = statements[index];
       if (/^exit (?:\$\?|\$ret)$/.test(line)) {
-        if (!foundTarget || statements.at(-1) !== line) return false;
+        if (!foundTarget || index !== statements.length - 1) return false;
         continue;
       }
       if (shimBoilerplate.has(line)) continue;
