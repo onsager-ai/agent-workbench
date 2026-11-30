@@ -106,6 +106,23 @@ Set `policy.chief_pm: {environment: example-env, thread: example-thread}` in the
 
 The hook covers the matched T3 send tools, including the Codex direct alias once its new hook is trusted. It does not cover human messages, attachment sends, or changes to already queued messages.
 
+Managers never contact the owner directly through external channels, including phone, chat, or messaging. Use `awb escalate` to send owner-level decisions, blockers, and alerts to `policy.chief_pm` from Claude Code, Codex, or Antigravity.
+
+| Flag | Contract |
+| --- | --- |
+| `--kind <kind>` | Required. Use `decision`, `blocker`, or `alert`. |
+| `--summary <text>` | Required. Use 1–300 characters after trimming. Tabs and newlines are the only allowed ASCII control characters. |
+| `--option <label>` | Repeat two to five times for a decision. Optional for blockers and alerts, with the same limits when supplied. Use unique single-line labels of 1–40 characters after trimming. Comparison is case-insensitive. The first label is recommended. |
+| `--deadline <time>` | Optional valid UTC date and time in `YYYY-MM-DDTHH:MM:SSZ` format. |
+| `--lane <name>` | Defaults to the current directory's basename or `unknown`. |
+| `--source-thread <id>` | Defaults to `T3_THREAD_ID` or null. Pass the value of `T3CODE_THREAD_ID` explicitly in sessions that expose only that variable. |
+| `--re <id>` | Related WB_MSG ID. Defaults to `none`. |
+| `--home <path>` | Read `.local/state/agent-workbench/workers.json` under the selected home directory. |
+| `--json` | Print `{ target, payload, message }`. Pass the target's `environmentId` and `threadId` and the generated `message` to `t3_thread_send`. |
+| `--send` | Deliver through the local T3 CLI when its environment matches the configured target. Use `--t3-cmd <command>` to select the executable. |
+
+Without `--json` or `--send`, the command prints the target and message. The `awb-escalation/v1` payload includes a request ID, the escalation inputs, and the UTC send time. T3 message hooks may stamp the footer with their own transport ID. Use the payload's `requestId` to identify the escalation and the received footer's `id` when replying with `re`.
+
 ### Registered T3 schedules
 
 For an automation already listed in the private registry, put its `name`, T3 `thread` ID, and exact `schedule` in `policy.schedules` in your `workers.yml` override, then rerun `awb install`. No schedules are allowlisted by default, and the hook does not read the registry. A Claude Manager main loop or an enrolled Antigravity or Codex Manager can create or re-enable schedules only from that T3 thread and within a current Manager turn. Codex uses the T3 thread mapped to its native session and denies the call if there is no unique top-level match. Codex can create `fixed_time` and `once` schedules. Workers cannot create or re-enable schedules.

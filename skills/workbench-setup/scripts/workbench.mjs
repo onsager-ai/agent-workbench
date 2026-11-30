@@ -11,8 +11,9 @@ import { isDeepStrictEqual } from "node:util";
 import { runOps, opsHelp } from "./ops.mjs";
 import { runOnceCommand, validOneShotJob } from "./run-once.mjs";
 import { showLanes } from "./lanes.mjs";
-import { NOT_INSTALLED } from "./cli.mjs";
+import { NOT_INSTALLED, workbenchStateDir } from "./cli.mjs";
 import { runPrune } from "./prune.mjs";
+import { escalateHelp, runEscalate } from "./escalate.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
@@ -1000,7 +1001,7 @@ export class Setup {
     this.claude = at(".claude/CLAUDE.md");
     this.launcher = at(".local/bin/agent-workbench");
     this.awbLauncher = at(".local/bin/awb");
-    this.root = at(".local/state/agent-workbench");
+    this.root = workbenchStateDir(this.home);
     this.statePath = path.join(this.root, "state.json");
     this.script = at(".agents/skills/workbench-setup/scripts/workbench.mjs");
     this.template = path.join(path.dirname(this.script), "../assets/AGENTS.md");
@@ -2440,6 +2441,7 @@ const COMMANDS = {
   workers: "Show effective worker configuration",
   prune: "Remove local worktrees and branches with merged PRs",
   ops: "Run host operations",
+  escalate: "Prepare or send an escalation to the Chief PM",
   version: "Print the installed Agent Workbench version",
 };
 const USAGE = "usage: awb [--home HOME] [--skills-cmd SKILLS_CMD] [--cwd CWD] " +
@@ -2472,7 +2474,7 @@ function parseArguments(argv) {
       fail(`unrecognized arguments: ${argv[index]}`);
     } else if (options.command === undefined) {
       options.command = flag;
-      if (flag === "ops" || flag === "prune") {
+      if (flag === "ops" || flag === "prune" || flag === "escalate") {
         options.subcommandArgs = argv.slice(index + 1);
         break;
       }
@@ -2504,6 +2506,8 @@ function printHelp(command) {
     console.log(`${opsHelp}\n       awb ops run-once <job-id>`);
   } else if (command === "prune") {
     runPrune(["--help"]);
+  } else if (command === "escalate") {
+    console.log(escalateHelp);
   } else if (!command) {
     console.log(`${USAGE}\n\nCommands:`);
     for (const [name, description] of Object.entries(COMMANDS)) console.log(`  ${name.padEnd(10)} ${description}`);
@@ -2528,6 +2532,7 @@ export function main(argv = process.argv.slice(2)) {
   try {
     if (args.command === "version") { console.log(RELEASE); return 0; }
     if (args.command === "prune") return runPrune(args.subcommandArgs);
+    if (args.command === "escalate") return runEscalate(args.subcommandArgs, args.home);
     if (args.command === "ops") {
       const home = path.resolve(args.home);
       if ([undefined, "help", "--help", "-h"].includes(args.subcommandArgs[0])) {

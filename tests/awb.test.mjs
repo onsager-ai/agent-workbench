@@ -582,7 +582,7 @@ test("awb subcommand help matches the installed launcher", (t) => {
   const launcherHelp = spawnSync(localBin(f.home, "awb"), ["help", "prune"], { env: f.env, encoding: "utf8" });
   assert.equal(launcherHelp.status, 0, launcherHelp.stderr);
   assert.equal(bootstrapHelp.stdout, launcherHelp.stdout);
-  for (const command of ["ops", "status"]) {
+  for (const command of ["ops", "status", "escalate"]) {
     const help = run(f.home, ["help", command], f.env);
     const direct = run(f.home, [command, "--help"], f.env);
     const installed = spawnSync(localBin(f.home, "awb"), [command, "--help"], { env: f.env, encoding: "utf8" });

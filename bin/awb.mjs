@@ -6,6 +6,7 @@ import path from "node:path";
 import { NOT_INSTALLED } from "../skills/workbench-setup/scripts/cli.mjs";
 import { runPrune } from "../skills/workbench-setup/scripts/prune.mjs";
 import { runOps } from "../skills/workbench-setup/scripts/ops.mjs";
+import { runEscalate } from "../skills/workbench-setup/scripts/escalate.mjs";
 
 const commands = ["install", "update", "status", "lanes", "trust", "uninstall", "workers", "ops"];
 const usage = `Usage: awb <command> [options]
@@ -21,6 +22,7 @@ Commands:
   workers    Show effective Worker configuration
   prune      Remove local worktrees and branches with merged PRs
   ops        Run host operations
+  escalate   Prepare or send an escalation to the Chief PM
   version    Show the awb version
   help       Show this help`;
 
@@ -32,6 +34,8 @@ const args = [];
 for (let i = 0; i < argv.length; i += 1) {
   if (!args.length && argv[i] === "prune") {
     process.exit(runPrune(argv.slice(i + 1)));
+  } else if (!args.length && argv[i] === "escalate") {
+    process.exit(runEscalate(argv.slice(i + 1), home));
   } else if (!args.length && argv[i] === "ops") {
     args.push(...argv.slice(i));
     break;
@@ -96,6 +100,7 @@ if (command === "ops" || topic === "ops") {
 
 if (command === "help" || command === "--help" || command === "-h") {
   if (topic === "prune") process.exit(runPrune(["--help"]));
+  if (topic === "escalate") process.exit(runEscalate(["--help"], home));
   if ([...commands, "setup", "version"].includes(topic) && pathExists(script)) {
     process.exit(runWorkbench([topic, "--help"]));
   }

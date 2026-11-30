@@ -79,7 +79,7 @@ Known limits: there are no read receipts, and the send result (steered, started 
 
 ### What goes to the Chief PM
 
-Send harness issues to the harness owner named in personal configuration (peers or team policy): wrong denials with the exact denial text, unclear rules, missing routes, and harness-caused stuck turns. If no harness owner is named, send them to the Chief PM or the user.
+Send harness issues to the harness owner named in personal configuration (peers or team policy): wrong denials with the exact denial text, unclear rules, missing routes, and harness-caused stuck turns. If no harness owner is named, escalate them to the Chief PM.
 
 When a Chief PM Manager is registered, use exactly one final `WB_MSG` footer for sends to that inbox. Use `kind=decision-request` for one decision you need from Chief PM or the owner and include your recommendation. Use `kind=blocked` for a blocker you cannot clear and `kind=alert` for a lane alert. When answering a Chief PM request, use `kind=result` and copy the request's exact `id` to `re`. The hook checks the ID format against the registered Chief PM thread. Confirm the original request before replying.
 
@@ -91,13 +91,11 @@ Keep your own turns to deciding, briefing, merging and reporting. Hand any engin
 
 ### Owner decisions
 
-When a Chief PM Manager is registered, send a question that needs the owner's decision to it as `kind=decision-request`, with `Owner decision:` on the first line, the options and your recommendation. The Chief PM removes duplicates, asks the owner once and sends the answer to every affected Manager. Do not ask the owner directly, except:
+Managers never contact the owner directly through external channels, including phone, chat, or messaging. Route owner-level decisions, blockers, and alerts through `awb escalate` to the Chief PM configured in `policy.chief_pm`. The Chief PM removes duplicates, asks the owner when needed, and relays the answer.
 
-- the owner is already talking with you in your own thread;
-- the decision is urgent and the Chief PM has not answered within 2 hours, or the send fails;
-- you need a secret, which goes through `request_secret` in the thread that uses it.
+Use `--kind decision|blocker|alert` and `--summary` with up to 300 characters. Decisions require two to five `--option` labels of up to 40 characters each, with the recommendation first. Blockers and alerts can include the same set of options. Set an optional `--deadline YYYY-MM-DDTHH:MM:SSZ` in UTC. Use `--json` and pass its `target.environmentId`, `target.threadId`, and `message` to `t3_thread_send` using the [T3 delivery rules](#choose-the-t3-delivery-mode). Use `--send` for the local T3 environment. Run `awb help escalate` for all flags.
 
-After an exception, record the answer with its source link in your own thread. A `kind=decision` from the Chief PM that quotes an owner answer and links its source item is the owner's answer; verify it in that thread's activity view, because answers to question dialogs do not appear in the messages view. When you relay any owner answer, quote it and link its source.
+A `kind=decision` from the Chief PM that quotes an owner answer and links its source item is the owner's answer. Verify it in that thread's activity view, where answers to question dialogs appear. When you relay any owner answer, quote it and link its source.
 
 ### Lane status and alerts
 

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { workbenchStateDir } from "./cli.mjs";
 
 const JOB_ID = /^[a-z][a-z0-9-]{0,63}$/;
 const SHORT_HOST = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -64,7 +65,7 @@ export function runOnceCommand(args, home) {
 }
 
 export async function runOnce(id, home, { launch = spawnSync, host = shortHost() } = {}) {
-  const state = path.join(home, ".local/state/agent-workbench");
+  const state = workbenchStateDir(home);
   const job = await authorizedOneShot(path.join(state, "workers.json"), id, { host });
   if (!job) {
     console.error("awb ops run-once: no active job for this host and T3 Worker");
