@@ -243,15 +243,15 @@ function chiefInboxBlocks(workers, input) {
   return !(footer?.kind === "result" && footer.re?.startsWith(prefix) && /^[1-9]\d*$/.test(footer.re.slice(prefix.length)));
 }
 
-// Port of Python shlex (posix mode, punctuation_chars=";|&()\n", whitespace " \t\r", commenters "#").
+// Port of Python shlex (posix mode, punctuation_chars=";|&()\n", whitespace " \t", commenters "#").
 const PUNCTUATION = ";|&()\n";
-const WHITESPACE = " \t\r";
+const WHITESPACE = " \t";
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const WORDCHARS = new Set(
   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" +
   "ßàáâãäåæçèéêëìíîïðñòóôõöøùúûüýþÿÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞ" + "~-./*?=");
 
-function shlex(text, whitespaceSplit, redirects = false) {
+function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirects) {
   const punctuation = redirects ? PUNCTUATION + "<>" : PUNCTUATION;
   const chars = Array.from(text);
   const pushback = [];
@@ -354,10 +354,6 @@ function shlex(text, whitespaceSplit, redirects = false) {
         if (WHITESPACE.includes(next)) {
           state = " ";
           if (token || quoted) break;
-        } else if (next === "#") {
-          skipLine();
-          state = " ";
-          if (token || quoted) break;
         } else if (state === "c") {
           if (punctuation.includes(next)) token += next;
           else {
@@ -379,7 +375,7 @@ function shlex(text, whitespaceSplit, redirects = false) {
       }
     }
     if (eof && !token && !quoted) return tokens;
-    tokens.push(redirects ? { token, operator, leadingTilde, escaped, substitutionRedirect } : token);
+    tokens.push(withMetadata ? { token, operator, quoted, leadingTilde, escaped, substitutionRedirect } : token);
     if (eof) return tokens;
   }
 }
@@ -449,27 +445,17 @@ function pollsGithub(command) {
 
 function shellCommands(command) {
   if (typeof command !== "string") throw new TypeError("command must be a string");
-  const raw = [];
-  for (const token of shlex(command, true)) {
-    if (token && punctuationOnly(token)) raw.push(...token);
-    else raw.push(token);
-  }
-  const tokens = [];
-  for (let index = 0; index < raw.length;) {
-    if (raw[index] === "&" && raw[index + 1] === "&") {
-      tokens.push("&&");
-      index += 2;
-    } else if (raw[index] === "|" && raw[index + 1] === "|") {
-      tokens.push("||");
-      index += 2;
-    } else tokens.push(raw[index++]);
-  }
-  const separators = new Set([";", "|", "&", "&&", "||", "(", ")", "\n", "do", "then", "!", "while", "until"]);
+  const tokens = shlex(command, true, false, true).flatMap((word) => word.operator
+    ? word.token.match(/&&|\|\||./gs).map((token) => ({ token, operator: true }))
+    : [word]);
+  const controlWords = new Set(["if", "then", "elif", "else", "fi", "while", "until", "do", "done", "!"]);
   const commands = [];
   let current = [];
   let cdPrefix = null;
-  for (const token of tokens) {
-    if (separators.has(token)) {
+  for (const { token, operator, quoted, escaped } of tokens) {
+    // Reserved words only have shell meaning in command position and when unquoted.
+    if (!current.length && !quoted && !escaped && controlWords.has(token)) continue;
+    if (operator) {
       if ((token === "&&" || token === "||") && current.length && current[0] === "cd") {
         cdPrefix = [...current, token];
         current = [];
@@ -1490,7 +1476,7 @@ function readOnlyGithubApiHeader(header) {
 }
 
 function readOnlyGithubApi(args) {
-  if (args.includes("--")) return false;
+  if (args.some((arg) => arg === "--" || /[$`\r\n]/.test(arg))) return false;
   let hasPath = false;
   for (let index = 0; index < args.length; index++) {
     const word = args[index];

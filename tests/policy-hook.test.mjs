@@ -221,6 +221,7 @@ describe("policy hook", () => {
     "repos/o/r --silent",
     "repos/o/r --jq .name",
     "repos/o/r --jq=.name",
+    "repos/o/r --jq then",
     "repos/o/r -q .name",
     "repos/o/r --template .name",
     "repos/o/r --template=.name",
@@ -275,6 +276,22 @@ describe("policy hook", () => {
     "repos/o/r --cache=2d",
     "repos/o/r --hostname https://example.test",
     "repos/o/r --hostname=example.test:443",
+    "repos/o/r then",
+    "repos/o/r then -X POST",
+    "then -X POST",
+    "repos/o/r do",
+    "repos/o/r done",
+    "repos/o/r fi",
+    "repos/o/r else",
+    "repos/o/r elif",
+    'repos/o/r "|" -X POST',
+    'repos/o/r --jq "$(touch x)"',
+    'repos/o/r --template "`touch x`"',
+    "repos/o/r --jq .name#$(touch x)",
+    "repos/o/r --jq '$(touch x)'",
+    "repos/o/r --template '`touch x`'",
+    "repos/o/r --jq '.name\n.name'",
+    "repos/o/r --jq .name\r",
     "--paginate",
     "''",
     "repos/o/r extra",
@@ -322,6 +339,20 @@ describe("policy hook", () => {
     for (const command of shellReads) assert.equal(call("Bash", { command }, "fast"), null, command);
     for (const command of githubApiReads) assert.equal(call("Bash", { command }, "fast"), null, command);
     for (const command of rejectedGithubApiCommands) {
+      assert.match(call("Bash", { command }, "fast").permissionDecisionReason, readOnlyDenial, command);
+    }
+    for (const command of [
+      "if gh api repos/o/r; then gh api rate_limit; fi",
+      "for repo in example; do gh api repos/o/r; done",
+      "gh api repos/o/r --jq '(.name | tostring)'",
+    ]) {
+      assert.equal(call("Bash", { command }, "fast"), null, command);
+    }
+    for (const command of [
+      "if gh api repos/o/r -X POST; then pwd; fi",
+      "if false; then pwd; else gh api repos/o/r -X POST; fi",
+      "for repo in example; do gh api repos/o/r -X POST; done",
+    ]) {
       assert.match(call("Bash", { command }, "fast").permissionDecisionReason, readOnlyDenial, command);
     }
   });
