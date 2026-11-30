@@ -147,7 +147,7 @@ State-of-work: open PRs <#n@sha>, ...; holds none | <item>; next action <one lin
 The Infra `lane-freshness` job is the sole idle `/compact` sender. It may send once per idle period to an enrolled Manager only when all of these conditions hold.
 
 - The Manager has been idle for at least 30 minutes.
-- The latest known context size for that session is above 100,000 tokens and the reading is current.
+- The latest known context size for that session is above the harness threshold — 100,000 tokens for Codex and Claude Code, 250,000 tokens for Antigravity — and the reading is current.
 - There is no running turn, pending question, or queued message.
 - The target's native harness supports compaction through the command being sent.
 
