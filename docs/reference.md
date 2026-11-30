@@ -14,6 +14,8 @@ The current interactive session is the **Manager**, using the model the user pic
 
 Agent Workbench covers user and machine instructions and Manager/Worker scope, distributed globally. Repository-committed conventions (pinned skills, the generated shared section of `AGENTS.md`, `.claude` projections and generated `.githooks`) stay owned by each repository's tooling and sync process. Agent Workbench never writes into managed repos.
 
+`awb status --json` reports the release that last applied the setup in `installed_release` and the release of the running setup code in `available_release`. Older setup records have `installed_release: null` until the next install. The legacy `installed_version` and `available_version` fields report the setup state version (currently the string `"1"`). The state file separately tracks its ownership schema.
+
 ## Profiles and Worker ladder
 
 Workers use a configurable ladder. L1 is for bounded work with a small, fast, low-cost model. Research, spikes, and architecture start at L2, which uses a capable general model. L3 is for the strongest model and needs the user's approval for each task. The default Claude mapping is Haiku medium at L1, Sonnet medium at L2, and Opus medium at L3. The optional `codex` profile maps Luna medium and Haiku medium to L1, Sol medium and Sonnet medium to L2, and Opus medium to L3; Terra is opt-in outside the ladder. Haiku, Sonnet, and Opus are Anthropic's small, mid-size, and largest Claude models. Map any models from a gateway or another harness to levels in `workers.yml`. A Claude Manager runs Codex tiers through sandboxed `codex exec` unless a user override supplies a gateway route. Each tier's `timeout_s` (7200 s by default) is a ceiling; the Manager sizes each dispatch timeout to the task. Escalation needs evidence; moving to the next listed tier needs a recorded reason.
@@ -75,7 +77,7 @@ Antigravity CLI can use a workspace `PreToolUse` hook with the installed `policy
 
 A corrupt WB_MSG send-counter file causes Antigravity to deny a `t3_thread_send` that needs a stamp rather than send it unstamped.
 
-To register it in one workspace, run `awb install --antigravity --workspace PATH` and select the hook in Antigravity before activation. The same command upgrades unchanged, previously owned registrations, including the earlier Manager matcher that lacks ACP file tool names. If the registration is missing `--workers` or its `workers.json` cannot be read, T3 delegation is denied; rerun the workspace install command. Plain install and update do not register or upgrade workspace hooks. Remove the workspace registration with `awb uninstall --antigravity --workspace PATH`.
+Run `awb install --antigravity` to enable shared instructions account-wide. To also register the policy hook for a workspace, add `--workspace PATH` and select the hook in Antigravity before activation. Both plain install and update refresh tracked, unchanged workspace registrations, including the earlier Manager matcher that lacks ACP file tool names. If the registration is missing `--workers` or its `workers.json` cannot be read, T3 delegation is denied. Rerun the workspace install command to repair the registration. Remove the workspace registration with `awb uninstall --antigravity --workspace PATH`.
 
 
 ### Read-only Worker hooks
@@ -160,6 +162,8 @@ Managers can use one-shot shell reads for GitHub status and CI logs within the f
 The file contains only these fields. Command text, tool arguments, full paths, and message content are excluded. A write error leaves the decision intact. A denial on an unenrolled top-level Codex session or Antigravity thread logs `unknown` and tells the session which ID to enrol.
 
 ### Enrol a native Codex Manager
+
+Set `reasoningEffort: medium` in the T3 thread's Codex model options when setting up a Manager, unless the user picks a different effort. Enrolment grants the Manager role and leaves the thread's model options as configured.
 
 After upgrading, run `awb install` and trust the new hook entries with `/hooks` or, for the default Codex home, `awb trust`. If the previous install still had the managed `Read|Grep|Glob` entry, removing it shifts later entries. Use `/hooks` to re-trust all entries, including hooks installed by other tools.
 

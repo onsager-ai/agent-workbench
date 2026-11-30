@@ -1023,6 +1023,30 @@ describe("workbench setup", () => {
     assert.equal(f.run("version").stdout.trim(), release);
   });
 
+  test("status reports the installed and available releases separately from state versions", () => {
+    const f = new Fixture();
+    f.run("install");
+    const release = f.run("version").stdout.trim();
+    const { release: installedRelease, ...legacyState } = f.stateJson();
+    assert.equal(installedRelease, release);
+    const statePath = path.join(f.state, "state.json");
+    const status = () => JSON.parse(f.run("status").stdout);
+    const fresh = status();
+    assert.equal(fresh.installed_version, "1");
+    assert.equal(fresh.available_version, "1");
+    assert.equal(fresh.installed_release, release);
+    assert.equal(fresh.available_release, release);
+
+    const olderRelease = "0.0.1";
+    f.write(statePath, JSON.stringify({ ...legacyState, release: olderRelease }));
+    assert.equal(status().installed_release, olderRelease);
+    f.write(statePath, JSON.stringify(legacyState));
+    assert.equal(status().installed_release, null);
+    assert.equal(status().available_release, release);
+    f.run("install");
+    assert.equal(status().installed_release, release);
+  });
+
   test("template update preserves private positions and bytes", () => {
     const f = new Fixture();
     f.run("install");
@@ -1293,6 +1317,19 @@ describe("workbench setup", () => {
       "  gateway/gpt-6.2-sol   GPT-6.2 Sol  medium/high\n" });
     assert.ok(!warnings.includes("is absent"));
     assert.ok(!warnings.includes("is not listed"));
+  });
+
+  test("catalog validation matches both Codex prefixes in either direction", () => {
+    const f = new Fixture();
+    f.installOrchestration({ profile: "codex", profiles: { codex: { tiers: {
+      luna: { claude_route: "codex/gpt-6-luna" },
+      terra: { claude_route: "onsager/codex/gpt-6.1-terra" },
+      sol: { claude_route: "onsager/codex/gpt-6.2-sol", effort: "xhigh" } } } } });
+    const { warnings } = inspectCatalog(f, { stdout:
+      "onsager/codex/gpt-6-luna  GPT-6 Luna  medium/high\n" +
+      "codex/gpt-6.1-terra  GPT-6.1 Terra  medium/high\n" +
+      "codex/gpt-6.2-sol  GPT-6.2 Sol  medium/high\n" });
+    assert.equal(warnings, "warning: sol tier effort 'xhigh' is not listed for 'onsager/codex/gpt-6.2-sol' by magpie models claude");
   });
 
   test("the documented neutral override generates aliases and supports a pinned fallback", () => {

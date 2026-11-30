@@ -1117,7 +1117,8 @@ export class Setup {
       }
     }
     for (const [name, [model, effort]] of Object.entries(targets)) {
-      const efforts = catalog.get(model);
+      // Suffix indexing also records onsager/codex/<id> as codex/<id>.
+      const efforts = catalog.get(model.replace(/^onsager\/(?=codex\/)/, ""));
       if (efforts === undefined) {
         console.error(`warning: ${name} tier model '${model}' is absent from magpie models claude`);
       } else if (!efforts.has(effort)) {
@@ -1575,6 +1576,7 @@ export class Setup {
           || (has(state, "created") && (!isDict(state.created) ||
             ["shared", "codex", "claude"].some((name) => typeof state.created[name] !== "boolean")))
           || typeof need(state, "version") !== "string"
+          || (has(state, "release") && typeof state.release !== "string")
           || typeof need(state, "template_hash") !== "string"
           || digest(Buffer.from(need(state, "block_text"), "utf8")) !== state.block_hash
           || typeof need(state, "import_added") !== "boolean"
@@ -1925,7 +1927,7 @@ export class Setup {
       const record = {
         workers_hash: workersBytes ? digest(workersBytes) : null,
         native: nativeRecord, hooks: hookRecord, codex_hooks: codexHookRecord, codex_trust: codexTrustRecord,
-        schema: 2, version: VERSION, template_hash: digest(template),
+        schema: 2, version: VERSION, release: RELEASE, template_hash: digest(template),
         personal_block: personalBlock !== null ? { hash: digest(personalBlock), text: personalBlock.toString("utf8") } : null,
         personal_files: [...(bundle && present(this.personalWorkers) ? ["workers.yml"] : []),
           ...(personalBlock !== null ? ["AGENTS.md"] : [])],
@@ -2075,6 +2077,7 @@ export class Setup {
     const workersStatus = workersDrift ? `${workersDrift} (${workersRecovery})` : state.workers_hash ? "applied" : "not installed";
     const report = {
       installed_version: state.version, available_version: VERSION,
+      installed_release: state.release ?? null, available_release: RELEASE,
       installed_template_hash: state.template_hash,
       available_template_hash: digest(template),
       native_settings: nativeStatus, hooks: hookStatus, codex_hooks: codexHookStatus,

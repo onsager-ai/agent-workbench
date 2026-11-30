@@ -19,6 +19,8 @@ Only one active Manager thread holds a given title. When a Manager thread is set
 
 ## Register and catch up
 
+For a new native Codex Manager, use `reasoningEffort: medium` in the T3 thread's model options unless the user chooses another effort. Follow [Codex Manager enrolment](../../../docs/reference.md#enrol-a-native-codex-manager) to register the thread.
+
 1. Use `t3_thread_update` to keep the thread title in the [session naming](#session-naming) format. Post a `kind=decision` WB_MSG message in your own thread stating its role, scope and acting task owner. When a native address exists, add it to the text, such as `native=claude-code:<name>` using the session name `ListAgents` reports for itself. A title is a discovery hint; verify the role message before sending to a peer.
 2. Discover threads with `t3_thread_list` and `t3_thread_search`; use `t3_thread_read` before answering about a thread. Read relevant registered Managers and known thread references from prior checkpoints. Pull global decisions from Managers and project/task information from Managers sharing the canonical repository/issue/task identity. Local paths are not cross-machine scope identifiers.
 3. For another machine, use `t3_environment_links` to list linked machines and pass the machine's `environmentId` to T3 tools. If a machine the user names is not linked, call `t3_environment_link` with a `hint` from the user's words; never ask for a pairing code in chat. If T3 cannot reach it, report the gap. SSH is an acceptable user-chosen fallback for setup, not Manager synchronization.

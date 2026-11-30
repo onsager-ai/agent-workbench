@@ -32,6 +32,29 @@ jobs:
               return;
             }
 
+            // Exempt only a complete, matching version replacement in both release files.
+            const versionReplacement = (filename, versionLine) => {
+              const file = files.find((entry) => entry.filename === filename);
+              if (file?.status !== "modified" || file.previous_filename ||
+                  file.additions !== 1 || file.deletions !== 1 || typeof file.patch !== "string") return;
+              const [header, ...lines] = file.patch.replace(/\n$/, "").split("\n");
+              const hunk = /^@@ -[1-9]\d*(?:,(\d+))? \+[1-9]\d*(?:,(\d+))? @@(?: .*)?$/.exec(header);
+              if (!hunk || !hunk.slice(1).every((count) => Number(count ?? 1) === lines.length - 1)) return;
+              const index = lines.findIndex((line) => !line.startsWith(" "));
+              if (index < 0 || !lines[index].startsWith("-") || !lines[index + 1]?.startsWith("+") ||
+                  !lines.slice(index + 2).every((line) => line.startsWith(" "))) return;
+              const before = versionLine.exec(lines[index].slice(1))?.[1];
+              const after = versionLine.exec(lines[index + 1].slice(1))?.[1];
+              if (before && after && before !== after) return [before, after];
+            };
+            if (files.length === 2 && pr.changed_files === 2) {
+              const packageVersions = versionReplacement("package.json", /^  "version": "(\d+\.\d+\.\d+)",$/);
+              const scriptVersions = versionReplacement("skills/workbench-setup/scripts/workbench.mjs",
+                /^export const RELEASE = "(\d+\.\d+\.\d+)";$/);
+              if (packageVersions && scriptVersions &&
+                  packageVersions.every((version, index) => version === scriptVersions[index])) return;
+            }
+
             const body = (pr.body ?? "").replace(/<!--[\s\S]*?-->/g, "");
             const decisions = body.split(/\r?\n/).map((line) => line.trim())
               .filter((line) => /^Owner decisions:/i.test(line));
