@@ -67,7 +67,7 @@ export function delegateTier(file, event, { model, providerInstanceId, driverKin
 }
 
 
-export async function t3Thread(id, { byCodexSession = false } = {}) {
+export async function t3Thread(id, { sessionDriver } = {}) {
   if (!id) return undefined;
   try {
     const home = process.env.T3CODE_HOME || path.join(os.homedir(), ".t3");
@@ -76,7 +76,7 @@ export async function t3Thread(id, { byCodexSession = false } = {}) {
     const { DatabaseSync } = await import("node:sqlite");
     const db = new DatabaseSync(file, { readOnly: true });
     try {
-      return db.prepare(`
+      const lookup = db.prepare(`
         SELECT thread_id AS threadId,
                json_type(payload_json, '$.lineage') AS lineage,
                json_type(payload_json, '$.lineage.relationshipToParent') AS relationshipType,
@@ -85,14 +85,15 @@ export async function t3Thread(id, { byCodexSession = false } = {}) {
                json_extract(payload_json, '$.providerInstanceId') AS providerInstanceId,
                json_extract(payload_json, '$.modelSelection.model') AS model
         FROM orchestration_v2_projection_threads
-        WHERE thread_id = ${byCodexSession ? `(
+        WHERE thread_id = ${sessionDriver ? `(
           SELECT min(thread_id) FROM orchestration_v2_projection_provider_threads
-          WHERE driver = 'codex' AND owner_node_id IS NULL
+          WHERE driver = ? AND owner_node_id IS NULL
             AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ?
           HAVING count(DISTINCT thread_id) = 1
         )` : "?"}
         LIMIT 1
-      `).get(id);
+      `);
+      return sessionDriver ? lookup.get(sessionDriver, id) : lookup.get(id);
     } finally {
       db.close();
     }

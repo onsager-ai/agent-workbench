@@ -1375,6 +1375,31 @@ describe("workbench setup", () => {
     }
   });
 
+  test("the installer defaults and validates observer thread lists and resolves profile inheritance", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const installed = () => f.json(path.join(f.state, "workers.json"));
+    assert.deepEqual(installed().base.policy.observer_threads, []);
+    assert.deepEqual(installed().profiles.codex.policy.observer_threads, []);
+
+    const configure = (value, profiles) => f.write(f.overridePath, JSON.stringify({ policy: { observer_threads: value }, profiles }));
+    const threads = ["example-observer-thread"];
+    configure(threads);
+    f.run("install");
+    assert.deepEqual(installed().base.policy.observer_threads, threads);
+    assert.deepEqual(installed().profiles.codex.policy.observer_threads, threads);
+
+    configure(threads, { codex: { policy: { observer_threads: [] } } });
+    f.run("install");
+    assert.deepEqual(installed().profiles.codex.policy.observer_threads, []);
+
+    for (const value of [null, {}, "example-observer-thread", [null], [42], [""], [" \t"]]) {
+      configure(value);
+      assert.match(f.run("install", [], false).stderr, /policy\.observer_threads must be a list of nonblank T3 thread ID strings/);
+    }
+  });
+
   test("the installer validates Manager model pairs and resolves profile inheritance", () => {
     const f = new Fixture();
     f.installOrchestration();

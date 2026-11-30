@@ -1180,6 +1180,22 @@ function appendDenial(host, tool, rule, role, cwd) {
   }
 }
 
+async function isObserverThread(workers, event, thread, sessionDriver) {
+  try {
+    const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
+    const threads = config.policy.observer_threads;
+    if (!Array.isArray(threads) || !threads.length) return false;
+    if (sessionDriver) {
+      const row = await t3Thread(event.session_id, { sessionDriver });
+      return topLevelT3Thread(row) && (!thread || thread === row.threadId) && threads.includes(row.threadId);
+    }
+    if (thread) return threads.includes(thread);
+  } catch {
+    // Missing or unreadable policy leaves the counted-work limit in effect.
+  }
+  return false;
+}
+
 function managerStatePath(event) {
   return isSessionId(event.session_id) ? path.join(policyStateDirectory(), "manager-turns", `${event.session_id}.json`) : null;
 }
@@ -1590,6 +1606,7 @@ async function main() {
     let event = JSON.parse(fs.readFileSync(0, "utf8"));
     if (!isDict(event)) return;
     logCwd = typeof event.cwd === "string" ? event.cwd : undefined;
+    const thread = process.env.T3CODE_THREAD_ID?.trim();
     let agyManager = false;
     let agyThread;
     let agyTurn;
@@ -1601,7 +1618,6 @@ async function main() {
       logTool = toolCall.name;
       if (tool === "run_command" && typeof args.Cwd === "string") logCwd = args.Cwd;
       if (tool === "mcp__t3_code__delegate_task" && !isDict(args.target)) args.target = {};
-      const thread = process.env.T3CODE_THREAD_ID?.trim();
       agyThread = await t3Thread(thread);
       agyManager = antigravityManager(thread, agyThread);
       agyRoleResolved = true;
@@ -1636,7 +1652,7 @@ async function main() {
     const sessions = enrolment?.sessions;
     const threads = enrolment?.threads;
     const sessionEnrolled = Array.isArray(sessions) && sessions.every(isSessionId) && sessions.includes(event.session_id);
-    const codexThread = codexTopLevel && !sessionEnrolled ? await t3Thread(event.session_id, { byCodexSession: true }) : undefined;
+    const codexThread = codexTopLevel && !sessionEnrolled ? await t3Thread(event.session_id, { sessionDriver: "codex" }) : undefined;
     const threadEnrolled = topLevelT3Thread(codexThread) && Array.isArray(threads) && threads.every(isT3ThreadId) &&
       threads.includes(codexThread.threadId);
     const codexManager = sessionEnrolled || threadEnrolled;
@@ -1803,7 +1819,7 @@ async function main() {
           let thread;
           if (codex) {
             // Session-enrolled Managers can resolve their role without a thread; schedules cannot.
-            const row = codexThread ?? await t3Thread(event.session_id, { byCodexSession: true });
+            const row = codexThread ?? await t3Thread(event.session_id, { sessionDriver: "codex" });
             if (topLevelT3Thread(row)) thread = row.threadId;
           } else {
             thread = process.env.T3CODE_THREAD_ID?.trim();
@@ -1845,7 +1861,8 @@ async function main() {
     if (!decision && mainLoop && !managerState.worker && !workApproved() && typeof tool === "string" &&
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd(), host) &&
         !isScheduleTask && !COUNT_EXEMPT.test(codex ? canonicalTool : tool) &&
-        !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite)) {
+        !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite) &&
+        !await isObserverThread(workers, event, thread, agy ? undefined : codex ? "codex" : "claudeAgent")) {
       try {
         managerState = updateManagerState(stateFile, (current) => current.turn !== managerState.turn
           ? current : { ...current, count: current.count + 1 });

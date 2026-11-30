@@ -197,7 +197,7 @@ function validateWorkerShape(config, { profile = false } = {}) {
   }
   if (has(config, "policy")) {
     keys(config.policy, ["max_auto_rework", "context", "stop_classifier", "browser", "schedules", "manager_models",
-      "manager_threads", "manager_model_pairs", "one_shot_jobs", "chief_pm"], "policy");
+      "manager_threads", "observer_threads", "manager_model_pairs", "one_shot_jobs", "chief_pm"], "policy");
     if (has(config.policy, "chief_pm")) {
       const chief = config.policy.chief_pm;
       keys(chief, ["environment", "thread"], "policy.chief_pm");
@@ -225,10 +225,11 @@ function validateWorkerShape(config, { profile = false } = {}) {
         throw new Conflict("policy.manager_models must be a list of nonblank model strings; correct it in workers.yml");
       }
     }
-    if (has(config.policy, "manager_threads")) {
-      const { manager_threads } = config.policy;
-      if (!Array.isArray(manager_threads) || manager_threads.some((id) => typeof id !== "string" || !id.trim())) {
-        throw new Conflict("policy.manager_threads must be a list of nonblank T3 thread ID strings; correct it in workers.yml");
+    for (const key of ["manager_threads", "observer_threads"]) {
+      if (!has(config.policy, key)) continue;
+      const threads = config.policy[key];
+      if (!Array.isArray(threads) || threads.some((id) => typeof id !== "string" || !id.trim())) {
+        throw new Conflict(`policy.${key} must be a list of nonblank T3 thread ID strings; correct it in workers.yml`);
       }
     }
     if (has(config.policy, "manager_model_pairs")) {
@@ -425,6 +426,7 @@ export function resolveWorkerConfig(config) {
   if (!isInt(policy.max_auto_rework) || policy.max_auto_rework < 0) {
     throw new Conflict("policy.max_auto_rework must be a nonnegative integer; correct it in workers.yml");
   }
+  policy.observer_threads ??= [];
   const context = policy.context ?? {};
   for (const key of CONTEXT_INTEGER_KEYS) {
     const value = context[key];
