@@ -99,6 +99,8 @@ Use `--kind decision|blocker|alert` and `--summary` with up to 300 characters. D
 
 A `kind=decision` from the Chief PM that quotes an owner answer and links its source item is the owner's answer. Verify it in that thread's activity view, where answers to question dialogs appear. When you relay any owner answer, quote it and link its source.
 
+For a secret the user must supply, the Manager prepares the setup, follows the owner action routing above, and confirms the user is ready before calling `request_secret`. Workers report which secret is needed to their Manager. Only Managers call `request_secret`.
+
 ### Lane status and alerts
 
 When a Chief PM Manager is registered, each Manager keeps its lane status current in Ostrom and keeps a handover record in its own thread. Record one block per lane, each ending with a footer line `-- WB_MSG kind=status sent=<YYYY-MM-DDTHH:MMZ>`, in this form, with every field present:

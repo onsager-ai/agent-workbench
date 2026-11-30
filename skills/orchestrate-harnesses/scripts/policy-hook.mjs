@@ -28,13 +28,15 @@ const RULE = {
   managerWorkLimit: "manager-work-limit", managerEdit: "manager-edit", managerShellWrite: "manager-shell-write",
   codexShellApproval: "codex-shell-approval", modelOverride: "model-override", inheritedModel: "inherited-model",
   nativeSubagent: "native-subagent", managerTurnReset: "manager-turn-reset", managerTurnUpdate: "manager-turn-update",
-  readOnlyWorker: "read-only-worker", prWatchTarget: "pr-watch-target", workerAutomation: "worker-automation",
+  readOnlyWorker: "read-only-worker", workerSecret: "worker-secret", prWatchTarget: "pr-watch-target", workerAutomation: "worker-automation",
   unknownAutomation: "unknown-automation", oneShotJob: "one-shot-job", oneShotState: "one-shot-state", policyError: "policy-error",
   chiefInbox: "chief-inbox",
 };
 const T3_MODEL = "Set target.model (and effort in target.options) for the Worker tier you chose " +
   "before dispatching with delegate_task.";
-const READ_ONLY_STAMP = "This Worker is read-only: no file edits, commits, pushes, PRs, or state changes.";
+const READ_ONLY_STAMP = "This Worker is read-only: no file writes or edits (including write_file and edit_file), commits, pushes, PRs, or other state changes. " +
+  "Do not use heredocs, python3 or node scripts, git fetch, or shell redirections. " +
+  "Use native read tools or simple read-only commands. Return drafted text or reports in your reply without writing them to disk.";
 const THREAD_LAUNCH = "Managers may launch a top-level T3 thread only when the user requests one; " +
   "set nonblank environmentId and projectId and select an exact configured model. " +
   "For models listed in policy.manager_models, quote the user's approval in the launch text as `L3 approval: <link to the approval>`. " +
@@ -58,7 +60,7 @@ const AGY_EDITS = new Set([
 const AGY_SUBAGENTS = new Set(["invoke_subagent", "define_subagent", "swarm", "run_workflow"]);
 const MANAGER_APPROVAL = "Manager work approval: <link to a Chief PM or owner message>";
 const OBSERVATION_COUNT_EXEMPT = /^mcp__t3[-_]code__(?:t3_thread_list|t3_thread_read|t3_thread_search|t3_environment_links)$/;
-const COUNT_EXEMPT = /^(?:mcp__t3[-_]code__)?(?:t3_thread_send|t3_thread_configure|schedule_task|list_scheduled_tasks|delete_scheduled_task|watch_pull_request|t3_queue|send_to_user|t3_pending_request|t3_background_wait|orchestrator_capabilities|task_status|task_cancel|t3_thread_wait|SendMessage|TaskStop|Agent|Task|spawn_agent|delegate_task|AskUserQuestion|ToolSearch|pull_request_merge|pull_request_review|pull_request_respond|link_pull_requests?|unwatch_pull_request|pull_request_create)$/;
+const COUNT_EXEMPT = /^(?:mcp__t3[-_]code__)?(?:t3_thread_send|t3_thread_configure|schedule_task|list_scheduled_tasks|delete_scheduled_task|CronDelete|t3_preview_list|t3_preview_close|watch_pull_request|t3_queue|send_to_user|t3_pending_request|t3_background_wait|orchestrator_capabilities|task_status|task_cancel|t3_thread_wait|SendMessage|TaskStop|Agent|Task|spawn_agent|delegate_task|AskUserQuestion|ToolSearch|pull_request_merge|pull_request_review|pull_request_respond|link_pull_requests?|unwatch_pull_request|pull_request_create)$/;
 const MUTATING_GIT = new Set(["commit", "push", "tag", "merge", "rebase", "reset", "checkout", "switch", "stash", "add"]);
 const APPROVAL_LINE = "Get it first (through the Chief PM when one is registered), then add a line " +
   "`L3 approval: <link to the approval>` to the brief and retry.";
@@ -779,7 +781,7 @@ function checkDelegation(workers, event, input, { stampRole, requireTier = false
         : { ...options, reasoningEffort: effort.effort } };
     }
   }
-  const extra = tier?.stamp ?? (readOnly ? READ_ONLY_STAMP : "");
+  const extra = [readOnly ? READ_ONLY_STAMP : "", tier?.stamp].filter(Boolean).join("\n");
   if (!stampRole && !extra) return update;
   const task = typeof input.task === "string" ? input.task : "";
   const role = /^Role: Worker$/m;
@@ -1303,8 +1305,9 @@ function updateManagerState(file, update) {
   });
 }
 
-function managerGateReason(what, file) {
-  return `${what} is blocked. Send this step to an L1/L2 Worker (luna first, then sol). ` +
+function managerGateReason(what, file, workLimit = false) {
+  return `${what} is blocked. ${workLimit ? "Batch small reads before reaching the limit. " : ""}` +
+    "Send this step to an L1/L2 Worker (luna first, then sol). " +
     `A turn whose first message has \`${MANAGER_APPROVAL}\` passes the gate. State file: ${file ?? "invalid session_id"}.`;
 }
 
@@ -1489,11 +1492,15 @@ function isOneShotGithubRead(command) {
     const [, group, operation, ...args] = shlex(command, true);
     if (group === "api") return readOnlyGithubApi([operation, ...args].filter((word) => word !== undefined));
     if (args.some((word) => /^(?:--(?:watch|web)(?:=|$)|-w)/.test(word))) return false;
-    return (group === "pr" && ["view", "checks"].includes(operation)) ||
-      (group === "run" && ["view", "list"].includes(operation));
+    return (group === "pr" && ["view", "checks", "list"].includes(operation)) ||
+      ((group === "issue" || group === "run") && ["view", "list"].includes(operation));
   } catch {
     return false;
   }
+}
+
+function isReadOnlyWorkbenchCommand(command) {
+  return /^[ \t]*(?:agent-workbench|awb)[ \t]+(?:workers|version|(?:status|lanes)(?:[ \t]+--json)?|ops[ \t]+thermal[ \t]+now)[ \t]*(?![\s\S])/.test(command);
 }
 
 // A single argv-style command. Quoted text may contain shell punctuation, but
@@ -1760,11 +1767,14 @@ async function main() {
     const standaloneProgram = isShell ? STANDALONE_SHELL.exec(shellCommand)?.[1] : undefined;
     const managerGoalCommand = mainLoop && !workerContext && standaloneProgram === "ostrom-goal";
     if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand &&
-        !isOneShotGithubRead(shellCommand) && !LOCAL_READS.has(standaloneProgram)) {
+        !isOneShotGithubRead(shellCommand) && !isReadOnlyWorkbenchCommand(shellCommand) && !LOCAL_READS.has(standaloneProgram)) {
       const [shellReason, shellRule] = classifyBash(shellCommand, event, false);
       if (shellReason) emitPreToolUse("deny", shellReason, shellRule);
       else emitPreToolUse("deny", "Enrolled Codex Managers need `Manager work approval: <link>` at the start " +
-        "of the turn for shell commands outside the allowed reads; send other shell work to a Worker.", RULE.codexShellApproval);
+        "of the turn for other shell work. Allowed standalone commands are cat, grep, head, ls, pwd, tail, wc, ostrom-goal, " +
+        "awb or agent-workbench with workers, status [--json], version, lanes [--json], or ops thermal now, " +
+        "and gh pr view/checks/list, gh issue view/list, gh run view/list, or read-only gh api. " +
+        "Use a single command without pipes or &&. Send shell work such as rg or git to an L1/L2 Worker.", RULE.codexShellApproval);
       return;
     }
     const isEdit = (agy ? AGY_EDITS : NATIVE_EDITS).has(tool);
@@ -1799,6 +1809,11 @@ async function main() {
     const normalizedTool = typeof tool === "string" ? tool.replaceAll("-", "_") : tool;
     const canonicalTool = codex && typeof normalizedTool === "string"
       ? normalizedTool.replace(/^mcp__t3_code_direct__/, "mcp__t3_code__") : normalizedTool;
+    if (/^(?:mcp__t3_code(?:_direct)?__)?request_secret$/.test(canonicalTool) &&
+        (workerContext || (!codexManager && (codexThread ?? await t3Thread(thread))?.relationship === "subagent"))) {
+      emitPreToolUse("deny", "Workers cannot request secrets from the user. Report which secret is needed to your Manager.", RULE.workerSecret);
+      return;
+    }
     const isDelegateTask = /^mcp__t3_code(?:_direct)?__delegate_task$/.test(normalizedTool);
     const previewTool = browserToolName(tool);
     const browserWorker = () => (agy ? !agyManager : !codexManager && (host !== "claude" || event.agent_id != null)) ||
@@ -1874,7 +1889,7 @@ async function main() {
     }
     if (!decision && mainLoop && !managerState.worker && !workApproved() && typeof tool === "string" &&
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd(), host) &&
-        !isScheduleTask && !COUNT_EXEMPT.test(codex ? canonicalTool : tool) &&
+        !isScheduleTask && !COUNT_EXEMPT.test(previewTool ?? (codex ? canonicalTool : tool)) &&
         !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite) &&
         !await isObserverThread(workers, event, thread, agy ? undefined : codex ? "codex" : "claudeAgent")) {
       try {
@@ -1887,7 +1902,7 @@ async function main() {
       if (!decision && managerState.count > 5) {
         decision = "deny";
         rule = RULE.managerWorkLimit;
-        reason = managerGateReason(`The sixth counted work call (${tool})`, stateFile);
+        reason = managerGateReason(`The sixth counted work call (${tool})`, stateFile, true);
       }
     }
     if (previewTool) {

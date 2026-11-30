@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { createServer } from "node:http";
 import fs from "node:fs";
 import os from "node:os";
@@ -7,6 +8,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 
 import { workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
 
@@ -211,6 +213,9 @@ describe("policy hook", () => {
     "gh api repos/o/r/actions/runs/123/logs",
     "gh api --method GET repos/o/r",
   ];
+  const readOnlyTask = "Role: Worker\nThis Worker is read-only: no file writes or edits (including write_file and edit_file), commits, pushes, PRs, or other state changes. " +
+    "Do not use heredocs, python3 or node scripts, git fetch, or shell redirections. " +
+    "Use native read tools or simple read-only commands. Return drafted text or reports in your reply without writing them to disk.\nReview this change.";
 
   function denialEntries(stateHome = path.join(directory, "state")) {
     const out = path.join(stateHome, "agent-workbench", "denials");
@@ -749,6 +754,20 @@ describe("policy hook", () => {
     assert.equal(call("manager-observation-actions", "Bash", { command: "touch file" }).permissionDecision, "deny");
   });
 
+  test("Manager cleanup and browser list calls stay available after the five counted calls", () => {
+    const session = "manager-cleanup";
+    browserPrompt(session, "Inspect the browser and clean up.");
+    for (let index = 0; index < 5; index++) assert.equal(browserCall(session, "Read"), null);
+    for (const name of ["CronDelete", "mcp__t3-code__t3_preview_list", "mcp__t3_code_direct__t3_preview_close"]) {
+      assert.equal(browserCall(session, name), null, name);
+    }
+    for (const name of ["snapshot", "open", "navigate", "act", "evaluate"]) {
+      const result = preview(session, name);
+      assert.equal(result.permissionDecision, "deny", name);
+      assert.match(result.permissionDecisionReason, /sixth counted work call.*Batch small reads.*L1\/L2 Worker/);
+    }
+  });
+
   test("installed skill startup reads do not use the Manager work allowance", () => {
     const home = path.join(directory, "isolated-home");
     const claude = path.join(home, ".claude");
@@ -1276,10 +1295,15 @@ describe("policy hook", () => {
       session_id: "provider-manager", tool_name: "mcp__t3-code__delegate_task",
       tool_input: { task: "Review this change.", target: providerTarget, ...args },
     }));
-    const task = "Role: Worker\nThis Worker is read-only: no file edits, commits, pushes, PRs, or state changes.\nReview this change.";
+    const task = readOnlyTask;
     assert.deepEqual(delegate(target).updatedInput, { task, target });
     assert.equal(delegate(target, { task: "Role: Worker\nReview this change." }).updatedInput.task, task);
     assert.equal(delegate(target, { task }), null);
+    bundle.base.tiers.remote.stamp = "Review only the assigned files.";
+    fs.writeFileSync(workers, JSON.stringify(bundle));
+    const customizedTask = task.replace("\nReview this change.", "\nReview only the assigned files.\nReview this change.");
+    assert.equal(delegate(target).updatedInput.task, customizedTask);
+    assert.equal(delegate(target, { task: customizedTask }), null);
     for (const model of ["other-model", "example-model", "catalog/example-model[1m]", "remote", "haiku"]) {
       const denied = delegate({ ...target, model });
       assert.equal(denied.permissionDecision, "deny", model);
@@ -1858,6 +1882,23 @@ describe("policy hook", () => {
       assert.equal(antigravity(launch, env).decision, "deny");
     });
 
+    test("a short SQLite lock does not hide an enrolled Manager", async () => {
+      const lock = new Worker(`
+        const { DatabaseSync } = require("node:sqlite");
+        const { parentPort, workerData } = require("node:worker_threads");
+        const db = new DatabaseSync(workerData);
+        db.exec("BEGIN EXCLUSIVE");
+        parentPort.postMessage("locked");
+        setTimeout(() => db.close(), 600);
+      `, { eval: true, workerData: database });
+      try {
+        assert.deepEqual(await once(lock, "message"), ["locked"]);
+        assert.deepEqual(antigravity(launch, env), { decision: "allow" });
+      } finally {
+        await lock.terminate();
+      }
+    });
+
     test("Antigravity Manager installed skill reads are exempt from the work allowance", () => {
       const home = path.join(directory, "agy-home");
       const skill = path.join(home, ".agents/skills/policy/SKILL.md");
@@ -2204,6 +2245,17 @@ describe("policy hook", () => {
       assert.deepEqual(antigravity(call("preview_open"), env), { decision: "allow" });
     });
 
+    test("only the Antigravity Manager can request a secret", () => {
+      const secret = call("request_secret");
+      assert.deepEqual(antigravity(secret, env), { decision: "allow" });
+      for (const thread of [child, writer, "thread-unenrolled"]) {
+        const result = antigravity(secret, { ...env, T3CODE_THREAD_ID: thread });
+        assert.equal(result.decision, "deny", thread);
+        assert.match(result.reason, /Report which secret is needed to your Manager/);
+        assert.equal(denialEntries().at(-1).rule, "worker-secret");
+      }
+    });
+
     test("Antigravity bot browser grants reset without releasing the profile binding", () => {
       configureBrowser();
       const open = call("preview_open", { profileId: BOT, url: BOT_URL, reuseExistingTab: false });
@@ -2277,7 +2329,7 @@ describe("policy hook", () => {
     fs.writeFileSync(workers, JSON.stringify(bundle));
     const target = { providerInstanceId: "example-provider", model: "catalog/example-model" };
     const delegate = (args) => antigravity({ name: "mcp_t3-code_delegate_task", args: { task: "Review this change.", target, ...args } });
-    const stamped = "Role: Worker\nThis Worker is read-only: no file edits, commits, pushes, PRs, or state changes.\nReview this change.";
+    const stamped = readOnlyTask;
     const allow = { decision: "allow", overwrite: { task: stamped } };
     assert.deepEqual(delegate({}), allow);
     assert.deepEqual(delegate({ toolSummary: "Reviewing the change" }), allow);
@@ -2757,8 +2809,7 @@ describe("policy hook", () => {
     test("enrolled Codex Managers can read from the shell and need current approval for other work", () => {
       enrol("manager");
       const nestedPatch = `bash -c ${shellQuote("apply_patch <<'PATCH'\n*** Begin Patch\n*** Add File: task.txt\n+work\n*** End Patch\nPATCH")}`;
-      const reason = "Enrolled Codex Managers need `Manager work approval: <link>` at the start " +
-        "of the turn for shell commands outside the allowed reads; send other shell work to a Worker.";
+      const reason = /Enrolled Codex Managers need `Manager work approval: <link>` at the start/;
       for (const [toolName, key] of [["Bash", "command"], ["exec_command", "command"], ["exec_command", "cmd"]]) {
         const call = (session, command, details) => tool(session, toolName, { [key]: command, workdir: directory }, details);
         prompt("manager");
@@ -2767,10 +2818,10 @@ describe("policy hook", () => {
         }
         assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 3);
         for (const command of [nestedPatch, "git status", "rg text notes.md", "rg --pre=touch text notes.md", "git diff --out=out.txt",
-          "cat notes.md; touch task.txt", 'cat "$(touch task.txt)"']) {
+          "sed -n 1p notes.md", "printenv", "cat notes.md; touch task.txt", 'cat "$(touch task.txt)"']) {
           const decision = call("manager", command);
           assert.equal(decision.permissionDecision, "deny");
-          assert.equal(decision.permissionDecisionReason, reason);
+          assert.match(decision.permissionDecisionReason, reason);
           assert.equal(call("outside", command), null);
           assert.equal(call("manager", command, { agent_id: "child" }), null);
           assert.equal(call("manager", command, { agent_type: "worker" }), null);
@@ -2778,8 +2829,31 @@ describe("policy hook", () => {
         prompt("manager", APPROVED);
         assert.equal(call("manager", "git status"), null);
         assert.match(call("manager", "gh run watch 123").permissionDecisionReason, /watch_pull_request for waiting/);
-        assert.equal(call("manager", nestedPatch, { turn_id: "turn-2" }).permissionDecisionReason, reason);
+        assert.match(call("manager", nestedPatch, { turn_id: "turn-2" }).permissionDecisionReason, reason);
       }
+    });
+
+    test("unapproved Codex Managers can run only exact standalone Workbench reads", () => {
+      enrol("manager");
+      for (const program of ["awb", "agent-workbench"]) {
+        for (const subcommand of ["workers", "status", "status --json", "version", "lanes", "lanes --json", "ops thermal now"]) {
+          prompt("manager");
+          const command = `${program} ${subcommand}`;
+          assert.equal(bash("manager", command), null, command);
+          assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 1);
+        }
+      }
+      for (const command of ["awb update", "awb ops thermal gate -- pwd", "awb ops run-once unregistered-job",
+        "awb workers | head", "awb workers && pwd", "awb workers; pwd", "awb version\npwd", "awb version\n",
+        "awb workers --help", "awb status -h", "awb workers --json", "awb --home elsewhere lanes",
+        "awb --skills-cmd other status", "awb ops thermal now > out.txt", "FOO=bar awb workers", "./awb workers"]) {
+        assert.equal(bash("manager", command).permissionDecision, "deny", command);
+      }
+      const reason = bash("manager", "awb update").permissionDecisionReason;
+      assert.match(reason, /cat, grep, head, ls, pwd, tail, wc, ostrom-goal/);
+      assert.match(reason, /awb or agent-workbench with workers, status \[--json\], version, lanes \[--json\], or ops thermal now/);
+      assert.match(reason, /gh pr view\/checks\/list, gh issue view\/list, gh run view\/list, or read-only gh api/);
+      assert.match(reason, /without pipes or &&.*rg or git.*L1\/L2 Worker/);
     });
 
     test("enrolled Codex Managers can record goals with standalone counted commands", () => {
@@ -2811,7 +2885,7 @@ describe("policy hook", () => {
 
     test("enrolled Codex Managers can use counted one-shot GitHub reads without approval", () => {
       enrol("manager");
-      for (const command of githubReads) {
+      for (const command of [...githubReads, "gh pr list --state open", "gh issue view 1", "gh issue list --limit 10"]) {
         prompt("manager");
         assert.equal(tool("manager", "exec_command", { cmd: command }), null, command);
         assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 1);
@@ -2820,7 +2894,8 @@ describe("policy hook", () => {
         assert.match(bash("manager", command).permissionDecisionReason, /watch_pull_request/);
       }
       for (const command of ["gh api -X DELETE repos/o/r", "gh api repos/o/r -f key=value",
-        "gh pr view 1 > out.txt", "gh pr view 1; touch out.txt", "gh run view $(touch out.txt)"]) {
+        "gh pr merge 1", "gh issue close 1", "gh pr list --web", "gh issue view 1 -w", "gh issue list --web=true",
+        "gh pr view 1 > out.txt", "gh pr view 1; touch out.txt", "gh run view $(touch out.txt)", "gh pr list | head"]) {
         assert.match(bash("manager", command).permissionDecisionReason, /Manager work approval/, command);
       }
     });
@@ -3064,6 +3139,23 @@ describe("policy hook", () => {
         assert.equal(tool("outside", watch, target).permissionDecision, "deny");
         assert.equal(tool("manager", watch, target, { agent_id: "child" }).permissionDecision, "deny");
         assert.equal(tool("manager", watch, target, { agent_type: "worker" }).permissionDecision, "deny");
+      }
+    });
+
+    test("Codex Workers cannot request secrets through either T3 namespace or the bare tool", () => {
+      enrol("manager", "brief-worker");
+      mapCodexSessions("worker-thread", { relationshipToParent: "subagent" }, ["t3-worker"]);
+      prompt("manager");
+      prompt("brief-worker", "Role: Worker\nRun the assigned task.");
+      for (const name of ["mcp__t3_code__request_secret", "mcp__t3_code_direct__request_secret", "request_secret"]) {
+        assert.equal(tool("manager", name), null);
+        for (const [session, details] of [["brief-worker"], ["t3-worker"], ["manager", { agent_id: "child" }],
+          ["manager", { agent_type: "worker" }]]) {
+          const result = tool(session, name, {}, details);
+          assert.equal(result.permissionDecision, "deny", name);
+          assert.match(result.permissionDecisionReason, /Report which secret is needed to your Manager/);
+          assert.equal(denialEntries().at(-1).rule, "worker-secret");
+        }
       }
     });
 

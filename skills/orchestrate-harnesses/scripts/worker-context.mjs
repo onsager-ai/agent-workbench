@@ -74,7 +74,7 @@ export async function t3Thread(id, { sessionDriver } = {}) {
     const file = path.join(home, "userdata", "statev2.sqlite");
     if (!fs.existsSync(file)) return undefined;
     const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(file, { readOnly: true });
+    const db = new DatabaseSync(file, { readOnly: true, timeout: 1000 });
     try {
       const lookup = db.prepare(`
         SELECT thread_id AS threadId,
