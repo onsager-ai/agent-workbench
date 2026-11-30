@@ -1326,6 +1326,9 @@ describe("workbench setup", () => {
       terra: { claude_route: "onsager/codex/gpt-6.1-terra" },
       sol: { claude_route: "onsager/codex/gpt-6.2-sol", effort: "xhigh" } } } } });
     const { warnings } = inspectCatalog(f, { stdout:
+      "auto/claude-haiku-5-5  Claude Haiku 5.5  low/medium\n" +
+      "hub/wokey/claude-sonnet-5-5  Claude Sonnet 5.5  medium/high\n" +
+      "claude/claude-opus-5-5  Claude Opus 5.5  low/medium/high\n" +
       "onsager/codex/gpt-6-luna  GPT-6 Luna  medium/high\n" +
       "codex/gpt-6.1-terra  GPT-6.1 Terra  medium/high\n" +
       "codex/gpt-6.2-sol  GPT-6.2 Sol  medium/high\n" });
