@@ -2896,6 +2896,7 @@ describe("policy hook", () => {
     test("enrolled Codex Managers can use counted one-shot GitHub reads without approval", () => {
       enrol("manager");
       for (const command of [...githubReads, "gh pr list --state open", "gh issue view 1", "gh issue list --limit 10",
+        "gh\tpr list --label 'help wanted'", 'gh issue list --label "good first issue"', "gh issue view 1 --json title --jq .title",
         "gh issue view -- -cw", "gh issue view -- --web"]) {
         prompt("manager");
         assert.equal(tool("manager", "exec_command", { cmd: command }), null, command);
@@ -2908,6 +2909,17 @@ describe("policy hook", () => {
         "gh pr merge 1", "gh issue close 1", "gh pr list --web", "gh issue view 1 -w", "gh issue list --web=true",
         "gh issue view 1 -cw", "gh pr list -aw", "gh issue list --label -- --web",
         "gh pr view 1 > out.txt", "gh pr view 1; touch out.txt", "gh run view $(touch out.txt)", "gh pr list | head"]) {
+        assert.match(bash("manager", command).permissionDecisionReason, /Manager work approval/, command);
+      }
+    });
+
+    test("approval-free GitHub reads reject shell syntax outside the literal argument allowlist", () => {
+      enrol("manager");
+      prompt("manager");
+      for (const command of ["gh pr list --label foo#bar --web", "gh issue view 1 # comment",
+        "gh pr list --label bug --web", "gh pr list\n", "gh issue view 1\ngh pr list", "gh pr list\r",
+        "gh pr list --label $LABEL", 'gh pr list --label "$LABEL"', "gh pr list --label `pwd`",
+        "gh api 'repos/o/r/issues?per_page=1'"]) {
         assert.match(bash("manager", command).permissionDecisionReason, /Manager work approval/, command);
       }
     });

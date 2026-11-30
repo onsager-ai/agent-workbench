@@ -1486,8 +1486,8 @@ function readOnlyGithubApi(args) {
 }
 
 function isOneShotGithubRead(command) {
-  // Codex's shell exception accepts a single gh invocation with no shell expansions or operators.
-  if (/[\n\r$`\\<>;&|()*?\[\]{}]/.test(command) || !/^\s*gh\s/.test(command)) return false;
+  // Accept only plain words and quoted literals so the shell and shlex see the same arguments.
+  if (!/^[ \t]*gh(?:[ \t]+(?:[A-Za-z0-9._/:=,@+-]+|'[A-Za-z0-9 ._/:=,@+-]*'|"[A-Za-z0-9 ._/:=,@+-]*"))+[ \t]*(?![\s\S])/.test(command)) return false;
   try {
     const [, group, operation, ...args] = shlex(command, true);
     if (group === "api") return readOnlyGithubApi([operation, ...args].filter((word) => word !== undefined));
