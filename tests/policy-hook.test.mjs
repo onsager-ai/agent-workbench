@@ -893,7 +893,17 @@ describe("policy hook", () => {
     for (let i = 0; i < 3; i++) assert.equal(call("Read"), null);
     const sixth = call("Bash", { command: "git status" });
     assert.equal(sixth.permissionDecision, "deny");
-    assert.equal(sixth.permissionDecisionReason, `The sixth counted work call (Bash) is blocked. ${guidance}`);
+    assert.equal(sixth.permissionDecisionReason,
+      `The sixth counted work call (Bash) is blocked. Batch small reads before reaching the limit. ${guidance}`);
+  });
+
+  test("Claude Managers can request secrets and Claude subagents cannot", () => {
+    const tool = "mcp__t3-code__request_secret";
+    assert.equal(browserCall("manager-secret", tool), null);
+    const worker = browserCall("manager-secret", tool, {}, { agent_id: "worker" });
+    assert.equal(worker.permissionDecision, "deny");
+    assert.match(worker.permissionDecisionReason, /Report which secret is needed to your Manager/);
+    assert.equal(denialEntries().at(-1).rule, "worker-secret");
   });
 
   test("Worker sessions and subagents bypass the Manager gate; corrupt state is fresh", () => {
@@ -2885,7 +2895,8 @@ describe("policy hook", () => {
 
     test("enrolled Codex Managers can use counted one-shot GitHub reads without approval", () => {
       enrol("manager");
-      for (const command of [...githubReads, "gh pr list --state open", "gh issue view 1", "gh issue list --limit 10"]) {
+      for (const command of [...githubReads, "gh pr list --state open", "gh issue view 1", "gh issue list --limit 10",
+        "gh issue view -- -cw", "gh issue view -- --web"]) {
         prompt("manager");
         assert.equal(tool("manager", "exec_command", { cmd: command }), null, command);
         assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 1);
@@ -2895,6 +2906,7 @@ describe("policy hook", () => {
       }
       for (const command of ["gh api -X DELETE repos/o/r", "gh api repos/o/r -f key=value",
         "gh pr merge 1", "gh issue close 1", "gh pr list --web", "gh issue view 1 -w", "gh issue list --web=true",
+        "gh issue view 1 -cw", "gh pr list -aw", "gh issue list --label -- --web",
         "gh pr view 1 > out.txt", "gh pr view 1; touch out.txt", "gh run view $(touch out.txt)", "gh pr list | head"]) {
         assert.match(bash("manager", command).permissionDecisionReason, /Manager work approval/, command);
       }
@@ -3142,14 +3154,14 @@ describe("policy hook", () => {
       }
     });
 
-    test("Codex Workers cannot request secrets through either T3 namespace or the bare tool", () => {
+    test("only enrolled non-Worker Codex Managers can request secrets through either namespace or the bare tool", () => {
       enrol("manager", "brief-worker");
       mapCodexSessions("worker-thread", { relationshipToParent: "subagent" }, ["t3-worker"]);
       prompt("manager");
       prompt("brief-worker", "Role: Worker\nRun the assigned task.");
       for (const name of ["mcp__t3_code__request_secret", "mcp__t3_code_direct__request_secret", "request_secret"]) {
         assert.equal(tool("manager", name), null);
-        for (const [session, details] of [["brief-worker"], ["t3-worker"], ["manager", { agent_id: "child" }],
+        for (const [session, details] of [["brief-worker"], ["t3-worker"], ["unenrolled"], ["manager", { agent_id: "child" }],
           ["manager", { agent_type: "worker" }]]) {
           const result = tool(session, name, {}, details);
           assert.equal(result.permissionDecision, "deny", name);

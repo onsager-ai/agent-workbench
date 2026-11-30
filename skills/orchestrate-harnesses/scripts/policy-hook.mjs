@@ -1491,7 +1491,15 @@ function isOneShotGithubRead(command) {
   try {
     const [, group, operation, ...args] = shlex(command, true);
     if (group === "api") return readOnlyGithubApi([operation, ...args].filter((word) => word !== undefined));
-    if (args.some((word) => /^(?:--(?:watch|web)(?:=|$)|-w)/.test(word))) return false;
+    for (const [index, word] of args.entries()) {
+      if (word === "--") {
+        // A preceding option can consume `--` as its value, leaving later flags active.
+        const previous = args[index - 1] ?? "";
+        if (index + 1 < args.length && /^-.+/.test(previous) && !previous.includes("=")) return false;
+        break;
+      }
+      if (/^(?:--(?:watch|web)(?:=|$)|-(?!-)[^=]*w)/.test(word)) return false;
+    }
     return (group === "pr" && ["view", "checks", "list"].includes(operation)) ||
       ((group === "issue" || group === "run") && ["view", "list"].includes(operation));
   } catch {
@@ -1810,8 +1818,8 @@ async function main() {
     const canonicalTool = codex && typeof normalizedTool === "string"
       ? normalizedTool.replace(/^mcp__t3_code_direct__/, "mcp__t3_code__") : normalizedTool;
     if (/^(?:mcp__t3_code(?:_direct)?__)?request_secret$/.test(canonicalTool) &&
-        (workerContext || (!codexManager && (codexThread ?? await t3Thread(thread))?.relationship === "subagent"))) {
-      emitPreToolUse("deny", "Workers cannot request secrets from the user. Report which secret is needed to your Manager.", RULE.workerSecret);
+        (workerContext || (codex ? !codexManager : (agyThread ?? await t3Thread(thread))?.relationship === "subagent"))) {
+      emitPreToolUse("deny", "Only Managers can request secrets from the user. Report which secret is needed to your Manager.", RULE.workerSecret);
       return;
     }
     const isDelegateTask = /^mcp__t3_code(?:_direct)?__delegate_task$/.test(normalizedTool);
