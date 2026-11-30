@@ -53,6 +53,22 @@ for (let i = 0; i < argv.length; i += 1) {
 }
 
 const command = args[0] ?? "help";
+if (command === "setup" && (args.includes("--help") || args.includes("-h"))) {
+  console.log(`Usage: awb setup [options]
+
+Install Agent Workbench skills and apply global setup.
+
+Options:
+  --home <path>          Use a selected home directory
+  --skills-cmd <command> Use a skills CLI command instead of npx`);
+  process.exit(0);
+}
+if (command === "version" && (args.includes("--help") || args.includes("-h"))) {
+  console.log(`Usage: awb version
+
+Print the awb version.`);
+  process.exit(0);
+}
 if (command === "version" || command === "--version") {
   console.log(JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version);
   process.exit(0);

@@ -628,7 +628,7 @@ const shimBoilerplate = new Set([
   'if [ -x "$basedir/node.exe" ]; then', 'if [ -n "$exe" ] && [ -x "$basedir/node.exe" ]; then',
   'elif [ -x "$basedir/node" ]; then', 'elif command -v node >/dev/null 2>&1; then',
   'elif [ -n "$exe" ] && command -v node.exe >/dev/null 2>&1; then',
-  ';;', 'esac', 'else', 'fi', 'ret=$?', 'exit $ret',
+  ';;', 'esac', 'else', 'fi', 'ret=$?',
 ]);
 
 function isOwnAwbBin(commandPath) {
@@ -645,9 +645,17 @@ function isOwnAwbBin(commandPath) {
     const directory = followsLinks ? path.dirname(file) : fs.realpathSync(path.dirname(commandPath));
     // Check every exec branch, including the Windows branches in newer pnpm shims.
     let foundTarget = false;
-    for (const rawLine of shim.split("\n")) {
+    const lines = shim.split("\n");
+    const statements = lines.map((rawLine) => rawLine.trim()).filter((line) => line && !line.startsWith("#"));
+    for (let index = 0; index < lines.length; index += 1) {
+      const rawLine = lines[index];
       const line = rawLine.trim();
-      if (!line || line.startsWith("#") || shimBoilerplate.has(line)) continue;
+      if (!line || line.startsWith("#")) continue;
+      if (/^exit (?:\$\?|\$ret)$/.test(line)) {
+        if (!foundTarget || statements.at(-1) !== line) return false;
+        continue;
+      }
+      if (shimBoilerplate.has(line)) continue;
       if (/^export NODE_PATH="(?:\$NODE_PATH:)?[^"$`\\]+(?::\$NODE_PATH)?"$/.test(line)) continue;
       const target = line.match(/^exec[ \t]+(?:node(?:\.exe)?|"\$basedir\/node(?:\.exe)?")[ \t]+"\$basedir(?:_win)?\/((?:[^"$`\\]+\/)?@onsager\/awb\/bin\/awb\.mjs)" "\$@"$/)?.[1];
       if (target === undefined || !isAwbScript(fs.realpathSync(path.resolve(directory, target)))) return false;

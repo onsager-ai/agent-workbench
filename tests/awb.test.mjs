@@ -63,6 +63,20 @@ function installNpmBins(bin) {
   for (const command of ["awb", "agent-workbench"]) fs.symlinkSync(script, path.join(bin, command));
 }
 
+test("setup and version help exit without running setup or printing the version", (t) => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+  const setup = run(f.home, ["--skills-cmd", "/bin/false", "setup", "--help"], f.env);
+  assert.equal(setup.status, 0, setup.stderr);
+  assert.match(setup.stdout, /Usage: awb setup/);
+  assert.equal(fs.existsSync(path.join(f.home, ".agents", "skills")), false);
+
+  const version = run(f.home, ["version", "--help"], f.env);
+  assert.equal(version.status, 0, version.stderr);
+  assert.match(version.stdout, /Usage: awb version/);
+  assert.doesNotMatch(version.stdout, /^\d+\.\d+\.\d+\s*$/);
+});
+
 test("prune reports merged PR cleanup and removes eligible local worktrees on apply", (t) => {
   const f = fixture();
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
@@ -403,6 +417,23 @@ fi
   const uninstall = run(f.home, ["uninstall"], env);
   assert.equal(uninstall.status, 0, uninstall.stderr);
   for (const name of ["awb", "agent-workbench"]) assert.equal(fs.readFileSync(localBin(f.home, name), "utf8"), shim);
+});
+
+test("setup classifies a pnpm shim with an early exit before AWB exec as foreign", (t) => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+  const bin = path.dirname(localBin(f.home, "awb"));
+  installNpmBins(bin);
+  const command = localBin(f.home, "awb");
+  const target = path.relative(bin, fs.realpathSync(command));
+  const shim = `#!/bin/sh\nbasedir=$(dirname "$(echo "$0" | sed -e 's,\\\\,/,g')")\nret=$?\nexit $ret\nexec node "$basedir/${target}" "$@"\n`;
+  fs.unlinkSync(command);
+  fs.writeFileSync(command, shim, { mode: 0o755 });
+  const env = { ...f.env, HOME: f.home, PATH: [bin, path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter) };
+  const setup = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], env);
+  assert.equal(setup.status, 0, setup.stderr);
+  assert.equal(setup.stderr, `warning: foreign awb found at ${command}; use agent-workbench instead.\n`);
+  assert.equal(fs.readFileSync(command, "utf8"), shim);
 });
 
 test("setup treats an awb wrapper with custom commands as foreign", (t) => {
