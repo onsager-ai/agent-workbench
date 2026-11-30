@@ -249,18 +249,33 @@ describe("policy hook", () => {
     for (const command of shellReads) assert.equal(call("Bash", { command }, "fast"), null, command);
   });
 
-  test("denial records contain only metadata and use the thread ID or cwd basename", () => {
-    const call = (tool_name, tool_input, thread) => invoke(JSON.stringify({
-      session_id: "denial-manager", tool_name, tool_input, cwd: "/sensitive/parent/worktree",
-    }), { ...process.env, T3CODE_THREAD_ID: thread });
-    assert.equal(call("Read", { file_path: "/sensitive/input" }, "t3-lane"), null);
-    assert.equal(call("Edit", { file_path: "/sensitive/output", new_string: "private text" }, "t3-lane").permissionDecision, "deny");
-    assert.equal(call("Bash", { command: "echo private-command > /sensitive/file" }, "").permissionDecision, "deny");
-    assert.deepEqual(denialEntries(), [
-      { host: "claude", tool: "Edit", rule: "manager-edit", role: "manager", lane: "t3-lane" },
-      { host: "claude", tool: "Bash", rule: "manager-shell-write", role: "manager", lane: "worktree" },
-    ]);
-  });
+  for (const [host, tool, input, rule, role] of [
+    ["claude", "Edit", { file_path: "notes.md", new_string: "private text" }, "manager-edit", "manager"],
+    ["codex", "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 }, "unknown-automation", "unknown"],
+    ["antigravity", "schedule", { prompt: "private text" }, "worker-automation", "unknown"],
+  ]) {
+    test(`${host} denial records contain only metadata with a validated model and normalized lane`, () => {
+      bundle.profile = "codex";
+      bundle.profiles.codex.policy.manager_models = ["catalog/example-manager"];
+      fs.writeFileSync(workers, JSON.stringify(bundle));
+      const cases = [
+        { model: " CATALOG/Example-Manager ", cwd: path.join(directory, "--Mixed Case__"), expectedModel: "catalog/example-manager", lane: "mixed-case" },
+        { model: "  GPT-6-Test ", cwd: path.parse(directory).root, expectedModel: "gpt-6-test", lane: null },
+        { model: "secret-token-12345", cwd: os.homedir(), expectedModel: null, lane: null },
+      ];
+      for (const [index, { model, cwd }] of cases.entries()) {
+        const session_id = `denial-${host}-${index}`;
+        const event = host === "antigravity"
+          ? { toolCall: { name: tool, args: input }, conversationId: session_id }
+          : { hook_event_name: "PreToolUse", tool_name: tool, tool_input: input };
+        const env = { ...process.env, ...t3Env(session_id), AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
+        const result = run(JSON.stringify({ ...event, session_id, model, cwd }), { env, args: ["--workers", workers, "--host", host] });
+        const output = JSON.parse(result.stdout);
+        assert.equal(host === "antigravity" ? output.decision : output.hookSpecificOutput.permissionDecision, "deny");
+      }
+      assert.deepEqual(denialEntries(), cases.map(({ expectedModel, lane }) => ({ host, tool, rule, role, model: expectedModel, lane })));
+    });
+  }
 
   test("an unwritable denial destination does not change the denial", () => {
     const state = path.join(directory, "state", "agent-workbench");
@@ -1879,10 +1894,10 @@ describe("policy hook", () => {
       assert.ok(antigravity({ name: "swarm" }, unenrolled).reason.endsWith(hint));
       assert.doesNotMatch(antigravity(edit(), { ...env, T3CODE_THREAD_ID: child }).reason, /enrol thread/);
       assert.deepEqual(denialEntries(), [
-        { host: "antigravity", tool: "write_to_file", rule: "read-only-worker", role: "unknown", lane: id },
-        { host: "antigravity", tool: "mcp_t3-code_t3_thread_launch", rule: "thread-launch", role: "unknown", lane: id },
-        { host: "antigravity", tool: "swarm", rule: "native-subagent", role: "unknown", lane: id },
-        { host: "antigravity", tool: "write_to_file", rule: "read-only-worker", role: "worker", lane: child },
+        { host: "antigravity", tool: "write_to_file", rule: "read-only-worker", role: "unknown", model: writerModel, lane: null },
+        { host: "antigravity", tool: "mcp_t3-code_t3_thread_launch", rule: "thread-launch", role: "unknown", model: writerModel, lane: null },
+        { host: "antigravity", tool: "swarm", rule: "native-subagent", role: "unknown", model: writerModel, lane: null },
+        { host: "antigravity", tool: "write_to_file", rule: "read-only-worker", role: "worker", model: readerModel, lane: null },
       ]);
     });
 
@@ -2778,8 +2793,8 @@ describe("policy hook", () => {
       assert.doesNotMatch(child.permissionDecisionReason, /enrol session/);
       const entries = denialEntries();
       assert.deepEqual(entries.map(({ lane, ...entry }) => entry), [
-        { host: "codex", tool: name, rule: "unknown-automation", role: "unknown" },
-        { host: "codex", tool: name, rule: "worker-automation", role: "worker" },
+        { host: "codex", tool: name, rule: "unknown-automation", role: "unknown", model: null },
+        { host: "codex", tool: name, rule: "worker-automation", role: "worker", model: null },
       ]);
       assert.equal(entries[0].lane, "test-lane");
     });

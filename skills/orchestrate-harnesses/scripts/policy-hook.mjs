@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { denialLane, denialModel } from "./denial-metadata.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
 
 const APPROVAL = "L3 Opus Worker needs the user's approval for this task (orchestrate-harnesses Worker ladder).";
@@ -1164,13 +1165,22 @@ function policyStateDirectory() {
 const isSessionId = (value) => typeof value === "string" && /^[A-Za-z0-9_-]+$/.test(value);
 const isT3ThreadId = (value) => typeof value === "string" && value.length > 0 && value === value.trim();
 
-function appendDenial(host, tool, rule, role, cwd) {
+function appendDenial(host, tool, rule, role, { cwd, rawModel, workers, event }) {
   try {
+    let model = denialModel(rawModel);
+    if (model === null && typeof rawModel === "string" && workers) {
+      try {
+        const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
+        model = denialModel(rawModel, config);
+      } catch {
+        // An unavailable configuration cannot supply a model match.
+      }
+    }
+    const lane = denialLane(cwd, os.homedir());
     const time = new Date().toISOString();
-    const lane = process.env.T3CODE_THREAD_ID?.trim() || path.basename(cwd || process.cwd());
     const directory = path.join(policyStateDirectory(), "denials");
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const entry = { time, host, tool: typeof tool === "string" ? tool : "unknown", rule, role, lane };
+    const entry = { time, host, tool: typeof tool === "string" ? tool : "unknown", rule, role, model, lane };
     fs.appendFileSync(path.join(directory, `${time.slice(0, 10)}.jsonl`), JSON.stringify(entry) + "\n", {
       mode: 0o600,
       flag: fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW,
@@ -1577,8 +1587,10 @@ async function main() {
   const host = hostArgument(process.argv.slice(2));
   const codex = host === "codex";
   const agy = host === "antigravity";
+  let event;
   let logTool;
   let logCwd;
+  let logModel;
   let role = "unknown";
   let enrolmentHint;
   const emitPreToolUse = (decision, reason, rule) => {
@@ -1588,7 +1600,7 @@ async function main() {
       if (codex) reason += " Get the user's approval, then retry.";
     }
     if (decision === "deny") {
-      appendDenial(agy || codex ? host : "claude", logTool, rule, role, logCwd);
+      appendDenial(agy || codex ? host : "claude", logTool, rule, role, { cwd: logCwd, rawModel: logModel, workers, event });
       if (enrolmentHint) reason += ` ${enrolmentHint}`;
     }
     emit(agy ? { decision, ...(reason ? { reason } : {}) } : {
@@ -1603,9 +1615,10 @@ async function main() {
   let rule;
   let agyRoleResolved = false;
   try {
-    let event = JSON.parse(fs.readFileSync(0, "utf8"));
+    event = JSON.parse(fs.readFileSync(0, "utf8"));
     if (!isDict(event)) return;
     logCwd = typeof event.cwd === "string" ? event.cwd : undefined;
+    logModel = event.model;
     const thread = process.env.T3CODE_THREAD_ID?.trim();
     let agyManager = false;
     let agyThread;
@@ -1619,6 +1632,7 @@ async function main() {
       if (tool === "run_command" && typeof args.Cwd === "string") logCwd = args.Cwd;
       if (tool === "mcp__t3_code__delegate_task" && !isDict(args.target)) args.target = {};
       agyThread = await t3Thread(thread);
+      logModel ??= agyThread?.model;
       agyManager = antigravityManager(thread, agyThread);
       agyRoleResolved = true;
       if (!agyManager && topLevelT3Thread(agyThread)) {
@@ -1653,6 +1667,7 @@ async function main() {
     const threads = enrolment?.threads;
     const sessionEnrolled = Array.isArray(sessions) && sessions.every(isSessionId) && sessions.includes(event.session_id);
     const codexThread = codexTopLevel && !sessionEnrolled ? await t3Thread(event.session_id, { sessionDriver: "codex" }) : undefined;
+    logModel ??= codexThread?.model;
     const threadEnrolled = topLevelT3Thread(codexThread) && Array.isArray(threads) && threads.every(isT3ThreadId) &&
       threads.includes(codexThread.threadId);
     const codexManager = sessionEnrolled || threadEnrolled;

@@ -135,7 +135,8 @@ Each tool denial appends one JSON object to `<state root>/agent-workbench/denial
 | `tool` | Tool name |
 | `rule` | Stable denial identifier, for example `manager-work-limit`, `manager-shell-write`, or `schedule` |
 | `role` | `manager`, `worker`, or `unknown` |
-| `lane` | `T3CODE_THREAD_ID` when set, otherwise the basename of the working directory |
+| `model` | Allowlisted model ID or `null` |
+| `lane` | Normalized workspace slug or `null` |
 
 Managers can use one-shot shell reads for GitHub status and CI logs within the five-call limit. Use `watch_pull_request` for waits. Claude Managers can redirect shell output to `/dev/null` and to literal absolute or `~/` paths in the Claude project memory directory.
 
