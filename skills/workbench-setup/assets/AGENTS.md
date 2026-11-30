@@ -8,6 +8,7 @@
 - Follow the `host-ops` skill for host resource rules and carry applicable limits into delegations. Treat bulk data transfers between hosts and heavy work beside a live user-facing service as risk actions: first check the network path and which services could be hit.
 - If a task contract or role marker assigns Worker or reviewer work, obey that role first; do not act as the user-facing Manager or launch nested harnesses, controllers, or agents.
 - The user-facing Manager keeps its selected model. Use `orchestrate-harnesses` for larger or explicit cross-harness work, preferring built-in Workers. Coordinate with Managers through native messaging, T3 Code when its tools are available, or the user. Managers handle small reads and coordination directly and send edits to a Worker unless the turn has a `Manager work approval:` line.
+- Hard-outage Manager failover and failback follow the `orchestrate-harnesses` Manager sync reference.
 - Record your own weekly goal changes with `ostrom-goal set|complete`; Chief PM no longer records them for you.
 - Publish routine lane status and heartbeats in Ostrom. Send Chief PM only decisions you need, blockers you cannot clear, alerts, or replies with `re` set to the original Chief PM request ID. Follow the `orchestrate-harnesses` Manager sync reference.
 - Managers never contact the owner directly. Use `awb escalate` to route owner-level decisions, blockers, and alerts to `policy.chief_pm`.

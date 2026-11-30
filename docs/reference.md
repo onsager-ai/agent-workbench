@@ -98,7 +98,9 @@ The shell classifier recognizes patterns such as output redirection, mutating Gi
 
 Set `policy.manager_models` in your `workers.yml` override to a list of exact, nonblank model IDs, for example `[example/manager-model]`, then rerun `awb install`. Managers can launch or create threads with those models by including `L3 approval: <link to the approval>` on its own line in the launch text or each applicable thread prompt. The default `[]` grants no exception. Profiles can replace the list. Model changes require an explicit `threadId`. For targets in the optional `policy.manager_threads` list, Managers can select a model from `policy.manager_models` in addition to eligible L1/L2 models. This also works across hosts. This list does not enrol callers as Codex Managers. For this exception, with provider `codex`, model IDs match with or without a single `codex/` prefix.
 
-For an exception limited to one target and model, set `policy.manager_model_pairs`, for example `[{thread: example-t3-thread, model: example/trial-model}]`. Each entry matches the exact `threadId` and `modelSelection.model` of a Manager configure call. To keep the exception scoped to that pair, leave its model and target out of the separate `manager_models` and `manager_threads` lists.
+For an exception limited to one target and model, set `policy.manager_model_pairs`, for example `[{thread: example-t3-thread, model: example/trial-model}]`. Each entry matches the exact `threadId` and `modelSelection.model` of a Manager configure call. Keep the exception scoped to that pair by leaving the model out of `policy.manager_models` whenever the target is listed in `policy.manager_threads`.
+
+The Manager sync reference defines the opt-in gate, enrollment requirements, and switch requests for [hard-outage Manager failover](../skills/orchestrate-harnesses/references/manager-sync.md#hard-outage-manager-failover).
 
 ### Chief PM inbox
 

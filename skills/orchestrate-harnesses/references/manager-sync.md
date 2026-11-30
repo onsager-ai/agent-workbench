@@ -151,6 +151,25 @@ The Infra `lane-freshness` job is the sole idle `/compact` sender. It may send o
 
 Leave native threshold compaction, restart behavior, and explicit manual owner commands in place. An unknown or stale context size, elapsed time alone, and cost alerts do not authorize a send.
 
+### Hard-outage Manager failover
+
+Automatic Manager model fallback is allowed only after a terminal failed run in one of these four classes.
+
+- `usage_limit` — exhausted quota or usage limit.
+- `auth` — invalidated authentication or token.
+- `upstream_5xx` — upstream 5xx or connection outage, confirmed by two consecutive failed turns within 15 minutes.
+- `model_unavailable` — model unavailable or disabled.
+
+Recovered retries, rate-limit backoffs, and user cancellations never trigger failover. Live switching requires an explicit opt-in rollback gate, off by default. Run the scratch-thread drill before enabling live failover. After the primary provider passes two consecutive health checks, fail back automatically once the Manager is idle.
+
+Before enabling live failover, enrol each participating thread in `policy.manager_threads`, authorize its fallback in `policy.manager_models` or `policy.manager_model_pairs`, and add the thread to the applicable host enrollment files (`codex-managers.json` and `antigravity-managers.json`) so hooks recognize it as a Manager on either route. If the fallback route also hits a hard outage, leave the Manager on that route, log `blocked`, and alert `policy.chief_pm` with both errors. If the Chief PM is down, alert an independent-provider backup Manager.
+
+Record each event in `failover-events.jsonl` with `ts`, `action` (`failover`, `failback`, or `blocked`), `window_id`, `environment_id`, `thread_id`, `lane`, `from_model`, `to_model`, `trigger_class`, and `failed_run_id`. Exclude the window from the routine model scorecards, from failover until failback, including any time spent blocked.
+
+The T3 CLI has no thread-configure command, so a deterministic monitor sends `[FAILOVER-REQUEST]` or `[FAILBACK-REQUEST]` with a JSON payload to a live Manager on an independent provider. The payload contains `request_id`, `action`, `window_id`, `environment_id`, `thread_id`, `lane`, `from`, `to`, `trigger_class`, `failed_run_id`, and `scratch_drill`.
+
+The receiving Manager deduplicates by `request_id` and rechecks that the target is idle and still on the requested `from` route. Verify that the exact target thread and model are authorized by `policy.manager_threads` with `policy.manager_models`, or by `policy.manager_model_pairs`. Call `t3_thread_configure` on that thread with the exact `to` provider `instanceId`, `model`, and `options`. After the switch succeeds, send `[FAILOVER]` or `[FAILBACK]` to the switched thread. Use `mode: "queue"` for native Antigravity threads while T3 #44729 is open.
+
 ### Choose the T3 delivery mode
 
 Relay is near-realtime by default. Choose `mode` on `t3_thread_send` per message:
