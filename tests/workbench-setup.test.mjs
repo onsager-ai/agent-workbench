@@ -1335,6 +1335,16 @@ describe("workbench setup", () => {
     assert.equal(warnings, "warning: sol tier effort 'xhigh' is not listed for 'onsager/codex/gpt-6.2-sol' by magpie models claude");
   });
 
+  test("catalog validation rejects unrelated prefixes for Codex routes", () => {
+    const f = new Fixture();
+    f.installOrchestration({ profile: "codex", profiles: { codex: { tiers: {
+      luna: { claude_route: "codex/gpt-6-luna" },
+      sol: { claude_route: "onsager/codex/gpt-6-luna" } } } } });
+    const { warnings } = inspectCatalog(f, { stdout: "other/codex/gpt-6-luna  GPT-6 Luna  medium/high\n" });
+    assert.match(warnings, /luna tier model 'codex\/gpt-6-luna' is absent/);
+    assert.match(warnings, /sol tier model 'onsager\/codex\/gpt-6-luna' is absent/);
+  });
+
   test("the documented neutral override generates aliases and supports a pinned fallback", () => {
     const f = new Fixture();
     const snippet = read(path.join(ROOT, "tests/fixtures/neutral-workers.yml")).toString("utf8");

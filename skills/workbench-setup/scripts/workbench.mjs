@@ -1107,18 +1107,23 @@ export class Setup {
       const fields = line.trim().split(/\s+/).filter(Boolean);
       const last = fields[fields.length - 1];
       if (fields.length >= 2 && last.includes("/") && /^[a-z/]+$/.test(last)) {
-        // Entries carry routing prefixes (auto/, hub/wokey/, claude/); index every suffix.
+        // Preserve routing suffixes for Claude aliases. Codex routes require exact entries.
         const parts = fields[0].split("/");
         for (let i = 0; i < parts.length; i++) {
           const name = parts.slice(i).join("/");
+          if (i > 0 && /^(?:onsager\/)?codex\//.test(name)) continue;
           if (!catalog.has(name)) catalog.set(name, new Set());
           for (const effort of last.split("/")) catalog.get(name).add(effort);
         }
       }
     }
     for (const [name, [model, effort]] of Object.entries(targets)) {
-      // Suffix indexing also records onsager/codex/<id> as codex/<id>.
-      const efforts = catalog.get(model.replace(/^onsager\/(?=codex\/)/, ""));
+      let efforts = catalog.get(model);
+      if (efforts === undefined && model.startsWith("onsager/codex/")) {
+        efforts = catalog.get(model.slice("onsager/".length));
+      } else if (efforts === undefined && model.startsWith("codex/")) {
+        efforts = catalog.get("onsager/" + model);
+      }
       if (efforts === undefined) {
         console.error(`warning: ${name} tier model '${model}' is absent from magpie models claude`);
       } else if (!efforts.has(effort)) {

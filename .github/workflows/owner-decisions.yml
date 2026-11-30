@@ -52,7 +52,25 @@ jobs:
               const scriptVersions = versionReplacement("skills/workbench-setup/scripts/workbench.mjs",
                 /^export const RELEASE = "(\d+\.\d+\.\d+)";$/);
               if (packageVersions && scriptVersions &&
-                  packageVersions.every((version, index) => version === scriptVersions[index])) return;
+                  packageVersions.every((version, index) => version === scriptVersions[index])) {
+                // The file list omits mode changes, so verify the full diff headers too.
+                try {
+                  const { data: diff } = await github.rest.pulls.get({ ...pull, mediaType: { format: "diff" } });
+                  if (typeof diff === "string" && diff.length > 0 &&
+                      !/^(?:old mode|new mode|deleted file mode|new file mode|rename from|copy from|Binary files) /m.test(diff)) {
+                    const [prefix, ...sections] = diff.split(/^diff --git /m);
+                    if (prefix === "" && sections.length === files.length && files.every(({ filename }) =>
+                      sections.some((section) => {
+                        const [paths, index, before, after, hunk] = section.split("\n", 5);
+                        return paths === `a/${filename} b/${filename}` &&
+                          /^index [a-f0-9]+\.\.[a-f0-9]+ (?:100644|100755)$/.test(index) &&
+                          before === `--- a/${filename}` && after === `+++ b/${filename}` && hunk?.startsWith("@@ ");
+                      }))) return;
+                  }
+                } catch {
+                  // Require the decision record when GitHub cannot supply the diff.
+                }
+              }
             }
 
             const body = (pr.body ?? "").replace(/<!--[\s\S]*?-->/g, "");
