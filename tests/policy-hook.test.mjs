@@ -288,6 +288,8 @@ describe("policy hook", () => {
     'repos/o/r --jq "$(touch x)"',
     'repos/o/r --template "`touch x`"',
     "repos/o/r --jq .name#$(touch x)",
+    "repos/o/r --jq {.name,-X,POST}",
+    "repos/o/r --template *",
     "repos/o/r --jq '$(touch x)'",
     "repos/o/r --template '`touch x`'",
     "repos/o/r --jq '.name\n.name'",
@@ -337,24 +339,17 @@ describe("policy hook", () => {
       assert.equal(call("Bash", { command }, "standard"), null, command);
     }
     for (const command of shellReads) assert.equal(call("Bash", { command }, "fast"), null, command);
-    for (const command of githubApiReads) assert.equal(call("Bash", { command }, "fast"), null, command);
-    for (const command of rejectedGithubApiCommands) {
-      assert.match(call("Bash", { command }, "fast").permissionDecisionReason, readOnlyDenial, command);
-    }
     for (const command of [
+      ...githubApiReads,
+      ...rejectedGithubApiCommands,
       "if gh api repos/o/r; then gh api rate_limit; fi",
       "for repo in example; do gh api repos/o/r; done",
-      "gh api repos/o/r --jq '(.name | tostring)'",
-    ]) {
-      assert.equal(call("Bash", { command }, "fast"), null, command);
-    }
-    for (const command of [
-      "if gh api repos/o/r -X POST; then pwd; fi",
-      "if false; then pwd; else gh api repos/o/r -X POST; fi",
-      "for repo in example; do gh api repos/o/r -X POST; done",
+      "if false; then pwd; else gh api repos/o/r; fi",
+      "echo note#tag; gh api repos/o/r",
     ]) {
       assert.match(call("Bash", { command }, "fast").permissionDecisionReason, readOnlyDenial, command);
     }
+    assert.equal(call("Bash", { command: githubApiReads[0] }, "standard"), null);
   });
 
   for (const [host, tool, input, rule, role] of [

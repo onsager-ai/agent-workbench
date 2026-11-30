@@ -243,9 +243,9 @@ function chiefInboxBlocks(workers, input) {
   return !(footer?.kind === "result" && footer.re?.startsWith(prefix) && /^[1-9]\d*$/.test(footer.re.slice(prefix.length)));
 }
 
-// Port of Python shlex (posix mode, punctuation_chars=";|&()\n", whitespace " \t", commenters "#").
+// Port of Python shlex (posix mode, punctuation_chars=";|&()\n", whitespace " \t\r", commenters "#").
 const PUNCTUATION = ";|&()\n";
-const WHITESPACE = " \t";
+const WHITESPACE = " \t\r";
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const WORDCHARS = new Set(
   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" +
@@ -1476,7 +1476,7 @@ function readOnlyGithubApiHeader(header) {
 }
 
 function readOnlyGithubApi(args) {
-  if (args.some((arg) => arg === "--" || /[$`\r\n]/.test(arg))) return false;
+  if (args.includes("--")) return false;
   let hasPath = false;
   for (let index = 0; index < args.length; index++) {
     const word = args[index];
@@ -1565,8 +1565,7 @@ function mutatingBash(command, allowMemoryRedirect = false) {
         (program === "sed" && words.some((word) => word === "-i" || word.startsWith("-i"))) ||
         (["npm", "pnpm", "yarn"].includes(program) && ["install", "publish"].includes(operation)) ||
         (program === "pip" && operation === "install") ||
-        (program === "gh" && ((operation === "api" && !readOnlyGithubApi(args)) ||
-          (operation === "run" && args[0] === "download"))) ||
+        (program === "gh" && (operation === "api" || (operation === "run" && args[0] === "download"))) ||
         (program === "ssh" && words.length > 2)) return true;
   }
   return false;
@@ -1804,8 +1803,9 @@ async function main() {
     }
     const standaloneProgram = isShell ? STANDALONE_SHELL.exec(shellCommand)?.[1] : undefined;
     const managerGoalCommand = mainLoop && !workerContext && standaloneProgram === "ostrom-goal";
-    if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand &&
-        !isOneShotGithubRead(shellCommand) && !isReadOnlyWorkbenchCommand(shellCommand) && !LOCAL_READS.has(standaloneProgram)) {
+    const managerGithubRead = mainLoop && !workerContext && isShell && isOneShotGithubRead(shellCommand);
+    if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand && !managerGithubRead &&
+        !isReadOnlyWorkbenchCommand(shellCommand) && !LOCAL_READS.has(standaloneProgram)) {
       const [shellReason, shellRule] = classifyBash(shellCommand, event, false);
       if (shellReason) emitPreToolUse("deny", shellReason, shellRule);
       else emitPreToolUse("deny", "Enrolled Codex Managers need `Manager work approval: <link>` at the start " +
@@ -1971,7 +1971,7 @@ async function main() {
         reason = managerGateReason(agyStateWrite ? tool : `${tool} to ${filePath || "a file"}`, stateFile);
       }
     }
-    if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand &&
+    if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand && !managerGithubRead &&
         (host !== "claude" || mutatingBash(shellCommand, true))) {
       decision = "deny";
       rule = RULE.managerShellWrite;
