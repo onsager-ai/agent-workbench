@@ -117,6 +117,10 @@ test("invalid input fails without a usable envelope", (t) => {
       [[...decision, "--option", "One", "--option", `${control}Two`], /--option/],
     );
   }
+  cases.push(
+    [["--kind", "alert", "--summary", "Line\u2028break"], /--summary/],
+    [[...decision, "--option", "One", "--option", "\u2029Two"], /--option/],
+  );
   for (const [args, error] of cases) {
     const result = run(...args, "--json");
     assert.equal(result.status, 1, JSON.stringify(args));

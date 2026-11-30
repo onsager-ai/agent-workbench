@@ -29,7 +29,7 @@ const footerKinds = new Map([
   ["alert", "alert"],
 ]);
 const token = /^[^\s\x00-\x1f\x7f]+$/;
-const controlCharacters = /[\u0000-\u001f\u007f-\u009f]/;
+const controlCharacters = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 const utcSeconds = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 const formatTime = (date) => date.toISOString().replace(/\.\d{3}Z$/, "Z");
 const characterCount = (value) => Array.from(value).length;
