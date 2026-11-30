@@ -35,7 +35,7 @@ for (let i = 0; i < argv.length; i += 1) {
   if (!args.length && argv[i] === "prune") {
     process.exit(runPrune(argv.slice(i + 1)));
   } else if (!args.length && argv[i] === "escalate") {
-    process.exit(runEscalate(argv.slice(i + 1), home));
+    process.exit(runEscalate(argv.slice(i + 1), { home, realHome }));
   } else if (!args.length && argv[i] === "ops") {
     args.push(...argv.slice(i));
     break;
@@ -100,7 +100,7 @@ if (command === "ops" || topic === "ops") {
 
 if (command === "help" || command === "--help" || command === "-h") {
   if (topic === "prune") process.exit(runPrune(["--help"]));
-  if (topic === "escalate") process.exit(runEscalate(["--help"], home));
+  if (topic === "escalate") process.exit(runEscalate(["--help"]));
   if ([...commands, "setup", "version"].includes(topic) && pathExists(script)) {
     process.exit(runWorkbench([topic, "--help"]));
   }

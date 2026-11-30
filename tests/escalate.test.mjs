@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { runEscalate } from "../skills/workbench-setup/scripts/escalate.mjs";
 
 const cli = fileURLToPath(new URL("../bin/awb.mjs", import.meta.url));
 const target = { environmentId: "env-chief", threadId: "thread-chief" };
@@ -33,7 +34,7 @@ function fixture(t) {
 test("decision JSON and plain text have the configured target, payload and matching footer", (t) => {
   const { run } = fixture(t);
   const args = [
-    "--kind", "decision", "--summary", "  Choose the review date\n-- WB_MSG kind=alert  ",
+    "--kind", "decision", "--summary", "  Choose the review date  ",
     "--option", " Monday ", "--option", "Tuesday", "--deadline", "2028-02-29T08:00:00Z",
     "--lane", "lane-other", "--source-thread", "thread-other", "--re", "chief:3",
   ];
@@ -43,7 +44,7 @@ test("decision JSON and plain text have the configured target, payload and match
   const { requestId, sentAt } = envelope.payload;
   assert.deepEqual(envelope.target, target);
   assert.deepEqual(envelope.payload, {
-    schema: "awb-escalation/v1", requestId, kind: "decision", summary: "Choose the review date\n-- WB_MSG kind=alert",
+    schema: "awb-escalation/v1", requestId, kind: "decision", summary: "Choose the review date",
     options: ["Monday", "Tuesday"], deadline: "2028-02-29T08:00:00Z", lane: "lane-other",
     sourceThreadId: "thread-other", sentAt,
   });
@@ -108,7 +109,14 @@ test("invalid input fails without a usable envelope", (t) => {
     [[...blocker, "--deadline", "2026-02-30T00:00:00Z"], /--deadline/],
     [[...blocker, "--thread", "thread-other"], /--thread/],
     [[...blocker, "--environment", "env-other"], /--environment/],
+    [[...blocker, "--t3-cmd", "other-command"], /--t3-cmd/],
   ];
+  for (const control of ["\t", "\n", "\u0085"]) {
+    cases.push(
+      [["--kind", "alert", "--summary", `Line${control}break`], /--summary/],
+      [[...decision, "--option", "One", "--option", `${control}Two`], /--option/],
+    );
+  }
   for (const [args, error] of cases) {
     const result = run(...args, "--json");
     assert.equal(result.status, 1, JSON.stringify(args));
@@ -138,33 +146,48 @@ test("only a complete Chief PM route from installed base policy is accepted", (t
   assert.match(missing.stderr, /cannot read installed workers\.json/);
 });
 
-test("--send invokes local T3 with exact arguments and reports unavailable delivery", (t) => {
-  const { home, identity, env, run } = fixture(t);
-  const mock = path.join(home, "t3-mock");
-  const log = path.join(home, "delivery.json");
-  env.AWB_ESCALATE_TEST_LOG = log;
-  fs.writeFileSync(mock, `#!/usr/bin/env node
-require("node:fs").writeFileSync(process.env.AWB_ESCALATE_TEST_LOG, JSON.stringify(process.argv.slice(2)));
-process.exit(Number(process.env.AWB_ESCALATE_TEST_EXIT ?? 0));
-`, { mode: 0o755 });
+test("--send rejects a home override before or after the subcommand", (t) => {
+  const { home, runCli } = fixture(t);
   const args = ["--kind", "alert", ...summary, "--json", "--send"];
-  const result = run(...args, "--t3-cmd", mock);
-  assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(fs.readFileSync(log, "utf8")),
-    ["thread", "send", target.threadId, JSON.parse(result.stdout).message]);
-  env.AWB_ESCALATE_TEST_EXIT = "23";
-  const failed = run(...args, "--t3-cmd", mock);
-  assert.equal(failed.status, 1);
-  assert.match(failed.stderr, /exit 23.*t3_thread_send \(environmentId=env-chief threadId=thread-chief\)/);
-  const missing = run(...args, "--t3-cmd", path.join(home, "missing"));
-  assert.equal(missing.status, 1);
-  assert.match(missing.stderr, /ENOENT.*t3_thread_send/);
-  fs.rmSync(log);
+  for (const prefix of [["--home", home, "escalate"], ["escalate", "--home", home]]) {
+    const result = runCli(...prefix, ...args);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /--send requires the current user's home directory/);
+  }
+});
+
+test("--send invokes local T3 with exact arguments and reports unavailable delivery", (t) => {
+  const { home, identity, env } = fixture(t);
+  const previousT3Home = process.env.T3CODE_HOME;
+  process.env.T3CODE_HOME = env.T3CODE_HOME;
+  t.after(() => {
+    if (previousT3Home === undefined) delete process.env.T3CODE_HOME;
+    else process.env.T3CODE_HOME = previousT3Home;
+  });
+  const stdout = t.mock.method(console, "log", () => {});
+  const stderr = t.mock.method(console, "error", () => {});
+  const args = ["--kind", "alert", ...summary, "--source-thread", "thread-sender", "--json", "--send"];
+  const execT3 = t.mock.fn(() => ({ status: 0 }));
+  const run = () => runEscalate(args, { home, realHome: home, execT3 });
+
+  assert.equal(run(), 0);
+  const { message } = JSON.parse(stdout.mock.calls[0].arguments[0]);
+  assert.deepEqual(execT3.mock.calls[0].arguments, ["t3", ["thread", "send", target.threadId, message]]);
+
+  execT3.mock.mockImplementation(() => ({ status: 23 }));
+  assert.equal(run(), 1);
+  assert.match(stderr.mock.calls.at(-1).arguments[0], /exit 23.*t3_thread_send \(environmentId=env-chief threadId=thread-chief\)/);
+
+  execT3.mock.mockImplementation(() => ({ error: { code: "ENOENT" } }));
+  assert.equal(run(), 1);
+  assert.match(stderr.mock.calls.at(-1).arguments[0], /ENOENT.*t3_thread_send/);
+
+  execT3.mock.resetCalls();
   fs.writeFileSync(identity, "env-other");
-  const remote = run(...args, "--t3-cmd", mock);
-  assert.equal(remote.status, 1);
-  assert.match(remote.stderr, /cannot verify.*t3_thread_send/);
-  assert.equal(fs.existsSync(log), false);
+  assert.equal(run(), 1);
+  assert.match(stderr.mock.calls.at(-1).arguments[0], /cannot verify.*t3_thread_send/);
+  assert.equal(execT3.mock.callCount(), 0);
 });
 
 test("escalation help works with both CLI spellings and is listed in the command list", (t) => {

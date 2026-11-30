@@ -2532,7 +2532,7 @@ export function main(argv = process.argv.slice(2)) {
   try {
     if (args.command === "version") { console.log(RELEASE); return 0; }
     if (args.command === "prune") return runPrune(args.subcommandArgs);
-    if (args.command === "escalate") return runEscalate(args.subcommandArgs, args.home);
+    if (args.command === "escalate") return runEscalate(args.subcommandArgs, { home: args.home });
     if (args.command === "ops") {
       const home = path.resolve(args.home);
       if ([undefined, "help", "--help", "-h"].includes(args.subcommandArgs[0])) {
