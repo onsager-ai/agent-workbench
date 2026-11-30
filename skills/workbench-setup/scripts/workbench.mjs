@@ -575,27 +575,56 @@ function resolvePath(target) {
   }
 }
 
-function which(name, { skip = null } = {}) {
+function whichAll(name) {
+  const candidates = [];
   for (const directory of (process.env.PATH ?? "").split(path.delimiter)) {
     const candidate = path.join(directory || ".", name);
-    if (path.resolve(candidate) === skip) continue;
     try {
       fs.accessSync(candidate, fs.constants.X_OK);
-      if (!fs.statSync(candidate).isFile()) continue;
-      // npm exec (including npx) adds a temporary PATH entry for the command it runs.
-      if (isOwnAwbBin(candidate) && /\/_npx\/[^/]+\/node_modules\/\.bin$/.test(path.resolve(directory))) continue;
-      return path.resolve(candidate);
+      if (fs.statSync(candidate).isFile()) candidates.push(path.resolve(candidate));
     } catch {}
   }
-  return null;
+  return candidates;
+}
+
+function sameFile(a, b) {
+  try {
+    const first = fs.statSync(a, { bigint: true });
+    const second = fs.statSync(b, { bigint: true });
+    return first.dev === second.dev && first.ino === second.ino;
+  } catch {
+    return path.resolve(a) === path.resolve(b);
+  }
+}
+
+function isAwbScript(script) {
+  try {
+    if (!script.endsWith("/bin/awb.mjs") || !fs.statSync(script).isFile()) return false;
+    const manifest = path.resolve(path.dirname(script), "../package.json");
+    return JSON.parse(fs.readFileSync(manifest, "utf8")).name === "@onsager/awb";
+  } catch {
+    return false;
+  }
 }
 
 function isOwnAwbBin(commandPath) {
   try {
-    const script = fs.realpathSync(commandPath);
-    if (!script.endsWith("/bin/awb.mjs")) return false;
-    const manifest = path.resolve(path.dirname(script), "../package.json");
-    return JSON.parse(fs.readFileSync(manifest, "utf8")).name === "@onsager/awb";
+    const file = fs.realpathSync(commandPath);
+    if (isAwbScript(file)) return true;
+    const info = fs.statSync(file);
+    if (!info.isFile() || info.size > 4096) return false;
+    const shim = fs.readFileSync(file, "utf8");
+    if (!shim.startsWith("#!/bin/sh\n")) return false;
+    const followsLinks = shim.includes('\nbasedir=$(echo "$link" | command -p sed -e \'s,\\\\,/,g\')\nbasedir="${basedir%/*}"\n');
+    const legacy = shim.includes('\nbasedir=$(dirname "$(echo "$0" | sed -e \'s,\\\\,/,g\')")\n');
+    if (!followsLinks && !legacy) return false;
+    const directory = followsLinks ? path.dirname(file) : fs.realpathSync(path.dirname(commandPath));
+    // Check every exec branch, including the Windows branches in newer pnpm shims.
+    const commands = shim.match(/^[ \t]*exec[ \t]+.*$/gm) ?? [];
+    return commands.length > 0 && commands.every((line) => {
+      const target = line.match(/^[ \t]*exec[ \t]+(?:node(?:\.exe)?|"\$basedir\/node(?:\.exe)?")[ \t]+"\$basedir(?:_win)?\/((?:[^"$`\\]+\/)?@onsager\/awb\/bin\/awb\.mjs)" "\$@"$/)?.[1];
+      return target !== undefined && isAwbScript(fs.realpathSync(path.resolve(directory, target)));
+    });
   } catch {
     return false;
   }
@@ -974,21 +1003,32 @@ export class Setup {
       throw error;
     }
     if (!present(this.awbLauncher)) return "missing";
-    if (isSymlink(this.awbLauncher)) return isOwnAwbBin(this.awbLauncher) ? "npm" : "foreign";
+    if (isOwnAwbBin(this.awbLauncher)) return "npm";
+    if (isSymlink(this.awbLauncher)) return "foreign";
     return state?.awb_launcher_hash && digest(read(this.awbLauncher)) === state.awb_launcher_hash
       && (fs.statSync(this.awbLauncher).mode & 0o100) ? "managed" : "foreign";
   }
 
-  awbOnPath() {
-    const command = which("awb");
-    return command !== null && (isOwnAwbBin(command) || command === this.awbLauncher && this.awbLauncherKind(this.load()) === "managed");
+  awbCollision(kind) {
+    if (kind === "foreign") return this.awbLauncher;
+    return whichAll("awb").find((candidate) => !sameFile(candidate, this.awbLauncher) && !isOwnAwbBin(candidate));
   }
 
-  printPathHint() {
+  launcherHint(name) {
+    const launcher = name === "awb" ? this.awbLauncher : this.launcher;
+    // npm exec puts its temporary bin directory on PATH for this invocation only.
+    const command = whichAll(name).find((candidate) =>
+      !/\/_npx\/[^/]+\/node_modules\/\.bin$/.test(path.dirname(candidate)) || !isOwnAwbBin(candidate));
+    const onPath = Boolean(command && (sameFile(command, launcher) || isOwnAwbBin(command)));
+    return { onPath, command: onPath ? name : this.isRealHome ? `~/.local/bin/${name}` : shellQuote(launcher) };
+  }
+
+  printPathHint(name) {
     const shell = path.basename(process.env.SHELL ?? "");
     const fix = shell === "fish" ? "fish_add_path ~/.local/bin" :
       `printf '%s\\n' 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.${shell === "zsh" ? "zshrc" : "bashrc"}`;
-    console.log(`Add awb to PATH and open a new shell: ${fix}\nAlternatively, run npm install -g @onsager/awb.`);
+    const alternative = name === "awb" ? "\nAlternatively, run npm install -g @onsager/awb." : "";
+    console.log(`Add ${name} to PATH and open a new shell: ${fix}${alternative}`);
   }
 
   agentPath(name) {
@@ -1018,7 +1058,7 @@ export class Setup {
   }
 
   warnCatalog(targets) {
-    const magpie = which("magpie");
+    const [magpie] = whichAll("magpie");
     if (!magpie || !Object.keys(targets).length) return;
     const result = spawnSync(magpie, ["models", "claude"], { encoding: "utf8", timeout: 20000 });
     if (result.error || result.status !== 0) {
@@ -1605,7 +1645,7 @@ export class Setup {
     const state = this.load();
     for (const file of [this.shared, this.claude]) inspect(file, this.home);
     inspect(this.launcher, this.home, { link: true });
-    const npmAlias = isSymlink(this.launcher) && isOwnAwbBin(this.launcher);
+    const npmAlias = isOwnAwbBin(this.launcher);
     if (!npmAlias) inspect(this.launcher, this.home);
     inspect(this.codex, this.home, { link: true });
     if (this.antigravity || state?.antigravity_import?.selected || state?.antigravity_import?.owned) inspect(this.gemini, this.home);
@@ -1618,8 +1658,7 @@ export class Setup {
     inspect(override, this.home, { link: true });
     if (present(override)) throw new Conflict("Codex AGENTS.override.md masks AGENTS.md; remove or update the override, then rerun the command");
     if (this.isRealHome) {
-      const command = which("agent-workbench");
-      if (command && command !== this.launcher && !isOwnAwbBin(command)) {
+      if (whichAll("agent-workbench").some((candidate) => !sameFile(candidate, this.launcher) && !isOwnAwbBin(candidate))) {
         throw new Conflict("another agent-workbench command is on PATH; remove it from PATH or resolve the collision, then rerun the command");
       }
       for (const [variable, expected] of [["CODEX_HOME", path.join(this.home, ".codex")],
@@ -1767,15 +1806,13 @@ export class Setup {
     let desired;
     let trustItems;
     let collision;
-    let installAwb;
     let workersAside;
     this.withLock(() => {
       const [state, oldBlock, private_] = this.preflight();
-      const maintainAlias = !(isSymlink(this.launcher) && isOwnAwbBin(this.launcher));
+      const maintainAlias = !isOwnAwbBin(this.launcher);
       const awbKind = this.awbLauncherKind(state);
-      const command = which("awb", { skip: awbKind === "managed" ? this.awbLauncher : null });
-      collision = awbKind === "foreign" ? this.awbLauncher : command && !isOwnAwbBin(command) ? command : null;
-      installAwb = !collision && ["managed", "missing"].includes(awbKind);
+      collision = this.awbCollision(awbKind);
+      const installAwb = !collision && ["managed", "missing"].includes(awbKind);
       const removeAwb = collision && awbKind === "managed";
       let privateText = private_;
       const template = read(this.template);
@@ -1877,9 +1914,9 @@ export class Setup {
       } else {
         shared = Buffer.concat([replacement, privateText]);
       }
-      const stateBytes = Buffer.from(dumps(record, { indent: 2, sortKeys: true }) + "\n");
+      const statePlan = ["file", null, 0o600];
       const plans = new Map([[this.shared, ["file", shared, 0o600]], [this.codex, ["link", this.target, null]],
-        [this.claude, ["file", claude, 0o600]], [this.statePath, ["file", stateBytes, 0o600]]]);
+        [this.claude, ["file", claude, 0o600]], [this.statePath, statePlan]]);
       if (maintainAlias) plans.set(this.launcher, ["file", launcher, 0o700]);
       let publishedAwb;
       if (installAwb) plans.set(this.awbLauncher, ["file", launcher, 0o700, awbKind === "missing" ? () => {
@@ -1916,18 +1953,6 @@ export class Setup {
         changed = atomicLink(this.codex, this.target) || changed;
         changed = atomic(this.claude, claude) || changed;
         if (maintainAlias) changed = atomic(this.launcher, launcher, 0o700) || changed;
-        if (installAwb) {
-          // A concurrently created executable must never be replaced by a new launcher.
-          changed = atomic(this.awbLauncher, launcher, 0o700, awbKind === "missing" ? (temporary, target) => {
-            const info = fs.lstatSync(temporary);
-            fs.linkSync(temporary, target);
-            publishedAwb = info;
-          } : null) || changed;
-        } else if (removeAwb) {
-          fs.unlinkSync(this.awbLauncher);
-          syncDir(path.dirname(this.awbLauncher));
-          changed = true;
-        }
         for (const [file, plan] of agents) {
           if (plan[0] === "absent") {
             if (present(file)) {
@@ -1940,7 +1965,40 @@ export class Setup {
         }
         for (const [file, plan] of nativePlans) changed = atomic(file, plan[1]) || changed;
         if (agySelected || agyOwned || state?.antigravity_import?.owned) changed = atomic(this.gemini, gemini) || changed;
-        changed = atomic(this.statePath, stateBytes) || changed;
+        const keepForeignAwb = () => {
+          collision = this.awbLauncher;
+          record.awb_launcher_hash = null;
+          plans.delete(this.awbLauncher);
+        };
+        if (installAwb && awbKind === "missing") {
+          atomic(this.awbLauncher, launcher, 0o700, (temporary, target) => {
+            const info = fs.lstatSync(temporary);
+            try {
+              fs.linkSync(temporary, target);
+              publishedAwb = info;
+              changed = true;
+            } catch (error) {
+              if (error.code !== "EEXIST") throw error;
+              keepForeignAwb();
+            }
+          });
+        } else if ((installAwb || removeAwb) && this.awbLauncherKind(state) !== "managed") {
+          keepForeignAwb();
+        } else if (removeAwb) {
+          fs.unlinkSync(this.awbLauncher);
+          syncDir(path.dirname(this.awbLauncher));
+          changed = true;
+        } else if (installAwb && state.awb_launcher_hash !== record.awb_launcher_hash) {
+          atomic(this.awbLauncher, launcher, 0o700, (temporary, target) => {
+            if (this.awbLauncherKind(state) !== "managed") keepForeignAwb();
+            else {
+              fs.renameSync(temporary, target);
+              changed = true;
+            }
+          });
+        }
+        statePlan[1] = Buffer.from(dumps(record, { indent: 2, sortKeys: true }) + "\n");
+        changed = atomic(this.statePath, statePlan[1]) || changed;
       });
     });
     if (workersAside) console.log(`Regenerated resolved Worker configuration and saved the previous file to ${workersAside}`);
@@ -1949,11 +2007,14 @@ export class Setup {
     console.log(`claude agents: ${names.join(", ") || "none"}`);
     if (!names.length) console.log("no Claude agents generated: orchestrate-harnesses is not installed");
     if (collision) console.warn(`warning: foreign awb found at ${collision}; use agent-workbench instead.`);
+    const name = collision ? "agent-workbench" : "awb";
+    const { command, onPath } = this.launcherHint(name);
     if (!fromSetup && trustItems.length && Object.values(this.codexTrustStatus(trustItems)).some((status) => status !== "trusted")) {
-      console.log("Run awb trust (or /hooks in Codex once) to trust awb's Codex hooks.");
+      console.log(`Run ${collision ? command : name} trust (or /hooks in Codex once) to trust awb's Codex hooks.`);
     }
-    if (this.isRealHome && installAwb && !this.awbOnPath()) this.printPathHint();
+    if (this.isRealHome && !onPath) this.printPathHint(name);
     refreshAntigravityWorkspaces(this, { skipWorkspace });
+    return command;
   }
 
   status({ json = false } = {}) {
@@ -2020,7 +2081,10 @@ export class Setup {
       const trust = Object.values(report.codex_trust);
       if (trust.length) {
         const untrusted = trust.filter((status) => status !== "trusted").length;
-        if (untrusted) console.log(`missing  Codex hook trust: ${untrusted}/${trust.length} untrusted; run awb trust (or /hooks in Codex)`);
+        if (untrusted) {
+          const command = this.awbCollision(this.awbLauncherKind(state)) ? this.launcherHint("agent-workbench").command : "awb";
+          console.log(`missing  Codex hook trust: ${untrusted}/${trust.length} untrusted; run ${command} trust (or /hooks in Codex)`);
+        }
         else console.log(`ok  Codex hook trust: ${trust.length}/${trust.length} trusted`);
       }
       line("personal package", report.personal_package.present ? "applied" : "not installed", "install workbench-personal if needed");
@@ -2070,7 +2134,7 @@ export class Setup {
         .map(([name, bytes]) => [this[name], state.created?.[name] && bytes.length === 0
           ? ["absent", null, null] : ["file", bytes, 0o600]]));
       const launchers = [];
-      if (state.launcher_hash && !isSymlink(this.launcher)) launchers.push(this.launcher);
+      if (state.launcher_hash && !isOwnAwbBin(this.launcher)) launchers.push(this.launcher);
       if (this.awbLauncherKind(state) === "managed") launchers.push(this.awbLauncher);
       const plans = new Map([...agents, ...instructions, [this.statePath, ["absent", null, null]], ...nativePlans]);
       for (const file of launchers) plans.set(file, ["absent", null, null]);
@@ -2092,13 +2156,16 @@ export class Setup {
           }
         }
         for (const file of agents.keys()) if (present(file)) fs.unlinkSync(file);
-        for (const file of launchers) fs.unlinkSync(file);
+        for (const file of launchers) {
+          if (file === this.awbLauncher && this.awbLauncherKind(state) !== "managed") plans.delete(file);
+          else fs.unlinkSync(file);
+        }
         fs.unlinkSync(this.statePath);
         syncDir(this.root);
       });
     });
     console.log("uninstalled; current private instructions and private backups retained");
-    const removeNpm = isOwnAwbBin(which("awb")) ? "; remove the npm CLI with npm uninstall -g @onsager/awb" : "";
+    const removeNpm = whichAll("awb").some(isOwnAwbBin) ? "; remove the npm CLI with npm uninstall -g @onsager/awb" : "";
     console.log(`Optional: remove the skills with npx skills remove -g host-ops manage-lane orchestrate-harnesses prompt-for-decisions review-storybook workbench-setup${removeNpm}`);
   }
 
@@ -2398,7 +2465,7 @@ function parseArguments(argv) {
 
 function printHelp(command) {
   if (command === "ops") {
-    console.log(`${opsHelp}\n       agent-workbench ops run-once <job-id>`);
+    console.log(`${opsHelp}\n       awb ops run-once <job-id>`);
   } else if (command === "prune") {
     runPrune(["--help"]);
   } else if (!command) {
@@ -2437,20 +2504,18 @@ export function main(argv = process.argv.slice(2)) {
     }
     const setup = new Setup(args.home, { antigravity: args.antigravity });
     if (args.command === "setup") {
-      if (!setup.load()) throw new Conflict(NOT_INSTALLED);
-      console.log("Setup is already installed. Run awb update or npx @onsager/awb setup to refresh it.");
+      const state = setup.load();
+      if (!state) throw new Conflict(NOT_INSTALLED);
+      const command = setup.awbCollision(setup.awbLauncherKind(state)) ? setup.launcherHint("agent-workbench").command : "awb";
+      console.log(`Setup is already installed. Run ${command} update or npx @onsager/awb setup to refresh it.`);
     } else if (args.command === "workers") setup.workers(args.cwd);
     else if (args.command === "update") return setup.update(args.skillsCmd);
     else if (args.command === "status") setup.status({ json: args.json });
     else if (args.command === "install") {
-      setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup });
+      const command = setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup });
       if (args.fromSetup) {
         const report = setup.status();
         if (Object.values(report.codex_trust).some((status) => status !== "trusted")) {
-          const launcher = setup.awbLauncherKind(setup.load()) === "foreign" || !present(setup.awbLauncher)
-            ? "agent-workbench" : "awb";
-          const command = setup.awbOnPath() ? "awb" : setup.isRealHome
-            ? `~/.local/bin/${launcher}` : shellQuote(path.join(setup.home, ".local/bin", launcher));
           console.log(`Next: run ${command} trust to review and trust Codex hooks.`);
         }
       }

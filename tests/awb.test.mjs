@@ -310,6 +310,93 @@ test("setup recognizes both npm bins on PATH and leaves npm-owned links intact",
   }
 });
 
+test("setup finds a later foreign awb and points to the compatibility launcher", (t) => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+  const npmBin = path.join(f.dir, "npm", "bin");
+  installNpmBins(npmBin);
+  fs.unlinkSync(path.join(npmBin, "agent-workbench"));
+  const foreignBin = path.join(f.dir, "foreign-bin");
+  fs.mkdirSync(foreignBin);
+  const foreign = path.join(foreignBin, "awb");
+  fs.writeFileSync(foreign, "#!/bin/sh\nexit 42\n", { mode: 0o755 });
+  fs.cpSync(path.join(root, "skills", "orchestrate-harnesses"), path.join(f.home, ".agents/skills/orchestrate-harnesses"), { recursive: true });
+  fs.mkdirSync(path.join(f.home, ".codex"));
+  const env = { ...f.env, HOME: f.home, PATH: [npmBin, foreignBin, path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter) };
+  const setup = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], env);
+  assert.equal(setup.status, 0, setup.stderr);
+  assert.equal(setup.stderr, `warning: foreign awb found at ${foreign}; use agent-workbench instead.\n`);
+  assert.equal(fs.existsSync(localBin(f.home, "awb")), false);
+  fs.accessSync(localBin(f.home, "agent-workbench"), fs.constants.X_OK);
+  assert.match(setup.stdout, /Add agent-workbench to PATH/);
+  assert.match(setup.stdout, /Next: run ~\/\.local\/bin\/agent-workbench trust/);
+  const status = run(f.home, ["status"], env);
+  assert.equal(status.status, 0, status.stderr);
+  assert.match(status.stdout, /untrusted; run ~\/\.local\/bin\/agent-workbench trust/);
+});
+
+test("setup rejects a foreign compatibility command after the npm alias on PATH", (t) => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+  const npmBin = path.join(f.dir, "npm", "bin");
+  installNpmBins(npmBin);
+  const foreignBin = path.join(f.dir, "foreign-bin");
+  fs.mkdirSync(foreignBin);
+  fs.writeFileSync(path.join(foreignBin, "agent-workbench"), "#!/bin/sh\nexit 42\n", { mode: 0o755 });
+  const env = { ...f.env, HOME: f.home, PATH: [npmBin, foreignBin, path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter) };
+  const setup = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], env);
+  assert.equal(setup.status, 1);
+  assert.match(setup.stderr, /another agent-workbench command is on PATH/);
+  assert.equal(fs.existsSync(localBin(f.home, "agent-workbench")), false);
+});
+
+test("setup recognizes managed launchers through a symlinked PATH directory", (t) => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+  const linkedBin = path.join(f.dir, "linked-bin");
+  fs.symlinkSync(path.dirname(localBin(f.home, "awb")), linkedBin);
+  const env = { ...f.env, HOME: f.home, PATH: [linkedBin, path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter) };
+  const args = ["--skills-cmd", f.skillsCmd, "setup"];
+  const setup = run(f.home, args, env);
+  assert.equal(setup.status, 0, setup.stderr);
+  const rerun = run(f.home, args, env);
+  assert.equal(rerun.status, 0, rerun.stderr);
+  assert.match(rerun.stdout, /^no-op: already installed$/m);
+  assert.doesNotMatch(rerun.stdout, /Add awb to PATH/);
+  assert.doesNotMatch(rerun.stderr, /foreign awb/);
+  fs.accessSync(localBin(f.home, "awb"), fs.constants.X_OK);
+});
+
+test("setup recognizes pnpm shell shims at the local installation path", (t) => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+  const bin = path.dirname(localBin(f.home, "awb"));
+  installNpmBins(bin);
+  const target = path.relative(bin, fs.realpathSync(localBin(f.home, "awb")));
+  const shim = String.raw`#!/bin/sh
+basedir=$(dirname "$(echo "$0" | sed -e 's,\\,/,g')")
+
+if [ -x "$basedir/node" ]; then
+  exec "$basedir/node"  "$basedir/${target}" "$@"
+else
+  exec node  "$basedir/${target}" "$@"
+fi
+`;
+  for (const name of ["awb", "agent-workbench"]) {
+    const command = localBin(f.home, name);
+    fs.unlinkSync(command);
+    fs.writeFileSync(command, shim, { mode: 0o755 });
+  }
+  const env = { ...f.env, HOME: f.home, PATH: [bin, path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter) };
+  const setup = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], env);
+  assert.equal(setup.status, 0, setup.stderr);
+  assert.doesNotMatch(setup.stderr, /foreign awb/);
+  assert.doesNotMatch(setup.stdout, /Add awb to PATH/);
+  const uninstall = run(f.home, ["uninstall"], env);
+  assert.equal(uninstall.status, 0, uninstall.stderr);
+  for (const name of ["awb", "agent-workbench"]) assert.equal(fs.readFileSync(localBin(f.home, name), "utf8"), shim);
+});
+
 test("setup prints one shell PATH hint when needed and directs users to Codex trust", (t) => {
   const cases = [
     ["zsh", />> ~\/\.zshrc/],
@@ -393,9 +480,24 @@ test("status forwards to the installed workbench command", (t) => {
 test("uninstalled commands explain how to bootstrap", (t) => {
   const f = fixture();
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
-  const result = run(f.home, ["status"]);
-  assert.equal(result.status, 1);
-  assert.equal(result.stderr, "awb: not installed; run awb setup (or npx @onsager/awb setup)\n");
+  for (const args of [["status"], ["status", "--help"]]) {
+    const result = run(f.home, args);
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr, "awb: not installed; run awb setup (or npx @onsager/awb setup)\n");
+  }
+});
+
+test("awb help prune matches prune help on the installed launcher", (t) => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+  const bootstrapHelp = run(f.home, ["help", "prune"], f.env);
+  assert.equal(bootstrapHelp.status, 0, bootstrapHelp.stderr);
+  assert.match(bootstrapHelp.stdout, /awb prune/);
+  const setup = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], f.env);
+  assert.equal(setup.status, 0, setup.stderr);
+  const launcherHelp = spawnSync(localBin(f.home, "awb"), ["help", "prune"], { env: f.env, encoding: "utf8" });
+  assert.equal(launcherHelp.status, 0, launcherHelp.stderr);
+  assert.equal(bootstrapHelp.stdout, launcherHelp.stdout);
 });
 
 test("--version prints the package version", () => {

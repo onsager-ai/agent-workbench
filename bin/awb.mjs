@@ -53,6 +53,7 @@ for (let i = 0; i < argv.length; i += 1) {
 }
 
 const command = args[0] ?? "help";
+if (command === "help" && args[1] === "prune") process.exit(runPrune(["--help"]));
 if (command === "help" || command === "--help" || command === "-h") {
   console.log(usage);
   process.exit(0);
@@ -109,7 +110,7 @@ if (!commands.includes(command)) {
   console.error(`awb: unknown command '${command}'\n\n${usage}`);
   process.exit(2);
 }
-if (!args.includes("--help") && !args.includes("-h") && !pathExists(script)) {
+if (!pathExists(script)) {
   console.error(`awb: ${NOT_INSTALLED}`);
   process.exit(1);
 }

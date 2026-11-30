@@ -797,6 +797,52 @@ describe("workbench setup", () => {
     assert.ok(!exists(f.state));
   });
 
+  test("install completes when another process creates awb before the exclusive write", (t) => {
+    const f = new Fixture();
+    const setup = new Setup(f.home);
+    const foreign = "#!/bin/sh\nexit 42\n";
+    const link = fs.linkSync;
+    t.mock.method(fs, "linkSync", (source, target) => {
+      if (target === setup.awbLauncher) fs.writeFileSync(target, foreign, { mode: 0o755, flag: "wx" });
+      return link(source, target);
+    });
+    setup.install();
+    assert.equal(fs.readFileSync(setup.awbLauncher, "utf8"), foreign);
+    assert.equal(f.stateJson().awb_launcher_hash, null);
+    fs.accessSync(f.launcher, fs.constants.X_OK);
+  });
+
+  test("install rechecks launcher ownership after planning the update", (t) => {
+    const f = new Fixture();
+    f.run("install");
+    const setup = new Setup(f.home);
+    const foreign = "#!/bin/sh\nexit 42\n";
+    const updated = Buffer.concat([setup.launcherBytes(), Buffer.from("# updated\n")]);
+    t.mock.method(setup, "launcherBytes", () => {
+      fs.writeFileSync(setup.awbLauncher, foreign);
+      return updated;
+    });
+    setup.install();
+    assert.equal(fs.readFileSync(setup.awbLauncher, "utf8"), foreign);
+    assert.equal(f.stateJson().awb_launcher_hash, null);
+  });
+
+  test("uninstall rechecks launcher ownership just before removal", (t) => {
+    const f = new Fixture();
+    f.run("install");
+    const setup = new Setup(f.home);
+    const foreign = "#!/bin/sh\nexit 42\n";
+    const unlink = fs.unlinkSync;
+    t.mock.method(fs, "unlinkSync", (target) => {
+      if (target === f.launcher) fs.writeFileSync(setup.awbLauncher, foreign);
+      return unlink(target);
+    });
+    setup.uninstall();
+    assert.equal(fs.readFileSync(setup.awbLauncher, "utf8"), foreign);
+    assert.equal(exists(f.launcher), false);
+    assert.equal(exists(setup.statePath), false);
+  });
+
   test("symlink parent refuses", () => {
     const f = new Fixture();
     const directory = path.join(f.home, "elsewhere");

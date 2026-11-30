@@ -59,7 +59,7 @@ export function runOnceArguments(job, home) {
 
 export function runOnceCommand(args, home) {
   if (args.length === 1 && exactText(args[0], JOB_ID)) return runOnce(args[0], home);
-  console.error("Usage: agent-workbench ops run-once <job-id>");
+  console.error("Usage: awb ops run-once <job-id>");
   return 64;
 }
 
