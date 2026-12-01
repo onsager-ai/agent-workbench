@@ -115,12 +115,36 @@ export async function t3HasActiveBackgroundWork(threadId) {
     try {
       // thread_id is the parent on app-owned delegate rows. T3 calls queued delegates "pending".
       // The thread-read summary can omit pending work during an active run.
+      // Use the payload state because older T3 v2 databases lack the derived delivery-state column.
+      // A claim reserves a notice. It can still steer unless it already started the running turn.
       return db.prepare(`
         SELECT EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_subagents
-          WHERE thread_id = ? AND origin = 'app_owned'
-            AND status IN ('pending', 'starting', 'running', 'waiting')
-            AND json_extract(payload_json, '$.completionWake') = 'always'
+          SELECT 1 FROM orchestration_v2_projection_subagents AS task
+          WHERE task.thread_id = ? AND task.origin = 'app_owned'
+            AND json_extract(task.payload_json, '$.completionWake') = 'always'
+            AND (
+              task.status IN ('pending', 'starting', 'running', 'waiting')
+              OR json_extract(task.payload_json, '$.completionDelivery.state') = 'pending'
+              OR (
+                json_extract(task.payload_json, '$.completionDelivery.state') = 'claimed'
+                AND EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs AS owner
+                  WHERE owner.run_id = task.run_id
+                    AND json_extract(owner.payload_json, '$.delegatedCompletion.disposition') = 'open'
+                    AND EXISTS (
+                      SELECT 1 FROM json_each(owner.payload_json, '$.delegatedCompletion.delivery.taskIds')
+                      WHERE value = task.subagent_id
+                    )
+                    AND NOT EXISTS (
+                      SELECT 1 FROM orchestration_v2_projection_messages AS message
+                      JOIN orchestration_v2_projection_runs AS wake ON wake.run_id = message.run_id
+                      WHERE message.message_id = json_extract(owner.payload_json, '$.delegatedCompletion.delivery.messageId')
+                        AND wake.thread_id = task.thread_id AND wake.status = 'running'
+                        AND json_extract(wake.payload_json, '$.userMessageId') = message.message_id
+                    )
+                )
+              )
+            )
         ) OR EXISTS (
           SELECT 1 FROM orchestration_v2_projection_threads AS thread,
             json_each(thread.payload_json, '$.pullRequests') AS link
