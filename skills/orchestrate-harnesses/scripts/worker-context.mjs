@@ -67,14 +67,19 @@ export function delegateTier(file, event, { model, providerInstanceId, driverKin
 }
 
 
+async function openT3State() {
+  const home = process.env.T3CODE_HOME || path.join(os.homedir(), ".t3");
+  const file = path.join(home, "userdata", "statev2.sqlite");
+  if (!fs.existsSync(file)) return undefined;
+  const { DatabaseSync } = await import("node:sqlite");
+  return new DatabaseSync(file, { readOnly: true, timeout: 1000 });
+}
+
 export async function t3Thread(id, { sessionDriver } = {}) {
   if (!id) return undefined;
   try {
-    const home = process.env.T3CODE_HOME || path.join(os.homedir(), ".t3");
-    const file = path.join(home, "userdata", "statev2.sqlite");
-    if (!fs.existsSync(file)) return undefined;
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(file, { readOnly: true, timeout: 1000 });
+    const db = await openT3State();
+    if (!db) return undefined;
     try {
       const lookup = db.prepare(`
         SELECT thread_id AS threadId,
@@ -99,6 +104,38 @@ export async function t3Thread(id, { sessionDriver } = {}) {
     }
   } catch {
     return undefined;
+  }
+}
+
+export async function t3HasActiveBackgroundWork(threadId) {
+  if (!threadId) return false;
+  try {
+    const db = await openT3State();
+    if (!db) return false;
+    try {
+      // thread_id is the parent on app-owned delegate rows. T3 calls queued delegates "pending".
+      // The thread-read summary can omit pending work during an active run.
+      return db.prepare(`
+        SELECT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_subagents
+          WHERE thread_id = ? AND origin = 'app_owned'
+            AND status IN ('pending', 'starting', 'running', 'waiting')
+            AND json_extract(payload_json, '$.completionWake') = 'always'
+        ) OR EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_threads AS thread,
+            json_each(thread.payload_json, '$.pullRequests') AS link
+          WHERE thread.thread_id = ?
+            AND json_type(link.value, '$.watch') = 'object'
+            AND json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
+            AND json_extract(link.value, '$.snapshot.state') IS NOT 'merged'
+            AND json_extract(link.value, '$.snapshot.state') IS NOT 'closed'
+        ) AS active
+      `).get(threadId, threadId).active === 1;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return false;
   }
 }
 

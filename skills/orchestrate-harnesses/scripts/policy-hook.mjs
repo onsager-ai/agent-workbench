@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { denialLane, denialModel } from "./denial-metadata.mjs";
-import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
+import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
@@ -39,6 +39,7 @@ const RULE = {
   workerEnvironmentLink: "worker-environment-link",
   unknownAutomation: "unknown-automation", oneShotJob: "one-shot-job", oneShotState: "one-shot-state", policyError: "policy-error",
   chiefInbox: "chief-inbox", workerSendMode: "worker-send-mode",
+  antigravityAskQuestion: "antigravity-ask-question",
 };
 const T3_MODEL = "Set target.model (and effort in target.options) for the Worker tier you chose " +
   "before dispatching with delegate_task.";
@@ -2035,6 +2036,15 @@ async function main() {
     }
     const workerContext = (agy && !agyManager) || managerState.worker || Boolean(event.agent_id) || (codex && event.agent_type != null);
     if (!agy) role = workerContext ? "worker" : mainLoop ? "manager" : "unknown";
+    if (agy && mainLoop && !workerContext && tool === "ask_question") {
+      if (await t3HasActiveBackgroundWork(thread)) {
+        emitPreToolUse("deny", "Cannot call ask_question in native Antigravity while an async delegated task or watched PR is active (T3 #44729: completion notices steer and break the session). End your turn and ask after it finishes.",
+          RULE.antigravityAskQuestion);
+      } else {
+        emitPreToolUse("allow");
+      }
+      return;
+    }
     // Never carry an approval or browser grant over to a different native Codex turn.
     const codexTurnMatches = () => !codexManager || Boolean(managerState.turn && managerState.turn === event.turn_id);
     const workApproved = () => managerState.approved && codexTurnMatches();

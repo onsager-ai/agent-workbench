@@ -211,7 +211,8 @@ describe("workbench setup", () => {
     "schedule", "manage_task", "manage_subagents"];
   const previousAntigravityMatcher = `^(${addedAntigravityTools.join("|")}|${managerAntigravityMatcher.slice(2)}`;
   const environmentLinkAntigravityMatcher = `${previousAntigravityMatcher.slice(0, -2)}|(?:mcp_t3-code_)?t3_environment_(?:un)?link)$`;
-  const antigravityMatcher = `${environmentLinkAntigravityMatcher.slice(0, -2)}|t3_thread_send)$`;
+  const sendAntigravityMatcher = `${environmentLinkAntigravityMatcher.slice(0, -2)}|t3_thread_send)$`;
+  const antigravityMatcher = `${sendAntigravityMatcher.slice(0, -2)}|ask_question)$`;
   const antigravityGroup = (f) => ({ enabled: true, PreToolUse: [{ matcher: antigravityMatcher, hooks: [{ type: "command",
     command: [path.resolve(process.execPath), path.resolve(f.hook), "--host", "antigravity", "--workers", path.join(f.state, "workers.json")].map(shellQuote).join(" "),
   }] }] });
@@ -227,7 +228,7 @@ describe("workbench setup", () => {
     f.run("install", ["--antigravity", "--workspace", workspace]);
     const expectedGroup = antigravityGroup(f);
     const matcher = new RegExp(f.json(hooksFile)["agent-workbench"].PreToolUse[0].matcher);
-    for (const tool of ["run_command", "mcp_t3-code_delegate_task", "mcp_t3-code_t3_thread_send", "t3_thread_send",
+    for (const tool of ["run_command", "mcp_t3-code_delegate_task", "mcp_t3-code_t3_thread_send", "t3_thread_send", "ask_question",
       "write_to_file", "replace_file_content", "multi_replace_file_content", "generate_image", "view_file", "list_dir", "find_by_name", "grep_search",
       "read_url_content", "mcp_t3-code_t3_thread_launch", "mcp_t3-code_t3_thread_configure", "mcp_t3-code_create_threads",
       "mcp_t3-code_schedule_task", "mcp_t3-code_watch_pull_request", "mcp_t3-code_preview_open", "mcp_t3-code_t3_preview_close",
@@ -259,7 +260,7 @@ describe("workbench setup", () => {
   });
 
   for (const matcher of ["run_command", legacyAntigravityMatcher, managerAntigravityMatcher, previousAntigravityMatcher,
-    environmentLinkAntigravityMatcher]) {
+    environmentLinkAntigravityMatcher, sendAntigravityMatcher]) {
     test(`explicit install upgrades an unchanged owned Antigravity hook with matcher ${matcher}`, () => {
       const f = new Fixture();
       const workspace = path.join(f.temporary, "workspace");
