@@ -36,6 +36,7 @@ const RULE = {
   codexShellApproval: "codex-shell-approval", modelOverride: "model-override", inheritedModel: "inherited-model",
   nativeSubagent: "native-subagent", managerTurnReset: "manager-turn-reset", managerTurnUpdate: "manager-turn-update",
   readOnlyWorker: "read-only-worker", workerSecret: "worker-secret", prWatchTarget: "pr-watch-target", workerAutomation: "worker-automation",
+  workerEnvironmentLink: "worker-environment-link",
   unknownAutomation: "unknown-automation", oneShotJob: "one-shot-job", oneShotState: "one-shot-state", policyError: "policy-error",
   chiefInbox: "chief-inbox",
 };
@@ -2071,9 +2072,15 @@ async function main() {
     const normalizedTool = typeof tool === "string" ? tool.replaceAll("-", "_") : tool;
     const canonicalTool = codex && typeof normalizedTool === "string"
       ? normalizedTool.replace(/^mcp__t3_code_direct__/, "mcp__t3_code__") : normalizedTool;
-    if (/^(?:mcp__t3_code(?:_direct)?__)?request_secret$/.test(canonicalTool) &&
-        (workerContext || (codex ? !codexManager : (agyThread ?? await t3Thread(thread))?.relationship === "subagent"))) {
-      emitPreToolUse("deny", "Only Managers can request secrets from the user. Report which secret is needed to your Manager.", RULE.workerSecret);
+    const isSecretRequest = /^(?:mcp__t3_code(?:_direct)?__)?request_secret$/.test(canonicalTool);
+    const isEnvironmentLink = /^(?:mcp__t3_code(?:_direct)?__)?t3_environment_(?:un)?link$/.test(canonicalTool);
+    if ((isSecretRequest || isEnvironmentLink) &&
+        (!mainLoop || workerContext || (!codex && (agyThread ?? await t3Thread(thread))?.relationship === "subagent"))) {
+      if (isEnvironmentLink) {
+        emitPreToolUse("deny", "Workers cannot link or unlink environments. Report the needed machine to your Manager.", RULE.workerEnvironmentLink);
+      } else {
+        emitPreToolUse("deny", "Only Managers can request secrets from the user. Report which secret is needed to your Manager.", RULE.workerSecret);
+      }
       return;
     }
     const isDelegateTask = /^mcp__t3_code(?:_direct)?__delegate_task$/.test(normalizedTool);

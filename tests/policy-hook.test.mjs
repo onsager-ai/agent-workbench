@@ -1110,6 +1110,30 @@ describe("policy hook", () => {
     assert.equal(denialEntries().at(-1).rule, "worker-secret");
   });
 
+  test("Claude Workers can list environments, and only Managers can link or unlink them", () => {
+    const manager = "manager-environment";
+    const worker = "brief-environment";
+    browserPrompt(worker, "Role: Worker\nRun the assigned task.");
+    const workerCalls = [
+      (name) => browserCall(manager, name, {}, { agent_id: "child" }),
+      (name) => browserCall(worker, name),
+    ];
+    for (const prefix of ["", "mcp__t3-code__", "mcp__t3_code__"]) {
+      browserPrompt(manager, "Manage environments.");
+      for (const operation of ["link", "unlink"]) {
+        const name = `${prefix}t3_environment_${operation}`;
+        assert.equal(browserCall(manager, name), null, name);
+        for (const call of workerCalls) {
+          const result = call(name);
+          assert.equal(result?.permissionDecision, "deny", name);
+          assert.match(result.permissionDecisionReason, /Report the needed machine to your Manager/);
+          assert.equal(denialEntries().at(-1).rule, "worker-environment-link");
+        }
+      }
+      for (const call of workerCalls) assert.equal(call(`${prefix}t3_environment_links`), null);
+    }
+  });
+
   test("Worker sessions and subagents bypass the Manager gate; corrupt state is fresh", () => {
     const stateHome = path.join(directory, "state");
     const env = { AGENT_WORKBENCH_STATE_HOME: stateHome };
@@ -2605,6 +2629,22 @@ describe("policy hook", () => {
       }
     });
 
+    test("Antigravity Workers can list environments, and only enrolled Managers can link or unlink them", () => {
+      for (const operation of ["link", "unlink"]) {
+        assert.deepEqual(antigravity(call(`t3_environment_${operation}`), env), { decision: "allow" });
+      }
+      for (const thread of [child, writer, "thread-unenrolled"]) {
+        const worker = { ...env, T3CODE_THREAD_ID: thread };
+        for (const operation of ["link", "unlink"]) {
+          const result = antigravity(call(`t3_environment_${operation}`), worker);
+          assert.equal(result.decision, "deny", thread);
+          assert.match(result.reason, /Report the needed machine to your Manager/);
+          assert.equal(denialEntries().at(-1).rule, "worker-environment-link");
+        }
+        assert.deepEqual(antigravity(call("t3_environment_links"), worker), { decision: "allow" });
+      }
+    });
+
     test("Antigravity bot browser grants reset without releasing the profile binding", () => {
       configureBrowser();
       const open = call("preview_open", { profileId: BOT, url: BOT_URL, reuseExistingTab: false });
@@ -3682,6 +3722,32 @@ describe("policy hook", () => {
           assert.equal(result.permissionDecision, "deny", name);
           assert.match(result.permissionDecisionReason, /Report which secret is needed to your Manager/);
           assert.equal(denialEntries().at(-1).rule, "worker-secret");
+        }
+      }
+    });
+
+    test("Codex Workers can list environments, and only enrolled Managers can link or unlink them", () => {
+      enrol("manager", "brief-worker");
+      mapCodexSessions("worker-thread", { relationshipToParent: "subagent" }, ["t3-worker"]);
+      prompt("brief-worker", "Role: Worker\nRun the assigned task.");
+      const workerCalls = [
+        ["brief-worker"], ["t3-worker"], ["unenrolled"],
+        ["manager", { agent_id: "child" }], ["manager", { agent_type: "worker" }],
+      ];
+      for (const prefix of ["", "mcp__t3_code__", "mcp__t3_code_direct__"]) {
+        prompt("manager");
+        for (const operation of ["link", "unlink"]) {
+          const name = `${prefix}t3_environment_${operation}`;
+          assert.equal(tool("manager", name), null, name);
+          for (const [session, details] of workerCalls) {
+            const result = tool(session, name, {}, details);
+            assert.equal(result?.permissionDecision, "deny", `${session}: ${name}`);
+            assert.match(result.permissionDecisionReason, /Report the needed machine to your Manager/);
+            assert.equal(denialEntries().at(-1).rule, "worker-environment-link");
+          }
+        }
+        for (const [session, details] of workerCalls) {
+          assert.equal(tool(session, `${prefix}t3_environment_links`, {}, details), null);
         }
       }
     });
