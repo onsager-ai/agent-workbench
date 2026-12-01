@@ -1,10 +1,9 @@
-import { spawnSync } from "node:child_process";
 import { randomInt } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { homeEnvironment, workbenchStateDir } from "./cli.mjs";
+import { workbenchStateDir } from "./cli.mjs";
 
 export const escalateHelp = `Usage: awb escalate --kind <decision|blocker|alert> --summary <text> [options]
 
@@ -12,17 +11,16 @@ Options:
   --option <label>       Repeat 2–5 times, up to 40 characters each (first is recommended)
   --deadline <time>      Optional UTC deadline as YYYY-MM-DDTHH:MM:SSZ
   --lane <name>          Lane name (defaults to the current directory name)
-  --source-thread <id>   Sender thread (defaults to T3CODE_THREAD_ID, then T3_THREAD_ID for formatting)
+  --source-thread <id>   Sender thread (defaults to T3CODE_THREAD_ID, then T3_THREAD_ID)
   --re <id>              Related WB_MSG ID (defaults to "none")
   --home <path>          Use a selected home directory for formatting
   --json                 Print the target, payload and message as JSON
-  --send                 Deliver to the configured Chief PM on local T3
   --help, -h             Show command help
 
 The summary must contain 1–300 characters. Summaries and labels must be
 single-line text without control characters. Decisions require options.
 The recipient comes from policy.chief_pm in the installed workers.json.
-Delivery requires T3CODE_THREAD_ID and a footer stamped by the installed policy hook.`;
+Use --json and pass target.environmentId, target.threadId, and message to MCP t3_thread_send.`;
 
 const footerKinds = new Map([
   ["decision", "decision-request"],
@@ -79,14 +77,7 @@ function buildEscalation(flags, environment) {
     }
   }
   const nativeThread = process.env.T3CODE_THREAD_ID?.trim();
-  const sourceOverride = flags["source-thread"];
-  if (flags.send) {
-    if (!nativeThread) throw new Error("--send requires T3CODE_THREAD_ID");
-    if (sourceOverride !== undefined && sourceOverride !== nativeThread) {
-      throw new Error("--source-thread must match T3CODE_THREAD_ID with --send");
-    }
-  }
-  const sourceThreadId = sourceOverride ?? (nativeThread || process.env.T3_THREAD_ID || null);
+  const sourceThreadId = flags["source-thread"] ?? (nativeThread || process.env.T3_THREAD_ID || null);
   if (sourceThreadId !== null && !token.test(sourceThreadId)) throw new Error("--source-thread must be a nonblank ID");
   if (!token.test(re)) throw new Error("--re must be a nonblank WB_MSG ID or none");
 
@@ -136,84 +127,23 @@ function localT3Environment() {
   }
 }
 
-function verifySendPolicy(home, hookScript, input) {
-  const unavailable = "cannot verify send policy; install orchestrate-harnesses with awb install or use awb escalate --json with MCP t3_thread_send";
-  let script;
-  let root;
-  try {
-    root = fs.realpathSync(home);
-    script = fs.realpathSync(hookScript ?? path.join(home, ".agents", "skills", "orchestrate-harnesses", "scripts", "policy-hook.mjs"));
-  } catch {
-    throw new Error(unavailable);
-  }
-  const relative = path.relative(root, script);
-  if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-    throw new Error(unavailable);
-  }
-
-  // Use the standard send policy with an explicit check for a top-level T3 caller.
-  const event = {
-    hook_event_name: "PreToolUse",
-    tool_name: "mcp__t3_code__t3_thread_send",
-    cwd: process.cwd(),
-    tool_input: input,
-  };
-  const workers = path.join(workbenchStateDir(home), "workers.json");
-  const result = spawnSync(process.execPath, [script, "--workers", workers, "--escalation"], {
-    input: JSON.stringify(event), env: homeEnvironment(home), encoding: "utf8",
-  });
-  if (result.error || result.status !== 0) {
-    const reason = result.stderr?.trim() || result.error?.message || result.signal || `exit ${result.status}`;
-    throw new Error(`${unavailable} (${reason})`);
-  }
-  let output;
-  try {
-    output = JSON.parse(result.stdout)?.hookSpecificOutput;
-  } catch {
-    throw new Error(unavailable);
-  }
-  const decision = output?.permissionDecision;
-  if (decision === "deny" || decision === "ask") {
-    throw new Error(output.permissionDecisionReason || "send policy withheld permission");
-  }
-  const updatedMessage = output?.updatedInput?.message;
-  // Older hooks can stamp a message without evaluating the escalation caller.
-  if (decision === "allow" && typeof updatedMessage === "string" &&
-      updatedMessage.trim() && updatedMessage !== input.message) return updatedMessage;
-  throw new Error(unavailable);
-}
-
-export function runEscalate(args, { home, realHome = os.homedir(), execT3 = spawnSync, hookScript } = {}) {
+export function runEscalate(args, { home } = {}) {
   try {
     const flags = parseEscalation(args);
     if (flags.help) {
       console.log(escalateHelp);
       return 0;
     }
-    if (flags.home === "") throw new Error("--home requires a path");
-    const selectedHome = path.resolve(flags.home ?? home ?? realHome);
-    if (flags.send && path.relative(realHome, selectedHome) !== "") {
-      throw new Error("--send requires the current user's home directory. Use --json with a different --home.");
-    }
-    const environment = localT3Environment();
-    const escalation = buildEscalation(flags, environment);
-    const target = chiefTarget(selectedHome);
-    const address = `environmentId=${target.environmentId} threadId=${target.threadId}`;
     if (flags.send) {
-      const fallback = `Use awb escalate --json and pass the message to MCP t3_thread_send (${address}).`;
-      if (environment !== target.environmentId) {
-        throw new Error(`cannot verify that the Chief PM is on local T3. ${fallback}`);
-      }
-      escalation.message = verifySendPolicy(selectedHome, hookScript, { ...target, message: escalation.message });
-      const result = execT3("t3", ["thread", "send", target.threadId, escalation.message]);
-      if (result.error || result.status !== 0) {
-        const reason = result.error?.code ?? result.signal ?? `exit ${result.status}`;
-        throw new Error(`local T3 delivery failed (${reason}). ${fallback}`);
-      }
+      throw new Error("--send is no longer supported. Use awb escalate --json and pass target.environmentId, target.threadId, and message to MCP t3_thread_send.");
     }
-    if (flags.json) console.log(JSON.stringify({ target, ...escalation }, null, 2));
-    else if (flags.send) console.log(`Escalation sent to ${address}`);
-    else console.log(`Chief PM target: ${address}\n\n${escalation.message}`);
+    if (flags.home === "") throw new Error("--home requires a path");
+    const selectedHome = path.resolve(flags.home ?? home ?? os.homedir());
+    const environment = localT3Environment();
+    const { payload, message } = buildEscalation(flags, environment);
+    const target = chiefTarget(selectedHome);
+    if (flags.json) console.log(JSON.stringify({ target, payload, message }, null, 2));
+    else console.log(`Chief PM target: environmentId=${target.environmentId} threadId=${target.threadId}\n\n${message}`);
     return 0;
   } catch (error) {
     console.error(`awb escalate: ${error.message}`);

@@ -346,26 +346,6 @@ describe("policy hook", () => {
     "ostrom-goal complete lane | cat", "pwd; ostrom-goal complete lane", "ostrom-goal complete lane >out",
     "ostrom-goal complete lane\npwd",
     'ostrom-goal set lane --statement "$(pwd)"', "ostrom-goal set lane --statement `pwd`"];
-  const escalateCommand = "awb escalate --kind alert --summary 'Service is down' --send";
-  const compoundEscalations = [
-    `${escalateCommand}; pwd`, `${escalateCommand} && pwd`, `${escalateCommand} | cat`,
-    `${escalateCommand}>/dev/null`, `pwd; ${escalateCommand}`,
-  ];
-
-  test("Claude Managers can send standalone escalations and Workers cannot send them", () => {
-    const call = (command, details = {}) => browserCall("manager-escalations", "Bash", { command }, details);
-    assert.equal(call(escalateCommand), null);
-    assert.equal(call(escalateCommand.replace("awb", "agent-workbench")), null);
-    for (const command of compoundEscalations) assert.match(call(command).permissionDecisionReason, /standalone awb escalate/, command);
-    for (const command of [escalateCommand, escalateCommand.replace("awb", "awb.cmd"),
-      escalateCommand.replace("awb", "agent-workbench.exe"), ...compoundEscalations]) {
-      assert.match(call(command, { agent_id: "reader", agent_type: "haiku-review" }).permissionDecisionReason, readOnlyDenial, command);
-      assert.match(call(command, { agent_id: "writer", agent_type: "sonnet" }).permissionDecisionReason, /Only Managers/, command);
-    }
-    assert.equal(call(escalateCommand.replace("--send", "--json"), { agent_id: "reader", agent_type: "haiku-review" }), null);
-    browserPrompt("manager-escalations", "Role: Worker\nInvestigate the issue.");
-    assert.match(call(escalateCommand).permissionDecisionReason, /Only Managers/);
-  });
 
   test("Claude uses the active profile's native agent type for Worker edit and shell policy", () => {
     bundle = workerBundle(WORKERS, [NEUTRAL_OVERRIDE]);
@@ -2376,15 +2356,6 @@ describe("policy hook", () => {
       assert.match(antigravity(run(goalCommand), { ...env, T3CODE_THREAD_ID: child }).reason, readOnlyDenial);
     });
 
-    test("Antigravity allows standalone Manager escalations and denies T3 subagents", () => {
-      const call = (command, thread = manager) => antigravity({ name: "run_command", args: { CommandLine: command } },
-        { ...env, T3CODE_THREAD_ID: thread });
-      assert.deepEqual(call(escalateCommand), { decision: "allow" });
-      assert.match(call(escalateCommand, child).reason, readOnlyDenial);
-      assert.match(call(escalateCommand, writer).reason, /Only Managers/);
-      assert.match(call(compoundEscalations[0]).reason, /standalone awb escalate/);
-    });
-
     test("ACP file tools and native state changes require Manager approval and are denied to read-only Workers", () => {
       const readOnly = { ...env, T3CODE_THREAD_ID: child };
       const memory = path.join(os.homedir(), ".claude/projects/example/memory/notes.md");
@@ -3218,9 +3189,28 @@ describe("policy hook", () => {
       }
       const reason = bash("manager", "awb update").permissionDecisionReason;
       assert.match(reason, /cat, grep, head, ls, pwd, tail, wc, ostrom-goal/);
-      assert.match(reason, /awb or agent-workbench with workers, status \[--json\], version, lanes \[--json\], or ops thermal now/);
+      assert.match(reason, /awb or agent-workbench with workers, status \[--json\], version, lanes \[--json\], ops thermal now, or escalate/);
       assert.match(reason, /gh pr view\/checks\/list, gh issue view\/list, gh run view\/list, or read-only gh api/);
       assert.match(reason, /without pipes or &&.*rg or git.*L1\/L2 Worker/);
+    });
+
+    test("enrolled Codex Managers can prepare escalations with standalone read-only commands", () => {
+      enrol("manager");
+      prompt("manager");
+      const args = "escalate --kind alert --summary 'Service is down' --json";
+      const command = `awb ${args}`;
+      for (const read of [command, "awb escalate --help", `agent-workbench ${args}`]) {
+        assert.equal(bash("manager", read), null, read);
+      }
+      for (const write of [`${command} > out.json`, `${command} | cat`, `${command} && pwd`,
+        'awb escalate --summary "$(touch out.json)" --json']) {
+        assert.match(bash("manager", write).permissionDecisionReason, /Manager work approval/, write);
+      }
+      if (windows) {
+        const call = (cmd) => tool("manager", "exec_command", { cmd, workdir: directory });
+        assert.equal(call(`AWB.CMD ${args}`), null);
+        assert.match(call('awb escalate --summary "$env:BRIEF" --json').permissionDecisionReason, /Manager work approval/);
+      }
     });
 
     test("unapproved Codex Managers can only dispatch a literal read-only codex exec", () => {
@@ -3297,19 +3287,6 @@ describe("policy hook", () => {
       }
       for (let index = 0; index < 5; index++) assert.equal(bash("manager", goalCommand), null);
       assert.match(bash("manager", goalCommand).permissionDecisionReason, /sixth counted work call/);
-    });
-
-    test("enrolled Codex Managers can send standalone escalations", () => {
-      enrol("manager");
-      prompt("manager");
-      assert.equal(bash("manager", escalateCommand), null);
-      for (const command of compoundEscalations) {
-        assert.match(bash("manager", command).permissionDecisionReason, /Manager work approval/, command);
-      }
-      assert.match(bash("outside", escalateCommand).permissionDecisionReason, /Only Managers/);
-      if (windows) {
-        assert.equal(tool("manager", "exec_command", { cmd: escalateCommand.replace("awb", "AWB.CMD") }), null);
-      }
     });
 
     test("unenrolled top-level Codex sessions report the native ID and an unknown role", () => {

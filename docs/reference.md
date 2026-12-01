@@ -127,7 +127,7 @@ Set `policy.chief_pm: {environment: example-env, thread: example-thread}` in the
 
 The hook covers the matched T3 send tools, including the Codex direct alias once its new hook is trusted. It does not cover human messages, attachment sends, or changes to already queued messages.
 
-Managers never contact the owner directly. Use `awb escalate` to send owner-level decisions, blockers, and alerts to `policy.chief_pm` from Claude Code, Codex, or Antigravity.
+Managers never contact the owner directly. From Claude Code, Codex, or Antigravity, use `awb escalate --json` to prepare owner-level decisions, blockers, and alerts and MCP `t3_thread_send` to deliver them to `policy.chief_pm`.
 
 | Flag | Contract |
 | --- | --- |
@@ -136,13 +136,12 @@ Managers never contact the owner directly. Use `awb escalate` to send owner-leve
 | `--option <label>` | Repeat two to five times for a decision. Optional for blockers and alerts, with the same limits when supplied. Use unique single-line labels of 1–40 characters after trimming. Control characters are rejected. Comparison is case-insensitive. The first label is recommended. |
 | `--deadline <time>` | Optional valid UTC date and time in `YYYY-MM-DDTHH:MM:SSZ` format. |
 | `--lane <name>` | Defaults to the current directory's basename or `unknown`. |
-| `--source-thread <id>` | Defaults to `T3CODE_THREAD_ID`, then `T3_THREAD_ID` or null when formatting. With `--send`, an explicit value must match `T3CODE_THREAD_ID`. |
+| `--source-thread <id>` | Defaults to `T3CODE_THREAD_ID`, then `T3_THREAD_ID`, then null. |
 | `--re <id>` | Related WB_MSG ID. Defaults to `none`. |
 | `--home <path>` | Read `.local/state/agent-workbench/workers.json` under the selected home directory when formatting an escalation. |
 | `--json` | Print `{ target, payload, message }`. Pass the target's `environmentId` and `threadId` and the generated `message` to `t3_thread_send`. |
-| `--send` | Deliver through the local `t3` CLI from a top-level Manager thread identified by `T3CODE_THREAD_ID`. Delivery requires the current user's home directory, a matching local T3 environment, and a stamped message from the installed policy hook. |
 
-Without `--json` or `--send`, the command prints the target and message. The `awb-escalation/v1` payload includes a request ID, the escalation inputs, and the UTC send time. T3 message hooks may stamp the footer with their own transport ID. Use the payload's `requestId` to identify the escalation and the received footer's `id` when replying with `re`.
+Without `--json`, the command prints the target and message as plain text. The `awb-escalation/v1` payload includes a request ID, the escalation inputs, and the UTC send time. T3 message hooks may stamp the footer with their own transport ID. Use the payload's `requestId` to identify the escalation and the received footer's `id` when replying with `re`.
 
 ### Registered T3 schedules
 

@@ -93,9 +93,9 @@ Keep your own turns to deciding, briefing, merging and reporting. Hand any engin
 
 ### Owner decisions
 
-Managers never contact the owner directly. Route owner-level decisions, blockers, and alerts through `awb escalate` to the Chief PM configured in `policy.chief_pm`. The Chief PM removes duplicates, asks the owner when needed, and relays the answer.
+Managers never contact the owner directly. Prepare owner-level decisions, blockers, and alerts with `awb escalate --json` for the Chief PM configured in `policy.chief_pm`. The Chief PM removes duplicates, asks the owner when needed, and relays the answer.
 
-Use `--kind decision|blocker|alert` and `--summary` with up to 300 characters. Decisions require two to five `--option` labels of up to 40 characters each, with the recommendation first. Blockers and alerts can include the same set of options. Set an optional `--deadline YYYY-MM-DDTHH:MM:SSZ` in UTC. Use `--json` and pass its `target.environmentId`, `target.threadId`, and `message` to `t3_thread_send` using the [T3 delivery rules](#choose-the-t3-delivery-mode). Use `--send` for the local T3 environment. Run `awb help escalate` for all flags.
+Use `--kind decision|blocker|alert` and `--summary` with up to 300 characters. Decisions require two to five `--option` labels of up to 40 characters each, with the recommendation first. Blockers and alerts can include the same set of options. Set an optional `--deadline YYYY-MM-DDTHH:MM:SSZ` in UTC. Pass the JSON output's `target.environmentId`, `target.threadId`, and `message` to MCP `t3_thread_send` using the [T3 delivery rules](#choose-the-t3-delivery-mode). Run `awb help escalate` for all flags.
 
 A `kind=decision` from the Chief PM that quotes an owner answer and links its source item is the owner's answer. Verify it in that thread's activity view, where answers to question dialogs appear. When you relay any owner answer, quote it and link its source.
 

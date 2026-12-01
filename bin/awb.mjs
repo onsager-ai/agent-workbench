@@ -22,7 +22,7 @@ Commands:
   workers    Show effective Worker configuration
   prune      Remove local worktrees and branches with merged PRs
   ops        Run host operations
-  escalate   Prepare or send an escalation to the Chief PM
+  escalate   Prepare an escalation for the Chief PM
   version    Show the awb version
   help       Show this help`;
 
@@ -35,7 +35,7 @@ for (let i = 0; i < argv.length; i += 1) {
   if (!args.length && argv[i] === "prune") {
     process.exit(runPrune(argv.slice(i + 1)));
   } else if (!args.length && argv[i] === "escalate") {
-    process.exit(runEscalate(argv.slice(i + 1), { home, realHome }));
+    process.exit(runEscalate(argv.slice(i + 1), { home }));
   } else if (!args.length && argv[i] === "ops") {
     args.push(...argv.slice(i));
     break;

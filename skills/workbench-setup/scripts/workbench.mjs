@@ -2512,7 +2512,7 @@ const COMMANDS = {
   workers: "Show effective worker configuration",
   prune: "Remove local worktrees and branches with merged PRs",
   ops: "Run host operations",
-  escalate: "Prepare or send an escalation to the Chief PM",
+  escalate: "Prepare an escalation for the Chief PM",
   version: "Print the installed Agent Workbench version",
 };
 const USAGE = "usage: awb [--home HOME] [--skills-cmd SKILLS_CMD] [--cwd CWD] " +
