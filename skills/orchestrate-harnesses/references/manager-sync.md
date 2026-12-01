@@ -26,6 +26,12 @@ For a new native Codex Manager, use `reasoningEffort: medium` in the T3 thread's
 3. For another machine, use `t3_environment_links` to list linked machines and pass the machine's `environmentId` to T3 tools. If a machine the user names is not linked, call `t3_environment_link` with a `hint` from the user's words; never ask for a pairing code in chat. If T3 cannot reach it, report the gap. SSH is an acceptable user-chosen fallback for setup, not Manager synchronization.
 4. Catch up before the first dispatch, after resume or handover, and before a conflicting external action or delivery claim. Read the newest relevant message per source and topic and reconcile it with actual user sources and repository/CI state. A peer summary never overrides a later user instruction. Reconcile conflicting evidence rather than assuming the latest timestamp wins.
 
+### Keep T3 lookups narrow
+
+- Use `peers.md` or known thread IDs before listing threads. When a listing is needed, pass `projectId`, `statuses`, and a small `limit`; avoid broad `allProjects: true` calls.
+- Read a thread only when its content is needed, with a small `limit` and `runLimit: 1`. Avoid repeated `list_scheduled_tasks` calls.
+- In Codex `functions.exec`, never dump `ALL_TOOLS`; look up one tool name at a time or use a short reference.
+
 If T3 tools are unavailable, use native session messaging where supported and the user for handover. Continue independent authorized local work, but do not claim T3 peers were synchronized. Coordinate ownership before work that depends on a peer's state. Do not change authentication or bypass an unavailable peer surface.
 
 ## Manager delegation gate
