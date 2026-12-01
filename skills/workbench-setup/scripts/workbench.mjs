@@ -1901,6 +1901,9 @@ export class Setup {
       }
       if (!state && present(this.codex)) {
         const codexPrivate = read(this.codex);
+        if (MARKERS.some((marker) => codexPrivate.includes(marker))) {
+          throw new Conflict(`unmanaged workbench markers in Codex instructions at ${this.codex}; move your private edits to the shared instructions and move the Codex file aside, then rerun awb install`);
+        }
         if (!codexPrivate.equals(privateText)) privateText = Buffer.concat([privateText, codexPrivate]);
       }
       let claude = read(this.claude);

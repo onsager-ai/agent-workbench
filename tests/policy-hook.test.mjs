@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import fs from "node:fs";
@@ -109,9 +110,8 @@ describe("policy hook", () => {
     tool_input: { threadId: "peer", mode: "auto", message },
   }), env);
 
-  function launchCounter() {
-    const prefix = windows ? "mcp%3Alaunch%3A" : "mcp:launch:";
-    return path.join(directory, "wbmsg", prefix + "5f9a6b10-be25-429c-abb6-1ebd74859825.seq");
+  function counterPath(thread) {
+    return path.join(directory, "wbmsg", createHash("sha256").update(thread).digest("hex") + ".seq");
   }
 
   function configureChief(chief) {
@@ -339,7 +339,8 @@ describe("policy hook", () => {
 
   const readOnlyDenial = /Read-only Workers cannot edit files/;
   const shellReads = ["git status --short", "git show HEAD", "git log -1", "cat notes.md", "grep text notes.md", "gh pr view 1"];
-  const shellWrites = ["touch notes.md", "git commit -m change", "echo change > notes.md"];
+  const shellWrites = ["touch notes.md", "git commit -m change", "echo change > notes.md",
+    "rm.exe notes.md", "mv.exe old.md new.md", "cp.exe old.md new.md", "npm.exe install", "gh.exe api repos/o/r"];
   const goalCommand = `ostrom-goal set lane --statement 'Use ; && | $(literal) as text' --plan '{\n  "goal":"read"\n}'`;
   const compoundGoalCommands = ["ostrom-goal complete lane; pwd", "ostrom-goal complete lane && pwd",
     "ostrom-goal complete lane | cat", "pwd; ostrom-goal complete lane", "ostrom-goal complete lane >out",
@@ -646,9 +647,21 @@ describe("policy hook", () => {
     assert.equal(send("Hi.\n\n-- WB_MSG from=a/b kind=request id=x:1 re=none", env), null);
   });
 
+  test("thread send keeps distinct sequence files inside the counter directory", () => {
+    const threads = ["Thread-12345678", "thread-12345678", "thread/12345678", "thread_12345678", "..\\outside-12345678"];
+    for (const thread of threads) {
+      const env = t3Env(thread);
+      assert.match(send("Done.\n-- WB_MSG kind=result", env).updatedInput.message, /id=\S+:1 /);
+    }
+    const entries = fs.readdirSync(path.join(directory, "wbmsg"));
+    assert.equal(entries.length, threads.length);
+    assert.ok(entries.every((entry) => /^[0-9a-f]{64}\.seq$/.test(entry)));
+    assert.ok(!fs.existsSync(path.join(directory, "outside-12345678.seq")));
+  });
+
   test("thread send fails open without stamping while another process holds the counter lock", () => {
     const env = t3Env();
-    const counter = launchCounter();
+    const counter = counterPath(env.T3CODE_THREAD_ID);
     fs.mkdirSync(path.dirname(counter), { recursive: true });
     fs.mkdirSync(counter + ".lock");
     fs.writeFileSync(path.join(counter + ".lock", "pid"), String(process.pid));
@@ -660,7 +673,7 @@ describe("policy hook", () => {
 
   test("thread send reclaims a counter lock left by a dead process", () => {
     const env = t3Env();
-    const counter = launchCounter();
+    const counter = counterPath(env.T3CODE_THREAD_ID);
     const dead = spawnSync(process.execPath, ["-e", ""]);
     fs.mkdirSync(path.dirname(counter), { recursive: true });
     fs.mkdirSync(counter + ".lock");
@@ -2614,7 +2627,7 @@ describe("policy hook", () => {
     assert.deepEqual(result, { decision: "allow", overwrite: { message: result.overwrite.message } });
     assert.deepEqual(send("No footer.", env), { decision: "allow" });
     assert.deepEqual(send(message, { ...env, T3CODE_THREAD_ID: "" }), { decision: "allow" });
-    fs.writeFileSync(path.join(directory, "wbmsg", "thread-12345678.seq"), "invalid counter");
+    fs.writeFileSync(counterPath(env.T3CODE_THREAD_ID), "invalid counter");
     assert.deepEqual(send(message, env), {
       decision: "deny", reason: "Could not evaluate the Antigravity tool policy.",
     }, "a corrupt footer counter denies the send rather than letting it proceed unstamped");
@@ -2836,7 +2849,7 @@ describe("policy hook", () => {
         assert.equal(patch("native-child", { agent_id: "child", agent_type }), null);
       }
       for (const [name, key] of [["Bash", "command"], ["exec_command", "command"], ["exec_command", "cmd"]]) {
-        const shell = (command, agent = reader) => tool("native-child", name, { [key]: command }, agent);
+        const shell = (command, agent = reader) => tool("native-child", name, { [key]: command, workdir: directory }, agent);
         for (const command of shellWrites) {
           assert.match(shell(command).permissionDecisionReason, readOnlyDenial);
           assert.equal(shell(command, { ...reader, agent_type: "writer" }), null, command);
@@ -2845,6 +2858,33 @@ describe("policy hook", () => {
           if (windows && name === "exec_command" && command.startsWith("git ")) {
             assert.match(shell(command).permissionDecisionReason, readOnlyDenial, command);
           } else assert.equal(shell(command), null, command);
+        }
+      }
+    });
+
+    test("Git executable paths protect main for approved Managers and writable Workers", () => {
+      const main = makeGitRepo(path.join(directory, "main"), "main");
+      const feature = makeGitRepo(path.join(directory, "feature"), "feature");
+      enrol("manager");
+      prompt("manager", APPROVED);
+      const writer = { agent_id: "child", agent_type: "sol" };
+      for (const name of ["exec_command", "PowerShell"]) {
+        const key = name === "exec_command" ? "cmd" : "command";
+        for (const [session, details] of [["manager", {}], ["native-child", writer]]) {
+          const call = (command, workdir) => tool(session, name, { [key]: command, workdir }, details);
+          for (const [command, workdir] of [
+            ["git.exe switch main", feature],
+            ["git.exe push origin main", feature],
+            [String.raw`& "C:\Program Files\Git\bin\GIT.EXE" commit -m x`, main],
+            ["/usr/bin/git commit -m x", main],
+          ]) {
+            assert.match(call(command, workdir).permissionDecisionReason, /local main branch is protected/, command);
+          }
+          assert.equal(call("git.exe commit -m x", feature), null);
+          if (name === "PowerShell" || windows) {
+            assert.match(call(String.raw`C:\Git\bin\git.exe commit -m x`, main).permissionDecisionReason,
+              /local main branch is protected/);
+          }
         }
       }
     });
@@ -3155,6 +3195,8 @@ describe("policy hook", () => {
         "Set-Content notes.md value",
       ]) assert.match(call(command).permissionDecisionReason, /Manager work approval/, command);
       assert.match(call('codex.exe exec -m gpt-6-luna --full-auto "Review"').permissionDecisionReason, /sandbox policy/);
+      assert.match(call(String.raw`& "C:\Program Files\Codex\CODEX.EXE" exec -m gpt-6-luna --full-auto "Review"`).permissionDecisionReason,
+        /sandbox policy/);
     });
 
     test("enrolled Codex Managers can record goals with standalone counted commands", () => {

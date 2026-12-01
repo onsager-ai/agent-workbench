@@ -1109,7 +1109,7 @@ describe("workbench setup", () => {
     assert.deepEqual(read(f.codex), cat(prefix, suffix));
   });
 
-  test("Windows refreshes a managed Codex copy and preserves later edits on uninstall", { skip: !windows }, () => {
+  test("Windows refreshes a managed Codex copy and refuses to reimport it after an edited copy is retained", { skip: !windows }, () => {
     const f = new Fixture();
     f.run("install");
     assert.equal(f.stateJson().codex_hash, hex(read(f.codex)));
@@ -1128,6 +1128,9 @@ describe("workbench setup", () => {
     assert.deepEqual(read(f.codex), edited);
     assert.equal(exists(path.join(f.state, "state.json")), false);
     assert.equal(exists(f.launcher), false);
+    const uninstalled = f.snapshot();
+    assert.match(f.run("install", [], false).stderr, /unmanaged workbench markers in Codex instructions/);
+    assert.deepEqual(f.snapshot(), uninstalled);
   });
 
   test("uninstall preserves new private and Claude edits", () => {
