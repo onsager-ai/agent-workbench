@@ -209,7 +209,8 @@ describe("workbench setup", () => {
     "invoke_subagent|define_subagent|swarm|run_workflow)$";
   const addedAntigravityTools = ["write_file", "edit_file", "create_file", "delete_file", "file_delete", "client_edit_file",
     "schedule", "manage_task", "manage_subagents"];
-  const antigravityMatcher = `^(${addedAntigravityTools.join("|")}|${managerAntigravityMatcher.slice(2)}`;
+  const previousAntigravityMatcher = `^(${addedAntigravityTools.join("|")}|${managerAntigravityMatcher.slice(2)}`;
+  const antigravityMatcher = `${previousAntigravityMatcher.slice(0, -2)}|(?:mcp_t3-code_)?t3_environment_(?:un)?link)$`;
   const antigravityGroup = (f) => ({ enabled: true, PreToolUse: [{ matcher: antigravityMatcher, hooks: [{ type: "command",
     command: [path.resolve(process.execPath), path.resolve(f.hook), "--host", "antigravity", "--workers", path.join(f.state, "workers.json")].map(shellQuote).join(" "),
   }] }] });
@@ -229,9 +230,11 @@ describe("workbench setup", () => {
       "write_to_file", "replace_file_content", "multi_replace_file_content", "generate_image", "view_file", "list_dir", "find_by_name", "grep_search",
       "read_url_content", "mcp_t3-code_t3_thread_launch", "mcp_t3-code_t3_thread_configure", "mcp_t3-code_create_threads",
       "mcp_t3-code_schedule_task", "mcp_t3-code_watch_pull_request", "mcp_t3-code_preview_open", "mcp_t3-code_t3_preview_close",
-      "invoke_subagent", "define_subagent", "swarm", "run_workflow", ...addedAntigravityTools]) assert.match(tool, matcher);
+      "invoke_subagent", "define_subagent", "swarm", "run_workflow", ...addedAntigravityTools,
+      "mcp_t3-code_t3_environment_link", "mcp_t3-code_t3_environment_unlink", "t3_environment_link", "t3_environment_unlink"]) assert.match(tool, matcher);
     for (const tool of ["other_run_command", "mcp_t3-code_delegate_task_extra", "mcp_t3-code_pull_request_read",
-      "mcp_other_preview_open", "read_file", "list_directory", "search_directory", "find_file"]) assert.doesNotMatch(tool, matcher);
+      "mcp_other_preview_open", "read_file", "list_directory", "search_directory", "find_file",
+      "mcp_t3-code_t3_environment_links", "t3_environment_links"]) assert.doesNotMatch(tool, matcher);
     assert.deepEqual(f.json(hooksFile), {
       foreign: { enabled: true, PreToolUse: [{ matcher: "other", hooks: [{ type: "command", command: "foreign" }] }] },
       "agent-workbench": expectedGroup,
@@ -254,7 +257,7 @@ describe("workbench setup", () => {
     assert.ok(!exists(ownershipFile));
   });
 
-  for (const matcher of ["run_command", legacyAntigravityMatcher, managerAntigravityMatcher]) {
+  for (const matcher of ["run_command", legacyAntigravityMatcher, managerAntigravityMatcher, previousAntigravityMatcher]) {
     test(`explicit install upgrades an unchanged owned Antigravity hook with matcher ${matcher}`, () => {
       const f = new Fixture();
       const workspace = path.join(f.temporary, "workspace");
@@ -295,9 +298,9 @@ describe("workbench setup", () => {
       const ownershipFile = path.join(ownershipDir, fs.readdirSync(ownershipDir)[0]);
       const ownership = f.json(ownershipFile);
       const current = ownership.group;
-      const legacy = { ...current, PreToolUse: [{ ...current.PreToolUse[0], matcher: legacyAntigravityMatcher }] };
-      f.write(ownershipFile, JSON.stringify({ ...ownership, group: legacy }));
-      f.write(path.join(workspace, ".agents/hooks.json"), JSON.stringify({ "agent-workbench": legacy }));
+      const previous = { ...current, PreToolUse: [{ ...current.PreToolUse[0], matcher: previousAntigravityMatcher }] };
+      f.write(ownershipFile, JSON.stringify({ ...ownership, group: previous }));
+      f.write(path.join(workspace, ".agents/hooks.json"), JSON.stringify({ "agent-workbench": previous }));
       if (command === "update") {
         f.nativeLock();
         f.run("update", ["--skills-cmd", f.fakeCommand("process.exit(0);")]);
@@ -1886,10 +1889,12 @@ process.stdout.write(${JSON.stringify(stdout)});
   });
 
   const codexHandler = (f) => ({ type: "command", command: f.codexHookCommand, timeout: 30 });
+  const codexEnvironmentMatcher = "^mcp__t3_code(?:_direct)?__t3_environment_(?:un)?link$";
   const CODEX_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegate_task", "mcp__t3_code__t3_thread_send", "mcp__t3_code__t3_thread_launch", "mcp__t3_code__t3_thread_configure", "mcp__t3_code__schedule_task", "mcp__t3_code__create_threads", "mcp__t3_code__watch_pull_request", "mcp__t3_code__preview_.*", "mcp__t3_code__t3_preview_.*", "mcp__t3_code_direct__(preview_|t3_preview_).*", "^apply_patch$",
     "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$",
     "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$"];
   if (windows) CODEX_MATCHERS.push("^(PowerShell|powershell)$");
+  CODEX_MATCHERS.push(codexEnvironmentMatcher);
   const CODEX_LABELS = [...CODEX_MATCHERS, "Stop", "UserPromptSubmit"];
   const codexStatuses = (status) => Object.fromEntries(CODEX_LABELS.map((label) => [label, status]));
 
@@ -1926,11 +1931,15 @@ process.stdout.write(${JSON.stringify(stdout)});
     const f = new Fixture();
     f.installOrchestration();
     f.run("install");
-    const { PreToolUse } = f.json(f.codexHooksPath).hooks;
+    const matchers = f.json(f.codexHooksPath).hooks.PreToolUse.map(({ matcher }) => new RegExp(matcher));
     for (const name of ["Bash", "exec_command", "apply_patch", ...(windows ? ["PowerShell", "powershell"] : []), "mcp__t3_code_direct__preview_open",
       "mcp__t3_code_direct__t3_preview_list", ...["delegate_task", "t3_thread_launch", "t3_thread_configure",
-        "create_threads", "schedule_task", "watch_pull_request", "t3_thread_send"].flatMap((tool) => [`mcp__t3_code__${tool}`, `mcp__t3_code_direct__${tool}`])]) {
-      assert.equal(PreToolUse.filter(({ matcher }) => new RegExp(matcher).test(name)).length, 1, name);
+        "create_threads", "schedule_task", "watch_pull_request", "t3_thread_send", "t3_environment_link", "t3_environment_unlink"]
+        .flatMap((tool) => [`mcp__t3_code__${tool}`, `mcp__t3_code_direct__${tool}`])]) {
+      assert.equal(matchers.filter((matcher) => matcher.test(name)).length, 1, name);
+    }
+    for (const name of ["mcp__t3_code__t3_environment_links", "mcp__t3_code_direct__t3_environment_links"]) {
+      assert.equal(matchers.filter((matcher) => matcher.test(name)).length, 0, name);
     }
   });
 
@@ -1941,11 +1950,9 @@ process.stdout.write(${JSON.stringify(stdout)});
     const file = f.json(f.codexHooksPath);
     const state = f.stateJson();
     const existing = file.hooks.PreToolUse;
-    const appended = existing.splice(windows ? -4 : -3);
-    const matchers = appended.map((entry) => entry.matcher);
-    assert.deepEqual(matchers, ["^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$",
-      ...(windows ? ["^(PowerShell|powershell)$"] : [])]);
-    state.codex_hooks = state.codex_hooks.filter((entry) => !matchers.includes(entry.matcher));
+    const appended = existing.pop();
+    assert.equal(appended.matcher, codexEnvironmentMatcher);
+    state.codex_hooks = state.codex_hooks.filter((entry) => entry.matcher !== codexEnvironmentMatcher);
     f.write(f.codexHooksPath, JSON.stringify(file));
     f.write(path.join(f.state, "state.json"), JSON.stringify(state));
 
@@ -1954,10 +1961,10 @@ process.stdout.write(${JSON.stringify(stdout)});
     quiet(() => setup.trust());
     f.run("install");
 
-    assert.deepEqual(f.json(f.codexHooksPath).hooks.PreToolUse, [...existing, ...appended]);
+    assert.deepEqual(f.json(f.codexHooksPath).hooks.PreToolUse, [...existing, appended]);
     const { codex_trust: trust } = JSON.parse(f.run("status").stdout);
-    assert.equal(trust[existing.at(-1).matcher], "trusted");
-    for (const matcher of matchers) assert.equal(trust[matcher], "untrusted");
+    for (const { matcher } of existing) assert.equal(trust[matcher], "trusted", matcher);
+    assert.equal(trust[codexEnvironmentMatcher], "untrusted");
   });
 
   test("codex hooks are skipped without a codex directory or orchestration", () => {

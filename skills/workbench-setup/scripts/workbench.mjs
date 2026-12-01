@@ -45,9 +45,11 @@ const CLAUDE_HOOK_MATCHERS = {
   Stop: [undefined],
 };
 const claudeHookKey = (event, matcher) => matcher === undefined ? event : `${event}:${matcher}`;
+const windows = process.platform === "win32";
 const CODEX_HOOK_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegate_task", "mcp__t3_code__t3_thread_send", "mcp__t3_code__t3_thread_launch", "mcp__t3_code__t3_thread_configure", "mcp__t3_code__schedule_task", "mcp__t3_code__create_threads", "mcp__t3_code__watch_pull_request", "mcp__t3_code__preview_.*", "mcp__t3_code__t3_preview_.*", "mcp__t3_code_direct__(preview_|t3_preview_).*", "^apply_patch$",
   "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$",
-  "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$"];
+  "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$",
+  ...(windows ? ["^(PowerShell|powershell)$"] : []), "^mcp__t3_code(?:_direct)?__t3_environment_(?:un)?link$"];
 const CODEX_POLICY_EVENTS = ["PreToolUse", "Stop", "UserPromptSubmit"];
 // Existing ownership records have no event field: a matcher identifies PreToolUse, otherwise Stop.
 const codexPolicyEvent = (entry) => entry.event ?? (has(entry, "matcher") ? "PreToolUse" : "Stop");
@@ -55,8 +57,6 @@ const CODEX_HOOK_TIMEOUT = 30;
 
 export { Conflict, shellSplit };
 
-const windows = process.platform === "win32";
-const codexMatchers = windows ? [...CODEX_HOOK_MATCHERS, "^(PowerShell|powershell)$"] : CODEX_HOOK_MATCHERS;
 const powershellQuote = (word) => "'" + word.replaceAll("'", "''") + "'";
 
 const CONTEXT_INTEGER_KEYS = ["max_tokens", "gateway_window", "codex_window", "manager_window", "worker_window"];
@@ -1437,7 +1437,7 @@ export class Setup {
     for (const event of CODEX_POLICY_EVENTS) {
       const current = hooks[event] ?? [];
       const previous = owned.filter((entry) => codexPolicyEvent(entry) === event);
-      const desired = handler === null ? [] : (event === "PreToolUse" ? codexMatchers : [undefined])
+      const desired = handler === null ? [] : (event === "PreToolUse" ? CODEX_HOOK_MATCHERS : [undefined])
         .map((matcher) => ({ ...(matcher === undefined ? {} : { matcher }), hooks: [{ ...handler }] }));
       const updated = [...current];
       for (const { event: _event, ...entry } of previous) {
@@ -1672,7 +1672,7 @@ export class Setup {
         const names = isDict(entry) ? Object.keys(entry).sort().join(",") : "";
         const inner = isDict(entry) ? entry.hooks : null;
         if (!(names === "hooks,matcher" || names === "hooks" || (names === "event,hooks" && entry.event === "UserPromptSubmit"))
-            || (has(entry, "matcher") && !codexMatchers.includes(entry.matcher) && entry.matcher !== "Read|Grep|Glob")
+            || (has(entry, "matcher") && !CODEX_HOOK_MATCHERS.includes(entry.matcher) && entry.matcher !== "Read|Grep|Glob")
             || !Array.isArray(inner) || inner.length !== 1 || !isDict(inner[0])
             || Object.keys(inner[0]).sort().join(",") !== "command,timeout,type"
             || inner[0].type !== "command" || typeof inner[0].command !== "string"
@@ -2350,15 +2350,18 @@ const ANTIGRAVITY_MANAGER_TOOLS = "run_command|write_to_file|replace_file_conten
   "mcp_t3-code_(delegate_task|t3_thread_(send|launch|configure)|create_threads|schedule_task|watch_pull_request|(t3_)?preview_.+)|" +
   "invoke_subagent|define_subagent|swarm|run_workflow";
 const LEGACY_ANTIGRAVITY_MANAGER_MATCHER = `^(${ANTIGRAVITY_MANAGER_TOOLS})$`;
-const ANTIGRAVITY_MATCHER = "^(write_file|edit_file|create_file|delete_file|file_delete|client_edit_file|" +
-  `schedule|manage_task|manage_subagents|${ANTIGRAVITY_MANAGER_TOOLS})$`;
+const ANTIGRAVITY_WORKSPACE_TOOLS = "write_file|edit_file|create_file|delete_file|file_delete|client_edit_file|" +
+  `schedule|manage_task|manage_subagents|${ANTIGRAVITY_MANAGER_TOOLS}`;
+const LEGACY_ANTIGRAVITY_WORKSPACE_MATCHER = `^(${ANTIGRAVITY_WORKSPACE_TOOLS})$`;
+const ANTIGRAVITY_MATCHER = `^(${ANTIGRAVITY_WORKSPACE_TOOLS}|(?:mcp_t3-code_)?t3_environment_(?:un)?link)$`;
 
 function validAntigravityGroup(group) {
   if (!isDict(group) || Object.keys(group).sort().join(",") !== "PreToolUse,enabled" || group.enabled !== true ||
       !Array.isArray(group.PreToolUse) || group.PreToolUse.length !== 1) return false;
   const [entry] = group.PreToolUse;
   if (!isDict(entry) || Object.keys(entry).sort().join(",") !== "hooks,matcher" ||
-      !["run_command", LEGACY_ANTIGRAVITY_MATCHER, LEGACY_ANTIGRAVITY_MANAGER_MATCHER, ANTIGRAVITY_MATCHER].includes(entry.matcher) ||
+      !["run_command", LEGACY_ANTIGRAVITY_MATCHER, LEGACY_ANTIGRAVITY_MANAGER_MATCHER,
+        LEGACY_ANTIGRAVITY_WORKSPACE_MATCHER, ANTIGRAVITY_MATCHER].includes(entry.matcher) ||
       !Array.isArray(entry.hooks) || entry.hooks.length !== 1) return false;
   const [handler] = entry.hooks;
   if (!isDict(handler) || Object.keys(handler).sort().join(",") !== "command,type" || handler.type !== "command" ||

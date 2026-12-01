@@ -2630,14 +2630,16 @@ describe("policy hook", () => {
     });
 
     test("Antigravity Workers can list environments, and only enrolled Managers can link or unlink them", () => {
-      for (const operation of ["link", "unlink"]) {
-        assert.deepEqual(antigravity(call(`t3_environment_${operation}`), env), { decision: "allow" });
+      const mutations = ["t3_environment_link", "t3_environment_unlink"]
+        .flatMap((name) => [call(name), { name, args: {} }]);
+      for (const mutation of mutations) {
+        assert.deepEqual(antigravity(mutation, env), { decision: "allow" }, mutation.name);
       }
       for (const thread of [child, writer, "thread-unenrolled"]) {
         const worker = { ...env, T3CODE_THREAD_ID: thread };
-        for (const operation of ["link", "unlink"]) {
-          const result = antigravity(call(`t3_environment_${operation}`), worker);
-          assert.equal(result.decision, "deny", thread);
+        for (const mutation of mutations) {
+          const result = antigravity(mutation, worker);
+          assert.equal(result.decision, "deny", `${thread} ${mutation.name}`);
           assert.match(result.reason, /Report the needed machine to your Manager/);
           assert.equal(denialEntries().at(-1).rule, "worker-environment-link");
         }
