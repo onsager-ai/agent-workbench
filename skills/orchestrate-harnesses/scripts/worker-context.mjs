@@ -23,8 +23,8 @@ export function resolvePath(target) {
 
 
 function isRelativeTo(child, parent) {
-  const base = path.normalize(parent).replace(/(.)\/+$/, "$1");
-  return child === base || child.startsWith(base === "/" ? "/" : base + "/");
+  const relative = path.relative(parent, child);
+  return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep);
 }
 
 export function selectWorkerProfile(bundle, event) {

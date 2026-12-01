@@ -2,12 +2,13 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { listPullRequests } from "./cli.mjs";
 
 const run = (command, args, cwd) => spawnSync(command, args, { cwd, encoding: "utf8" });
 const git = (repo, ...args) => {
   const result = run("git", args, repo);
   if (result.status !== 0) throw new Error(result.stderr.trim() || `git ${args[0]} failed`);
-  return result.stdout.replace(/\n$/, "");
+  return result.stdout.replace(/\r?\n$/, "");
 };
 const absolute = (value) => path.resolve(value);
 
@@ -34,10 +35,10 @@ export function prune({ repo: requestedRepo, apply = false, json = false } = {})
   const common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir");
   const primaryRoot = realpath(path.dirname(common));
   const currentResult = run("git", ["rev-parse", "--show-toplevel"], process.cwd());
-  const current = currentResult.status === 0 ? realpath(currentResult.stdout.replace(/\n$/, "")) : (requestedRepo ? repo : "");
+  const current = currentResult.status === 0 ? realpath(currentResult.stdout.replace(/\r?\n$/, "")) : (requestedRepo ? repo : "");
   const defaultRef = run("git", ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], repo);
   const defaultBranch = defaultRef.status === 0 ? defaultRef.stdout.trim().split("/").at(-1) : "main";
-  const gh = run("gh", ["pr", "list", "--state", "all", "--limit", "1000", "--json", "headRefName,headRefOid,state"], repo);
+  const gh = listPullRequests(["--state", "all", "--limit", "1000", "--json", "headRefName,headRefOid,state"], repo);
   if (gh.status !== 0) throw new Error(gh.stderr.trim() || "gh pr list failed");
   const prs = JSON.parse(gh.stdout);
   const worktrees = git(repo, "worktree", "list", "--porcelain", "-z").split("\0\0").filter(Boolean).map((block) => {
@@ -77,7 +78,7 @@ export function prune({ repo: requestedRepo, apply = false, json = false } = {})
       }
     } catch { processesKnown = false; }
   }
-  const branches = git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").split("\n").filter(Boolean);
+  const branches = git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").split(/\r?\n/).filter(Boolean);
   const mergedHeads = new Map();
   const rows = [];
   for (const branch of branches) {
@@ -118,8 +119,8 @@ export function prune({ repo: requestedRepo, apply = false, json = false } = {})
     for (const tree of associated) {
       const directory = realpath(tree.worktree);
       let reason = "";
-      if (directory === primaryRoot) reason = "primary checkout";
-      else if (directory === current) reason = "invoking worktree";
+      if (path.relative(primaryRoot, directory) === "") reason = "primary checkout";
+      else if (current && path.relative(current, directory) === "") reason = "invoking worktree";
       else if (tree.locked) reason = "locked";
       else if (!processesKnown) reason = "in use unknown";
       else if ([...processCwds].some((cwd) => within(cwd, directory))) reason = "in use";
@@ -168,10 +169,11 @@ export function prune({ repo: requestedRepo, apply = false, json = false } = {})
 }
 
 function within(child, parent) {
-  return child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
+  const relative = path.relative(parent, child);
+  return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep);
 }
 function realpath(target) {
-  try { return fs.realpathSync.native(target); } catch { return path.resolve(target); }
+  try { return path.normalize(fs.realpathSync.native(target)); } catch { return path.resolve(target); }
 }
 
 export function runPrune(argv) {

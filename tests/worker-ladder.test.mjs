@@ -57,9 +57,9 @@ describe("worker configuration", () => {
 
   test("Codex is the default profile and neutral remains a user override", () => {
     const override = path.join(ROOT, "tests/fixtures/neutral-workers.yml");
-    const snippet = fs.readFileSync(override, "utf8");
+    const snippet = fs.readFileSync(override, "utf8").replace(/\r\n/g, "\n");
     for (const file of ["docs/reference.md", "skills/orchestrate-harnesses/references/configuration.md"]) {
-      assert.ok(fs.readFileSync(path.join(ROOT, file), "utf8").includes("```yaml\n" + snippet + "```"), file);
+      assert.ok(fs.readFileSync(path.join(ROOT, file), "utf8").replace(/\r\n/g, "\n").includes("```yaml\n" + snippet + "```"), file);
     }
     assert.equal(bundle.profile, "codex");
     assert.equal(bundle.profiles.neutral, undefined);

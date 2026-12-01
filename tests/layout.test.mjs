@@ -84,7 +84,7 @@ describe("public layout", () => {
     }
   });
 
-  test("executable entry points keep their mode", () => {
+  test("executable entry points keep their mode", { skip: process.platform === "win32" }, () => {
     for (const relativePath of ["skills/orchestrate-harnesses/scripts/policy-hook", "skills/workbench-setup/scripts/thermal"]) {
       fs.accessSync(path.join(ROOT, relativePath), fs.constants.X_OK);
     }

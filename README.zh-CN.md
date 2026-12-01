@@ -39,7 +39,7 @@ Agent Workbench 为 Codex 和 Claude Code 提供一组可移植的 skill，帮�
 | --- | --- | --- |
 | Linux | 完整支持（CI 验证） | 温控、单次任务和自动清理工作树依赖 Linux 提供的系统功能。 |
 | macOS | 支持（CI 验证） | `awb ops thermal` 和 `awb ops run-once` 仅支持 Linux。macOS 没有 Linux 的 `/proc`，`awb prune` 只能清理没有工作树的分支。Codex 使用 Seatbelt 沙箱。 |
-| Windows | 开发中 | 原生支持将在下一阶段加入。目前可以在 WSL 内运行 Workbench 和所用的 CLI。 |
+| Windows | 支持（CI 验证） | Codex 指令使用安装程序管理的普通文件副本。PowerShell 命令超出只读允许列表时，Manager 需要审批，只读 Worker 会被拦截。`awb ops thermal` 和 `awb ops run-once` 仅支持 Linux。Windows 没有 Linux 的 `/proc`，`awb prune` 只清理符合条件且没有工作树的分支。Codex 使用原生 Windows 沙箱，需要 Linux 内核隔离时请使用 WSL 或 Linux。 |
 
 各平台的限制和替代方案见[参考文档](docs/reference.md#platform-specific-limits)。
 

@@ -21,6 +21,7 @@ Agent Workbench covers user and machine instructions and Manager/Worker scope, d
 - `awb ops thermal` requires Linux hardware sensor interfaces in sysfs (such as `/sys/class/hwmon`), `flock`, and `setsid`. The optional logger uses user systemd. `awb ops run-once` requires a Linux systemd user manager with an enforced cgroup v2 CPU quota. On other platforms, run the underlying work in CI or on an authorized Linux host.
 - `awb prune` can clean up eligible branches without worktrees on any OS. Automatic worktree removal requires Linux `/proc` to check whether a process is using the directory. When the check is unavailable, Workbench skips worktrees. Check that a worktree is unused before removing it with `git worktree remove`.
 - `codex exec -s read-only` uses Linux kernel isolation (including Landlock) for read-only filesystem access and no network. Codex uses Seatbelt on macOS and its native Windows sandbox on Windows. Run Codex on Linux or in WSL when you need the Linux kernel guarantees.
+- On Windows, Claude Code hooks launch Node directly using exec form. Codex runs the same policy through Windows PowerShell, whether its hook runner is PowerShell or `cmd.exe`. For unapproved Managers and read-only Workers, the hook allows a limited set of literal reads and blocks unrecognized or compound shell commands. Use native read tools for other read operations.
 
 ## Profiles and Worker ladder
 
@@ -388,7 +389,7 @@ Private repos work through `gh` authentication or SSH. To change shared personal
 
 ## Apply shared global instructions
 
-The optional setup installer supports Linux and macOS and needs only Node.js 22.20 or newer. Set up the [optional thermal logger](#thermal-operations) separately on supported Linux machines.
+The optional setup installer supports Linux, macOS, and Windows and requires Node.js 22.20 or newer. Set up the [optional thermal logger](#thermal-operations) separately on supported Linux machines.
 
 After distributing the skills globally, apply their public instruction template:
 
@@ -399,10 +400,12 @@ node ~/.agents/skills/workbench-setup/scripts/workbench.mjs install
 
 When `~/.local/bin` is on your PATH, use `awb` directly. The installer creates these entries.
 
+On Windows, use `& "$env:USERPROFILE\.local\bin\awb.cmd" status` from PowerShell if the launcher directory is off PATH. The installer also creates `agent-workbench.cmd` as the compatibility alias.
+
 | Path | Purpose |
 | --- | --- |
 | `~/.agents/AGENTS.md` | Shared public block, optional personal package block, and private text outside both |
-| `~/.codex/AGENTS.md` | Native Codex symlink to the shared file |
+| `~/.codex/AGENTS.md` | Symlink to the shared file on Linux and macOS, managed regular-file copy on Windows |
 | `~/.claude/CLAUDE.md` | Existing Claude text plus native `@~/.agents/AGENTS.md` import |
 | `~/.local/bin/awb`, `~/.local/bin/agent-workbench` | Launcher for the installed setup skill and its compatibility alias |
 | `~/.local/state/agent-workbench/workers.json` | Generated base and profile policy used by the dispatch hook |
@@ -462,6 +465,8 @@ awb prune --apply
 `awb update` and `awb setup` refresh the installed personal skill before validating Worker configuration. This lets you recover from a bad installed `workers.yml` by pushing a corrected personal package and rerunning either command. Like its `skills add` step, `awb setup` refreshes the personal skill without the symlink and ownership checks that `awb update` runs before fetching, so rerun `awb setup` if the refresh fails.
 
 Setup refuses foreign links or same-name commands, masking Codex overrides, duplicate or broken markers, and edits inside either managed instruction block. Resolve the reported conflict before retrying. State and backups are private to your user. Backups are historical snapshots; uninstall keeps current private text and restores Codex to a regular file containing it, removes the owned Claude import and launcher, and retains backups. It never replaces later personal edits with stale backup content. For historical recovery, inspect those backups yourself and restore only the intended text. Inspect status after interrupted or partially failed operations before retrying.
+
+On Windows, make instruction changes in `~/.agents/AGENTS.md` and run `awb install` to refresh the Codex copy. Status detects a missing or edited copy. Install recreates a missing copy, and reports a conflict if the copy was edited. Uninstall keeps an edited Codex copy intact.
 
 For disposable fixtures, copy the skill beneath a selected home's `.agents/skills/workbench-setup`, then use `node .../scripts/workbench.mjs --home PATH install`. An alternate-home `update` requires an explicit `--skills-cmd` command and never defaults to the real user's global npx update.
 

@@ -38,13 +38,13 @@ Watch a Claude Code Manager delegate an off-by-one fix to a Haiku Worker, then v
 | --- | --- | --- |
 | Linux | Full support (CI-tested) | Thermal control, one-shot jobs, and automatic worktree cleanup require the Linux facilities described in the reference. |
 | macOS | Supported (CI-tested) | `awb ops thermal` and `awb ops run-once` require Linux. Without Linux `/proc`, `awb prune` cleans up branches without worktrees. Codex uses Seatbelt for sandboxing. |
-| Windows | In progress | Native support is planned next. Run Workbench and your CLI harness inside WSL today. |
+| Windows | Supported (CI-tested) | Codex instructions use a managed copy. PowerShell commands outside the read allowlist require Manager approval and are blocked for read-only Workers. `awb ops thermal` and `awb ops run-once` require Linux. Without `/proc`, `awb prune` only cleans up eligible branches without worktrees. Codex uses its native Windows sandbox. Use WSL or Linux for Linux kernel guarantees. |
 
 See [platform-specific limits and fallbacks](docs/reference.md#platform-specific-limits).
 
 ## Get started in five minutes
 
-You’ll need Linux or macOS, Node.js 22.20 or newer, Git, and Claude Code or Codex CLI already installed and signed in. For Codex hooks, use Codex CLI 0.141 or newer.
+You’ll need Linux, macOS, or Windows, Node.js 22.20 or newer, Git, and Claude Code or Codex CLI already installed and signed in. For Codex hooks, use Codex CLI 0.141 or newer. On Windows, Codex hooks use the built-in Windows PowerShell, and Claude Code needs support for exec-form hooks.
 
 1. Install the skills and apply the shared setup.
 

@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -27,3 +27,6 @@ jobs:
         run: node .github/validate.mjs discovery
       - name: Verify project-local copy installation
         run: node .github/validate.mjs copy
+      - name: Verify installed Claude Code and Codex hooks
+        if: ${{ !cancelled() }}
+        run: node .github/validate.mjs hook-smoke

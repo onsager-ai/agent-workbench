@@ -3,13 +3,14 @@ name: workbench-setup
 description: Install, inspect, update, or remove Agent Workbench shared global instructions and its local launcher while preserving personal instruction text.
 ---
 
-Use the bundled Node.js 22.20+ installer on Linux or macOS. Native `npx skills` distributes this skill; it does not execute the installer or apply global prompts.
+Use the bundled Node.js 22.20+ installer on Linux, macOS, or Windows. Native `npx skills` distributes this skill. Run the installer to apply global prompts and hooks.
 
 `awb help` and `awb <command> --help` show command usage. `awb status` prints a readable checklist. Use `awb status --json` for per-hook trust and the other machine-readable status fields.
 
 - `awb ops thermal` requires Linux hardware sensors in sysfs, `flock`, and `setsid`. Its optional logger uses user systemd. `awb ops run-once` requires Linux user systemd and an enforced cgroup v2 CPU quota. Use CI or an authorized Linux host for the underlying work on other platforms.
 - `awb prune` cleans up eligible branches without worktrees across platforms. Automatic worktree removal requires Linux `/proc` to detect active working directories. When that check is unavailable, verify that the worktree is unused and run `git worktree remove` manually.
 - `codex exec -s read-only` uses Linux kernel isolation (including Landlock) for read-only filesystem access and no network, Seatbelt on macOS, and the native Codex sandbox on Windows. Use Linux or WSL when you need Linux kernel guarantees.
+- On Windows, Claude Code needs exec-form hooks and Codex uses the built-in Windows PowerShell to start the hook. The policy blocks unrecognized or compound PowerShell commands for unapproved Managers and read-only Workers. The local launchers are `awb.cmd` and `agent-workbench.cmd`.
 
 Orchestration's interactive Manager, native Worker ladder and configured context policy live in the `orchestrate-harnesses` skill. Window values come from base `policy.context` in the Worker configuration, not skill or role instructions. Updating that skill changes its distributed defaults, not the current Manager's interactive model/settings or the user's partial model overrides.
 
@@ -27,7 +28,7 @@ Use `npx @onsager/awb setup` if you prefer to skip global npm installation. Foll
 
 If you already distributed the skills directly, apply setup with `node ~/.agents/skills/workbench-setup/scripts/workbench.mjs install`.
 
-The installer creates `~/.agents/AGENTS.md`, links Codex's `~/.codex/AGENTS.md`, and ensures `~/.claude/CLAUDE.md` has one native import resolving to the shared instructions. An existing equivalent Claude import is reused. Personal text belongs outside `<!-- BEGIN agent-workbench -->` / `<!-- END agent-workbench -->` and the optional `<!-- BEGIN agent-workbench personal -->` / `<!-- END agent-workbench personal -->` block in the shared file. When `~/.agents/skills/workbench-personal/AGENTS.md` exists, install applies it in that second block immediately after the public block; removing the package or file removes the owned personal block on install. Both blocks have ownership and drift checks; edit the package source instead of the installed personal block. Existing Codex regular-file bytes are kept outside the managed block on first installation; existing Claude text stays in its file.
+The installer creates `~/.agents/AGENTS.md` and ensures `~/.claude/CLAUDE.md` has one native import resolving to it. On Linux and macOS, `~/.codex/AGENTS.md` is a symlink to the shared instructions. On Windows, it is a managed regular file refreshed by `awb install`. Status detects a missing or edited copy, and uninstall preserves a copy you edited. An existing equivalent Claude import is reused. Personal text belongs outside `<!-- BEGIN agent-workbench -->` / `<!-- END agent-workbench -->` and the optional `<!-- BEGIN agent-workbench personal -->` / `<!-- END agent-workbench personal -->` block in the shared file. When `~/.agents/skills/workbench-personal/AGENTS.md` exists, install applies it in that second block immediately after the public block. Removing the package or file removes the owned personal block on install. Both blocks have ownership and drift checks. Edit the package source to change the installed personal block. Existing Codex regular-file bytes are kept outside the managed block on first installation, and existing Claude text stays in its file.
 
 The Antigravity target is opt-in: run `awb install --antigravity` (or `node ~/.agents/skills/workbench-setup/scripts/workbench.mjs install --antigravity`) to add `@[Work instructions](~/.agents/AGENTS.md)` to `~/.gemini/AGENTS.md`. This makes the shared instructions available to all Antigravity sessions for the account. It does not install hooks. Existing file content is preserved, and uninstall removes only the include line recorded as owned by Agent Workbench; an identical line that was already present remains user-owned.
 

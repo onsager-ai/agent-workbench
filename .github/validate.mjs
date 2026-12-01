@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { npmInvocation } from "../skills/workbench-setup/scripts/cli.mjs";
 
 const skills = ["host-ops", "manage-lane", "orchestrate-harnesses", "prompt-for-decisions", "review-storybook", "workbench-setup"];
 
@@ -14,12 +15,7 @@ function run(command, args, options) {
 }
 
 function npm(command, args, options) {
-  if (process.platform === "win32") {
-    // setup-node puts the npm and npx entry points beside node.exe.
-    const entry = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", command + "-cli.js");
-    return run(process.execPath, [entry, ...args], options);
-  }
-  return run(command, args, options);
+  return run(...npmInvocation(command, args), options);
 }
 
 function globalSnapshot(home) {
@@ -50,6 +46,58 @@ function copiedSkills(directory, found = new Set()) {
   return found;
 }
 
+function hookSmoke(home, env) {
+  for (const key of ["AGENT_WORKBENCH_STATE_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "T3CODE_HOME", "T3CODE_THREAD_ID"]) {
+    delete env[key];
+  }
+  fs.cpSync("skills", path.join(home, ".agents", "skills"), { recursive: true });
+  fs.mkdirSync(path.join(home, ".codex"));
+  run(process.execPath, ["bin/awb.mjs", "install"], { env });
+  const status = JSON.parse(run(process.execPath, ["bin/awb.mjs", "status", "--json"], { env }));
+  assert.equal(status.hooks[".*"], "applied");
+  assert.equal(status.codex_hooks["^exec_command$"], "applied");
+
+  const hooks = (file) => JSON.parse(fs.readFileSync(path.join(home, file), "utf8")).hooks;
+  const claude = hooks(".claude/settings.json");
+  const codex = hooks(".codex/hooks.json");
+  const windows = process.platform === "win32";
+  const tool = windows ? "PowerShell" : "Bash";
+  const codexTool = windows ? "PowerShell" : "exec_command";
+  const read = windows ? "Get-Location" : "pwd";
+  const write = windows ? "Set-Content smoke.txt value" : "touch smoke.txt";
+  const session = { cwd: home, session_id: "hook-smoke", turn_id: "smoke-turn" };
+  fs.writeFileSync(path.join(home, ".local", "state", "agent-workbench", "codex-managers.json"),
+    JSON.stringify({ sessions: [session.session_id] }));
+
+  function call(handler, payload, powershell = false) {
+    const options = { cwd: home, env, input: JSON.stringify({ ...session, ...payload }), timeout: 30_000 };
+    const { command, args } = handler;
+    if (args) return run(command, args, options); // Claude Code exec form.
+    if (!windows) return run("/bin/sh", ["-c", command], options);
+    if (powershell) return run("pwsh.exe", ["-NoProfile", "-NonInteractive", "-Command", command], options);
+    // Match Codex's Windows runner. It quotes the complete command after /C.
+    return run(process.env.ComSpec ?? "cmd.exe", ["/d", "/c", '"' + command + '"'],
+      { ...options, windowsVerbatimArguments: true });
+  }
+
+  function verify(hooks, matcher, toolName, powershell) {
+    const handler = hooks.PreToolUse.find((entry) => entry.matcher === matcher)?.hooks[0];
+    assert.ok(handler?.command, "Missing PreToolUse command for " + matcher);
+    call(hooks.UserPromptSubmit[0].hooks[0], { hook_event_name: "UserPromptSubmit", prompt: "Review the local setup." }, powershell);
+    const preToolUse = (command) => call(handler, {
+      hook_event_name: "PreToolUse", tool_name: toolName, tool_input: { command },
+    }, powershell);
+    assert.equal(preToolUse(read).trim(), "", "Expected read to pass");
+    const decision = JSON.parse(preToolUse(write)).hookSpecificOutput;
+    assert.equal(decision.permissionDecision, "deny");
+    assert.match(decision.permissionDecisionReason, /Manager work approval/);
+  }
+  verify(claude, ".*", tool);
+  const codexMatcher = windows ? "^(PowerShell|powershell)$" : "^exec_command$";
+  verify(codex, codexMatcher, codexTool);
+  if (windows) verify(codex, "^exec_command$", "exec_command", true);
+}
+
 const check = process.argv[2];
 if (check === "tests") {
   const tests = fs.readdirSync("tests", { withFileTypes: true })
@@ -74,12 +122,14 @@ if (check === "tests") {
       ];
       assert.deepEqual(files, expected.sort());
     } else {
-      const home = path.join(tmp, "home");
+      const home = path.join(tmp, check === "hook-smoke" ? "hook smoke's % home" : "home");
       fs.mkdirSync(home);
       env.HOME = home;
-      if (process.platform === "win32") env.USERPROFILE = home;
+      env.USERPROFILE = home;
       const args = ["--yes", "skills@1.7.4", "add", process.env.GITHUB_WORKSPACE];
-      if (check === "discovery") {
+      if (check === "hook-smoke") {
+        hookSmoke(home, env);
+      } else if (check === "discovery") {
         const output = npm("npx", [...args, "--list"], { env });
         process.stdout.write(output);
         for (const skill of skills) assert.ok(output.includes(skill), `skills CLI did not discover ${skill}`);

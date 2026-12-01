@@ -1,4 +1,6 @@
 import { spawnSync } from "node:child_process";
+import path from "node:path";
+import { listPullRequests } from "./cli.mjs";
 
 const git = (cwd, ...args) => spawnSync("git", ["--no-optional-locks", ...args], { cwd, encoding: "utf8" });
 const prFields = "number,isDraft,headRefName,headRefOid,updatedAt,statusCheckRollup,isCrossRepository";
@@ -11,7 +13,7 @@ function checkState(check) {
 }
 
 function readPullRequests(cwd) {
-  const result = spawnSync("gh", ["pr", "list", "--author", "@me", "--state", "open", "--limit", "100", "--json", prFields], { cwd, encoding: "utf8" });
+  const result = listPullRequests(["--author", "@me", "--state", "open", "--limit", "100", "--json", prFields], cwd);
   if (result.error?.code === "ENOENT") return { pullRequests: [], note: "PRs unavailable: gh is not installed." };
   if (result.status !== 0) {
     return { pullRequests: [], note: "PRs unavailable: gh pr list failed. Check GitHub authentication and repository access." };
@@ -38,7 +40,7 @@ function readWorktrees(cwd) {
   if (result.status !== 0) throw new Error(result.error?.message ?? (result.stderr.trim() || "git worktree list failed"));
   return result.stdout.split("\0\0").filter(Boolean).map((entry) => {
     const fields = entry.split("\0");
-    const directory = fields[0].slice("worktree ".length);
+    const directory = path.normalize(fields[0].slice("worktree ".length));
     const branch = fields.find((field) => field.startsWith("branch refs/heads/"))?.slice("branch refs/heads/".length) ?? null;
     const remoteRef = `refs/remotes/origin/${branch}`;
     const hasRemoteBranch = branch !== null && git(cwd, "show-ref", "--verify", "--quiet", remoteRef).status === 0;

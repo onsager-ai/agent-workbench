@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { NOT_INSTALLED } from "../skills/workbench-setup/scripts/cli.mjs";
+import { homeEnvironment, NOT_INSTALLED, npmInvocation, shellSplit } from "../skills/workbench-setup/scripts/cli.mjs";
 import { runPrune } from "../skills/workbench-setup/scripts/prune.mjs";
 import { runOps } from "../skills/workbench-setup/scripts/ops.mjs";
 import { runEscalate } from "../skills/workbench-setup/scripts/escalate.mjs";
@@ -109,17 +109,21 @@ if (command === "help" || command === "--help" || command === "-h") {
 }
 
 if (command === "setup") {
-  const skillArgs = skillsCmd
-    ? skillsCmd.split(/\s+/).filter(Boolean)
-    : ["npx", "--yes", "skills@1.7.4"];
+  let skillArgs;
+  try {
+    skillArgs = skillsCmd ? shellSplit(skillsCmd) : ["npx", "--yes", "skills@1.7.4"];
+  } catch (error) {
+    console.error(`awb: ${error.message}`);
+    process.exit(2);
+  }
   if (!skillArgs.length) {
     console.error("awb: --skills-cmd must name a command");
     process.exit(2);
   }
   const [skills, ...prefix] = skillArgs;
-  const env = { ...process.env, HOME: home };
+  const env = homeEnvironment(home);
   if (home !== realHome) delete env.XDG_STATE_HOME;
-  const runSkills = (parameters) => run(skills, [...prefix, ...parameters], { env });
+  const runSkills = (parameters) => run(...npmInvocation(skills, [...prefix, ...parameters]), { env });
   const result = runSkills([
     "add", "onsager-ai/agent-workbench", "-g", "-a", "codex",
     "-a", "claude-code", "--skill", "*", "-y",

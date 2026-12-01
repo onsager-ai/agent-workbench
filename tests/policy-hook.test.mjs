@@ -10,6 +10,7 @@ import { after, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 
+import { windows } from "./fixtures/executables.mjs";
 import { workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -367,6 +368,23 @@ describe("policy hook", () => {
     assert.equal(call("Bash", { command: githubApiReads[0] }, "standard"), null);
   });
 
+  test("PowerShell fails closed for unapproved Managers and read-only Workers", () => {
+    bundle.profiles.codex.tiers["haiku-review"].access = "read-only";
+    fs.writeFileSync(workers, JSON.stringify(bundle));
+    const worker = { agent_id: "child", agent_type: "haiku-review" };
+    for (const tool of ["PowerShell", "powershell"]) {
+      const session = "native-shell-" + tool;
+      assert.equal(browserCall(session, tool, { command: "Get-Location" }), null);
+      const read = 'Get-Content "C:\\example path\\notes.md"';
+      assert.equal(browserCall(session, tool, { command: read }, worker), null);
+      for (const command of ["Set-Content notes.md value", "Get-Location | Out-File notes.md",
+        "Get-Content $(New-Item notes.md)", "unknown-command"]) {
+        assert.match(browserCall(session, tool, { command }).permissionDecisionReason, /Manager work approval/);
+        assert.match(browserCall(session, tool, { command }, worker).permissionDecisionReason, readOnlyDenial);
+      }
+    }
+  });
+
   for (const [host, tool, input, rule, role] of [
     ["claude", "Edit", { file_path: "notes.md", new_string: "private text" }, "manager-edit", "manager"],
     ["codex", "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 }, "unknown-automation", "unknown"],
@@ -566,8 +584,10 @@ describe("policy hook", () => {
 
     const raw = fs.readFileSync(audit, "utf8");
     assert.doesNotMatch(raw, /secret|"(?:text|values|paths|expression)"/);
-    assert.equal(fs.statSync(path.dirname(audit)).mode & 0o777, 0o700);
-    assert.equal(fs.statSync(audit).mode & 0o777, 0o600);
+    if (!windows) {
+      assert.equal(fs.statSync(path.dirname(audit)).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(audit).mode & 0o777, 0o600);
+    }
     const rows = raw.trimEnd().split("\n").map(JSON.parse);
     const common = { session_id: session, cwd, profile: BOT };
     const agent = { ...common, agent_id: "bot-worker", role: "worker" };
@@ -895,10 +915,14 @@ describe("policy hook", () => {
     fs.writeFileSync(path.join(codex, "skills/policy/manager.md"), "policy");
     fs.writeFileSync(path.join(repo, "skills/orchestrate-harnesses/SKILL.md"), "workspace");
     fs.writeFileSync(path.join(home, ".agents/secret.txt"), "secret");
-    fs.symlinkSync(path.join(agentsSkills, "orchestrate-harnesses"), path.join(claude, "skills/orchestrate-harnesses"));
-    fs.symlinkSync(path.join(home, ".agents/secret.txt"), path.join(agentsSkills, "escape"));
+    const linkType = windows ? "junction" : "dir";
+    const privateDir = path.join(home, ".agents/private");
+    fs.mkdirSync(privateDir);
+    fs.writeFileSync(path.join(privateDir, "secret.txt"), "secret");
+    fs.symlinkSync(path.join(agentsSkills, "orchestrate-harnesses"), path.join(claude, "skills/orchestrate-harnesses"), linkType);
+    fs.symlinkSync(privateDir, path.join(agentsSkills, "escape"), linkType);
     const stateHome = path.join(directory, "startup-state");
-    const env = { HOME: home, CLAUDE_CONFIG_DIR: claude, CODEX_HOME: codex, AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const env = { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: claude, CODEX_HOME: codex, AGENT_WORKBENCH_STATE_HOME: stateHome };
     const prompt = (session_id) => invoke(JSON.stringify({
       hook_event_name: "UserPromptSubmit", session_id, prompt: "Continue.",
     }), env);
@@ -910,6 +934,7 @@ describe("policy hook", () => {
     for (let index = 0; index < 7; index++) assert.equal(call("startup-exempt", "Skill", { skill: "orchestrate-harnesses" }), null);
     for (const file_path of [
       "~/.agents/skills/orchestrate-harnesses/SKILL.md",
+      ...(windows ? ["~\\.agents\\skills\\orchestrate-harnesses\\SKILL.md"] : []),
       "~/.claude/skills/orchestrate-harnesses/SKILL.md",
       path.join(codex, "skills/policy/manager.md"),
     ]) assert.equal(call("startup-exempt", "Read", { file_path }), null, file_path);
@@ -920,7 +945,7 @@ describe("policy hook", () => {
     for (const [session_id, file_path] of [
       ["workspace-read", path.join(repo, "skills/orchestrate-harnesses/SKILL.md")],
       ["traversal-read", "~/.agents/skills/../secret.txt"],
-      ["escape-read", "~/.agents/skills/escape"],
+      ["escape-read", "~/.agents/skills/escape/secret.txt"],
     ]) {
       prompt(session_id);
       for (let index = 0; index < 5; index++) assert.equal(call(session_id, "Read", { file_path }), null);
@@ -1532,12 +1557,12 @@ describe("policy hook", () => {
     const work = path.join(directory, "work");
     fs.mkdirSync(work);
     const alias = path.join(directory, "alias");
-    fs.symlinkSync(work, alias, "dir");
+    fs.symlinkSync(work, alias, windows ? "junction" : "dir");
     const corporate = JSON.parse(JSON.stringify(bundle.profiles.codex));
     corporate.ladder = [{ level: "expert", tiers: ["sol"], approval: "required" }];
     bundle.profile = "codex";
     bundle.profiles.corporate = corporate;
-    bundle.select = [{ path: work, profile: "corporate" }];
+    bundle.select = [{ path: windows ? work.toUpperCase().replaceAll(path.sep, "/") : work, profile: "corporate" }];
     fs.writeFileSync(workers, JSON.stringify(bundle));
     for (const tool of ["Agent", "Task"]) {
       const payload = { tool_name: tool, cwd: path.join(alias, "nested"), tool_input: { subagent_type: "sol" } };
@@ -2088,15 +2113,15 @@ describe("policy hook", () => {
       fs.mkdirSync(path.dirname(skill), { recursive: true });
       fs.writeFileSync(skill, "skill");
       fs.writeFileSync(outside, "outside");
-      const scopedEnv = { ...env, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CODEX_HOME: path.join(home, ".codex") };
+      const scopedEnv = { ...env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CODEX_HOME: path.join(home, ".codex") };
       const read = (Path) => antigravity({ name: "read_file", args: { Path } }, scopedEnv, { lastUserInput: "Inspect installed policy." });
       for (let index = 0; index < 7; index++) assert.equal(read(skill)?.decision, "allow");
       const escaped = path.join(home, ".agents/secret.md");
       fs.writeFileSync(escaped, "secret");
-      fs.symlinkSync(escaped, path.join(home, ".agents/skills/escape"));
+      fs.symlinkSync(path.dirname(escaped), path.join(home, ".agents/skills/escape"), windows ? "junction" : "dir");
       for (const [label, Path] of [
         ["outside", outside], ["traversal", `${home}/.agents/skills/../secret.md`],
-        ["symlink", path.join(home, ".agents/skills/escape")], ["root", path.join(home, ".agents/skills")],
+        ["symlink", path.join(home, ".agents/skills/escape/secret.md")], ["root", path.join(home, ".agents/skills")],
         ["relative-tilde", "~/.agents/skills/policy/SKILL.md"],
       ]) {
         const scenarioRead = (target) => antigravity({ name: "read_file", args: { Path: target } }, scopedEnv,
@@ -2213,7 +2238,7 @@ describe("policy hook", () => {
 
     test("Workers can read but cannot edit installed job sources, the bundle, or claims", () => {
       const home = path.join(directory, "home");
-      const workerEnv = { ...env, HOME: home, T3CODE_THREAD_ID: writer };
+      const workerEnv = { ...env, HOME: home, USERPROFILE: home, T3CODE_THREAD_ID: writer };
       const personal = path.join(home, ".agents/skills/workbench-personal");
       const state = path.join(home, ".local/state/agent-workbench");
       const claims = path.join(state, "one-shot-claims");
@@ -2619,7 +2644,7 @@ describe("policy hook", () => {
   });
 
   test("Antigravity PreToolUse adapter shares Bash classification without role metadata", () => {
-    assert.ok(fs.statSync(HOOK).mode & 0o111, "the configured hook entry point must be executable");
+    if (!windows) assert.ok(fs.statSync(HOOK).mode & 0o111, "the configured hook entry point must be executable");
     assert.deepEqual(antigravity({ name: "run_command", args: { CommandLine: "gh run watch 123" } }), {
       decision: "deny", reason: "Blocking GitHub waits are disabled. Use watch_pull_request for waiting and single-call reads for status or logs (see orchestrate-harnesses' GitHub API budget section).",
     });
@@ -2811,7 +2836,11 @@ describe("policy hook", () => {
           assert.match(shell(command).permissionDecisionReason, readOnlyDenial);
           assert.equal(shell(command, { ...reader, agent_type: "writer" }), null, command);
         }
-        for (const command of shellReads) assert.equal(shell(command), null, command);
+        for (const command of shellReads) {
+          if (windows && name === "exec_command" && command.startsWith("git ")) {
+            assert.match(shell(command).permissionDecisionReason, readOnlyDenial, command);
+          } else assert.equal(shell(command), null, command);
+        }
       }
     });
 
@@ -3015,7 +3044,8 @@ describe("policy hook", () => {
       for (const [toolName, key] of [["Bash", "command"], ["exec_command", "command"], ["exec_command", "cmd"]]) {
         const call = (session, command, details) => tool(session, toolName, { [key]: command, workdir: directory }, details);
         prompt("manager");
-        for (const command of ["cat ~/.agents/AGENTS.md", "ls", "grep 'unclosed (|)' notes.md"]) {
+        const grep = windows && toolName === "exec_command" ? 'Get-Content "notes file.md"' : "grep 'unclosed (|)' notes.md";
+        for (const command of ["cat ~/.agents/AGENTS.md", "ls", grep]) {
           assert.equal(call("manager", command), null, command);
         }
         assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 3);
@@ -3061,8 +3091,8 @@ describe("policy hook", () => {
     test("unapproved Codex Managers can only dispatch a literal read-only codex exec", () => {
       enrol("manager");
       prompt("manager");
-      const run = (command) => tool("manager", "exec_command", { command, workdir: directory });
-      for (const command of readOnlyCodexCommands) assert.equal(run(command), null, command);
+      const run = (command) => tool("manager", "Bash", { command, workdir: directory });
+      for (const command of readOnlyCodexCommands) assert.equal(run(command.replaceAll("\n", "\r\n")), null, command);
       for (let i = 0; i < 2; i++) assert.equal(run("pwd"), null);
       assert.match(run(readOnlyCodexCommands[0]).permissionDecisionReason, /sixth counted work call/);
 
@@ -3100,6 +3130,26 @@ describe("policy hook", () => {
         `/tmp/${base} 'Review.'`,
         `./timeout 60 ${base} 'Review.'`,
       ]) assert.match(run(command).permissionDecisionReason, /Manager work approval/, command);
+    });
+
+    test("native Windows Codex exec requires a single literal read-only command", { skip: !windows }, () => {
+      enrol("manager");
+      const call = (cmd) => {
+        prompt("manager");
+        return tool("manager", "exec_command", { cmd, workdir: directory });
+      };
+      const args = 'exec -m gpt-6-luna -s read-only ' + disableCodexMcpFeatures;
+      for (const program of ["codex", "codex.exe", "CODEX.EXE"]) {
+        assert.equal(call(program + " " + args + ' "Review this file."'), null);
+      }
+      for (const command of [
+        "codex.exe exec -m gpt-6-luna -s read-only Review",
+        'codex.exe --disable apps ' + args + ' "Review this file."',
+        'codex.exe ' + args + ' "Review" | Set-Content notes.md',
+        'codex.exe ' + args + ' "$env:BRIEF"',
+        "Set-Content notes.md value",
+      ]) assert.match(call(command).permissionDecisionReason, /Manager work approval/, command);
+      assert.match(call('codex.exe exec -m gpt-6-luna --full-auto "Review"').permissionDecisionReason, /sandbox policy/);
     });
 
     test("enrolled Codex Managers can record goals with standalone counted commands", () => {

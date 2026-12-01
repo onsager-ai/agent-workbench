@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Explicit, local global-instruction setup. Node 22.20+, POSIX only.
+// Explicit, local global-instruction setup. Node 22.20+.
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -11,7 +11,7 @@ import { isDeepStrictEqual } from "node:util";
 import { runOps, opsHelp } from "./ops.mjs";
 import { runOnceCommand, validOneShotJob } from "./run-once.mjs";
 import { showLanes } from "./lanes.mjs";
-import { NOT_INSTALLED, workbenchStateDir } from "./cli.mjs";
+import { Conflict, homeEnvironment, NOT_INSTALLED, npmInvocation, runFixedCommand, shellSplit, whichAll, workbenchStateDir } from "./cli.mjs";
 import { runPrune } from "./prune.mjs";
 import { escalateHelp, runEscalate } from "./escalate.mjs";
 
@@ -53,7 +53,11 @@ const CODEX_POLICY_EVENTS = ["PreToolUse", "Stop", "UserPromptSubmit"];
 const codexPolicyEvent = (entry) => entry.event ?? (has(entry, "matcher") ? "PreToolUse" : "Stop");
 const CODEX_HOOK_TIMEOUT = 30;
 
-export class Conflict extends Error {}
+export { Conflict, shellSplit };
+
+const windows = process.platform === "win32";
+const codexMatchers = windows ? [...CODEX_HOOK_MATCHERS, "^(PowerShell|powershell)$"] : CODEX_HOOK_MATCHERS;
+const powershellQuote = (word) => "'" + word.replaceAll("'", "''") + "'";
 
 const CONTEXT_INTEGER_KEYS = ["max_tokens", "gateway_window", "codex_window", "manager_window", "worker_window"];
 const INTEGER_KEYS = new Set(["version", "timeout_s", "max_auto_rework", "everyMs", "cpu_quota_percent", ...CONTEXT_INTEGER_KEYS]);
@@ -115,39 +119,6 @@ export function dumps(value, { indent = null, sortKeys = false, ascii = true } =
 // Equivalent of Python shlex.join / shlex.quote.
 export function shellQuote(word) {
   return /^[A-Za-z0-9_@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", `'"'"'`)}'`;
-}
-
-// Equivalent of Python shlex.split (POSIX, no comments).
-export function shellSplit(text) {
-  const words = [];
-  let word = null;
-  let quote = null;
-  for (let index = 0; index < text.length; index++) {
-    const char = text[index];
-    if (quote === "'") {
-      if (char === "'") quote = null;
-      else word += char;
-    } else if (quote === '"') {
-      if (char === '"') quote = null;
-      else if (char === "\\") {
-        if (index + 1 >= text.length) throw new Conflict("No escaped character; close the quoted value and retry");
-        const next = text[++index];
-        word += next === '"' || next === "\\" ? next : "\\" + next;
-      } else word += char;
-    } else if (" \t\r\n".includes(char)) {
-      if (word !== null) words.push(word);
-      word = null;
-    } else if (char === "'" || char === '"') {
-      quote = char;
-      word ??= "";
-    } else if (char === "\\") {
-      if (index + 1 >= text.length) throw new Conflict("No escaped character; add the escaped character and retry");
-      word = (word ?? "") + text[++index];
-    } else word = (word ?? "") + char;
-  }
-  if (quote) throw new Conflict("No closing quotation; close the quoted value and retry");
-  if (word !== null) words.push(word);
-  return words;
 }
 
 export function mergeWorkers(base, overlay) {
@@ -494,7 +465,9 @@ export function workerBundle(distributed, overlays = [], home = null) {
     }
     let rulePath = rule.path;
     if (!nonEmptyString(rulePath)) throw new Conflict("select.path must be a nonempty string; correct it in workers.yml");
-    if (rulePath === "~" || rulePath.startsWith("~/")) rulePath = String(home || os.homedir()) + rulePath.slice(1);
+    if (rulePath === "~" || rulePath.startsWith("~/") || (windows && rulePath.startsWith("~\\"))) {
+      rulePath = String(home || os.homedir()) + rulePath.slice(1);
+    }
     resolvedRules.push({ path: resolvePath(rulePath), profile: rule.profile });
   }
   return { base: resolveWorkerConfig(base), profiles, profile: selected, select: resolvedRules };
@@ -557,8 +530,8 @@ const isFile = (target) => {
 const read = (target) => (present(target) ? fs.readFileSync(target) : Buffer.alloc(0));
 
 function isRelativeTo(child, parent) {
-  const base = path.resolve(parent);
-  return child === base || child.startsWith(base === "/" ? "/" : base + "/");
+  const relative = path.relative(parent, child);
+  return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep);
 }
 
 // Like Python Path.resolve(): follow symlinks for the part that exists.
@@ -578,31 +551,20 @@ function resolvePath(target) {
   }
 }
 
-function whichAll(name) {
-  const candidates = [];
-  for (const directory of (process.env.PATH ?? "").split(path.delimiter)) {
-    const candidate = path.join(directory || ".", name);
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      if (fs.statSync(candidate).isFile()) candidates.push(path.resolve(candidate));
-    } catch {}
-  }
-  return candidates;
-}
-
 function sameFile(a, b) {
   try {
     const first = fs.statSync(a, { bigint: true });
     const second = fs.statSync(b, { bigint: true });
     return first.dev === second.dev && first.ino === second.ino;
   } catch {
-    return path.resolve(a) === path.resolve(b);
+    return path.relative(a, b) === "";
   }
 }
 
 function isAwbScript(script) {
   try {
-    if (!script.endsWith("/bin/awb.mjs") || !fs.statSync(script).isFile()) return false;
+    const bin = path.dirname(script);
+    if (path.relative(path.join(bin, "..", "bin", "awb.mjs"), script) !== "" || !fs.statSync(script).isFile()) return false;
     const manifest = path.resolve(path.dirname(script), "../package.json");
     return JSON.parse(fs.readFileSync(manifest, "utf8")).name === "@onsager/awb";
   } catch {
@@ -634,13 +596,32 @@ const shimBoilerplate = new Set([
   ';;', 'esac', 'else', 'fi', 'ret=$?',
 ]);
 
+// Check npm's cmd-shim template in full before treating an existing command as npm-owned.
+function isNpmBatchShim(shim, file) {
+  const target = / "%dp0%\\([^"%!^]+)" %\*\n?$/.exec(shim)?.[1];
+  if (target === undefined || path.isAbsolute(target)) return false;
+  const prefix = [
+    "@ECHO off", "GOTO start", ":find_dp0", "SET dp0=%~dp0", "EXIT /b", ":start", "SETLOCAL", "CALL :find_dp0", "",
+    'IF EXIST "%dp0%\\node.exe" (', '  SET "_prog=%dp0%\\node.exe"', ") ELSE (", '  SET "_prog=node"',
+  ].join("\n");
+  const dispatch = 'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & ';
+  const args = '"%_prog%"  "%dp0%\\' + target + '" %*';
+  const ext = "PATHEXT=%PATHEXT:;.JS;=;%";
+  const expected = [
+    prefix + "\n)\n\n" + dispatch + "set " + ext + " & " + args,
+    prefix + "\n  SET " + ext + "\n)\n\n" + dispatch + args,
+  ];
+  return expected.includes(shim.trimEnd()) && isAwbScript(fs.realpathSync(path.resolve(path.dirname(file), target)));
+}
+
 function isOwnAwbBin(commandPath) {
   try {
     const file = fs.realpathSync(commandPath);
     if (isAwbScript(file)) return true;
     const info = fs.statSync(file);
     if (!info.isFile() || info.size > 4096) return false;
-    const shim = fs.readFileSync(file, "utf8");
+    const shim = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
+    if (windows && path.extname(file).toLowerCase() === ".cmd") return isNpmBatchShim(shim, file);
     if (!shim.startsWith("#!/bin/sh\n")) return false;
     const followsLinks = shim.includes('\nbasedir=$(echo "$link" | command -p sed -e \'s,\\\\,/,g\')\nbasedir="${basedir%/*}"\n');
     const legacy = shim.includes('\nbasedir=$(dirname "$(echo "$0" | sed -e \'s,\\\\,/,g\')")\n');
@@ -674,25 +655,27 @@ function inspect(target, home, { link = false, directory = false } = {}) {
   try {
     homeInfo = fs.lstatSync(home);
   } catch {}
-  if (!homeInfo || homeInfo.isSymbolicLink() || !homeInfo.isDirectory() || homeInfo.uid !== process.getuid()) {
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  if (!homeInfo || homeInfo.isSymbolicLink() || !homeInfo.isDirectory() || (uid !== undefined && homeInfo.uid !== uid)) {
     throw new Conflict(`home must be an owned directory: ${home}; select an existing directory owned by the current user`);
   }
+  const root = path.parse(home).root;
   for (let parent = path.dirname(home); ; parent = path.dirname(parent)) {
     if (isSymlink(parent)) throw new Conflict(`selected home has a symlink ancestor: ${home}; choose a path without symlinked parents`);
-    if (parent === path.dirname(parent)) break;
+    if (parent === root) break;
   }
   let current = home;
-  const parts = path.relative(home, target).split("/").filter(Boolean);
+  const parts = path.relative(home, target).split(path.sep);
   for (const part of parts.slice(0, -1)) {
     current = path.join(current, part);
     if (present(current)) {
       const info = fs.lstatSync(current);
-      if (!info.isDirectory() || info.uid !== process.getuid()) throw new Conflict(`unsafe parent directory: ${current}; replace it with a directory owned by the current user`);
+      if (info.isSymbolicLink() || !info.isDirectory() || (uid !== undefined && info.uid !== uid)) throw new Conflict(`unsafe parent directory: ${current}; replace it with a directory owned by the current user`);
     }
   }
   if (!present(target)) return;
   const info = fs.lstatSync(target);
-  if (info.uid !== process.getuid()) throw new Conflict(`entry owned by another user: ${target}; have its owner resolve it or choose another home`);
+  if (uid !== undefined && info.uid !== uid) throw new Conflict(`entry owned by another user: ${target}; have its owner resolve it or choose another home`);
   let allowed = directory ? info.isDirectory() : info.isFile();
   if (link && info.isSymbolicLink()) allowed = true;
   if (!allowed) throw new Conflict(`unexpected file type or symlink: ${target}; replace it with a regular ${directory ? "directory" : "file"} and retry`);
@@ -716,6 +699,7 @@ function splitBlock(data, begin = BEGIN, finish = END) {
   const inside = data.subarray(start + begin.length, end);
   if (MARKERS.some((marker) => inside.includes(marker))) throw new Conflict("managed markers are nested or overlapping; repair the markers manually, then rerun the command");
   end += finish.length;
+  if (data[end] === 0x0d && data[end + 1] === 0x0a) end += 1;
   if (data[end] === 0x0a) end += 1;
   return [data.subarray(start, end), Buffer.concat([data.subarray(0, start), data.subarray(end)])];
 }
@@ -747,7 +731,7 @@ function importLines(data, home, claudeParent, shared) {
     let target = token.toString("utf8");
     if (target.startsWith("~/")) target = path.join(home, target.slice(2));
     else if (!path.isAbsolute(target)) target = path.join(claudeParent, target);
-    if (path.resolve(target) === sharedPath) matches.push(line);
+    if (path.relative(target, sharedPath) === "") matches.push(line);
   }
   return matches;
 }
@@ -778,6 +762,7 @@ function removeAgyInclude(data, separator) {
 };
 
 function syncDir(directory) {
+  if (windows) return;
   const descriptor = fs.openSync(directory, "r");
   try {
     fs.fsyncSync(descriptor);
@@ -999,8 +984,9 @@ export class Setup {
     this.shared = at(".agents/AGENTS.md");
     this.codex = at(".codex/AGENTS.md");
     this.claude = at(".claude/CLAUDE.md");
-    this.launcher = at(".local/bin/agent-workbench");
-    this.awbLauncher = at(".local/bin/awb");
+    const extension = windows ? ".cmd" : "";
+    this.launcher = at(".local/bin", "agent-workbench" + extension);
+    this.awbLauncher = at(".local/bin", "awb" + extension);
     this.root = workbenchStateDir(this.home);
     this.statePath = path.join(this.root, "state.json");
     this.script = at(".agents/skills/workbench-setup/scripts/workbench.mjs");
@@ -1019,14 +1005,21 @@ export class Setup {
     this.workersPath = path.join(this.root, "workers.json");
     this.worker = path.join(orchestration, "references/worker.md");
     this.policyHook = path.join(orchestration, "scripts/policy-hook");
+    this.nativePolicyHook = windows ? this.policyHook + ".mjs" : this.policyHook;
     this.lockPath = path.join(this.root, "lock.d");
-    this.isRealHome = this.home === path.resolve(os.homedir());
+    this.isRealHome = path.relative(this.home, os.homedir()) === "";
     const xdg = process.env.XDG_CONFIG_HOME ?? "";
     const config = this.isRealHome && xdg && path.isAbsolute(xdg) ? xdg : at(".config");
     this.override = path.join(config, "agent-workbench/workers.yml");
   }
 
   launcherBytes() {
+    if (windows) {
+      const [node, script, home] = [process.execPath, this.script, this.home].map((file) => '"' + file.replaceAll("%", "%%") + '"');
+      return Buffer.from(["@echo off", "setlocal DisableDelayedExpansion",
+        "rem Managed by agent-workbench; ownership is recorded in state.json.",
+        [node, script, "--home", home, "%*"].join(" "), ""].join("\r\n"));
+    }
     return Buffer.from("#!/bin/sh\n" +
       "# Managed by agent-workbench; ownership is recorded in state.json.\n" +
       `exec node ${shellQuote(this.script)} --home ${shellQuote(this.home)} "$@"\n`);
@@ -1043,7 +1036,7 @@ export class Setup {
     if (isOwnAwbBin(this.awbLauncher)) return "npm";
     if (isSymlink(this.awbLauncher)) return "foreign";
     return state?.awb_launcher_hash && digest(read(this.awbLauncher)) === state.awb_launcher_hash
-      && (fs.statSync(this.awbLauncher).mode & 0o100) ? "managed" : "foreign";
+      && (windows || (fs.statSync(this.awbLauncher).mode & 0o100)) ? "managed" : "foreign";
   }
 
   awbCollision(kind) {
@@ -1055,12 +1048,17 @@ export class Setup {
     const launcher = name === "awb" ? this.awbLauncher : this.launcher;
     // npm exec puts its temporary bin directory on PATH for this invocation only.
     const command = whichAll(name).find((candidate) =>
-      !/\/_npx\/[^/]+\/node_modules\/\.bin$/.test(path.dirname(candidate)) || !isOwnAwbBin(candidate));
+      !/\/_npx\/[^/]+\/node_modules\/\.bin$/.test(path.dirname(candidate).split(path.sep).join("/")) || !isOwnAwbBin(candidate));
     const onPath = Boolean(command && (sameFile(command, launcher) || isOwnAwbBin(command)));
+    if (windows) return { onPath, command: onPath ? name : "& " + powershellQuote(launcher) };
     return { onPath, command: onPath ? name : this.isRealHome ? `~/.local/bin/${name}` : shellQuote(launcher) };
   }
 
   printPathHint(name) {
+    if (windows) {
+      console.log("Add " + name + " to PATH and open a new shell: add " + path.dirname(this.launcher) + " to your user Path in Environment Variables.");
+      return;
+    }
     const shell = path.basename(process.env.SHELL ?? "");
     const fix = shell === "fish" ? "fish_add_path ~/.local/bin" :
       `printf '%s\\n' 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.${shell === "zsh" ? "zshrc" : "bashrc"}`;
@@ -1097,7 +1095,7 @@ export class Setup {
   warnCatalog(targets) {
     const [magpie] = whichAll("magpie");
     if (!magpie || !Object.keys(targets).length) return;
-    const result = spawnSync(magpie, ["models", "claude"], { encoding: "utf8", timeout: 20000 });
+    const result = runFixedCommand(magpie, ["models", "claude"], { encoding: "utf8", timeout: 20000 });
     if (result.error || result.status !== 0) {
       console.error("magpie catalog unavailable; tier validation skipped");
       return;
@@ -1348,11 +1346,12 @@ export class Setup {
     }
     let command = null;
     if (!uninstall && present(this.models) && present(this.worker)) {
-      inspect(this.policyHook, this.home);
-      if (!isFile(this.policyHook)) {
+      inspect(this.nativePolicyHook, this.home);
+      if (!isFile(this.nativePolicyHook)) {
         throw new Conflict("missing canonical policy hook; distribute orchestrate-harnesses first, then rerun awb install");
       }
-      command = [this.policyHook, "--workers", this.workersPath].map(shellQuote).join(" ");
+      const args = [this.nativePolicyHook, "--workers", this.workersPath];
+      command = windows ? { command: process.execPath, args } : { command: args.map(shellQuote).join(" ") };
     }
     const contains = (list, entry) => list.some((item) => isDeepStrictEqual(item, entry));
     const report = {};
@@ -1362,7 +1361,7 @@ export class Setup {
       const current = hooks[event] ?? [];
       const previous = owned.filter(({ key, matcher }) => key === claudeHookKey(event, matcher));
       const desired = command === null ? [] : matchers.map((matcher) => ({
-        ...(matcher === undefined ? {} : { matcher }), hooks: [{ type: "command", command }],
+        ...(matcher === undefined ? {} : { matcher }), hooks: [{ type: "command", ...command }],
       }));
       const updated = [...current];
       for (const { key, ...entry } of previous) {
@@ -1411,11 +1410,23 @@ export class Setup {
     }
     let handler = null;
     if (!uninstall && available && present(this.models) && present(this.worker)) {
-      inspect(this.policyHook, this.home);
-      if (!isFile(this.policyHook)) {
+      inspect(this.nativePolicyHook, this.home);
+      if (!isFile(this.nativePolicyHook)) {
         throw new Conflict("missing canonical policy hook; distribute orchestrate-harnesses first, then rerun awb install");
       }
-      const command = [this.policyHook, "--host", "codex", "--workers", this.workersPath].map(shellQuote).join(" ");
+      const args = [this.nativePolicyHook, "--host", "codex", "--workers", this.workersPath];
+      let command;
+      if (windows) {
+        // Codex can run this string through COMSPEC or PowerShell. An encoded PowerShell
+        // command keeps literal paths out of the outer shell's quoting and expansion.
+        const powershell = path.join(process.env.SystemRoot ?? "", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+        if (!/^[a-z]:\\[a-z0-9_.\\-]+$/i.test(powershell)) {
+          throw new Conflict("Windows Codex hooks require the built-in Windows PowerShell at its system path");
+        }
+        const invocation = "& " + [process.execPath, ...args].map(powershellQuote).join(" ") +
+          "; if ($?) { exit 0 }; if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1";
+        command = powershell + " -NoLogo -NoProfile -NonInteractive -EncodedCommand " + Buffer.from(invocation, "utf16le").toString("base64");
+      } else command = args.map(shellQuote).join(" ");
       handler = { type: "command", command, timeout: CODEX_HOOK_TIMEOUT };
     }
     const contains = (list, entry) => list.some((item) => isDeepStrictEqual(item, entry));
@@ -1426,7 +1437,7 @@ export class Setup {
     for (const event of CODEX_POLICY_EVENTS) {
       const current = hooks[event] ?? [];
       const previous = owned.filter((entry) => codexPolicyEvent(entry) === event);
-      const desired = handler === null ? [] : (event === "PreToolUse" ? CODEX_HOOK_MATCHERS : [undefined])
+      const desired = handler === null ? [] : (event === "PreToolUse" ? codexMatchers : [undefined])
         .map((matcher) => ({ ...(matcher === undefined ? {} : { matcher }), hooks: [{ ...handler }] }));
       const updated = [...current];
       for (const { event: _event, ...entry } of previous) {
@@ -1583,6 +1594,7 @@ export class Setup {
           || !isDict(need(state, "native")) || !Array.isArray(need(state, "hooks"))
           || (has(state, "post_hooks") && !Array.isArray(state.post_hooks))
           || !isDict(need(state, "agents")) || need(state, "target") !== this.target
+          || (windows && !/^[a-f0-9]{64}$/.test(need(state, "codex_hash")))
           || (need(state, "launcher_hash") !== null && typeof state.launcher_hash !== "string")
           || (has(state, "awb_launcher_hash") && state.awb_launcher_hash !== null && typeof state.awb_launcher_hash !== "string")
           || (has(state, "created") && (!isDict(state.created) ||
@@ -1643,7 +1655,8 @@ export class Setup {
               (event === "PostToolUse" && matcher === "mcp__t3[-_]code__preview_open")) || hookKeys.has(expectedKey) ||
             (has(saved, "key") && key !== expectedKey && !bareKey) ||
             !Array.isArray(hooks) || hooks.length !== 1 || !isDict(hooks[0]) ||
-            Object.keys(hooks[0]).sort().join(",") !== "command,type" ||
+            !["command,type", "args,command,type"].includes(Object.keys(hooks[0]).sort().join(",")) ||
+            (has(hooks[0], "args") && (!Array.isArray(hooks[0].args) || hooks[0].args.some((arg) => typeof arg !== "string"))) ||
             hooks[0].type !== "command" || typeof hooks[0].command !== "string") {
           throw invalid("invalid hook ownership metadata");
         }
@@ -1659,7 +1672,7 @@ export class Setup {
         const names = isDict(entry) ? Object.keys(entry).sort().join(",") : "";
         const inner = isDict(entry) ? entry.hooks : null;
         if (!(names === "hooks,matcher" || names === "hooks" || (names === "event,hooks" && entry.event === "UserPromptSubmit"))
-            || (has(entry, "matcher") && !CODEX_HOOK_MATCHERS.includes(entry.matcher) && entry.matcher !== "Read|Grep|Glob")
+            || (has(entry, "matcher") && !codexMatchers.includes(entry.matcher) && entry.matcher !== "Read|Grep|Glob")
             || !Array.isArray(inner) || inner.length !== 1 || !isDict(inner[0])
             || Object.keys(inner[0]).sort().join(",") !== "command,timeout,type"
             || inner[0].type !== "command" || typeof inner[0].command !== "string"
@@ -1692,13 +1705,20 @@ export class Setup {
     return { owned: Boolean(owned), line: line.toString("base64") };
   }
 
+  codexCopyDrift(state) {
+    if (!windows || !state) return null;
+    const info = fs.lstatSync(this.codex, { throwIfNoEntry: false });
+    if (!info) return "missing";
+    return info.isFile() && info.size <= LIMIT && digest(read(this.codex)) === state.codex_hash ? null : "edited";
+  }
+
   preflight({ uninstall = false, status = false, config = true } = {}) {
     const state = this.load();
     for (const file of [this.shared, this.claude]) inspect(file, this.home);
     inspect(this.launcher, this.home, { link: true });
     const npmAlias = isOwnAwbBin(this.launcher);
     if (!npmAlias) inspect(this.launcher, this.home);
-    inspect(this.codex, this.home, { link: true });
+    inspect(this.codex, this.home, { link: !windows });
     if (this.antigravity || state?.antigravity_import?.selected || state?.antigravity_import?.owned) inspect(this.gemini, this.home);
     inspect(this.lockPath, this.home, { directory: true });
     inspect(path.join(this.root, "backups"), this.home, { directory: true });
@@ -1716,8 +1736,10 @@ export class Setup {
         ["CLAUDE_CONFIG_DIR", path.join(this.home, ".claude")]]) {
         let configured = process.env[variable];
         if (configured) {
-          if (configured === "~" || configured.startsWith("~/")) configured = os.homedir() + configured.slice(1);
-          if (path.resolve(configured) !== expected) {
+          if (configured === "~" || configured.startsWith("~/") || (windows && configured.startsWith("~\\"))) {
+            configured = os.homedir() + configured.slice(1);
+          }
+          if (path.relative(configured, expected) !== "") {
             throw new Conflict(`${variable} selects another instruction location; unset it or select the intended home, then rerun the command`);
           }
         }
@@ -1727,13 +1749,16 @@ export class Setup {
       throw new Conflict("foreign Codex link; left unchanged; restore the managed link target, then rerun awb install");
     }
     if (!state && isSymlink(this.codex)) throw new Conflict("unowned Codex link; remove it or restore the original file, then rerun awb install");
-    if (state && !isSymlink(this.codex)) throw new Conflict("owned Codex link is missing or replaced; restore the managed link target, then rerun awb install");
+    if (!windows && state && !isSymlink(this.codex)) throw new Conflict("owned Codex link is missing or replaced; restore the managed link target, then rerun awb install");
+    if (!status && !uninstall && this.codexCopyDrift(state) === "edited") {
+      throw new Conflict("managed Codex instruction copy was edited; move your changes to the shared instructions, restore the copy, then rerun awb install");
+    }
     // A launcher whose bytes match the recorded hash is owned, including a pre-Node Python launcher.
     if (!npmAlias && present(this.launcher)) {
       if (!state || digest(read(this.launcher)) !== state.launcher_hash) {
         throw new Conflict("foreign or edited agent-workbench command; leave it unchanged or move it aside, then rerun awb install");
       }
-      if (!(fs.statSync(this.launcher).mode & 0o100)) throw new Conflict("owned launcher is not executable; restore its executable mode, then rerun awb install");
+      if (!windows && !(fs.statSync(this.launcher).mode & 0o100)) throw new Conflict("owned launcher is not executable; restore its executable mode, then rerun awb install");
     } else if (!npmAlias && state?.launcher_hash) {
       throw new Conflict("owned launcher is missing; restore it from backup, then rerun awb install");
     }
@@ -1860,6 +1885,7 @@ export class Setup {
     let workersAside;
     this.withLock(() => {
       const [state, oldBlock, private_] = this.preflight();
+      const codexBefore = windows ? snapshot(this.codex) : null;
       const maintainAlias = !isOwnAwbBin(this.launcher);
       const awbKind = this.awbLauncherKind(state);
       collision = this.awbCollision(awbKind);
@@ -1931,7 +1957,10 @@ export class Setup {
       if (workersDrift && workersBytes === null) {
         throw new Conflict(`resolved Worker configuration is ${workersDrift}: ${this.workersPath}; ${WORKERS_SOURCE_MISSING}`);
       }
-      if (workersDrift === "edited") workersAside = `${this.workersPath}.edited-${new Date().toISOString()}`;
+      if (workersDrift === "edited") {
+        const timestamp = new Date().toISOString();
+        workersAside = `${this.workersPath}.edited-${windows ? timestamp.replaceAll(":", "-") : timestamp}`;
+      }
       for (const name of ["shared", "codex", "claude", "launcher"]) this.backup(name, this[name]);
       if (installAwb) this.backup("awb_launcher", this.awbLauncher);
       for (const file of nativePlans.keys()) this.backup(this.backupName(file), file);
@@ -1952,7 +1981,7 @@ export class Setup {
         import_suffix: suffix,
         claude_import: Setup.encodeClaudeImport(imported.owned, imported.line),
         antigravity_import: { created: agyCreated, owned: agyOwned, selected: agySelected, separator: agySeparator },
-        owned: { shared: "managed-block", codex: "symlink", claude: "import-line", launcher: "file" },
+        owned: { shared: "managed-block", codex: windows ? "file" : "symlink", claude: "import-line", launcher: "file" },
         agents: Object.fromEntries(Object.entries(desired).map(([name, data]) =>
           [name, { path: path.relative(this.home, this.agentPath(name)), hash: digest(data) }])),
       };
@@ -1965,8 +1994,10 @@ export class Setup {
       } else {
         shared = Buffer.concat([replacement, privateText]);
       }
+      if (windows) record.codex_hash = digest(shared);
       const statePlan = ["file", null, 0o600];
-      const plans = new Map([[this.shared, ["file", shared, 0o600]], [this.codex, ["link", this.target, null]],
+      const codexPlan = windows ? ["file", shared, 0o600] : ["link", this.target, null];
+      const plans = new Map([[this.shared, ["file", shared, 0o600]], [this.codex, codexPlan],
         [this.claude, ["file", claude, 0o600]], [this.statePath, statePlan]]);
       if (maintainAlias) plans.set(this.launcher, ["file", launcher, 0o700]);
       let publishedAwb;
@@ -2001,7 +2032,11 @@ export class Setup {
           publishedAside = info;
         });
         changed = atomic(this.shared, shared);
-        changed = atomicLink(this.codex, this.target) || changed;
+        if (windows && !unchangedSnapshot(this.codex, codexBefore)) {
+          throw new Conflict("Codex instructions changed during setup; retain the edited file and rerun awb install after resolving it");
+        }
+        const codexChanged = windows ? atomic(this.codex, shared) : atomicLink(this.codex, this.target);
+        changed = codexChanged || changed;
         changed = atomic(this.claude, claude) || changed;
         if (maintainAlias) changed = atomic(this.launcher, launcher, 0o700) || changed;
         for (const [file, plan] of agents) {
@@ -2102,6 +2137,11 @@ export class Setup {
       agents: Object.fromEntries(Object.keys(state.agents).sort().map((name) => [name, this.agentPath(name)])),
     };
     const errors = [];
+    if (windows) {
+      const drift = this.codexCopyDrift(state);
+      report.codex_instructions = drift ?? "applied";
+      if (drift) errors.push(new Conflict(`managed Codex instruction copy is ${drift}; run awb install after restoring any edited bytes`));
+    }
     for (const [name, result] of [["native_settings", nativeStatus], ["hooks", hookStatus], ["codex_hooks", codexHookStatus]]) {
       if (Object.hasOwn(result, "error")) errors.push(new Conflict(`${result.error}; run awb install after resolving the configuration`));
     }
@@ -2122,6 +2162,7 @@ export class Setup {
         console.log(`${label}  ${name}: ${status}${label === "ok" || !fix ? "" : `; ${fix}`}`);
       };
       line("setup", state.version === VERSION ? "applied" : "missing", "run awb install to apply update");
+      if (windows) line("Codex instructions", report.codex_instructions, "run awb install to refresh the copy");
       line("resolved Worker configuration", workersStatus);
       for (const [kind, settings] of Object.entries(nativeStatus)) {
         if (kind === "error") line("configuration", "conflict", `resolve: ${settings}; run awb install`);
@@ -2185,6 +2226,8 @@ export class Setup {
       const instructions = new Map([["shared", private_], ["codex", private_], ["claude", claude]]
         .map(([name, bytes]) => [this[name], state.created?.[name] && bytes.length === 0
           ? ["absent", null, null] : ["file", bytes, 0o600]]));
+      let retainCodex = this.codexCopyDrift(state) === "edited";
+      if (retainCodex) instructions.delete(this.codex);
       const launchers = [];
       if (state.launcher_hash && !isOwnAwbBin(this.launcher)) launchers.push(this.launcher);
       if (this.awbLauncherKind(state) === "managed") launchers.push(this.awbLauncher);
@@ -2201,8 +2244,11 @@ export class Setup {
           } else atomic(this.gemini, gemini);
         }
         for (const [file, plan] of instructions) {
-          if (plan[0] === "file") atomic(file, plan[1]);
-          else {
+          if (file === this.codex && this.codexCopyDrift(state) === "edited") {
+            retainCodex = true;
+            plans.delete(file);
+          } else if (plan[0] === "file") atomic(file, plan[1]);
+          else if (present(file)) {
             fs.unlinkSync(file);
             syncDir(path.dirname(file));
           }
@@ -2215,6 +2261,7 @@ export class Setup {
         fs.unlinkSync(this.statePath);
         syncDir(this.root);
       });
+      if (retainCodex) console.log(`Retained edited Codex instructions at ${this.codex}`);
     });
     console.log("uninstalled; current private instructions and private backups retained");
     const removeNpm = whichAll("awb").some(isOwnAwbBin) ? "; remove the npm CLI with npm uninstall -g @onsager/awb" : "";
@@ -2266,7 +2313,10 @@ export class Setup {
         console.log(`dropped stale skills lock entries: ${stale.join(", ")}`);
         names = names.filter((name) => !stale.includes(name));
       }
-      const result = spawnSync(args[0], [...args.slice(1), "update", ...names, "-g", "-y"], { stdio: "inherit" });
+      const [executable, parameters] = npmInvocation(args[0], [...args.slice(1), "update", ...names, "-g", "-y"]);
+      const env = homeEnvironment(this.home);
+      if (!this.isRealHome) delete env.XDG_STATE_HOME;
+      const result = spawnSync(executable, parameters, { env, stdio: "inherit" });
       if (result.error) throw result.error;
       if (result.status !== 0) {
         throw new Conflict(`native skills update failed (${result.status ?? result.signal}); global instructions unchanged; correct the skills update error, then rerun awb update`);
@@ -2284,7 +2334,10 @@ export class Setup {
 
 function stripTrailingNewlines(data) {
   let end = data.length;
-  while (end > 0 && data[end - 1] === 0x0a) end--;
+  while (end > 0 && data[end - 1] === 0x0a) {
+    end--;
+    if (data[end - 1] === 0x0d) end--;
+  }
   return data.subarray(0, end);
 }
 
@@ -2384,7 +2437,7 @@ function antigravityWorkspace(workspace, setup, remove = false, { requireOwned =
       const adapter = path.resolve(setup.policyHook);
       let info;
       try { info = fs.statSync(adapter); } catch {}
-      if (!info?.isFile() || !(info.mode & 0o111)) {
+      if (!info?.isFile() || (!windows && !(info.mode & 0o111))) {
         throw new Conflict(`Antigravity policy adapter is not installed or executable: ${adapter}; install orchestrate-harnesses, then retry`);
       }
       const command = [path.resolve(process.execPath), adapter, "--host", "antigravity", "--workers", setup.workersPath].map(shellQuote).join(" ");

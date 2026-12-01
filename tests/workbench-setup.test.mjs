@@ -11,6 +11,8 @@ import { isDeepStrictEqual } from "node:util";
 
 import { Setup, cliErrorMessage, codexHookHash, codexHookKey, effectiveWorkers, shellQuote, shellSplit } from "../skills/workbench-setup/scripts/workbench.mjs";
 
+import { launcherName, runLauncher, windows, writeNodeTool } from "./fixtures/executables.mjs";
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SKILL = path.join(ROOT, "skills/workbench-setup");
 const ORCHESTRATION = path.join(ROOT, "skills/orchestrate-harnesses");
@@ -39,7 +41,7 @@ class Fixture {
   constructor() {
     this.temporary = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "workbench-setup-")));
     temporaries.push(this.temporary);
-    this.configureHome(path.join(this.temporary, "selected"));
+    this.configureHome(path.join(this.temporary, windows ? "selected home's %" : "selected"));
     this.nodeExecutable = process.execPath;
   }
 
@@ -51,7 +53,7 @@ class Fixture {
     this.shared = path.join(home, ".agents/AGENTS.md");
     this.codex = path.join(home, ".codex/AGENTS.md");
     this.claude = path.join(home, ".claude/CLAUDE.md");
-    this.launcher = path.join(home, ".local/bin/agent-workbench");
+    this.launcher = path.join(home, ".local/bin", launcherName("agent-workbench"));
     this.state = path.join(home, ".local/state/agent-workbench");
   }
 
@@ -136,12 +138,19 @@ class Fixture {
     return path.join(this.home, ".agents/skills/orchestrate-harnesses/scripts/policy-hook");
   }
 
-  get hookCommand() {
-    return [this.hook, "--workers", path.join(this.state, "workers.json")].map(shellQuote).join(" ");
+  get claudeHandler() {
+    const args = [windows ? this.hook + ".mjs" : this.hook, "--workers", path.join(this.state, "workers.json")];
+    return windows ? { type: "command", command: process.execPath, args } :
+      { type: "command", command: args.map(shellQuote).join(" ") };
   }
 
   get codexHookCommand() {
-    return [this.hook, "--host", "codex", "--workers", path.join(this.state, "workers.json")].map(shellQuote).join(" ");
+    const args = [windows ? this.hook + ".mjs" : this.hook, "--host", "codex", "--workers", path.join(this.state, "workers.json")];
+    if (!windows) return args.map(shellQuote).join(" ");
+    const invocation = "& " + [process.execPath, ...args].map((arg) => "'" + arg.replaceAll("'", "''") + "'").join(" ") +
+      "; if ($?) { exit 0 }; if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1";
+    const powershell = path.join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe");
+    return powershell + " -NoLogo -NoProfile -NonInteractive -EncodedCommand " + Buffer.from(invocation, "utf16le").toString("base64");
   }
 
   get codexHooksPath() {
@@ -225,7 +234,7 @@ describe("workbench setup", () => {
     const ownershipFile = path.join(ownershipDir, records[0]);
     const ownership = f.json(ownershipFile);
     assert.deepEqual(ownership, { schema: 1, workspace, group: expectedGroup });
-    assert.equal(mode(ownershipFile), 0o600);
+    if (!windows) assert.equal(mode(ownershipFile), 0o600);
     f.run("install", ["--antigravity", "--workspace", workspace]);
     assert.deepEqual(f.json(hooksFile)["agent-workbench"], expectedGroup);
     fs.unlinkSync(f.hook);
@@ -367,7 +376,8 @@ describe("workbench setup", () => {
     f.write(hooksFile, JSON.stringify({ "agent-workbench": legacy }));
     const hooksBefore = read(hooksFile);
     const ownershipBefore = read(ownershipFile);
-    fs.chmodSync(f.hook, 0o600);
+    if (windows) fs.unlinkSync(f.hook);
+    else fs.chmodSync(f.hook, 0o600);
     const result = f.run("install");
     assert.equal(result.status, 0);
     assert.match(result.stderr, /policy adapter is not installed or executable/);
@@ -375,7 +385,7 @@ describe("workbench setup", () => {
     assert.deepEqual(read(ownershipFile), ownershipBefore);
   });
 
-  test("refresh warns and skips a symlinked ownership record", () => {
+  test("refresh warns and skips a symlinked ownership record", { skip: windows }, () => {
     const f = new Fixture();
     const workspace = path.join(f.temporary, "workspace");
     fs.mkdirSync(workspace);
@@ -459,9 +469,12 @@ describe("workbench setup", () => {
     f.write(hooksFile, "{broken");
     assert.match(f.run("install", ["--antigravity", "--workspace", workspace], false).stderr, /invalid Antigravity hooks/);
     fs.rmSync(hooksFile);
-    fs.chmodSync(f.hook, 0o600);
+    const adapter = read(f.hook);
+    if (windows) fs.unlinkSync(f.hook);
+    else fs.chmodSync(f.hook, 0o600);
     assert.match(f.run("install", ["--antigravity", "--workspace", workspace], false).stderr, /not installed or executable/);
-    fs.chmodSync(f.hook, 0o700);
+    if (windows) f.write(f.hook, adapter);
+    else fs.chmodSync(f.hook, 0o700);
     f.write(hooksFile, JSON.stringify({ "agent-workbench": { enabled: true, PreToolUse: [] } }));
     assert.match(f.run("install", ["--antigravity", "--workspace", workspace], false).stderr, /unowned agent-workbench group/);
     assert.deepEqual(f.json(hooksFile), { "agent-workbench": { enabled: true, PreToolUse: [] } });
@@ -502,7 +515,7 @@ describe("workbench setup", () => {
     assert.ok(!exists(gemini));
   });
 
-  test("default install does not inspect or change a Gemini instruction symlink", () => {
+  test("default install does not inspect or change a Gemini instruction symlink", { skip: windows }, () => {
     const f = new Fixture();
     const gemini = path.join(f.home, ".gemini/AGENTS.md");
     const external = path.join(f.temporary, "outside-gemini.md");
@@ -537,21 +550,23 @@ describe("workbench setup", () => {
     assert.match(spawnSync(process.execPath, [f.script, "status", "--help"], { encoding: "utf8" }).stdout, /--json/);
     f.run("install");
     assert.equal(f.private().length, 0);
-    assert.ok(isLink(f.codex));
+    assert.equal(isLink(f.codex), !windows);
     assert.deepEqual(read(f.codex), read(f.shared));
     assert.deepEqual(read(f.claude), cat(IMPORT, NL));
-    const env = { ...process.env, PATH: `${path.dirname(process.execPath)}:${process.env.PATH}` };
-    const result = spawnSync(f.launcher, ["status", "--json"], { encoding: "utf8", env });
+    const env = { ...process.env, PATH: [path.dirname(process.execPath), process.env.PATH].join(path.delimiter) };
+    const result = runLauncher(f.launcher, ["status", "--json"], { encoding: "utf8", env });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(JSON.parse(result.stdout).private_bytes, 0);
-    const readable = spawnSync(f.launcher, ["status"], { encoding: "utf8", env });
+    const readable = runLauncher(f.launcher, ["status"], { encoding: "utf8", env });
     assert.equal(readable.status, 0, readable.stderr);
     assert.match(readable.stdout, /^ok  setup: applied$/m);
     assert.deepEqual(JSON.parse(result.stdout).personal_package, { present: false, applied_files: [] });
-    assert.equal(mode(f.state), 0o700);
-    for (const name of fs.readdirSync(path.join(f.state, "backups"))) assert.equal(mode(path.join(f.state, "backups", name)), 0o600);
-    assert.match(read(f.launcher).toString(), /^#!\/bin\/sh\n/);
-    assert.equal(mode(f.launcher), 0o700);
+    assert.match(read(f.launcher).toString(), windows ? /^@echo off\r\n/ : /^#!\/bin\/sh\n/);
+    if (!windows) {
+      assert.equal(mode(f.state), 0o700);
+      for (const name of fs.readdirSync(path.join(f.state, "backups"))) assert.equal(mode(path.join(f.state, "backups", name)), 0o600);
+      assert.equal(mode(f.launcher), 0o700);
+    }
   });
 
   test("thermal logger is opt-in through the installed launcher and preserves logs", { skip: process.platform !== "linux" }, () => {
@@ -585,7 +600,7 @@ describe("workbench setup", () => {
     assert.ok(!exists(service));
 
     const ops = (...args) => {
-      const result = spawnSync(f.launcher, ["ops", "thermal", ...args], { encoding: "utf8", env: { ...process.env, ...env } });
+      const result = runLauncher(f.launcher, ["ops", "thermal", ...args], { encoding: "utf8", env: { ...process.env, ...env } });
       assert.equal(result.status, 0, result.stderr);
       return result.stdout;
     };
@@ -675,7 +690,7 @@ describe("workbench setup", () => {
     assert.ok(!data.includes("first rules"));
   });
 
-  test("personal instruction symlink refused", () => {
+  test("personal instruction symlink refused", { skip: windows }, () => {
     const f = new Fixture();
     const personal = f.personalFile();
     f.write(path.join(f.home, "foreign-instructions"), "rules");
@@ -777,7 +792,7 @@ describe("workbench setup", () => {
     assert.deepEqual(read(f.claude), Buffer.from("personal edit π\n"));
   });
 
-  test("foreign link refuses without writes", () => {
+  test("foreign link refuses without writes", { skip: windows }, () => {
     const f = new Fixture();
     const target = path.join(f.home, "foreign");
     f.write(target, "foreign");
@@ -848,7 +863,7 @@ describe("workbench setup", () => {
     const f = new Fixture();
     const directory = path.join(f.home, "elsewhere");
     fs.mkdirSync(directory);
-    fs.symlinkSync(directory, path.join(f.home, ".claude"), "dir");
+    fs.symlinkSync(directory, path.join(f.home, ".claude"), windows ? "junction" : "dir");
     const before = f.snapshot();
     f.run("install", [], false);
     assert.deepEqual(f.snapshot(), before);
@@ -920,7 +935,7 @@ describe("workbench setup", () => {
     assert.match(f.run("install").stdout, /no-op/);
   });
 
-  test("parent directories keep default modes and only the state directory is private", () => {
+  test("parent directories keep default modes and only the state directory is private", { skip: windows }, () => {
     const f = new Fixture();
     f.run("install");
     const expected = 0o777 & ~process.umask();
@@ -1062,6 +1077,45 @@ describe("workbench setup", () => {
     assert.deepEqual(f.private(), cat(Buffer.from([0x70, 0x80]), "suffix"));
   });
 
+  test("CRLF-managed delimiters leave private line endings and bytes intact", () => {
+    const f = new Fixture();
+    f.run("install");
+    const stateFile = path.join(f.state, "state.json");
+    const state = f.stateJson();
+    const prefix = Buffer.from([0xff, 0x0d, 0x0a]);
+    const suffix = Buffer.from("one\r\ntwo\nthree");
+    state.block_text = state.block_text.replace(/\r?\n/g, "\r\n");
+    state.block_hash = hex(state.block_text);
+    f.write(stateFile, JSON.stringify(state));
+    f.write(f.shared, cat(prefix, state.block_text, suffix));
+    assert.equal(JSON.parse(f.run("status").stdout).private_bytes, prefix.length + suffix.length);
+    f.run("install");
+    f.run("uninstall");
+    assert.deepEqual(read(f.shared), cat(prefix, suffix));
+    assert.deepEqual(read(f.codex), cat(prefix, suffix));
+  });
+
+  test("Windows refreshes a managed Codex copy and preserves later edits on uninstall", { skip: !windows }, () => {
+    const f = new Fixture();
+    f.run("install");
+    assert.equal(f.stateJson().codex_hash, hex(read(f.codex)));
+    fs.unlinkSync(f.codex);
+    assert.equal(JSON.parse(f.run("status", [], false).stdout).codex_instructions, "missing");
+    f.write(path.join(f.skill, "assets/AGENTS.md"), "Updated instructions\r\n");
+    f.run("install");
+    assert.deepEqual(read(f.codex), read(f.shared));
+    const edited = cat(read(f.codex), "local Codex edit\r\n", Buffer.from([0x80]));
+    f.write(f.codex, edited);
+    const before = f.snapshot();
+    assert.equal(JSON.parse(f.run("status", [], false).stdout).codex_instructions, "edited");
+    assert.match(f.run("install", [], false).stderr, /instruction copy was edited/);
+    assert.deepEqual(f.snapshot(), before);
+    assert.match(f.run("uninstall").stdout, /Retained edited Codex instructions/);
+    assert.deepEqual(read(f.codex), edited);
+    assert.equal(exists(path.join(f.state, "state.json")), false);
+    assert.equal(exists(f.launcher), false);
+  });
+
   test("uninstall preserves new private and Claude edits", () => {
     const f = new Fixture();
     f.write(f.codex, "original without newline");
@@ -1087,7 +1141,7 @@ describe("workbench setup", () => {
       const files = [f.shared, f.codex, f.claude];
       if (prior === "empty") files.forEach((file) => f.write(file, ""));
       f.run("install");
-      const awb = path.join(path.dirname(f.launcher), "awb");
+      const awb = path.join(path.dirname(f.launcher), launcherName("awb"));
       if (prior === "legacy state") {
         const state = f.stateJson();
         delete state.created;
@@ -1109,7 +1163,7 @@ describe("workbench setup", () => {
     }
   });
 
-  test("uninstall foreign replaced link is preserved", () => {
+  test("uninstall foreign replaced link is preserved", { skip: windows }, () => {
     const f = new Fixture();
     f.run("install");
     fs.unlinkSync(f.codex);
@@ -1160,17 +1214,17 @@ describe("workbench setup", () => {
     assert.deepEqual(f.snapshot(), before);
   });
 
-  test("write failure rolls back current entries", { skip: process.getuid() === 0 && "root ignores directory permissions" }, () => {
+  test("write failure rolls back current entries", (t) => {
     const f = new Fixture();
     f.write(f.codex, "prior Codex");
     f.write(f.claude, "prior Claude");
-    // CLAUDE.md is replaced after the shared file and Codex link; a read-only directory makes that write fail.
-    fs.chmodSync(path.dirname(f.claude), 0o500);
-    try {
-      assert.throws(() => new Setup(f.home).install());
-    } finally {
-      fs.chmodSync(path.dirname(f.claude), 0o700);
-    }
+    // CLAUDE.md is published after the shared and Codex instructions.
+    const rename = fs.renameSync;
+    t.mock.method(fs, "renameSync", (source, target) => {
+      if (target === f.claude) throw new Error("fixture: cannot publish Claude instructions");
+      return rename(source, target);
+    });
+    assert.throws(() => new Setup(f.home).install(), /cannot publish Claude instructions/);
     assert.ok(!exists(f.shared));
     assert.ok(!isLink(f.codex));
     assert.deepEqual(read(f.codex), Buffer.from("prior Codex"));
@@ -1179,7 +1233,7 @@ describe("workbench setup", () => {
     assert.ok(!exists(path.join(f.state, "state.json")));
   });
 
-  test("pre-Node Python launcher is owned and migrated", () => {
+  test("pre-Node Python launcher is owned and migrated", { skip: windows }, () => {
     const f = new Fixture();
     f.run("install");
     const old = Buffer.from("#!/usr/bin/env python3\n# Managed by agent-workbench; ownership is recorded in state.json.\n" +
@@ -1200,7 +1254,7 @@ describe("workbench setup", () => {
     f.run("install", [], false);
   });
 
-  test("python shim hands off to the Node script", { skip: spawnSync("python3", ["--version"]).error !== undefined && "python3 unavailable" }, () => {
+  test("python shim hands off to the Node script", { skip: windows || spawnSync("python3", ["--version"]).status !== 0 }, () => {
     const f = new Fixture();
     const result = spawnSync("python3", [path.join(f.skill, "scripts/workbench.py"), "--home", f.home, "install"], { encoding: "utf8" });
     assert.equal(result.status, 0, result.stderr);
@@ -1225,7 +1279,9 @@ describe("workbench setup", () => {
     assert.match(f.run("install", [], false).stderr, /unknown keys/);
     assert.deepEqual(f.snapshot(), before);
     fs.unlinkSync(personal);
-    fs.symlinkSync(path.join(f.home, "foreign-workers"), personal);
+    const target = path.join(f.home, "foreign-workers");
+    if (windows) fs.mkdirSync(target);
+    fs.symlinkSync(target, personal, windows ? "junction" : "file");
     assert.match(f.run("workers", [], false).stderr, /symlink/);
   });
 
@@ -1297,16 +1353,18 @@ describe("workbench setup", () => {
     fs.rmSync(bin, { recursive: true, force: true });
     fs.mkdirSync(bin);
     const calls = path.join(f.temporary, "magpie-calls");
-    const output = path.join(f.temporary, "magpie-output");
-    fs.writeFileSync(output, stdout);
     if (installed) {
-      const body = runnable ? `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\ncat '${output}'\n` : "#!/nonexistent/interpreter\n";
-      fs.writeFileSync(path.join(bin, "magpie"), body, { mode: 0o755 });
+      const body = runnable ? `
+import fs from "node:fs";
+fs.appendFileSync(${JSON.stringify(calls)}, process.argv.slice(2).join(" ") + "\\n");
+process.stdout.write(${JSON.stringify(stdout)});
+` : "process.exit(37);";
+      writeNodeTool(bin, "magpie", body);
     }
     const originalPath = process.env.PATH;
     const originalError = console.error;
     const warnings = [];
-    process.env.PATH = `${bin}:/usr/bin:/bin`;
+    process.env.PATH = [bin, path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter);
     console.error = (...args) => warnings.push(args.join(" "));
     try {
       new Setup(f.home).desiredAgents();
@@ -1656,15 +1714,15 @@ describe("workbench setup", () => {
     assert.deepEqual(entries[0], foreign);
     assert.deepEqual(entries.slice(1).map((entry) => entry.matcher),
       [".*"]);
-    assert.deepEqual(settings.hooks.UserPromptSubmit, [{ hooks: [{ type: "command", command: f.hookCommand }] }]);
+    assert.deepEqual(settings.hooks.UserPromptSubmit, [{ hooks: [f.claudeHandler] }]);
     assert.deepEqual(settings.hooks.PostToolUse, [{
-      matcher: "Agent|Task", hooks: [{ type: "command", command: f.hookCommand }],
+      matcher: "Agent|Task", hooks: [f.claudeHandler],
     }]);
     const stopEntry = settings.hooks.Stop.at(-1);
-    assert.deepEqual(stopEntry, { hooks: [{ type: "command", command: f.hookCommand }] });
+    assert.deepEqual(stopEntry, { hooks: [f.claudeHandler] });
     for (const entry of entries.slice(1)) {
-      assert.deepEqual(entry.hooks, [{ type: "command", command: f.hookCommand }]);
-      fs.accessSync(f.hook, fs.constants.X_OK);
+      assert.deepEqual(entry.hooks, [f.claudeHandler]);
+      if (!windows) fs.accessSync(f.hook, fs.constants.X_OK);
     }
     assert.deepEqual(f.stateJson().hooks, [
       ...entries.slice(1).map((entry) => ({ ...entry, key: `PreToolUse:${entry.matcher}` })),
@@ -1722,7 +1780,7 @@ describe("workbench setup", () => {
     }
   });
 
-  test("policy hook runs through its shebang without the setup skill", () => {
+  test("policy hook runs through its shebang without the setup skill", { skip: windows }, () => {
     const f = new Fixture();
     f.installOrchestration();
     fs.rmSync(f.skill, { recursive: true });
@@ -1775,7 +1833,7 @@ describe("workbench setup", () => {
     const f = new Fixture();
     f.installOrchestration();
     const settingsPath = path.join(f.home, ".claude/settings.json");
-    const foreign = { matcher: "Bash", hooks: [{ type: "command", command: f.hookCommand }] };
+    const foreign = { matcher: "Bash", hooks: [f.claudeHandler] };
     f.write(settingsPath, JSON.stringify({ hooks: { PreToolUse: [foreign] } }));
     f.run("install");
     const saved = f.stateJson().hooks;
@@ -1814,6 +1872,7 @@ describe("workbench setup", () => {
   const CODEX_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegate_task", "mcp__t3_code__t3_thread_send", "mcp__t3_code__t3_thread_launch", "mcp__t3_code__t3_thread_configure", "mcp__t3_code__schedule_task", "mcp__t3_code__create_threads", "mcp__t3_code__watch_pull_request", "mcp__t3_code__preview_.*", "mcp__t3_code__t3_preview_.*", "mcp__t3_code_direct__(preview_|t3_preview_).*", "^apply_patch$",
     "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$",
     "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$"];
+  if (windows) CODEX_MATCHERS.push("^(PowerShell|powershell)$");
   const CODEX_LABELS = [...CODEX_MATCHERS, "Stop", "UserPromptSubmit"];
   const codexStatuses = (status) => Object.fromEntries(CODEX_LABELS.map((label) => [label, status]));
 
@@ -1851,7 +1910,7 @@ describe("workbench setup", () => {
     f.installOrchestration();
     f.run("install");
     const { PreToolUse } = f.json(f.codexHooksPath).hooks;
-    for (const name of ["Bash", "exec_command", "apply_patch", "mcp__t3_code_direct__preview_open",
+    for (const name of ["Bash", "exec_command", "apply_patch", ...(windows ? ["PowerShell", "powershell"] : []), "mcp__t3_code_direct__preview_open",
       "mcp__t3_code_direct__t3_preview_list", ...["delegate_task", "t3_thread_launch", "t3_thread_configure",
         "create_threads", "schedule_task", "watch_pull_request", "t3_thread_send"].flatMap((tool) => [`mcp__t3_code__${tool}`, `mcp__t3_code_direct__${tool}`])]) {
       assert.equal(PreToolUse.filter(({ matcher }) => new RegExp(matcher).test(name)).length, 1, name);
@@ -1865,9 +1924,10 @@ describe("workbench setup", () => {
     const file = f.json(f.codexHooksPath);
     const state = f.stateJson();
     const existing = file.hooks.PreToolUse;
-    const appended = existing.splice(-3);
+    const appended = existing.splice(windows ? -4 : -3);
     const matchers = appended.map((entry) => entry.matcher);
-    assert.deepEqual(matchers, ["^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$"]);
+    assert.deepEqual(matchers, ["^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$",
+      ...(windows ? ["^(PowerShell|powershell)$"] : [])]);
     state.codex_hooks = state.codex_hooks.filter((entry) => !matchers.includes(entry.matcher));
     f.write(f.codexHooksPath, JSON.stringify(file));
     f.write(path.join(f.state, "state.json"), JSON.stringify(state));
@@ -2002,8 +2062,8 @@ describe("workbench setup", () => {
     quiet(() => trustSetup.trust());
     const toml = read(config).toString("utf8");
     assert.ok(toml.includes(`[hooks.state.${JSON.stringify(key)}]\ntrusted_hash = "${codexHookHash("PreToolUse", "Bash", handler)}"\n`));
-    assert.ok(toml.includes(`${f.codexHooksPath}:stop:0:0`));
-    assert.ok(toml.includes(`${f.codexHooksPath}:user_prompt_submit:0:0`));
+    assert.ok(toml.includes(JSON.stringify(`${f.codexHooksPath}:stop:0:0`)));
+    assert.ok(toml.includes(JSON.stringify(`${f.codexHooksPath}:user_prompt_submit:0:0`)));
     assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length);
     assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("trusted"));
     const readable = spawnSync(process.execPath, [f.script, "--home", f.home, "status"], { encoding: "utf8" });
@@ -2279,7 +2339,7 @@ describe("workbench setup", () => {
     const work = path.join(f.home, "work");
     fs.mkdirSync(work);
     const alias = path.join(f.home, "alias");
-    fs.symlinkSync(work, alias, "dir");
+    fs.symlinkSync(work, alias, windows ? "junction" : "dir");
     f.write(f.overridePath, `defaults: {timeout_s: 900}
 profiles:
   corporate:
@@ -2324,7 +2384,7 @@ select:
     const f = new Fixture();
     f.installOrchestration();
     const xdg = path.join(f.home, "xdg");
-    const environment = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
+    const environment = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
     const restore = () => Object.entries(environment).forEach(([key, value]) => {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -2333,11 +2393,12 @@ select:
       process.env.XDG_CONFIG_HOME = xdg;
       assert.equal(new Setup(f.home).override, f.overridePath);
       process.env.HOME = f.home;
+      process.env.USERPROFILE = f.home;
       const setup = new Setup(f.home);
       assert.equal(setup.override, path.join(xdg, "agent-workbench/workers.yml"));
       f.write(setup.override, "profile: codex");
       assert.equal(effectiveWorkers(setup.workersBundle(), f.home).profile, "codex");
-      process.env.HOME = environment.HOME;
+      restore();
       for (const value of ["", "relative"]) {
         process.env.XDG_CONFIG_HOME = value;
         assert.equal(new Setup(f.home).override, f.overridePath);
@@ -2476,11 +2537,11 @@ profile: selected
         const backups = fs.readdirSync(f.state).filter((name) => name.startsWith("workers.json.edited-"));
         assert.equal(backups.length, drift === "edited" ? 1 : 0);
         for (const name of backups) {
-          assert.match(name, /^workers\.json\.edited-\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+          assert.match(name, /^workers\.json\.edited-\d{4}-\d{2}-\d{2}T\d{2}[:-]\d{2}[:-]\d{2}\.\d{3}Z$/);
           const aside = path.join(f.state, name);
           assert.ok(result.stdout.includes(aside));
           assert.deepEqual(read(aside), edited);
-          assert.equal(fs.statSync(aside).mode & 0o777, 0o600);
+          if (!windows) assert.equal(fs.statSync(aside).mode & 0o777, 0o600);
           delete after[path.relative(f.home, aside)];
         }
         const relative = path.relative(f.home, file);
