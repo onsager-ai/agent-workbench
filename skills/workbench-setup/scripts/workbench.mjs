@@ -2430,16 +2430,21 @@ const ANTIGRAVITY_MANAGER_TOOLS = "run_command|write_to_file|replace_file_conten
 const LEGACY_ANTIGRAVITY_MANAGER_MATCHER = `^(${ANTIGRAVITY_MANAGER_TOOLS})$`;
 const ANTIGRAVITY_WORKSPACE_TOOLS = "write_file|edit_file|create_file|delete_file|file_delete|client_edit_file|" +
   `schedule|manage_task|manage_subagents|${ANTIGRAVITY_MANAGER_TOOLS}`;
-const LEGACY_ANTIGRAVITY_WORKSPACE_MATCHER = `^(${ANTIGRAVITY_WORKSPACE_TOOLS})$`;
-const ANTIGRAVITY_MATCHER = `^(${ANTIGRAVITY_WORKSPACE_TOOLS}|(?:mcp_t3-code_)?t3_environment_(?:un)?link)$`;
+const ANTIGRAVITY_ENVIRONMENT_TOOLS = "(?:mcp_t3-code_)?t3_environment_(?:un)?link";
+const ANTIGRAVITY_MATCHER = `^(${ANTIGRAVITY_WORKSPACE_TOOLS}|${ANTIGRAVITY_ENVIRONMENT_TOOLS}|t3_thread_send)$`;
+const OWNED_ANTIGRAVITY_MATCHERS = new Set([
+  "run_command", LEGACY_ANTIGRAVITY_MATCHER, LEGACY_ANTIGRAVITY_MANAGER_MATCHER,
+  `^(${ANTIGRAVITY_WORKSPACE_TOOLS})$`,
+  `^(${ANTIGRAVITY_WORKSPACE_TOOLS}|${ANTIGRAVITY_ENVIRONMENT_TOOLS})$`,
+  ANTIGRAVITY_MATCHER,
+]);
 
 function validAntigravityGroup(group) {
   if (!isDict(group) || Object.keys(group).sort().join(",") !== "PreToolUse,enabled" || group.enabled !== true ||
       !Array.isArray(group.PreToolUse) || group.PreToolUse.length !== 1) return false;
   const [entry] = group.PreToolUse;
   if (!isDict(entry) || Object.keys(entry).sort().join(",") !== "hooks,matcher" ||
-      !["run_command", LEGACY_ANTIGRAVITY_MATCHER, LEGACY_ANTIGRAVITY_MANAGER_MATCHER,
-        LEGACY_ANTIGRAVITY_WORKSPACE_MATCHER, ANTIGRAVITY_MATCHER].includes(entry.matcher) ||
+      !OWNED_ANTIGRAVITY_MATCHERS.has(entry.matcher) ||
       !Array.isArray(entry.hooks) || entry.hooks.length !== 1) return false;
   const [handler] = entry.hooks;
   if (!isDict(handler) || Object.keys(handler).sort().join(",") !== "command,type" || handler.type !== "command" ||

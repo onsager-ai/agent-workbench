@@ -38,7 +38,7 @@ const RULE = {
   readOnlyWorker: "read-only-worker", workerSecret: "worker-secret", prWatchTarget: "pr-watch-target", workerAutomation: "worker-automation",
   workerEnvironmentLink: "worker-environment-link",
   unknownAutomation: "unknown-automation", oneShotJob: "one-shot-job", oneShotState: "one-shot-state", policyError: "policy-error",
-  chiefInbox: "chief-inbox",
+  chiefInbox: "chief-inbox", workerSendMode: "worker-send-mode",
 };
 const T3_MODEL = "Set target.model (and effort in target.options) for the Worker tier you chose " +
   "before dispatching with delegate_task.";
@@ -262,17 +262,37 @@ function finalFooter(message) {
   if (entries.length === Object.keys(fields).length) return fields;
 }
 
+function explicitSendEnvironment(input) {
+  return typeof input.environmentId === "string" ? input.environmentId.trim() : "";
+}
+
 function chiefInboxBlocks(workers, input) {
   if (!workers || typeof input?.threadId !== "string") return false;
   let chief;
   try { chief = JSON.parse(fs.readFileSync(workers, "utf8")).base.policy.chief_pm; } catch { return false; }
   if (!chief || input.threadId.trim() !== chief.thread) return false;
-  const targetEnvironment = (typeof input.environmentId === "string" && input.environmentId.trim()) || t3Identity()?.[0];
+  const targetEnvironment = explicitSendEnvironment(input) || t3Identity()?.[0];
   if (targetEnvironment !== chief.environment) return false;
   const footer = finalFooter(input.message);
   if (["decision-request", "blocked", "alert"].includes(footer?.kind)) return false;
   const prefix = footerIdPrefix(chief.thread);
   return !(footer?.kind === "result" && footer.re?.startsWith(prefix) && /^[1-9]\d*$/.test(footer.re.slice(prefix.length)));
+}
+
+function isManagerSendTarget(workers, event, input, targetThread, caller) {
+  const explicitEnvironment = explicitSendEnvironment(input);
+  const localEnvironment = t3Identity()?.[0];
+  const targetEnvironment = explicitEnvironment || localEnvironment;
+  if ((!explicitEnvironment || explicitEnvironment === localEnvironment) && targetThread === caller?.parentThreadId) return true;
+  if (!workers) return false;
+  try {
+    const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
+    const chief = config.policy.chief_pm;
+    return config.policy.manager_threads?.includes(targetThread) ||
+      (chief && targetEnvironment === chief.environment && targetThread === chief.thread);
+  } catch {
+    return false;
+  }
 }
 
 // Port of Python shlex (posix mode, punctuation_chars=";|&()\n", whitespace " \t\r", commenters "#").
@@ -2246,11 +2266,25 @@ async function main() {
         "A Bash command that changes files or state", stateFile);
     }
     if (!decision && typeof tool === "string" && tool.endsWith("t3_thread_send")) {
-      if (mainLoop && !workerContext && /^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send$/.test(normalizedTool) &&
-          chiefInboxBlocks(workers, args)) {
-        emitPreToolUse("deny", "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, " +
-          "or kind=result with re in Chief PM's WB_MSG ID format. Record routine status and heartbeats in Ostrom or your own thread.", RULE.chiefInbox);
-        return;
+      if (/^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send$/.test(normalizedTool)) {
+        let caller = agyThread ?? codexThread;
+        if (codex && (sessionEnrolled || !codexTopLevel)) {
+          caller = await t3Thread(event.session_id, { sessionDriver: "codex" });
+        }
+        if (!agy && (!codex || !mainLoop || workerContext)) caller ??= await t3Thread(thread);
+        const sendingWorker = !mainLoop || workerContext || caller?.relationship === "subagent";
+        const target = typeof args?.threadId === "string" ? args.threadId.trim() : "";
+        if (sendingWorker && target && args.mode !== "queue" && isManagerSendTarget(workers, event, args, target, caller)) {
+          role = "worker";
+          emitPreToolUse("deny", 'Worker sends to a Manager must use mode: "queue" so they never steer a Manager turn ' +
+            'or cancel an open question. Retry with mode: "queue".', RULE.workerSendMode);
+          return;
+        }
+        if (mainLoop && !workerContext && chiefInboxBlocks(workers, args)) {
+          emitPreToolUse("deny", "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, " +
+            "or kind=result with re in Chief PM's WB_MSG ID format. Record routine status and heartbeats in Ostrom or your own thread.", RULE.chiefInbox);
+          return;
+        }
       }
       const stamped = stampFooter(args, workers ? path.dirname(workers) : null);
       if (stamped) emitUpdate(stamped, { message: stamped.message });
