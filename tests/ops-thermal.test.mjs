@@ -10,7 +10,22 @@ const AWB = fileURLToPath(new URL("../bin/awb.mjs", import.meta.url));
 const THERMAL_ARGS = [AWB, "ops", "thermal"];
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
-describe("awb ops thermal", () => {
+test("thermal help works on all platforms", () => {
+  for (const flag of ["--help", "-h"]) {
+    const result = spawnSync(process.execPath, [...THERMAL_ARGS, flag], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Usage: awb ops thermal/);
+  }
+});
+
+test("thermal reports its Linux requirement on other platforms", { skip: process.platform === "linux" }, () => {
+  const result = spawnSync(process.execPath, [...THERMAL_ARGS, "now"], { encoding: "utf8" });
+  assert.equal(result.status, 69, result.stderr);
+  assert.match(result.stderr, /awb ops thermal requires Linux.*\/sys\/class\/hwmon.*flock.*setsid.*systemd/);
+  assert.match(result.stderr, /Use CI or an authorized Linux host/);
+});
+
+describe("awb ops thermal", { skip: process.platform !== "linux" }, () => {
   let root;
   let sysfs;
   let home;

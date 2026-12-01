@@ -10,7 +10,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cli = path.join(root, "bin", "awb.mjs");
 
 function fixture() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "awb-test-"));
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "awb-test-")));
   const home = path.join(dir, "home");
   fs.mkdirSync(home);
   const skillsCmd = path.join(dir, "fake-skills.mjs");
@@ -78,11 +78,11 @@ test("setup and version help exit without running setup or printing the version"
   assert.doesNotMatch(version.stdout, new RegExp(packageVersion.replaceAll(".", "\\.")));
 });
 
-test("prune reports merged PR cleanup and removes eligible local worktrees on apply", (t) => {
+test("prune cleans merged branches and removes worktrees only when process use can be checked", (t) => {
   const f = fixture();
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
   const repo = path.join(f.dir, "repo");
-  const tree = path.join(f.dir, "tree");
+  const tree = path.join(f.dir, "merged worktree 合并");
   const fakeBin = path.join(f.dir, "bin");
   fs.mkdirSync(repo);
   fs.mkdirSync(fakeBin);
@@ -115,7 +115,11 @@ test("prune reports merged PR cleanup and removes eligible local worktrees on ap
   assert.equal(localDry.status, 0, localDry.stderr);
   assert.equal(localDry.stdout, dry.stdout);
   assert.ok(fs.existsSync(tree));
-  assert.ok(JSON.parse(dry.stdout).some((row) => row.branch === "merged-task-tree" && row.action === "worktree"));
+  const worktree = JSON.parse(dry.stdout).find((row) => row.branch === "merged-task-tree");
+  const canCheckCwd = process.platform === "linux";
+  assert.equal(worktree.worktree, fs.realpathSync.native(tree));
+  assert.equal(worktree.action, canCheckCwd ? "worktree" : "skip");
+  if (!canCheckCwd) assert.equal(worktree.reason, "in use unknown");
   assert.ok(JSON.parse(dry.stdout).some((row) => row.branch === "empty-leftover" && row.action === "branch"));
   const preview = spawnSync(process.execPath, [cli, "prune", "--repo", repo], { encoding: "utf8", env, cwd: repo });
   assert.equal(preview.status, 0, preview.stderr);
@@ -123,9 +127,10 @@ test("prune reports merged PR cleanup and removes eligible local worktrees on ap
   const apply = spawnSync(process.execPath, [cli, "prune", "--repo", repo, "--apply"], { encoding: "utf8", env, cwd: repo });
   assert.equal(apply.status, 0, apply.stderr);
   assert.match(apply.stdout, /^Applied\n/);
-  assert.equal(fs.existsSync(tree), false);
+  assert.equal(fs.existsSync(tree), !canCheckCwd);
   assert.notEqual(spawnSync("git", ["show-ref", "--verify", "refs/heads/empty-leftover"], { cwd: repo }).status, 0);
-  assert.notEqual(spawnSync("git", ["show-ref", "--verify", "refs/heads/merged-task-tree"], { cwd: repo }).status, 0);
+  const mergedBranch = spawnSync("git", ["show-ref", "--verify", "refs/heads/merged-task-tree"], { cwd: repo });
+  assert.equal(mergedBranch.status === 0, !canCheckCwd);
 });
 
 test("lanes reports authored PR checks and local worktree status", (t) => {

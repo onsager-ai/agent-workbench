@@ -17,6 +17,10 @@ export function runOps([group, command, ...args], home) {
     console.log(opsHelp);
     return 0;
   }
+  if (group === "run-once" && process.platform !== "linux") {
+    console.error("awb ops run-once requires Linux with user systemd and an enforced cgroup v2 CPU quota. Use CI or an authorized Linux host.");
+    return 69;
+  }
   if (group !== "thermal") {
     console.error(`awb ops: unknown operation '${group}'\n${opsHelp}`);
     return 64;
@@ -28,6 +32,10 @@ export function runOps([group, command, ...args], home) {
   if (!["now", "gate", "status", "install", "uninstall"].includes(command)) {
     console.error(`awb ops thermal: unknown command '${command}'\n${thermalHelp}`);
     return 64;
+  }
+  if (process.platform !== "linux") {
+    console.error("awb ops thermal requires Linux sensor interfaces such as /sys/class/hwmon, flock, setsid, and systemd for the optional logger. Use CI or an authorized Linux host.");
+    return 69;
   }
   // Replace Node so signals and the command's exit status go directly to the guard.
   process.execve("/bin/sh", ["/bin/sh", thermal, command, ...args], { ...process.env, HOME: home });

@@ -9,78 +9,21 @@ permissions:
 
 jobs:
   validate:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22.20'
       - name: Run retained tests
-        run: node --test tests/*.test.mjs
+        run: node .github/validate.mjs tests
       - name: Verify npm package contents
-        shell: bash
-        run: |
-          set -euo pipefail
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-          npm_config_cache="$tmp/npm-cache" npm pack --dry-run --json > "$tmp/pack.json"
-          node --input-type=module -e 'import fs from "node:fs"; const files = JSON.parse(fs.readFileSync(process.argv[1], "utf8"))[0].files.map((item) => item.path).sort(); const expected = ["LICENSE", "README.md", "README.zh-CN.md", "bin/awb.mjs", "bin/prune.mjs", "package.json", "skills/workbench-setup/scripts/cli.mjs", "skills/workbench-setup/scripts/escalate.mjs", "skills/workbench-setup/scripts/prune.mjs", "skills/workbench-setup/scripts/ops.mjs", "skills/workbench-setup/scripts/thermal"].sort(); if (JSON.stringify(files) !== JSON.stringify(expected)) { console.error({ files, expected }); process.exit(1); }' "$tmp/pack.json"
+        run: node .github/validate.mjs package
       - name: Verify skill discovery
-        shell: bash
-        run: |
-          set -euo pipefail
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-          export HOME="$tmp/home"
-          mkdir -p "$HOME"
-          npm_config_cache="$tmp/npm-cache" npx --yes skills@1.7.4 add "$GITHUB_WORKSPACE" --list | tee "$tmp/available.txt"
-          for skill in host-ops manage-lane orchestrate-harnesses prompt-for-decisions review-storybook workbench-setup; do
-            grep -F "$skill" "$tmp/available.txt" >/dev/null || {
-              echo "skills CLI did not discover $skill" >&2
-              exit 1
-            }
-          done
+        run: node .github/validate.mjs discovery
       - name: Verify project-local copy installation
-        shell: bash
-        run: |
-          set -euo pipefail
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-          export HOME="$tmp/home"
-          mkdir -p "$HOME"
-          project="$tmp/project"
-          mkdir -p "$project"
-
-          global_snapshot() {
-            for root in "$HOME/.agents" "$HOME/.codex" "$HOME/.claude"; do
-              if [ -e "$root" ] || [ -L "$root" ]; then
-                find -P "$root" -maxdepth 4 -printf '%y %P %s %T@ %C@ %i\n' | LC_ALL=C sort
-              else
-                printf 'absent %s\n' "$root"
-              fi
-            done
-            for file in "$HOME/AGENTS.md" "$HOME/CLAUDE.md" "$HOME/.codex/AGENTS.md" "$HOME/.claude/CLAUDE.md"; do
-              if [ -e "$file" ] || [ -L "$file" ]; then
-                stat -c 'file %n %s %Y %Z %i' "$file"
-              else
-                printf 'absent %s\n' "$file"
-              fi
-            done
-          }
-
-          global_snapshot > "$tmp/global-before.txt"
-          cd "$project"
-          npm_config_cache="$tmp/npm-cache" npx --yes skills@1.7.4 add "$GITHUB_WORKSPACE" -a codex -a claude-code --skill '*' --copy -y
-          for skill in host-ops manage-lane orchestrate-harnesses prompt-for-decisions review-storybook workbench-setup; do
-            installed="$(find "$project" -type f -path "*/$skill/SKILL.md" -print -quit)"
-            test -n "$installed" || {
-              echo "project install did not create $skill/SKILL.md" >&2
-              exit 1
-            }
-            test ! -L "$installed" || {
-              echo "$skill was linked instead of copied" >&2
-              exit 1
-            }
-          done
-          global_snapshot > "$tmp/global-after.txt"
-          diff -u "$tmp/global-before.txt" "$tmp/global-after.txt"
+        run: node .github/validate.mjs copy

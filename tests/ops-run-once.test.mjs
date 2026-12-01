@@ -9,9 +9,12 @@ import { fileURLToPath } from "node:url";
 import { quotaEnforced, runOnce, runOnceArguments, runOnceCommand } from "../skills/workbench-setup/scripts/run-once.mjs";
 
 const runner = fileURLToPath(new URL("../skills/workbench-setup/scripts/run-once.mjs", import.meta.url));
+const awb = fileURLToPath(new URL("../bin/awb.mjs", import.meta.url));
+const installedCli = fileURLToPath(new URL("../skills/workbench-setup/scripts/workbench.mjs", import.meta.url));
+const linuxOnly = { skip: process.platform !== "linux" };
 
 function fixture(t) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "awb-once-"));
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "awb-once-")));
   const state = path.join(home, ".local/state/agent-workbench");
   fs.mkdirSync(state, { recursive: true });
   const t3 = path.join(home, "t3", "userdata");
@@ -48,7 +51,16 @@ function fixture(t) {
   return { home, state, job, install };
 }
 
-test("a one-shot claim wins once, even with concurrent calls and a failed start", async (t) => {
+test("run-once reports its Linux requirement on other platforms", { skip: process.platform === "linux" }, (t) => {
+  const { home } = fixture(t);
+  for (const cli of [awb, installedCli]) {
+    const result = spawnSync(process.execPath, [cli, "--home", home, "ops", "run-once", "example-once"], { encoding: "utf8" });
+    assert.equal(result.status, 69, result.stderr);
+    assert.match(result.stderr, /awb ops run-once requires Linux.*systemd.*cgroup v2/);
+  }
+});
+
+test("a one-shot claim wins once, even with concurrent calls and a failed start", linuxOnly, async (t) => {
   const { home, state, job } = fixture(t);
   let starts = 0;
   const launch = (program, args, options) => {
@@ -71,7 +83,7 @@ test("a one-shot claim wins once, even with concurrent calls and a failed start"
   assert.equal(starts, 1);
 });
 
-test("wrong parent, read-only and missing Workers, host mismatch, and expiry never reach systemd", async (t) => {
+test("wrong parent, read-only and missing Workers, host mismatch, and expiry never reach systemd", linuxOnly, async (t) => {
   const { home, state, job, install } = fixture(t);
   const launch = () => assert.fail("an unauthorized job reached systemd-run");
   for (const thread of ["wrong-parent", "read-only-child", "authorized-manager", "unknown-child"]) {
@@ -86,7 +98,7 @@ test("wrong parent, read-only and missing Workers, host mismatch, and expiry nev
   assert.equal(fs.existsSync(path.join(state, "one-shot-claims")), false);
 });
 
-test("the executor refuses unbounded quotas and will not run the approved argv outside its unit", (t) => {
+test("the executor refuses unbounded quotas and will not run the approved argv outside its unit", linuxOnly, (t) => {
   const { home, job } = fixture(t);
   assert.equal(quotaEnforced("25000 100000\n", 25), true);
   for (const cpuMax of ["max 100000", "26000 100000", "0 100000", "25000 0", "invalid"]) {

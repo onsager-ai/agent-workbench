@@ -7,6 +7,10 @@ Use the bundled Node.js 22.20+ installer on Linux or macOS. Native `npx skills` 
 
 `awb help` and `awb <command> --help` show command usage. `awb status` prints a readable checklist. Use `awb status --json` for per-hook trust and the other machine-readable status fields.
 
+- `awb ops thermal` requires Linux hardware sensors in sysfs, `flock`, and `setsid`. Its optional logger uses user systemd. `awb ops run-once` requires Linux user systemd and an enforced cgroup v2 CPU quota. Use CI or an authorized Linux host for the underlying work on other platforms.
+- `awb prune` cleans up eligible branches without worktrees across platforms. Automatic worktree removal requires Linux `/proc` to detect active working directories. When that check is unavailable, verify that the worktree is unused and run `git worktree remove` manually.
+- `codex exec -s read-only` uses Linux kernel isolation (including Landlock) for read-only filesystem access and no network, Seatbelt on macOS, and the native Codex sandbox on Windows. Use Linux or WSL when you need Linux kernel guarantees.
+
 Orchestration's interactive Manager, native Worker ladder and configured context policy live in the `orchestrate-harnesses` skill. Window values come from base `policy.context` in the Worker configuration, not skill or role instructions. Updating that skill changes its distributed defaults, not the current Manager's interactive model/settings or the user's partial model overrides.
 
 Install the CLI and apply the setup.

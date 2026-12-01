@@ -16,6 +16,12 @@ Agent Workbench covers user and machine instructions and Manager/Worker scope, d
 
 `awb status --json` reports the release that last applied the setup in `installed_release` and the release of the running setup code in `available_release`. Older setup records have `installed_release: null` until the next install. The legacy `installed_version` and `available_version` fields report the setup state version (currently the string `"1"`). The state file separately tracks its ownership schema.
 
+## Platform-specific limits
+
+- `awb ops thermal` requires Linux hardware sensor interfaces in sysfs (such as `/sys/class/hwmon`), `flock`, and `setsid`. The optional logger uses user systemd. `awb ops run-once` requires a Linux systemd user manager with an enforced cgroup v2 CPU quota. On other platforms, run the underlying work in CI or on an authorized Linux host.
+- `awb prune` can clean up eligible branches without worktrees on any OS. Automatic worktree removal requires Linux `/proc` to check whether a process is using the directory. When the check is unavailable, Workbench skips worktrees. Check that a worktree is unused before removing it with `git worktree remove`.
+- `codex exec -s read-only` uses Linux kernel isolation (including Landlock) for read-only filesystem access and no network. Codex uses Seatbelt on macOS and its native Windows sandbox on Windows. Run Codex on Linux or in WSL when you need the Linux kernel guarantees.
+
 ## Profiles and Worker ladder
 
 Workers use a configurable ladder. L1 is for bounded work with a small, fast, low-cost model. Research, spikes, and architecture start at L2, which uses a capable general model. L3 is for the strongest model and needs the user's approval for each task. The base mapping places `haiku` and `haiku-review` at L1, `sonnet` and `sonnet-review` at L2, and `opus` at L3, all at medium effort. The `codex` profile adds Luna medium to L1 and Sol medium to L2. Terra is opt-in outside the ladder. Map models from a gateway or another harness to levels in `workers.yml`. A Claude Manager runs Codex tiers through sandboxed `codex exec` unless a user override supplies a gateway route. Each tier's `timeout_s` (7200 s by default) is a ceiling. The Manager sizes each dispatch timeout to the task. Escalation and movement to the next tier need a recorded reason.

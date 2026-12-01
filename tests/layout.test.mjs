@@ -45,7 +45,7 @@ describe("public layout", () => {
       const skillPath = path.join(skillsRoot, name, "SKILL.md");
       assert.ok(fs.statSync(skillPath).isFile());
       const content = fs.readFileSync(skillPath, "utf8");
-      const frontmatter = content.match(/^---\s*\n([\s\S]*?)\n---(?:\n|$)/);
+      const frontmatter = content.match(/^---[^\S\r\n]*\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
       assert.ok(frontmatter, name);
       assert.match(frontmatter[1], new RegExp(`^name:\\s*${escapeRegExp(name)}\\s*$`, "m"));
       assert.match(frontmatter[1], /^description:\s*\S/m);

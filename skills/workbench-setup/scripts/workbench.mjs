@@ -2554,7 +2554,9 @@ export function main(argv = process.argv.slice(2)) {
         printHelp("ops");
         return 0;
       }
-      if (args.subcommandArgs[0] === "run-once") return runOnceCommand(args.subcommandArgs.slice(1), home);
+      if (args.subcommandArgs[0] === "run-once" && process.platform === "linux") {
+        return runOnceCommand(args.subcommandArgs.slice(1), home);
+      }
       return runOps(args.subcommandArgs, home);
     }
     if (args.command === "lanes") { showLanes(args); return 0; }

@@ -553,7 +553,7 @@ describe("workbench setup", () => {
     assert.equal(mode(f.launcher), 0o700);
   });
 
-  test("thermal logger is opt-in through the installed launcher and preserves logs", () => {
+  test("thermal logger is opt-in through the installed launcher and preserves logs", { skip: process.platform !== "linux" }, () => {
     const f = new Fixture();
     const sysfs = path.join(f.temporary, "sys");
     const zone = path.join(sysfs, "class/thermal/thermal_zone0");
@@ -2017,7 +2017,7 @@ describe("workbench setup", () => {
     assert.deepEqual(read(config), original);
   });
 
-  const hasScript = spawnSync("script", ["--version"]).status === 0;
+  const hasScript = process.platform === "linux" && spawnSync("script", ["--version"]).status === 0;
   test("codex trust prompt reads the answer from a real terminal", { skip: !hasScript && "util-linux script not available" }, () => {
     const f = new Fixture();
     f.installOrchestration();

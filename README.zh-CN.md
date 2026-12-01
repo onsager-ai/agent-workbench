@@ -33,6 +33,16 @@ Agent Workbench 为 Codex 和 Claude Code 提供一组可移植的 skill，帮�
 
 <img src="docs/media/session.gif" alt="Claude Code 会话：用户要求 Worker 修复一个 off-by-one 错误，Manager 写出任务说明，Haiku Worker 在任务分支上提交修复，Manager 检查 diff、提交和测试后汇报。" width="720">
 
+## 平台支持
+
+| 平台 | 安装 / CLI / Hook | 说明与限制 |
+| --- | --- | --- |
+| Linux | 完整支持（CI 验证） | 温控、单次任务和自动清理工作树依赖 Linux 提供的系统功能。 |
+| macOS | 支持（CI 验证） | `awb ops thermal` 和 `awb ops run-once` 仅支持 Linux。macOS 没有 Linux 的 `/proc`，`awb prune` 只能清理没有工作树的分支。Codex 使用 Seatbelt 沙箱。 |
+| Windows | 开发中 | 原生支持将在下一阶段加入。目前可以在 WSL 内运行 Workbench 和所用的 CLI。 |
+
+各平台的限制和替代方案见[参考文档](docs/reference.md#platform-specific-limits)。
+
 ## 快速开始
 
 1. 设置 Agent Workbench：

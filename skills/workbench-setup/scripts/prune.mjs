@@ -7,7 +7,7 @@ const run = (command, args, cwd) => spawnSync(command, args, { cwd, encoding: "u
 const git = (repo, ...args) => {
   const result = run("git", args, repo);
   if (result.status !== 0) throw new Error(result.stderr.trim() || `git ${args[0]} failed`);
-  return result.stdout.trimEnd();
+  return result.stdout.replace(/\n$/, "");
 };
 const absolute = (value) => path.resolve(value);
 
@@ -30,21 +30,21 @@ function outputError(message) {
 }
 
 export function prune({ repo: requestedRepo, apply = false, json = false } = {}) {
-  const repo = git(requestedRepo ?? process.cwd(), "rev-parse", "--show-toplevel");
+  const repo = realpath(git(requestedRepo ?? process.cwd(), "rev-parse", "--show-toplevel"));
   const common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir");
-  const primaryRoot = path.dirname(common);
+  const primaryRoot = realpath(path.dirname(common));
   const currentResult = run("git", ["rev-parse", "--show-toplevel"], process.cwd());
-  const current = currentResult.status === 0 ? currentResult.stdout.trim() : (requestedRepo ? repo : "");
+  const current = currentResult.status === 0 ? realpath(currentResult.stdout.replace(/\n$/, "")) : (requestedRepo ? repo : "");
   const defaultRef = run("git", ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], repo);
   const defaultBranch = defaultRef.status === 0 ? defaultRef.stdout.trim().split("/").at(-1) : "main";
   const gh = run("gh", ["pr", "list", "--state", "all", "--limit", "1000", "--json", "headRefName,headRefOid,state"], repo);
   if (gh.status !== 0) throw new Error(gh.stderr.trim() || "gh pr list failed");
   const prs = JSON.parse(gh.stdout);
-  const worktrees = git(repo, "worktree", "list", "--porcelain").split(/\n\n/).filter(Boolean).map((block) => {
+  const worktrees = git(repo, "worktree", "list", "--porcelain", "-z").split("\0\0").filter(Boolean).map((block) => {
     const entry = {};
-    for (const line of block.split("\n")) {
-      const at = line.indexOf(" ");
-      entry[at < 0 ? line : line.slice(0, at)] = at < 0 ? true : line.slice(at + 1);
+    for (const field of block.split("\0")) {
+      const at = field.indexOf(" ");
+      entry[at < 0 ? field : field.slice(0, at)] = at < 0 ? true : field.slice(at + 1);
     }
     return entry;
   });
@@ -66,15 +66,17 @@ export function prune({ repo: requestedRepo, apply = false, json = false } = {})
     }
   } catch { refsKnown = false; }
   const processCwds = new Set();
-  let processesKnown = true;
-  try {
-    for (const name of fs.readdirSync("/proc")) {
-      if (!/^\d+$/.test(name)) continue;
-      try { processCwds.add(fs.realpathSync(`/proc/${name}/cwd`)); }
-      // Other users' processes deny cwd reads (EACCES/EPERM); only this user's processes can hold its worktrees.
-      catch (error) { if (!["ENOENT", "ESRCH", "EACCES", "EPERM"].includes(error.code)) processesKnown = false; }
-    }
-  } catch { processesKnown = false; }
+  let processesKnown = process.platform === "linux";
+  if (processesKnown) {
+    try {
+      for (const name of fs.readdirSync("/proc")) {
+        if (!/^\d+$/.test(name)) continue;
+        try { processCwds.add(fs.realpathSync.native(`/proc/${name}/cwd`)); }
+        // Other users' processes deny cwd reads (EACCES/EPERM); only this user's processes can hold its worktrees.
+        catch (error) { if (!["ENOENT", "ESRCH", "EACCES", "EPERM"].includes(error.code)) processesKnown = false; }
+      }
+    } catch { processesKnown = false; }
+  }
   const branches = git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").split("\n").filter(Boolean);
   const mergedHeads = new Map();
   const rows = [];
@@ -114,7 +116,7 @@ export function prune({ repo: requestedRepo, apply = false, json = false } = {})
       continue;
     }
     for (const tree of associated) {
-      const directory = tree.worktree;
+      const directory = realpath(tree.worktree);
       let reason = "";
       if (directory === primaryRoot) reason = "primary checkout";
       else if (directory === current) reason = "invoking worktree";
@@ -155,7 +157,7 @@ export function prune({ repo: requestedRepo, apply = false, json = false } = {})
       }
       for (const row of rows.filter((item) => item.branch === branch && ["branch", "removed"].includes(item.action))) row.action = "removed";
     }
-    git(repo, "worktree", "prune");
+    if (processesKnown) git(repo, "worktree", "prune");
   }
   if (json) console.log(JSON.stringify(rows, null, 2));
   else {
@@ -169,7 +171,7 @@ function within(child, parent) {
   return child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
 }
 function realpath(target) {
-  try { return fs.realpathSync(target); } catch { return path.resolve(target); }
+  try { return fs.realpathSync.native(target); } catch { return path.resolve(target); }
 }
 
 export function runPrune(argv) {

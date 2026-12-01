@@ -2164,7 +2164,7 @@ describe("policy hook", () => {
       assert.match(worker.reason, /schedule_task/);
     });
 
-    test("a registered one-shot accepts only the eligible T3 Worker and the exact foreground command", () => {
+    test("a registered one-shot accepts only the eligible T3 Worker and the exact foreground command", { skip: process.platform !== "linux" }, () => {
       bundle.base.policy.one_shot_jobs = [{
         id: "example-once", host: os.hostname().split(".")[0], parent_thread: manager, cwd: directory,
         argv: ["/usr/bin/true"], cpu_quota_percent: 25, timeout_s: 60, expires_at: "2999-12-01T00:00:00Z",

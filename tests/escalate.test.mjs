@@ -12,7 +12,7 @@ const target = { environmentId: "env-chief", threadId: "thread-chief" };
 const summary = ["--summary", "Review the release timing"];
 
 function fixture(t) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "awb-escalate-"));
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "awb-escalate-")));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const cwd = path.join(home, "lane-example");
   const stateDir = path.join(home, ".local", "state", "agent-workbench");
