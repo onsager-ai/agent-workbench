@@ -65,7 +65,7 @@ Pilot-Handback: schema=awb-handback/v1 · attempt_id=123e4567-e89b-42d3-a456-426
 
 - `attempt_outcome` is `accepted`, `failed`, `early_stop`, or `blocked`. It assesses whether the Worker completed the assigned job successfully.
 - `failure_reason` is `review_finding`, `ci_fail`, `missed_requirement`, `early_stop`, `quota_or_route`, or literal `null` when there is no evidenced failure cause.
-- `verdict` assesses the reviewed SHA. Copy `verdict` (`pass`, `fail`, or `blocked`) and `head_sha` (the full 40-character lowercase hexadecimal SHA) from verified review evidence. For non-review attempts, use literal `null` for both fields. A well-executed review that finds real bugs has `attempt_outcome=accepted`, `failure_reason=null`, and `verdict=fail`.
+- `verdict` assesses the reviewed SHA. Copy `verdict` (`pass`, `fail`, or `blocked`) and `head_sha` (the full 40-character lowercase hexadecimal SHA) from verified review evidence. Whenever verified review evidence is absent, use literal `null` for both fields, including on non-review attempts and on review attempts that stop, fail, or block before emitting a verified `Review-Verdict`. A well-executed review that finds real bugs has `attempt_outcome=accepted`, `failure_reason=null`, and `verdict=fail`.
 
 On the first in-context continuation after an early stop, keep the same `(attempt_id, attempt_n)` and leave the attempt open. Bind it to the current native run and result for that continuation so a late result from the previous run cannot settle it even with the same pair. An `early_stop` record may precede one terminal record. A second early stop records `attempt_outcome=failed · failure_reason=early_stop` and closes the attempt.
 
