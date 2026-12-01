@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { runEscalate } from "../skills/workbench-setup/scripts/escalate.mjs";
 
 const cli = fileURLToPath(new URL("../bin/awb.mjs", import.meta.url));
+const hookScripts = new URL("../skills/orchestrate-harnesses/scripts/", import.meta.url);
 const target = { environmentId: "env-chief", threadId: "thread-chief" };
 const summary = ["--summary", "Review the release timing"];
 
@@ -25,10 +26,29 @@ function fixture(t) {
   const workers = path.join(stateDir, "workers.json");
   const policy = { chief_pm: { environment: target.environmentId, thread: target.threadId } };
   fs.writeFileSync(workers, JSON.stringify({ base: { policy } }));
-  const env = { ...process.env, T3CODE_HOME: t3Home, T3_THREAD_ID: "thread-sender" };
+  const env = { ...process.env, T3CODE_HOME: t3Home, T3CODE_THREAD_ID: "thread-native", T3_THREAD_ID: "thread-sender" };
   const runCli = (...args) => spawnSync(process.execPath, [cli, ...args], { cwd, env, encoding: "utf8" });
   const run = (...args) => runCli("escalate", "--home", home, ...args);
-  return { home, cwd, identity, workers, env, runCli, run };
+  const hookDir = path.join(home, ".agents", "skills", "orchestrate-harnesses", "scripts");
+  return { home, cwd, identity, workers, env, runCli, run, hookDir };
+}
+
+function sendFixture(t) {
+  const { home, identity, workers, env, hookDir } = fixture(t);
+  for (const name of ["T3CODE_HOME", "T3CODE_THREAD_ID", "T3_THREAD_ID"]) {
+    const previous = process.env[name];
+    process.env[name] = env[name];
+    t.after(() => {
+      if (previous === undefined) delete process.env[name];
+      else process.env[name] = previous;
+    });
+  }
+  const stdout = t.mock.method(console, "log", () => {});
+  const stderr = t.mock.method(console, "error", () => {});
+  const execT3 = t.mock.fn(() => ({ status: 0 }));
+  const args = ["--kind", "alert", ...summary, "--json", "--send"];
+  const send = (hookScript) => runEscalate(args, { home, realHome: home, execT3, hookScript });
+  return { home, identity, workers, hookDir, stdout, stderr, execT3, send };
 }
 
 test("decision JSON and plain text have the configured target, payload and matching footer", (t) => {
@@ -63,11 +83,13 @@ test("decision JSON and plain text have the configured target, payload and match
 test("blocker and alert work with and without optional flags", (t) => {
   const { run, env } = fixture(t);
   const cases = [
+    { kind: "blocker", footerKind: "blocked", options: [], flags: [], sourceThreadId: "thread-native" },
     { kind: "blocker", footerKind: "blocked", options: [], flags: [], sourceThreadId: "thread-sender" },
     { kind: "alert", footerKind: "alert", options: ["Inspect", "Wait"],
       flags: ["--option", "Inspect", "--option", "Wait"], sourceThreadId: null },
   ];
   for (const { kind, footerKind, options, flags, sourceThreadId } of cases) {
+    if (sourceThreadId !== "thread-native") delete env.T3CODE_THREAD_ID;
     if (sourceThreadId === null) delete env.T3_THREAD_ID;
     const result = run("--kind", kind, ...summary, ...flags, "--json");
     assert.equal(result.status, 0, result.stderr);
@@ -161,36 +183,89 @@ test("--send rejects a home override before or after the subcommand", (t) => {
   }
 });
 
-test("--send invokes local T3 with exact arguments and reports unavailable delivery", (t) => {
-  const { home, identity, env } = fixture(t);
-  const previousT3Home = process.env.T3CODE_HOME;
-  process.env.T3CODE_HOME = env.T3CODE_HOME;
-  t.after(() => {
-    if (previousT3Home === undefined) delete process.env.T3CODE_HOME;
-    else process.env.T3CODE_HOME = previousT3Home;
-  });
-  const stdout = t.mock.method(console, "log", () => {});
-  const stderr = t.mock.method(console, "error", () => {});
-  const args = ["--kind", "alert", ...summary, "--source-thread", "thread-sender", "--json", "--send"];
-  const execT3 = t.mock.fn(() => ({ status: 0 }));
-  const run = () => runEscalate(args, { home, realHome: home, execT3 });
+test("--send delivers the message stamped by the installed policy hook", (t) => {
+  const { hookDir, stdout, stderr, execT3, send } = sendFixture(t);
+  fs.mkdirSync(hookDir, { recursive: true });
+  for (const file of ["policy-hook.mjs", "denial-metadata.mjs", "worker-context.mjs"]) {
+    fs.copyFileSync(new URL(file, hookScripts), path.join(hookDir, file));
+  }
 
-  assert.equal(run(), 0);
-  const { message } = JSON.parse(stdout.mock.calls[0].arguments[0]);
-  assert.deepEqual(execT3.mock.calls[0].arguments, ["t3", ["thread", "send", target.threadId, message]]);
+  for (const ordinal of [1, 2]) {
+    assert.equal(send(), 0, stderr.mock.calls.at(-1)?.arguments[0]);
+    const { message, payload } = JSON.parse(stdout.mock.calls[ordinal - 1].arguments[0]);
+    assert.equal(payload.sourceThreadId, "thread-native");
+    const footer = new RegExp(`^-- WB_MSG from=env-chief/thread-native kind=alert sent=\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\dZ id=d-native:${ordinal} re=none$`, "m");
+    assert.match(message, footer);
+    assert.deepEqual(execT3.mock.calls[ordinal - 1].arguments, ["t3", ["thread", "send", target.threadId, message]]);
+  }
+});
+
+test("--send reports local T3 delivery failures", (t) => {
+  const { home, identity, stderr, execT3, send } = sendFixture(t);
+  const hook = path.join(home, "allow.mjs");
+  fs.writeFileSync(hook, "");
 
   execT3.mock.mockImplementation(() => ({ status: 23 }));
-  assert.equal(run(), 1);
+  assert.equal(send(hook), 1);
   assert.match(stderr.mock.calls.at(-1).arguments[0], /exit 23.*t3_thread_send \(environmentId=env-chief threadId=thread-chief\)/);
 
   execT3.mock.mockImplementation(() => ({ error: { code: "ENOENT" } }));
-  assert.equal(run(), 1);
+  assert.equal(send(hook), 1);
   assert.match(stderr.mock.calls.at(-1).arguments[0], /ENOENT.*t3_thread_send/);
 
   execT3.mock.resetCalls();
   fs.writeFileSync(identity, "env-other");
-  assert.equal(run(), 1);
+  assert.equal(send(hook), 1);
   assert.match(stderr.mock.calls.at(-1).arguments[0], /cannot verify.*t3_thread_send/);
+  assert.equal(execT3.mock.callCount(), 0);
+});
+
+test("--send stops on policy denial or failed policy evaluation", (t) => {
+  const { home, workers, stdout, stderr, execT3, send } = sendFixture(t);
+  const hook = path.join(home, "test-hook.mjs");
+  const deny = `
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+const event = JSON.parse(readFileSync(0, "utf8"));
+assert.deepEqual(process.argv.slice(2), ${JSON.stringify(["--workers", workers])});
+assert.deepEqual(event, {
+  hook_event_name: "PreToolUse",
+  tool_name: "mcp__t3_code__t3_thread_send",
+  cwd: process.cwd(),
+  tool_input: { ...${JSON.stringify(target)}, message: event.tool_input.message },
+});
+assert.match(event.tool_input.message, /kind=alert/);
+console.log(JSON.stringify({ hookSpecificOutput: {
+  hookEventName: "PreToolUse",
+  permissionDecision: "deny",
+  permissionDecisionReason: "Chief PM inbox rejected the escalation",
+} }));
+`;
+  for (const [script, reason] of [
+    [deny, /Chief PM inbox rejected the escalation/],
+    ['console.error("hook failed"); process.exit(2);', /cannot verify send policy.*hook failed/],
+    ['console.log("not JSON");', /cannot verify send policy/],
+  ]) {
+    fs.writeFileSync(hook, script);
+    assert.equal(send(hook), 1);
+    assert.match(stderr.mock.calls.at(-1).arguments[0], reason);
+  }
+  assert.equal(stdout.mock.callCount(), 0);
+  assert.equal(execT3.mock.callCount(), 0);
+});
+
+test("--send refuses a missing hook or a hook linked outside the current home", (t) => {
+  const { hookDir, stderr, execT3, send } = sendFixture(t);
+  assert.equal(send(), 1);
+  assert.match(stderr.mock.calls.at(-1).arguments[0], /cannot verify send policy.*awb escalate --json/);
+
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "awb-hook-"));
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(outside, "policy-hook.mjs"), "");
+  fs.mkdirSync(path.dirname(hookDir), { recursive: true });
+  fs.symlinkSync(outside, hookDir, process.platform === "win32" ? "junction" : "dir");
+  assert.equal(send(), 1);
+  assert.match(stderr.mock.calls.at(-1).arguments[0], /cannot verify send policy/);
   assert.equal(execT3.mock.callCount(), 0);
 });
 
