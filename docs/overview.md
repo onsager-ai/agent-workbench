@@ -40,7 +40,7 @@ Run `awb trust` to review Codex hooks and `awb status` to check setup. For setup
 
 1. **The session you talk to is the Manager.** It uses the model you picked. Small questions and routine edits it handles itself.
 2. **Substantial work goes to Workers.** Workers are your harness's built-in subagents (`haiku`, `sonnet`, `opus` in Claude Code), so they inherit its permissions and sandbox. Independent pieces run in parallel.
-3. **The Worker ladder picks the model.** It starts at the lowest level that fits the task kind. Moving up needs evidence of the reason, and L3 needs your approval. After one failed rework round (`policy.max_auto_rework: 1` by default, so two failed attempts in total), the Manager comes back to you instead of trying again.
+3. **The Worker ladder picks the model.** It starts at the lowest level that fits the task kind. Moving up needs evidence of the reason, and L3 needs your approval. After two failed rework rounds the Manager comes back to you instead of trying again.
 4. **The Manager verifies before reporting.** It uses the Worker’s report and final `Outcome` line to verify the branch, commit and CI result.
 5. **A policy hook backs up the rules.** It runs on subagent dispatch, shell commands, T3 delegation and turn end in Claude Code, and on the same events in Codex after you run `awb trust`.
 
