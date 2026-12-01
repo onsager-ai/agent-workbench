@@ -189,6 +189,22 @@ function withLock(lock, action) {
   }
 }
 
+function readLegacySequence(directory, thread) {
+  const name = thread.replaceAll("/", "_") + ".seq";
+  if (name.includes("\0") || (windows && /[<>:"\\|?*\x01-\x1f]/.test(name))) return "";
+  const file = path.join(directory, name);
+  if (path.dirname(file) !== directory) return "";
+  try {
+    if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return "";
+    const flag = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    const text = fs.readFileSync(file, { encoding: "utf8", flag }).trim();
+    return /^\+?\d+$/.test(text) && Number.isSafeInteger(Number(text)) ? text : "";
+  } catch (error) {
+    if (["ENOENT", "ENAMETOOLONG", "ELOOP"].includes(error.code)) return "";
+    throw error;
+  }
+}
+
 function nextSequence(stateDir, thread) {
   const directory = path.join(stateDir, "wbmsg");
   fs.mkdirSync(directory, { recursive: true });
@@ -200,6 +216,7 @@ function nextSequence(stateDir, thread) {
       text = fs.readFileSync(counter, "utf8").trim();
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
+      text = readLegacySequence(directory, thread);
     }
     if (text && !/^[+-]?\d+$/.test(text)) throw new TypeError("invalid counter");
     const value = Number(text || 0) + 1;
@@ -502,9 +519,31 @@ function resolveGitContext(event, gitCwd, cdCwd) {
   return resolvePath(cwd);
 }
 
+function branchFromHead(directory) {
+  if (!fs.statSync(directory, { throwIfNoEntry: false })?.isDirectory()) return null;
+  for (let candidate = directory;; candidate = path.dirname(candidate)) {
+    const dotGit = path.join(candidate, ".git");
+    const entry = fs.statSync(dotGit, { throwIfNoEntry: false });
+    if (entry) {
+      let gitDirectory = dotGit;
+      if (!entry.isDirectory()) {
+        if (!entry.isFile()) return null;
+        const target = /^gitdir: (.+)$/.exec(fs.readFileSync(dotGit, "utf8").trim());
+        if (!target) return null;
+        gitDirectory = path.resolve(candidate, target[1]);
+      }
+      const head = path.join(gitDirectory, "HEAD");
+      if (!fs.statSync(head, { throwIfNoEntry: false })?.isFile()) return null;
+      return /^ref: refs\/heads\/(.+)$/.exec(fs.readFileSync(head, "utf8").trim())?.[1] ?? null;
+    }
+    if (candidate === path.dirname(candidate)) return null;
+  }
+}
+
 function currentBranch(directory) {
   const result = spawnSync("git", ["-C", directory, "symbolic-ref", "--quiet", "--short", "HEAD"],
-    { encoding: "utf8", timeout: 2000 });
+    { encoding: "utf8", timeout: 2000, shell: false });
+  if (result.error?.code === "ENOENT") return branchFromHead(directory);
   if (result.error || result.status !== 0) return null;
   return result.stdout.trim();
 }

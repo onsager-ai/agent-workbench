@@ -647,6 +647,35 @@ describe("policy hook", () => {
     assert.equal(send("Hi.\n\n-- WB_MSG from=a/b kind=request id=x:1 re=none", env), null);
   });
 
+  test("thread send seeds a hashed counter from a regular legacy file", (t) => {
+    const thread = "5f9a6b10-be25-429c-abb6-1ebd74859825";
+    const env = t3Env(thread);
+    const counter = counterPath(thread);
+    const legacy = path.join(path.dirname(counter), thread + ".seq");
+    const message = "Done.\n-- WB_MSG kind=result";
+    fs.mkdirSync(path.dirname(counter), { recursive: true });
+    fs.writeFileSync(legacy, "41");
+    for (const sequence of [42, 43]) {
+      assert.match(send(message, env).updatedInput.message, new RegExp(`id=74859825:${sequence} `));
+      assert.equal(fs.readFileSync(counter, "utf8"), String(sequence));
+    }
+    assert.equal(fs.readFileSync(legacy, "utf8"), "41");
+
+    const linkedThread = "6f9a6b10-be25-429c-abb6-1ebd74859826";
+    const linkedLegacy = path.join(path.dirname(counter), linkedThread + ".seq");
+    try {
+      fs.symlinkSync(legacy, linkedLegacy, "file");
+    } catch (error) {
+      if (!windows || error.code !== "EPERM") throw error;
+      t.diagnostic("File symlinks require additional privileges on this Windows host.");
+      return;
+    }
+    assert.match(send(message, t3Env(linkedThread)).updatedInput.message, /id=74859826:1 /);
+    assert.equal(fs.readFileSync(counterPath(linkedThread), "utf8"), "1");
+    assert.equal(fs.lstatSync(linkedLegacy).isSymbolicLink(), true);
+    assert.equal(fs.readFileSync(legacy, "utf8"), "41");
+  });
+
   test("thread send keeps distinct sequence files inside the counter directory", () => {
     const threads = ["Thread-12345678", "thread-12345678", "thread/12345678", "thread_12345678", "..\\outside-12345678"];
     for (const thread of threads) {
@@ -1975,6 +2004,38 @@ describe("policy hook", () => {
   }
 
   const assertAllowed = (command, cwd) => assert.equal(bashDecision(command, cwd), null, command);
+
+  test("path-qualified Git protects main when Git is off PATH", () => {
+    const repository = makeGitRepo(path.join(directory, "main repo"), "main");
+    const gitPath = execFileSync(windows ? "where.exe" : "which", ["git"], { encoding: "utf8" }).trim().split(/\r?\n/)[0];
+    const emptyPath = path.join(directory, "empty-path");
+    fs.mkdirSync(emptyPath);
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== "path"));
+    env.PATH = emptyPath;
+    assert.equal(spawnSync("git", ["--version"], { env }).error?.code, "ENOENT");
+
+    const commit = (executable, target) => invoke(JSON.stringify({
+      tool_name: windows ? "PowerShell" : "Bash", cwd: directory,
+      tool_input: { command: `${windows ? "& " : ""}"${executable}" -C "${path.relative(directory, target)}" commit -m x` },
+    }), env);
+    const subdirectory = path.join(repository, "nested");
+    fs.mkdirSync(subdirectory);
+    assert.match(commit(gitPath, subdirectory)?.permissionDecisionReason, /local main branch is protected/);
+
+    if (!windows) {
+      const untrustedGit = path.join(directory, "git");
+      const marker = path.join(directory, "untrusted-git-ran");
+      fs.writeFileSync(untrustedGit, `#!/bin/sh\nprintf main > ${shellQuote(marker)}\nprintf 'main\\n'\n`, { mode: 0o755 });
+      assert.match(commit(untrustedGit, subdirectory)?.permissionDecisionReason, /local main branch is protected/);
+      assert.equal(fs.existsSync(marker), false);
+    }
+
+    const worktree = path.join(directory, "linked repo");
+    execFileSync("git", ["-C", repository, "switch", "-c", "feature"], { stdio: "pipe" });
+    execFileSync("git", ["-C", repository, "worktree", "add", worktree, "main"], { stdio: "pipe" });
+    assert.match(commit(gitPath, worktree)?.permissionDecisionReason, /local main branch is protected/);
+    assert.equal(commit(gitPath, repository), null);
+  });
 
   test("checkout and switch protection", () => {
     assertProtected('git push "" main');
