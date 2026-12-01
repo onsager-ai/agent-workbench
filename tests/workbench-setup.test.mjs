@@ -62,6 +62,15 @@ class Fixture {
     fs.writeFileSync(file, data);
   }
 
+  linkEntry(target, file) {
+    if (windows) {
+      // A directory junction tests link handling without file-symlink privileges.
+      const directory = target + ".dir";
+      fs.mkdirSync(directory);
+      fs.symlinkSync(directory, file, "junction");
+    } else fs.symlinkSync(target, file);
+  }
+
   run(command, args = [], ok = true, env = {}) {
     assert.notEqual(this.home, os.homedir());
     const result = spawnSync(this.nodeExecutable, [this.script, "--home", this.home, command, ...args,
@@ -385,7 +394,7 @@ describe("workbench setup", () => {
     assert.deepEqual(read(ownershipFile), ownershipBefore);
   });
 
-  test("refresh warns and skips a symlinked ownership record", { skip: windows }, () => {
+  test("refresh warns and skips a symlinked ownership record", () => {
     const f = new Fixture();
     const workspace = path.join(f.temporary, "workspace");
     fs.mkdirSync(workspace);
@@ -396,10 +405,10 @@ describe("workbench setup", () => {
     const ownershipFile = path.join(ownershipDir, name);
     const target = path.join(f.temporary, "ownership-target.json");
     fs.renameSync(ownershipFile, target);
-    fs.symlinkSync(target, ownershipFile);
+    f.linkEntry(target, ownershipFile);
     const hooksBefore = read(path.join(workspace, ".agents/hooks.json"));
     const result = f.run("install");
-    assert.match(result.stderr, /could not refresh Antigravity workspace record/);
+    assert.match(result.stderr, /could not refresh Antigravity workspace record .*unexpected file type or symlink/);
     assert.deepEqual(read(path.join(workspace, ".agents/hooks.json")), hooksBefore);
   });
 
@@ -515,15 +524,16 @@ describe("workbench setup", () => {
     assert.ok(!exists(gemini));
   });
 
-  test("default install does not inspect or change a Gemini instruction symlink", { skip: windows }, () => {
+  test("default install does not inspect or change a Gemini instruction symlink", () => {
     const f = new Fixture();
     const gemini = path.join(f.home, ".gemini/AGENTS.md");
     const external = path.join(f.temporary, "outside-gemini.md");
     f.write(external, "leave alone");
     fs.mkdirSync(path.dirname(gemini), { recursive: true });
-    fs.symlinkSync(external, gemini);
+    f.linkEntry(external, gemini);
+    const target = fs.readlinkSync(gemini);
     f.run("install");
-    assert.ok(isLink(gemini));
+    assert.equal(fs.readlinkSync(gemini), target);
     assert.deepEqual(read(external), Buffer.from("leave alone"));
   });
 
@@ -649,6 +659,10 @@ describe("workbench setup", () => {
     const expected = cat("<!-- BEGIN agent-workbench personal -->\n", read(personal), "<!-- END agent-workbench personal -->\n");
     assert.ok(read(f.shared).includes(cat(END, NL, expected)));
     fs.writeFileSync(f.shared, cat("private before\n", read(f.shared)));
+    if (windows) {
+      assert.match(f.run("install").stdout, /^installed$/m);
+      assert.deepEqual(read(f.codex), read(f.shared));
+    }
     const before = f.snapshot();
     assert.match(f.run("install").stdout, /no-op/);
     assert.deepEqual(f.snapshot(), before);
@@ -690,12 +704,12 @@ describe("workbench setup", () => {
     assert.ok(!data.includes("first rules"));
   });
 
-  test("personal instruction symlink refused", { skip: windows }, () => {
+  test("personal instruction symlink refused", () => {
     const f = new Fixture();
     const personal = f.personalFile();
     f.write(path.join(f.home, "foreign-instructions"), "rules");
     fs.mkdirSync(path.dirname(personal), { recursive: true });
-    fs.symlinkSync(path.join(f.home, "foreign-instructions"), personal);
+    f.linkEntry(path.join(f.home, "foreign-instructions"), personal);
     const before = f.snapshot();
     assert.match(f.run("install", [], false).stderr, /symlink/);
     assert.deepEqual(f.snapshot(), before);
@@ -792,14 +806,14 @@ describe("workbench setup", () => {
     assert.deepEqual(read(f.claude), Buffer.from("personal edit π\n"));
   });
 
-  test("foreign link refuses without writes", { skip: windows }, () => {
+  test("foreign link refuses without writes", () => {
     const f = new Fixture();
     const target = path.join(f.home, "foreign");
     f.write(target, "foreign");
     fs.mkdirSync(path.dirname(f.codex));
-    fs.symlinkSync(target, f.codex);
+    f.linkEntry(target, f.codex);
     const before = f.snapshot();
-    f.run("install", [], false);
+    assert.match(f.run("install", [], false).stderr, /symlink|foreign Codex link/);
     assert.deepEqual(f.snapshot(), before);
     assert.ok(!exists(f.state));
   });
@@ -1163,11 +1177,11 @@ describe("workbench setup", () => {
     }
   });
 
-  test("uninstall foreign replaced link is preserved", { skip: windows }, () => {
+  test("uninstall foreign replaced link is preserved", () => {
     const f = new Fixture();
     f.run("install");
     fs.unlinkSync(f.codex);
-    fs.symlinkSync("different", f.codex);
+    f.linkEntry(path.join(f.home, ".codex", "different"), f.codex);
     const before = f.snapshot();
     f.run("uninstall", [], false);
     assert.deepEqual(f.snapshot(), before);

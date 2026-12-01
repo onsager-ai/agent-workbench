@@ -192,7 +192,9 @@ function withLock(lock, action) {
 function nextSequence(stateDir, thread) {
   const directory = path.join(stateDir, "wbmsg");
   fs.mkdirSync(directory, { recursive: true });
-  const counter = path.join(directory, thread.replaceAll("/", "_") + ".seq");
+  // T3 launch IDs contain colons, which cannot appear in Windows filenames.
+  const key = windows ? thread.replaceAll("%", "%25").replaceAll(":", "%3A") : thread;
+  const counter = path.join(directory, key.replaceAll("/", "_") + ".seq");
   return withLock(counter + ".lock", () => {
     let text = "";
     try {

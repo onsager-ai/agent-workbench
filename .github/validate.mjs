@@ -106,7 +106,7 @@ if (check === "tests") {
   assert.ok(tests.length, "No tests found");
   run(process.execPath, ["--test", ...tests], { stdio: "inherit" });
 } else {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "awb-ci-"));
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "awb-ci-")));
   try {
     const env = { ...process.env, npm_config_cache: path.join(tmp, "npm-cache") };
     if (check === "package") {

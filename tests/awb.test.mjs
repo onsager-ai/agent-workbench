@@ -254,14 +254,17 @@ console.log(${JSON.stringify(JSON.stringify(prs))});
     head: unknownHead, updatedAt, updateAgeSeconds, checks: [],
   });
   assert.equal(lanes.worktrees.length, 4);
-  assert.deepEqual(Object.fromEntries(lanes.worktrees.map((row) => [row.path, row])), {
-    [fs.realpathSync(repo)]: { path: fs.realpathSync(repo), branch: "main", hasRemoteBranch: true, openPr: null, ahead: 0, dirtyFiles: 0 },
-    [fs.realpathSync(tree)]: { path: fs.realpathSync(tree), branch: "task", hasRemoteBranch: true, openPr: 17, ahead: 1, dirtyFiles: 3 },
-    [fs.realpathSync(local)]: { path: fs.realpathSync(local), branch: "local-only", hasRemoteBranch: false, openPr: null, ahead: 1, dirtyFiles: 0 },
-    [fs.realpathSync(detached)]: { path: fs.realpathSync(detached), branch: null, hasRemoteBranch: false, openPr: null, ahead: 0, dirtyFiles: 1 },
+  // Git for Windows can expand the temporary directory's short name.
+  const realpath = fs.realpathSync.native;
+  assert.deepEqual(Object.fromEntries(lanes.worktrees.map(({ path: directory, ...row }) =>
+    [realpath(directory), row])), {
+    [realpath(repo)]: { branch: "main", hasRemoteBranch: true, openPr: null, ahead: 0, dirtyFiles: 0 },
+    [realpath(tree)]: { branch: "task", hasRemoteBranch: true, openPr: 17, ahead: 1, dirtyFiles: 3 },
+    [realpath(local)]: { branch: "local-only", hasRemoteBranch: false, openPr: null, ahead: 1, dirtyFiles: 0 },
+    [realpath(detached)]: { branch: null, hasRemoteBranch: false, openPr: null, ahead: 0, dirtyFiles: 1 },
   });
 
-  const launcher = path.join(f.home, ".local", "bin", "agent-workbench");
+  const launcher = localBin(f.home, "agent-workbench");
   const text = runLauncher(launcher, ["lanes"], { cwd: repo, encoding: "utf8", env });
   assert.equal(text.status, 0, text.stderr);
   assert.match(text.stdout, /^PR #17  draft  [\da-f]{8}  updated \d+[smhd] ago  .*CI \/ lint pass/m);
@@ -483,14 +486,16 @@ test("setup classifies a pnpm shim with an earlier exit after AWB exec and a fin
   assert.equal(fs.readFileSync(command, "utf8"), shim);
 });
 
-test("setup treats an awb wrapper with custom commands as foreign", { skip: windows }, (t) => {
+test("setup treats an awb wrapper with custom commands as foreign", (t) => {
   const f = fixture();
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
   const bin = path.join(f.dir, "bin");
   installNpmBins(bin);
   const command = path.join(bin, launcherName("awb"));
-  const target = path.relative(bin, fs.realpathSync(command));
-  const wrapper = String.raw`#!/bin/sh
+  const target = windows ? null : path.relative(bin, fs.realpathSync(command));
+  const wrapper = windows
+    ? fs.readFileSync(command, "utf8").replace(":start\r\n", ':start\r\nIF "%~1"=="custom" (echo custom command & exit /b 0)\r\n')
+    : String.raw`#!/bin/sh
 basedir=$(dirname "$(echo "$0" | sed -e 's,\\,/,g')")
 case "$1" in
   custom) echo "custom command"; exit 0 ;;
@@ -506,8 +511,8 @@ exec node "$basedir/${target}" "$@"
   assert.equal(fs.readFileSync(command, "utf8"), wrapper);
 });
 
-test("setup prints one shell PATH hint when needed and directs users to Codex trust", { skip: windows }, (t) => {
-  const cases = [
+test("setup prints one PATH hint when needed and directs users to Codex trust", (t) => {
+  const cases = windows ? [["powershell", /user Path in Environment Variables/], ["powershell", null]] : [
     ["zsh", />> ~\/\.zshrc/],
     ["fish", /fish_add_path ~\/\.local\/bin/],
     ["bash", />> ~\/\.bashrc/],
@@ -526,8 +531,9 @@ test("setup prints one shell PATH hint when needed and directs users to Codex tr
     if (hint) {
       assert.match(setup.stdout, hint);
       assert.equal(setup.stdout.match(/Add awb to PATH/g)?.length, 1);
-      assert.match(setup.stdout, /Alternatively, run npm install -g @onsager\/awb/);
-      assert.match(setup.stdout, /Next: run ~\/\.local\/bin\/awb trust to review and trust Codex hooks\.\n$/);
+      if (!windows) assert.match(setup.stdout, /Alternatively, run npm install -g @onsager\/awb/);
+      const command = windows ? /& '.*awb\.cmd'/ : /~\/\.local\/bin\/awb/;
+      assert.match(setup.stdout, new RegExp(`Next: run ${command.source} trust to review and trust Codex hooks\\.\\n$`));
     } else {
       assert.doesNotMatch(setup.stdout, /Add awb to PATH/);
       assert.match(setup.stdout, /Next: run awb trust to review and trust Codex hooks\.\n$/);

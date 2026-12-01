@@ -109,6 +109,11 @@ describe("policy hook", () => {
     tool_input: { threadId: "peer", mode: "auto", message },
   }), env);
 
+  function launchCounter() {
+    const prefix = windows ? "mcp%3Alaunch%3A" : "mcp:launch:";
+    return path.join(directory, "wbmsg", prefix + "5f9a6b10-be25-429c-abb6-1ebd74859825.seq");
+  }
+
   function configureChief(chief) {
     const overlay = path.join(directory, "chief-workers.yml");
     fs.writeFileSync(overlay, JSON.stringify({ policy: { chief_pm: chief } }));
@@ -372,8 +377,8 @@ describe("policy hook", () => {
     bundle.profiles.codex.tiers["haiku-review"].access = "read-only";
     fs.writeFileSync(workers, JSON.stringify(bundle));
     const worker = { agent_id: "child", agent_type: "haiku-review" };
-    for (const tool of ["PowerShell", "powershell"]) {
-      const session = "native-shell-" + tool;
+    for (const [index, tool] of ["PowerShell", "powershell"].entries()) {
+      const session = "native-shell-" + index;
       assert.equal(browserCall(session, tool, { command: "Get-Location" }), null);
       const read = 'Get-Content "C:\\example path\\notes.md"';
       assert.equal(browserCall(session, tool, { command: read }, worker), null);
@@ -643,7 +648,7 @@ describe("policy hook", () => {
 
   test("thread send fails open without stamping while another process holds the counter lock", () => {
     const env = t3Env();
-    const counter = path.join(directory, "wbmsg", env.T3CODE_THREAD_ID.replaceAll("/", "_") + ".seq");
+    const counter = launchCounter();
     fs.mkdirSync(path.dirname(counter), { recursive: true });
     fs.mkdirSync(counter + ".lock");
     fs.writeFileSync(path.join(counter + ".lock", "pid"), String(process.pid));
@@ -655,7 +660,7 @@ describe("policy hook", () => {
 
   test("thread send reclaims a counter lock left by a dead process", () => {
     const env = t3Env();
-    const counter = path.join(directory, "wbmsg", env.T3CODE_THREAD_ID.replaceAll("/", "_") + ".seq");
+    const counter = launchCounter();
     const dead = spawnSync(process.execPath, ["-e", ""]);
     fs.mkdirSync(path.dirname(counter), { recursive: true });
     fs.mkdirSync(counter + ".lock");
