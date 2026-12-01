@@ -188,6 +188,25 @@ describe("policy hook", () => {
     assertWorkerSendModes(call("t3_thread_send", env), sendParent);
   });
 
+  test("Worker sends match the Chief and T3 parent in their own environments", () => {
+    const env = { ...t3Env("claude-child"), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    mapT3Sessions(env.T3CODE_HOME, "claude-child", { relationshipToParent: "subagent", parentThreadId: sendParent }, [], "claude");
+    const send = (environmentId) => (input) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: "claude-session", tool_name: "mcp__t3-code__t3_thread_send",
+      agent_id: "native-worker", tool_input: { ...input, environmentId },
+    }), env);
+    const remoteChief = { ...sendChief, environment: "chief-env" };
+    configureChief(remoteChief, [sendPeer]);
+
+    assertWorkerSendModes(send(remoteChief.environment), remoteChief.thread);
+    assertSendAllowed(send("other-env")(sendInput(remoteChief.thread, "auto")), "auto");
+    assertWorkerSendModes(send("other-env"), sendPeer);
+
+    assertWorkerSendModes(send(), sendParent);
+    assertWorkerSendModes(send(sendChief.environment), sendParent);
+    assertSendAllowed(send("other-env")(sendInput(sendParent, "auto")), "auto");
+  });
+
   test("the Chief inbox requires one final footer and leaves other destinations alone", () => {
     const env = t3Env("manager-thread");
     const call = (message, input = {}) => invoke(JSON.stringify({
@@ -2690,13 +2709,15 @@ describe("policy hook", () => {
 
     test("Antigravity Worker sends to configured Managers and a T3 parent require queue mode", () => {
       fs.writeFileSync(path.join(env.T3CODE_HOME, "userdata/environment-id"), "env-1\n");
-      const sendTool = (thread) => (input) => antigravity(call("t3_thread_send", input), { ...env, T3CODE_THREAD_ID: thread });
+      const sendTool = (thread, name = "mcp_t3-code_t3_thread_send") => (args) =>
+        antigravity({ name, args }, { ...env, T3CODE_THREAD_ID: thread });
       const worker = sendTool(child);
       configureChief(sendChief, [sendPeer]);
       for (const target of [sendPeer, sendChief.thread]) assertWorkerSendModes(worker, target);
       for (const mode of [undefined, "auto", "steer"]) assertSendAllowed(sendTool(manager)(sendInput(sendPeer, mode)), mode);
       configureChief(sendChief, []);
       assertWorkerSendModes(worker, manager);
+      assertWorkerSendModes(sendTool(child, "t3_thread_send"), manager);
     });
 
     test("Antigravity bot browser grants reset without releasing the profile binding", () => {

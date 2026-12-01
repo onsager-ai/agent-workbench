@@ -262,12 +262,16 @@ function finalFooter(message) {
   if (entries.length === Object.keys(fields).length) return fields;
 }
 
+function explicitSendEnvironment(input) {
+  return typeof input.environmentId === "string" ? input.environmentId.trim() : "";
+}
+
 function chiefInboxBlocks(workers, input) {
   if (!workers || typeof input?.threadId !== "string") return false;
   let chief;
   try { chief = JSON.parse(fs.readFileSync(workers, "utf8")).base.policy.chief_pm; } catch { return false; }
   if (!chief || input.threadId.trim() !== chief.thread) return false;
-  const targetEnvironment = (typeof input.environmentId === "string" && input.environmentId.trim()) || t3Identity()?.[0];
+  const targetEnvironment = explicitSendEnvironment(input) || t3Identity()?.[0];
   if (targetEnvironment !== chief.environment) return false;
   const footer = finalFooter(input.message);
   if (["decision-request", "blocked", "alert"].includes(footer?.kind)) return false;
@@ -275,12 +279,17 @@ function chiefInboxBlocks(workers, input) {
   return !(footer?.kind === "result" && footer.re?.startsWith(prefix) && /^[1-9]\d*$/.test(footer.re.slice(prefix.length)));
 }
 
-function isManagerSendTarget(workers, event, target, caller) {
-  if (target === caller?.parentThreadId) return true;
+function isManagerSendTarget(workers, event, input, targetThread, caller) {
+  const explicitEnvironment = explicitSendEnvironment(input);
+  const localEnvironment = t3Identity()?.[0];
+  const targetEnvironment = explicitEnvironment || localEnvironment;
+  if ((!explicitEnvironment || explicitEnvironment === localEnvironment) && targetThread === caller?.parentThreadId) return true;
   if (!workers) return false;
   try {
     const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
-    return config.policy.manager_threads?.includes(target) || config.policy.chief_pm?.thread === target;
+    const chief = config.policy.chief_pm;
+    return config.policy.manager_threads?.includes(targetThread) ||
+      (chief && targetEnvironment === chief.environment && targetThread === chief.thread);
   } catch {
     return false;
   }
@@ -2229,7 +2238,7 @@ async function main() {
         if (!agy && (!codex || !mainLoop || workerContext)) caller ??= await t3Thread(thread);
         const sendingWorker = !mainLoop || workerContext || caller?.relationship === "subagent";
         const target = typeof args?.threadId === "string" ? args.threadId.trim() : "";
-        if (sendingWorker && target && args.mode !== "queue" && isManagerSendTarget(workers, event, target, caller)) {
+        if (sendingWorker && target && args.mode !== "queue" && isManagerSendTarget(workers, event, args, target, caller)) {
           role = "worker";
           emitPreToolUse("deny", 'Worker sends to a Manager must use mode: "queue" so they never steer a Manager turn ' +
             'or cancel an open question. Retry with mode: "queue".', RULE.workerSendMode);
