@@ -195,6 +195,12 @@ function readLegacySequence(directory, thread) {
   const file = path.join(directory, name);
   if (path.dirname(file) !== directory) return "";
   try {
+    const stat = fs.lstatSync(directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return "";
+  } catch {
+    return "";
+  }
+  try {
     if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return "";
     const flag = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
     const text = fs.readFileSync(file, { encoding: "utf8", flag }).trim();
@@ -520,8 +526,9 @@ function resolveGitContext(event, gitCwd, cdCwd) {
 }
 
 function branchFromHead(directory) {
-  if (!fs.statSync(directory, { throwIfNoEntry: false })?.isDirectory()) return null;
-  for (let candidate = directory;; candidate = path.dirname(candidate)) {
+  const resolved = resolvePath(directory);
+  if (!fs.statSync(resolved, { throwIfNoEntry: false })?.isDirectory()) return null;
+  for (let candidate = resolved;; candidate = path.dirname(candidate)) {
     const dotGit = path.join(candidate, ".git");
     const entry = fs.statSync(dotGit, { throwIfNoEntry: false });
     if (entry) {
@@ -1688,12 +1695,28 @@ function isOneShotGithubRead(command) {
 }
 
 // A skills-only update can leave an older CLI installed that still sends messages.
-const isEscalationSend = (word) => word === "--send" || word.startsWith("--send=");
+const ESCALATION_VALUE_OPTIONS = new Set(["--kind", "--summary", "--option", "--deadline", "--lane", "--source-thread", "--re", "--home"]);
+
+function hasEscalationSend(args) {
+  let index = 0;
+  while (["--home", "--skills-cmd"].includes(args[index]) && args[index + 1]) index += 2;
+  if (args[index++] !== "escalate") return false;
+  for (; index < args.length; index++) {
+    const word = args[index];
+    if (word === "--") break;
+    if (word === "--send" || word.startsWith("--send=")) return true;
+    if (ESCALATION_VALUE_OPTIONS.has(word)) {
+      if (args[index + 1] === "--") break;
+      index++;
+    }
+  }
+  return false;
+}
 
 function isReadOnlyWorkbenchCommand(command, nativeWindows) {
   if (/^[ \t]*(?:agent-workbench|awb)[ \t]+(?:workers|version|(?:status|lanes)(?:[ \t]+--json)?|ops[ \t]+thermal[ \t]+now)[ \t]*(?![\s\S])/.test(command)) return true;
   const escalation = nativeWindows ? WINDOWS_ESCALATION_READ : ESCALATION_READ;
-  return escalation.test(command) && !shlex(command, true, false, false, nativeWindows).slice(2).some(isEscalationSend);
+  return escalation.test(command) && !hasEscalationSend(shlex(command, true, false, false, nativeWindows).slice(1));
 }
 
 // A single argv-style command. Quoted text may contain shell punctuation, but
@@ -1731,7 +1754,7 @@ function mutatingBash(command, allowMemoryRedirect = false) {
         (["npm", "pnpm", "yarn"].includes(program) && ["install", "publish"].includes(operation)) ||
         (program === "pip" && operation === "install") ||
         (program === "gh" && (operation === "api" || (operation === "run" && args[0] === "download"))) ||
-        (["awb", "agent-workbench"].includes(program) && operation === "escalate" && args.some(isEscalationSend)) ||
+        (["awb", "agent-workbench"].includes(program) && hasEscalationSend(statement.slice(1))) ||
         (program === "ssh" && words.length > 2)) return true;
   }
   return false;
