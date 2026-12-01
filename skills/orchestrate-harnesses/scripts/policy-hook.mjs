@@ -38,7 +38,7 @@ const RULE = {
   readOnlyWorker: "read-only-worker", workerSecret: "worker-secret", prWatchTarget: "pr-watch-target", workerAutomation: "worker-automation",
   workerEnvironmentLink: "worker-environment-link",
   unknownAutomation: "unknown-automation", oneShotJob: "one-shot-job", oneShotState: "one-shot-state", policyError: "policy-error",
-  chiefInbox: "chief-inbox",
+  chiefInbox: "chief-inbox", workerSendMode: "worker-send-mode",
 };
 const T3_MODEL = "Set target.model (and effort in target.options) for the Worker tier you chose " +
   "before dispatching with delegate_task.";
@@ -273,6 +273,17 @@ function chiefInboxBlocks(workers, input) {
   if (["decision-request", "blocked", "alert"].includes(footer?.kind)) return false;
   const prefix = footerIdPrefix(chief.thread);
   return !(footer?.kind === "result" && footer.re?.startsWith(prefix) && /^[1-9]\d*$/.test(footer.re.slice(prefix.length)));
+}
+
+function isManagerSendTarget(workers, event, target, caller) {
+  if (target === caller?.parentThreadId) return true;
+  if (!workers) return false;
+  try {
+    const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
+    return config.policy.manager_threads?.includes(target) || config.policy.chief_pm?.thread === target;
+  } catch {
+    return false;
+  }
 }
 
 // Port of Python shlex (posix mode, punctuation_chars=";|&()\n", whitespace " \t\r", commenters "#").
@@ -2210,11 +2221,25 @@ async function main() {
         "A Bash command that changes files or state", stateFile);
     }
     if (!decision && typeof tool === "string" && tool.endsWith("t3_thread_send")) {
-      if (mainLoop && !workerContext && /^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send$/.test(normalizedTool) &&
-          chiefInboxBlocks(workers, args)) {
-        emitPreToolUse("deny", "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, " +
-          "or kind=result with re in Chief PM's WB_MSG ID format. Record routine status and heartbeats in Ostrom or your own thread.", RULE.chiefInbox);
-        return;
+      if (/^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send$/.test(normalizedTool)) {
+        let caller = agyThread ?? codexThread;
+        if (codex && (sessionEnrolled || !codexTopLevel)) {
+          caller = await t3Thread(event.session_id, { sessionDriver: "codex" });
+        }
+        if (!agy && (!codex || !mainLoop || workerContext)) caller ??= await t3Thread(thread);
+        const sendingWorker = !mainLoop || workerContext || caller?.relationship === "subagent";
+        const target = typeof args?.threadId === "string" ? args.threadId.trim() : "";
+        if (sendingWorker && target && args.mode !== "queue" && isManagerSendTarget(workers, event, target, caller)) {
+          role = "worker";
+          emitPreToolUse("deny", 'Worker sends to a Manager must use mode: "queue" so they never steer a Manager turn ' +
+            'or cancel an open question. Retry with mode: "queue".', RULE.workerSendMode);
+          return;
+        }
+        if (mainLoop && !workerContext && chiefInboxBlocks(workers, args)) {
+          emitPreToolUse("deny", "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, " +
+            "or kind=result with re in Chief PM's WB_MSG ID format. Record routine status and heartbeats in Ostrom or your own thread.", RULE.chiefInbox);
+          return;
+        }
       }
       const stamped = stampFooter(args, workers ? path.dirname(workers) : null);
       if (stamped) emitUpdate(stamped, { message: stamped.message });

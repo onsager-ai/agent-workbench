@@ -114,9 +114,9 @@ describe("policy hook", () => {
     return path.join(directory, "wbmsg", createHash("sha256").update(thread).digest("hex") + ".seq");
   }
 
-  function configureChief(chief) {
+  function configureChief(chief, manager_threads) {
     const overlay = path.join(directory, "chief-workers.yml");
-    fs.writeFileSync(overlay, JSON.stringify({ policy: { chief_pm: chief } }));
+    fs.writeFileSync(overlay, JSON.stringify({ policy: { chief_pm: chief, manager_threads } }));
     bundle = workerBundle(WORKERS, [overlay]);
     fs.writeFileSync(workers, JSON.stringify(bundle));
   }
@@ -146,6 +146,47 @@ describe("policy hook", () => {
       db.close();
     }
   }
+
+  const sendChief = { environment: "env-1", thread: "chief-thread" };
+  const sendPeer = "manager-peer";
+  const sendParent = "manager-parent";
+  const sendInput = (threadId, mode) => ({
+    threadId, ...(mode === undefined ? {} : { mode }), message: "Finished.\n\n-- WB_MSG kind=alert",
+  });
+
+  function assertSendAllowed(result, mode) {
+    assert.equal(result?.permissionDecision ?? result?.decision ?? "allow", "allow");
+    const input = result?.updatedInput ?? result?.overwrite;
+    assert.match(input?.message, /-- WB_MSG from=env-1\//);
+    if (result.updatedInput) assert.equal(result.updatedInput.mode, mode);
+  }
+
+  function assertWorkerSendModes(sendTool, target) {
+    for (const mode of [undefined, "auto", "steer", "restart"]) {
+      const result = sendTool(sendInput(target, mode));
+      assert.equal(result?.permissionDecision ?? result?.decision, "deny", `${target}: ${mode}`);
+      assert.match(result.permissionDecisionReason ?? result.reason, /Retry with mode: "queue"\./);
+      assert.equal(denialEntries().at(-1).rule, "worker-send-mode");
+    }
+    assertSendAllowed(sendTool(sendInput(target, "queue")), "queue");
+  }
+
+  test("Claude Worker sends to configured Managers and a T3 parent require queue mode", () => {
+    const env = { ...t3Env("claude-child"), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    mapT3Sessions(env.T3CODE_HOME, "claude-child", { relationshipToParent: "subagent", parentThreadId: sendParent }, [], "claude");
+    const call = (tool_name, hookEnv, agent_id) => (tool_input) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: "claude-session", tool_name, tool_input, agent_id,
+    }), hookEnv);
+    const worker = call("mcp__t3-code__t3_thread_send", env, "native-worker");
+    configureChief(sendChief, [sendPeer]);
+    for (const target of [sendPeer, sendChief.thread]) assertWorkerSendModes(worker, target);
+    assertSendAllowed(worker(sendInput("unrelated-thread", "auto")), "auto");
+    const manager = call("t3_thread_send", t3Env("claude-manager"));
+    for (const mode of [undefined, "auto", "steer"]) assertSendAllowed(manager(sendInput(sendPeer, mode)), mode);
+    configureChief(sendChief, []);
+    assertWorkerSendModes(worker, sendParent);
+    assertWorkerSendModes(call("t3_thread_send", env), sendParent);
+  });
 
   test("the Chief inbox requires one final footer and leaves other destinations alone", () => {
     const env = t3Env("manager-thread");
@@ -2647,6 +2688,17 @@ describe("policy hook", () => {
       }
     });
 
+    test("Antigravity Worker sends to configured Managers and a T3 parent require queue mode", () => {
+      fs.writeFileSync(path.join(env.T3CODE_HOME, "userdata/environment-id"), "env-1\n");
+      const sendTool = (thread) => (input) => antigravity(call("t3_thread_send", input), { ...env, T3CODE_THREAD_ID: thread });
+      const worker = sendTool(child);
+      configureChief(sendChief, [sendPeer]);
+      for (const target of [sendPeer, sendChief.thread]) assertWorkerSendModes(worker, target);
+      for (const mode of [undefined, "auto", "steer"]) assertSendAllowed(sendTool(manager)(sendInput(sendPeer, mode)), mode);
+      configureChief(sendChief, []);
+      assertWorkerSendModes(worker, manager);
+    });
+
     test("Antigravity bot browser grants reset without releasing the profile binding", () => {
       configureBrowser();
       const open = call("preview_open", { profileId: BOT, url: BOT_URL, reuseExistingTab: false });
@@ -3752,6 +3804,33 @@ describe("policy hook", () => {
           assert.equal(tool(session, `${prefix}t3_environment_links`, {}, details), null);
         }
       }
+    });
+
+    test("Codex Worker sends to configured Managers and a T3 parent require queue mode", () => {
+      const { T3CODE_HOME } = t3Env();
+      const lineage = { relationshipToParent: "subagent", parentThreadId: sendParent };
+      mapCodexSessions("codex-child", lineage, ["t3-worker"]);
+      const fork = { ...lineage, relationshipToParent: "fork" };
+      mapCodexSessions("codex-brief", fork, ["brief-worker"]);
+      mapCodexSessions("codex-exec", fork, []);
+      enrol("manager", "brief-worker");
+      prompt("manager");
+      prompt("brief-worker", "Role: Worker\nRun the assigned task.");
+      const sendTool = (session, name, T3CODE_THREAD_ID) => (tool_input) =>
+        event("PreToolUse", session, { tool_name: name, tool_input }, { T3CODE_HOME, T3CODE_THREAD_ID });
+      const workers = [
+        sendTool("t3-worker", "mcp__t3_code__t3_thread_send", "codex-launch"),
+        sendTool("brief-worker", "mcp__t3_code_direct__t3_thread_send", "codex-brief-launch"),
+        sendTool("unenrolled", "t3_thread_send", "codex-exec"),
+      ];
+      configureChief(sendChief, [sendPeer]);
+      for (const sendWorker of workers) {
+        for (const target of [sendPeer, sendChief.thread]) assertWorkerSendModes(sendWorker, target);
+      }
+      const manager = sendTool("manager", "mcp__t3_code_direct__t3_thread_send", "codex-manager");
+      for (const mode of [undefined, "auto", "steer"]) assertSendAllowed(manager(sendInput(sendPeer, mode)), mode);
+      configureChief(sendChief, []);
+      for (const sendWorker of workers) assertWorkerSendModes(sendWorker, sendParent);
     });
 
     test("Codex browsers require a current enrolled non-Worker Manager turn", () => {
