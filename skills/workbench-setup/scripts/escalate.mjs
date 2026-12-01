@@ -12,7 +12,7 @@ Options:
   --option <label>       Repeat 2–5 times, up to 40 characters each (first is recommended)
   --deadline <time>      Optional UTC deadline as YYYY-MM-DDTHH:MM:SSZ
   --lane <name>          Lane name (defaults to the current directory name)
-  --source-thread <id>   Sender thread (defaults to T3CODE_THREAD_ID or T3_THREAD_ID)
+  --source-thread <id>   Sender thread (defaults to T3CODE_THREAD_ID, then T3_THREAD_ID for formatting)
   --re <id>              Related WB_MSG ID (defaults to "none")
   --home <path>          Use a selected home directory for formatting
   --json                 Print the target, payload and message as JSON
@@ -21,7 +21,8 @@ Options:
 
 The summary must contain 1–300 characters. Summaries and labels must be
 single-line text without control characters. Decisions require options.
-The recipient comes from policy.chief_pm in the installed workers.json.`;
+The recipient comes from policy.chief_pm in the installed workers.json.
+Delivery requires T3CODE_THREAD_ID and a footer stamped by the installed policy hook.`;
 
 const footerKinds = new Map([
   ["decision", "decision-request"],
@@ -77,7 +78,15 @@ function buildEscalation(flags, environment) {
       throw new Error("--deadline must be a valid UTC time as YYYY-MM-DDTHH:MM:SSZ");
     }
   }
-  const sourceThreadId = flags["source-thread"] ?? (process.env.T3CODE_THREAD_ID || process.env.T3_THREAD_ID || null);
+  const nativeThread = process.env.T3CODE_THREAD_ID?.trim();
+  const sourceOverride = flags["source-thread"];
+  if (flags.send) {
+    if (!nativeThread) throw new Error("--send requires T3CODE_THREAD_ID");
+    if (sourceOverride !== undefined && sourceOverride !== nativeThread) {
+      throw new Error("--source-thread must match T3CODE_THREAD_ID with --send");
+    }
+  }
+  const sourceThreadId = sourceOverride ?? (nativeThread || process.env.T3_THREAD_ID || null);
   if (sourceThreadId !== null && !token.test(sourceThreadId)) throw new Error("--source-thread must be a nonblank ID");
   if (!token.test(re)) throw new Error("--re must be a nonblank WB_MSG ID or none");
 
@@ -142,7 +151,7 @@ function verifySendPolicy(home, hookScript, input) {
     throw new Error(unavailable);
   }
 
-  // The standalone PreToolUse event takes the hook's default path, which checks the Chief PM inbox.
+  // Use the standard send policy with an explicit check for a top-level T3 caller.
   const event = {
     hook_event_name: "PreToolUse",
     tool_name: "mcp__t3_code__t3_thread_send",
@@ -150,15 +159,13 @@ function verifySendPolicy(home, hookScript, input) {
     tool_input: input,
   };
   const workers = path.join(workbenchStateDir(home), "workers.json");
-  const result = spawnSync(process.execPath, [script, "--workers", workers], {
+  const result = spawnSync(process.execPath, [script, "--workers", workers, "--escalation"], {
     input: JSON.stringify(event), env: homeEnvironment(home), encoding: "utf8",
   });
   if (result.error || result.status !== 0) {
     const reason = result.stderr?.trim() || result.error?.message || result.signal || `exit ${result.status}`;
     throw new Error(`${unavailable} (${reason})`);
   }
-  if (!result.stdout.trim()) return input.message;
-
   let output;
   try {
     output = JSON.parse(result.stdout)?.hookSpecificOutput;
@@ -170,8 +177,9 @@ function verifySendPolicy(home, hookScript, input) {
     throw new Error(output.permissionDecisionReason || "send policy withheld permission");
   }
   const updatedMessage = output?.updatedInput?.message;
-  if (typeof updatedMessage === "string" && (decision === undefined || decision === "allow")) return updatedMessage;
-  if (decision === "allow" && updatedMessage === undefined) return input.message;
+  // Older hooks can stamp a message without evaluating the escalation caller.
+  if (decision === "allow" && typeof updatedMessage === "string" &&
+      updatedMessage.trim() && updatedMessage !== input.message) return updatedMessage;
   throw new Error(unavailable);
 }
 
@@ -184,7 +192,7 @@ export function runEscalate(args, { home, realHome = os.homedir(), execT3 = spaw
     }
     if (flags.home === "") throw new Error("--home requires a path");
     const selectedHome = path.resolve(flags.home ?? home ?? realHome);
-    if (flags.send && selectedHome !== path.resolve(realHome)) {
+    if (flags.send && path.relative(realHome, selectedHome) !== "") {
       throw new Error("--send requires the current user's home directory. Use --json with a different --home.");
     }
     const environment = localT3Environment();
