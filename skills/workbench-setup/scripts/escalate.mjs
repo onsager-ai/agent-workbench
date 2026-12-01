@@ -34,22 +34,35 @@ const formatTime = (date) => date.toISOString().replace(/\.\d{3}Z$/, "Z");
 const characterCount = (value) => Array.from(value).length;
 
 function parseEscalation(args) {
-  const { values } = parseArgs({
-    args,
-    options: {
-      kind: { type: "string" },
-      summary: { type: "string" },
-      option: { type: "string", multiple: true, default: [] },
-      deadline: { type: "string" },
-      lane: { type: "string", default: path.basename(process.cwd()) || "unknown" },
-      "source-thread": { type: "string" },
-      re: { type: "string", default: "none" },
-      home: { type: "string" },
-      json: { type: "boolean" },
-      send: { type: "boolean" },
-      help: { type: "boolean", short: "h" },
-    },
-  });
+  const options = {
+    kind: { type: "string" },
+    summary: { type: "string" },
+    option: { type: "string", multiple: true, default: [] },
+    deadline: { type: "string" },
+    lane: { type: "string", default: path.basename(process.cwd()) || "unknown" },
+    "source-thread": { type: "string" },
+    re: { type: "string", default: "none" },
+    home: { type: "string" },
+    json: { type: "boolean" },
+    help: { type: "boolean", short: "h" },
+  };
+  const isSend = (arg) => arg === "--send" || arg?.startsWith("--send=");
+  const normalizedArgs = [...args];
+  for (let index = 0; index < normalizedArgs.length; index++) {
+    const arg = normalizedArgs[index];
+    if (arg === "--") break;
+    if (isSend(arg)) {
+      throw new Error("--send is no longer supported. Use awb escalate --json and pass target.environmentId, target.threadId, and message to MCP t3_thread_send.");
+    }
+    if (arg.startsWith("--") && options[arg.slice(2)]?.type === "string") {
+      const value = normalizedArgs[index + 1];
+      if (value === "--") break;
+      // parseArgs requires equals syntax for values that look like options.
+      if (isSend(value)) normalizedArgs.splice(index, 2, `${arg}=${value}`);
+      else index++;
+    }
+  }
+  const { values } = parseArgs({ args: normalizedArgs, options });
   return values;
 }
 
@@ -133,9 +146,6 @@ export function runEscalate(args, { home } = {}) {
     if (flags.help) {
       console.log(escalateHelp);
       return 0;
-    }
-    if (flags.send) {
-      throw new Error("--send is no longer supported. Use awb escalate --json and pass target.environmentId, target.threadId, and message to MCP t3_thread_send.");
     }
     if (flags.home === "") throw new Error("--home requires a path");
     const selectedHome = path.resolve(flags.home ?? home ?? os.homedir());

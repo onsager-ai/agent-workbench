@@ -1687,9 +1687,13 @@ function isOneShotGithubRead(command) {
   }
 }
 
+// A skills-only update can leave an older CLI installed that still sends messages.
+const isEscalationSend = (word) => word === "--send" || word.startsWith("--send=");
+
 function isReadOnlyWorkbenchCommand(command, nativeWindows) {
   if (/^[ \t]*(?:agent-workbench|awb)[ \t]+(?:workers|version|(?:status|lanes)(?:[ \t]+--json)?|ops[ \t]+thermal[ \t]+now)[ \t]*(?![\s\S])/.test(command)) return true;
-  return nativeWindows ? WINDOWS_ESCALATION_READ.test(command) : ESCALATION_READ.test(command);
+  const escalation = nativeWindows ? WINDOWS_ESCALATION_READ : ESCALATION_READ;
+  return escalation.test(command) && !shlex(command, true, false, false, nativeWindows).slice(2).some(isEscalationSend);
 }
 
 // A single argv-style command. Quoted text may contain shell punctuation, but
@@ -1727,6 +1731,7 @@ function mutatingBash(command, allowMemoryRedirect = false) {
         (["npm", "pnpm", "yarn"].includes(program) && ["install", "publish"].includes(operation)) ||
         (program === "pip" && operation === "install") ||
         (program === "gh" && (operation === "api" || (operation === "run" && args[0] === "download"))) ||
+        (["awb", "agent-workbench"].includes(program) && operation === "escalate" && args.some(isEscalationSend)) ||
         (program === "ssh" && words.length > 2)) return true;
   }
   return false;

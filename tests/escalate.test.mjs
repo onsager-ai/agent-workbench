@@ -160,6 +160,9 @@ test("--send exits with MCP guidance before validating other flags", (t) => {
   for (const args of [
     ["escalate", "--send"],
     ["escalate", "--send", "--json"],
+    ["escalate", "--send", "--help"],
+    ["escalate", "--send", "--unknown"],
+    ["escalate", "--send=true"],
     ["escalate", "--home", "", "--send"],
     ["--home", home, "escalate", "--send", "--json"],
     ["escalate", "--home", home, "--kind", "alert", ...summary, "--send", "--json"],
@@ -169,6 +172,19 @@ test("--send exits with MCP guidance before validating other flags", (t) => {
     assert.equal(result.stdout, "");
     assert.match(result.stderr, sendGuidance);
   }
+});
+
+test("only the --send flag triggers migration guidance", (t) => {
+  const { run } = fixture(t);
+  for (const value of ["--send", "--send=true"]) {
+    const result = run("--kind", "alert", "--summary", value, "--json");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).payload.summary, value);
+  }
+  const positional = run("--kind", "alert", ...summary, "--", "--send");
+  assert.equal(positional.status, 1);
+  assert.match(positional.stderr, /Unexpected argument/);
+  assert.doesNotMatch(positional.stderr, sendGuidance);
 });
 
 test("--send does not launch a subprocess", (t) => {

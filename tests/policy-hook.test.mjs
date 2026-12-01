@@ -2911,6 +2911,13 @@ describe("policy hook", () => {
       }
       for (const [name, key] of [["Bash", "command"], ["exec_command", "command"], ["exec_command", "cmd"]]) {
         const shell = (command, agent = reader) => tool("native-child", name, { [key]: command, workdir: directory }, agent);
+        const escalation = "awb escalate --kind alert --summary 'Service is down'";
+        assert.equal(shell(`${escalation} --json`), null);
+        for (const flag of ["--send", "--send --json", "--send=true"]) {
+          const decision = shell(`${escalation} ${flag}`);
+          assert.equal(decision?.permissionDecision, "deny", flag);
+          assert.match(decision.permissionDecisionReason, readOnlyDenial, flag);
+        }
         for (const command of shellWrites) {
           assert.match(shell(command).permissionDecisionReason, readOnlyDenial);
           assert.equal(shell(command, { ...reader, agent_type: "writer" }), null, command);
@@ -3199,16 +3206,28 @@ describe("policy hook", () => {
       prompt("manager");
       const args = "escalate --kind alert --summary 'Service is down' --json";
       const command = `awb ${args}`;
+      const sendCommands = [
+        "awb escalate --kind alert --summary 'Service is down' --send",
+        "awb escalate --kind alert --summary 'Service is down' --send --json",
+        "agent-workbench escalate --send=true --kind alert --summary 'Service is down'",
+      ];
       for (const read of [command, "awb escalate --help", `agent-workbench ${args}`]) {
         assert.equal(bash("manager", read), null, read);
       }
-      for (const write of [`${command} > out.json`, `${command} | cat`, `${command} && pwd`,
+      for (const write of [...sendCommands, `${command} > out.json`, `${command} | cat`, `${command} && pwd`,
         'awb escalate --summary "$(touch out.json)" --json']) {
-        assert.match(bash("manager", write).permissionDecisionReason, /Manager work approval/, write);
+        const decision = bash("manager", write);
+        assert.equal(decision?.permissionDecision, "deny", write);
+        assert.match(decision.permissionDecisionReason, /Manager work approval/, write);
       }
       if (windows) {
         const call = (cmd) => tool("manager", "exec_command", { cmd, workdir: directory });
         assert.equal(call(`AWB.CMD ${args}`), null);
+        for (const send of sendCommands) {
+          const decision = call(send);
+          assert.equal(decision?.permissionDecision, "deny", send);
+          assert.match(decision.permissionDecisionReason, /Manager work approval/, send);
+        }
         assert.match(call('awb escalate --summary "$env:BRIEF" --json').permissionDecisionReason, /Manager work approval/);
       }
     });
