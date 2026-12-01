@@ -520,13 +520,20 @@ function gitCommand(words) {
 
 function resolveGitContext(event, gitCwd, cdCwd) {
   const cwd = event.cwd || process.cwd();
-  if (gitCwd) return path.isAbsolute(gitCwd) ? gitCwd : resolvePath(path.join(cwd, gitCwd));
+  // Joining with path.join would collapse `..` before Git can follow symlinks.
+  if (gitCwd) return path.isAbsolute(gitCwd) ? gitCwd : `${cwd}${path.sep}${gitCwd}`;
   if (cdCwd) return path.isAbsolute(cdCwd) ? cdCwd : resolvePath(path.join(cwd, cdCwd));
   return resolvePath(cwd);
 }
 
 function branchFromHead(directory) {
-  const resolved = resolvePath(directory);
+  let resolved;
+  try {
+    // The JS realpath implementation normalizes `..` before following symlinks.
+    resolved = fs.realpathSync.native(directory);
+  } catch {
+    resolved = resolvePath(directory);
+  }
   if (!fs.statSync(resolved, { throwIfNoEntry: false })?.isDirectory()) return null;
   for (let candidate = resolved;; candidate = path.dirname(candidate)) {
     const dotGit = path.join(candidate, ".git");
@@ -1695,11 +1702,19 @@ function isOneShotGithubRead(command) {
 }
 
 // A skills-only update can leave an older CLI installed that still sends messages.
+const WORKBENCH_GLOBAL_VALUE_OPTIONS = new Set(["--home", "--skills-cmd", "--cwd", "--workspace"]);
+const WORKBENCH_GLOBAL_BOOLEAN_OPTIONS = new Set(["--json", "--antigravity", "--help", "-h"]);
 const ESCALATION_VALUE_OPTIONS = new Set(["--kind", "--summary", "--option", "--deadline", "--lane", "--source-thread", "--re", "--home"]);
 
 function hasEscalationSend(args) {
   let index = 0;
-  while (["--home", "--skills-cmd"].includes(args[index]) && args[index + 1]) index += 2;
+  while (index < args.length) {
+    const word = args[index];
+    const [flag] = word.split("=", 1);
+    if (WORKBENCH_GLOBAL_VALUE_OPTIONS.has(flag)) index += word === flag ? 2 : 1;
+    else if (WORKBENCH_GLOBAL_BOOLEAN_OPTIONS.has(word)) index++;
+    else break;
+  }
   if (args[index++] !== "escalate") return false;
   for (; index < args.length; index++) {
     const word = args[index];

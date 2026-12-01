@@ -2025,25 +2025,28 @@ describe("policy hook", () => {
   const assertAllowed = (command, cwd) => assert.equal(bashDecision(command, cwd), null, command);
 
   test("path-qualified Git protects main when Git is off PATH", async (t) => {
-    const repository = makeGitRepo(path.join(directory, "main repo"), "main");
+    // The nested test runs beforeEach again, so keep this test's fixture directory.
+    const cwd = directory;
+    const repository = makeGitRepo(path.join(cwd, "main repo"), "main");
     const gitPath = execFileSync(windows ? "where.exe" : "which", ["git"], { encoding: "utf8" }).trim().split(/\r?\n/)[0];
-    const emptyPath = path.join(directory, "empty-path");
+    const emptyPath = path.join(cwd, "empty-path");
     fs.mkdirSync(emptyPath);
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== "path"));
     env.PATH = emptyPath;
     assert.equal(spawnSync("git", ["--version"], { env }).error?.code, "ENOENT");
 
     const commit = (executable, target) => invoke(JSON.stringify({
-      tool_name: windows ? "PowerShell" : "Bash", cwd: directory,
+      tool_name: windows ? "PowerShell" : "Bash", cwd,
       tool_input: { command: `${windows ? "& " : ""}"${executable}" -C "${target}" commit -m x` },
     }), env);
     const subdirectory = path.join(repository, "nested");
     fs.mkdirSync(subdirectory);
-    const relativeSubdirectory = path.relative(directory, subdirectory);
+    const relativeSubdirectory = path.relative(cwd, subdirectory);
     assert.match(commit(gitPath, relativeSubdirectory)?.permissionDecisionReason, /local main branch is protected/);
+    assert.equal(commit(gitPath, "missing-directory"), null);
 
-    await t.test("absolute -C follows a directory link into the repository", (t) => {
-      const alias = path.join(directory, "nested-link");
+    await t.test("-C follows a directory link into the repository", (t) => {
+      const alias = path.join(cwd, "nested-link");
       try {
         fs.symlinkSync(subdirectory, alias, windows ? "junction" : "dir");
       } catch (error) {
@@ -2051,21 +2054,27 @@ describe("policy hook", () => {
         return t.skip("Directory links require additional privileges on this host.");
       }
       assert.match(commit(gitPath, alias)?.permissionDecisionReason, /local main branch is protected/);
+      // POSIX resolves the symlink before `..`; Windows normalizes the path first.
+      if (!windows) {
+        for (const target of [`${path.relative(cwd, alias)}/..`, `${alias}/..`]) {
+          assert.match(commit(gitPath, target)?.permissionDecisionReason, /local main branch is protected/, target);
+        }
+      }
     });
 
     if (!windows) {
-      const untrustedGit = path.join(directory, "git");
-      const marker = path.join(directory, "untrusted-git-ran");
+      const untrustedGit = path.join(cwd, "git");
+      const marker = path.join(cwd, "untrusted-git-ran");
       fs.writeFileSync(untrustedGit, `#!/bin/sh\nprintf main > ${shellQuote(marker)}\nprintf 'main\\n'\n`, { mode: 0o755 });
       assert.match(commit(untrustedGit, relativeSubdirectory)?.permissionDecisionReason, /local main branch is protected/);
       assert.equal(fs.existsSync(marker), false);
     }
 
-    const worktree = path.join(directory, "linked repo");
+    const worktree = path.join(cwd, "linked repo");
     execFileSync("git", ["-C", repository, "switch", "-c", "feature"], { stdio: "pipe" });
     execFileSync("git", ["-C", repository, "worktree", "add", worktree, "main"], { stdio: "pipe" });
-    assert.match(commit(gitPath, path.relative(directory, worktree))?.permissionDecisionReason, /local main branch is protected/);
-    assert.equal(commit(gitPath, path.relative(directory, repository)), null);
+    assert.match(commit(gitPath, path.relative(cwd, worktree))?.permissionDecisionReason, /local main branch is protected/);
+    assert.equal(commit(gitPath, path.relative(cwd, repository)), null);
   });
 
   test("checkout and switch protection", () => {
@@ -2953,7 +2962,15 @@ describe("policy hook", () => {
           assert.equal(decision?.permissionDecision, "deny", flag);
           assert.match(decision.permissionDecisionReason, readOnlyDenial, flag);
         }
-        assert.match(shell(`awb --home . ${args} --send`).permissionDecisionReason, readOnlyDenial);
+        if (!windows || name === "Bash") {
+          for (const prefix of ["--home .", "--home=.", "--skills-cmd tool", "--skills-cmd=tool",
+            "--cwd 'some dir'", "--cwd='some dir'", "--json", "--antigravity", "--home=. --cwd . --json"]) {
+            const command = `awb ${prefix} ${args} --send`;
+            assert.match(shell(command)?.permissionDecisionReason, readOnlyDenial, command);
+          }
+          assert.equal(shell("awb --home=. escalate --kind alert --summary '--send' --json"), null);
+          assert.equal(shell(`awb --cwd=. -- ${args} --send`), null);
+        }
         for (const command of shellWrites) {
           assert.match(shell(command).permissionDecisionReason, readOnlyDenial);
           assert.equal(shell(command, { ...reader, agent_type: "writer" }), null, command);
