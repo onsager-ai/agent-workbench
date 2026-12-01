@@ -13,7 +13,7 @@ Run `awb trust` to review Codex hooks and `awb status` to check setup. For setup
 
 ## What you get
 
-**Lower model bills without thinking about it.** Workers start on Haiku and move to Sonnet only when the task calls for it, and the Manager has to record why. Opus runs only after you approve it for that task, and a hook enforces that rule. You can add Codex models (Luna, Sol) or your own company's models as extra tiers.
+**Lower model bills without thinking about it.** Workers start at the cheapest tier suited to the task. The Manager records why it moves up the ladder, and a hook enforces approval for Opus. You can add your own models as extra tiers.
 
 **Work you can trust when it says "done".** The Manager writes each Worker a brief, reviews what comes back, and reports the branch, commit and CI result it actually checked. Workers are told not to start their own sub-agents, and a hook warns when a Worker ran on a different model than the one requested.
 
@@ -40,7 +40,7 @@ Run `awb trust` to review Codex hooks and `awb status` to check setup. For setup
 
 1. **The session you talk to is the Manager.** It uses the model you picked. Small questions and routine edits it handles itself.
 2. **Substantial work goes to Workers.** Workers are your harness's built-in subagents (`haiku`, `sonnet`, `opus` in Claude Code), so they inherit its permissions and sandbox. Independent pieces run in parallel.
-3. **The Worker ladder picks the model.** It starts at the lowest level that fits the task kind. Moving up needs evidence of the reason, and L3 needs your approval. After two failed rework rounds the Manager comes back to you instead of trying again.
+3. **The Worker ladder picks the model.** The base ladder starts with `haiku` at L1, `sonnet` at L2, and `opus` at L3. The default `codex` profile tries `luna` first at L1 and `sol` first at L2. L3 needs your approval. The shipped limit is 2 automatic rework attempts (`policy.max_auto_rework`). If those attempts fail, the Manager comes back to you.
 4. **The Manager verifies before reporting.** It uses the Worker’s report and final `Outcome` line to verify the branch, commit and CI result.
 5. **A policy hook backs up the rules.** It runs on subagent dispatch, shell commands, T3 delegation and turn end in Claude Code, and on the same events in Codex after you run `awb trust`.
 

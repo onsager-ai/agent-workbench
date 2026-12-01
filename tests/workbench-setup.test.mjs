@@ -1305,6 +1305,161 @@ describe("workbench setup", () => {
     assert.match(f.run("workers", [], false).stderr, /symlink/);
   });
 
+  test("personal worker fragments resolve in filename order like a monolithic file", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const personal = f.personalFile("workers.yml");
+    const first = f.personalFile("workers.d/a.yml");
+    const last = f.personalFile("workers.d/z.yml");
+    const installed = path.join(f.state, "workers.json");
+    const entry = (id) => {
+      const thread = `example-thread-${id}`;
+      return {
+        schedules: [{ thread, name: "Daily check", schedule: { type: "fixed_time", timeOfDay: "09:00" } }],
+        manager_threads: [thread],
+        manager_model_pairs: [{ thread, model: "example/model" }],
+      };
+    };
+    const base = entry("base");
+    const a = entry("a");
+    const z = entry("z");
+    const policy = Object.fromEntries(Object.keys(base).map((key) => [key, [...base[key], ...a[key], ...z[key]]]));
+    f.write(personal, JSON.stringify({ policy: base }));
+    f.write(last, JSON.stringify({ policy: z }));
+    f.write(first, JSON.stringify({ version: 2, policy: a }));
+    f.write(f.personalFile("workers.d/ignored.yaml"), "invalid: true");
+    f.write(f.personalFile("workers.d/nested.yml/ignored.yml"), "invalid: true");
+    f.run("install");
+    const assembled = read(installed);
+    const effective = JSON.parse(f.run("workers").stdout);
+    for (const [key, entries] of Object.entries(policy)) {
+      assert.deepEqual(effective.policy[key], entries);
+      assert.deepEqual(f.json(installed).base.policy[key], entries);
+    }
+    assert.deepEqual(JSON.parse(f.run("status").stdout).personal_package.applied_files,
+      ["workers.yml", "workers.d/a.yml", "workers.d/z.yml"]);
+
+    fs.unlinkSync(first);
+    fs.unlinkSync(last);
+    f.write(personal, JSON.stringify({ policy }));
+    f.run("install");
+    assert.deepEqual(read(installed), assembled);
+
+    f.write(first, JSON.stringify({ policy: a }));
+    f.write(personal, JSON.stringify({ policy: { manager_threads: base.manager_threads } }));
+    assert.deepEqual(JSON.parse(f.run("workers").stdout).policy.schedules, a.schedules);
+    fs.unlinkSync(personal);
+    assert.deepEqual(JSON.parse(f.run("workers").stdout).policy.manager_threads, a.manager_threads);
+    f.write(f.overridePath, JSON.stringify({ policy: { manager_threads: [] } }));
+    assert.deepEqual(JSON.parse(f.run("workers").stdout).policy.manager_threads, []);
+  });
+
+  test("personal worker fragments reject forbidden keys and invalid list entries", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const setup = new Setup(f.home);
+    const fragment = f.personalFile("workers.d/example.yml");
+    for (const [config, expected] of [
+      [{ profiles: {}, policy: {} }, /unknown keys.*profiles/],
+      [{ tiers: {}, policy: {} }, /unknown keys.*tiers/],
+      [{ routing: {}, policy: {} }, /unknown keys.*routing/],
+      [{ policy: { manager_models: [] } }, /unknown keys.*manager_models/],
+      [{ policy: { chief_pm: {} } }, /unknown keys.*chief_pm/],
+      [{ policy: { max_auto_rework: 1 } }, /unknown keys.*max_auto_rework/],
+      [{ policy: { manager_threads: "example-thread" } }, /manager_threads must be a list/],
+      [{ policy: { manager_model_pairs: [{}] } }, /must contain nonblank thread and model IDs/],
+      [{ policy: { schedules: [{ thread: "example-thread" }] } }, /name must be a nonblank string/],
+      [{ version: 1, policy: {} }, /version must be 2/],
+      [{ version: 2 }, /fragment policy must be a mapping/],
+    ]) {
+      f.write(fragment, JSON.stringify(config));
+      assert.throws(() => setup.workersBundle(), (error) => {
+        assert.ok(error.message.includes(fragment), error.message);
+        assert.match(error.message, expected);
+        return true;
+      });
+    }
+  });
+
+  test("personal worker fragments reject duplicate identities and identify both files", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const setup = new Setup(f.home);
+    const personal = f.personalFile("workers.yml");
+    const first = f.personalFile("workers.d/a.yml");
+    const last = f.personalFile("workers.d/z.yml");
+    const thread = "example-thread";
+    const pair = { thread, model: "example/model" };
+    const schedule = { thread, name: "Daily check", task_id: "example-task", schedule: { type: "fixed_time", timeOfDay: "09:00" } };
+    for (const [key, base, duplicate, identity] of [
+      ["manager_threads", thread, thread, "thread"],
+      ["manager_model_pairs", pair, pair, "thread and model"],
+      ["schedules", schedule, { ...schedule, name: "Another check", thread: "another-thread" }, "task_id"],
+      ["schedules", schedule, { ...schedule, task_id: "another-task" }, "thread and name"],
+      ["schedules", schedule, { thread, name: schedule.name, schedule: schedule.schedule }, "thread and name"],
+    ]) {
+      f.write(personal, JSON.stringify({ policy: { [key]: [base] } }));
+      f.write(last, JSON.stringify({ policy: { [key]: [duplicate] } }));
+      const conflictWith = (previous) => (error) => {
+        assert.ok(error.message.includes(`duplicate policy.${key} ${identity}`), error.message);
+        assert.ok(error.message.includes(last), error.message);
+        assert.ok(error.message.includes(previous), error.message);
+        return true;
+      };
+      assert.throws(() => setup.workersBundle(), conflictWith(personal));
+      fs.renameSync(personal, first);
+      assert.throws(() => setup.workersBundle(), conflictWith(first));
+      fs.unlinkSync(first);
+    }
+  });
+
+  test("personal worker fragments refuse symlinks that escape the personal skill", (t) => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const setup = new Setup(f.home);
+    const outside = path.join(f.temporary, "outside.yml");
+    const fragment = f.personalFile("workers.d/linked.yml");
+    f.write(outside, "policy: {}\n");
+    fs.mkdirSync(path.dirname(fragment), { recursive: true });
+    try {
+      f.linkEntry(outside, fragment);
+    } catch (error) {
+      if (!["EPERM", "EACCES", "ENOSYS", "ENOTSUP"].includes(error.code)) throw error;
+      t.skip(`symlinks unavailable: ${error.code}`);
+      return;
+    }
+    assert.throws(() => setup.workersBundle(), /unexpected file type or symlink/);
+    fs.rmSync(fragment, { recursive: true });
+    fs.rmdirSync(path.dirname(fragment));
+    const outsideDirectory = path.join(f.temporary, "outside");
+    fs.mkdirSync(outsideDirectory);
+    fs.symlinkSync(outsideDirectory, path.dirname(fragment), windows ? "junction" : "dir");
+    assert.throws(() => setup.workersBundle(), /unexpected file type or symlink/);
+  });
+
+  test("install and update regenerate workers.json when a personal fragment changes", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const fragment = f.personalFile("workers.d/example.yml");
+    const installed = path.join(f.state, "workers.json");
+    const config = (thread) => JSON.stringify({ policy: { manager_threads: [thread] } });
+    f.write(fragment, config("example-original"));
+    f.run("install");
+    assert.deepEqual(f.json(installed).base.policy.manager_threads, ["example-original"]);
+    f.write(fragment, config("example-edited"));
+    f.run("install");
+    assert.deepEqual(f.json(installed).base.policy.manager_threads, ["example-edited"]);
+    f.nativeLock();
+    const lockPath = path.join(f.home, ".agents/.skill-lock.json");
+    const lock = f.json(lockPath);
+    lock.skills["workbench-personal"] = { source: "private/personal", sourceType: "git" };
+    f.write(lockPath, JSON.stringify(lock));
+    const command = f.fakeCommand('import fs from "node:fs";\n' +
+      `fs.writeFileSync(${JSON.stringify(fragment)}, ${JSON.stringify(config("example-refreshed"))});\n`);
+    f.run("update", ["--skills-cmd", command]);
+    assert.deepEqual(f.json(installed).base.policy.manager_threads, ["example-refreshed"]);
+  });
+
   test("agents are generated for Claude roles by default", () => {
     const f = new Fixture();
     f.installOrchestration();

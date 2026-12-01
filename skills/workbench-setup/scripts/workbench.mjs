@@ -418,15 +418,62 @@ export function resolveWorkerConfig(config) {
   return result;
 }
 
-export function workerBundle(distributed, overlays = [], home = null) {
-  const load = (file) => {
+const FRAGMENT_POLICY_KEYS = ["schedules", "manager_threads", "manager_model_pairs"];
+
+function personalWorkerConfig(personal, fragments, load) {
+  const config = present(personal) ? load(personal) : {};
+  if (!fragments.length) return config;
+  const sources = [[personal, config.policy ?? {}], ...fragments.map((file) => [file, load(file, true).policy])];
+  config.policy ??= {};
+  for (const key of FRAGMENT_POLICY_KEYS) {
+    const seen = new Map();
+    let combined;
+    for (const [file, policy] of sources) {
+      if (!has(policy, key)) continue;
+      combined ??= [];
+      for (const entry of policy[key]) {
+        let identities;
+        if (key === "schedules") {
+          identities = [["thread and name", [entry.thread, entry.name]]];
+          if (has(entry, "task_id")) identities.push(["task_id", entry.task_id]);
+        } else if (key === "manager_model_pairs") {
+          identities = [["thread and model", [entry.thread, entry.model]]];
+        } else {
+          identities = [["thread", entry]];
+        }
+        for (const [kind, value] of identities) {
+          const identity = JSON.stringify([kind, value]);
+          if (seen.has(identity)) {
+            throw new Conflict(`duplicate policy.${key} ${kind} ${JSON.stringify(value)} in ${file}; already listed in ${seen.get(identity)}`);
+          }
+          seen.set(identity, file);
+        }
+        combined.push(entry);
+      }
+    }
+    if (combined) config.policy[key] = combined;
+  }
+  return config;
+}
+
+export function workerBundle(distributed, overlays = [], home = null, { personal, fragments = [] } = {}) {
+  const load = (file, fragment = false) => {
     let config;
     try {
       config = parseWorkersYaml(read(file).toString("utf8"));
     } catch (error) {
       throw new Conflict(`invalid YAML in ${file}: ${error.message}; correct the file and rerun the command`);
     }
-    validateWorkerShape(config);
+    if (fragment) {
+      try {
+        keys(config, ["version", "policy"], "workers fragment");
+        keys(config.policy, FRAGMENT_POLICY_KEYS, "fragment policy");
+        validateWorkerShape(config);
+      } catch (error) {
+        if (!(error instanceof Conflict)) throw error;
+        throw new Conflict(`${file}: ${error.message}`);
+      }
+    } else validateWorkerShape(config);
     if (has(config, "version") && config.version !== 2) throw new Conflict(`${file}: version must be 2; correct the file and rerun the command`);
     const profiles = has(config, "profiles") ? config.profiles : {};
     keys(profiles, profiles, "profiles");
@@ -443,6 +490,7 @@ export function workerBundle(distributed, overlays = [], home = null) {
     return config;
   };
   let config = load(distributed);
+  if (personal) config = mergeWorkers(config, personalWorkerConfig(personal, fragments, load));
   for (const overlay of overlays) if (present(overlay)) config = mergeWorkers(config, load(overlay));
   if (config.version !== 2) throw new Conflict("workers version must be 2; update workers.yml");
   const base = {};
@@ -1000,6 +1048,7 @@ export class Setup {
     this.models = path.join(orchestration, "workers.yml");
     this.personal = at(".agents/skills/workbench-personal");
     this.personalWorkers = path.join(this.personal, "workers.yml");
+    this.personalWorkersDir = path.join(this.personal, "workers.d");
     this.personalInstructions = path.join(this.personal, "AGENTS.md");
     this.gemini = at(".gemini/AGENTS.md");
     this.workersPath = path.join(this.root, "workers.json");
@@ -1070,14 +1119,26 @@ export class Setup {
     return path.join(this.agents, name + ".md");
   }
 
-  workersBundle({ config = true } = {}) {
+  personalWorkerFragments() {
+    inspect(this.personalWorkersDir, this.home, { directory: true });
+    if (!present(this.personalWorkersDir)) return [];
+    const files = fs.readdirSync(this.personalWorkersDir, { withFileTypes: true })
+      .filter((entry) => entry.name.endsWith(".yml") && !entry.isDirectory())
+      .map((entry) => path.join(this.personalWorkersDir, entry.name)).sort();
+    for (const file of files) inspect(file, this.home);
+    return files;
+  }
+
+  workersBundle({ config = true, fragments } = {}) {
     inspect(this.models, this.home);
     inspect(this.personalWorkers, this.home);
     if (present(this.override)) {
       inspect(this.override, isRelativeTo(this.override, this.home) ? this.home : path.dirname(this.override));
     }
     if (!config || !present(this.models)) return null;
-    return workerBundle(this.models, [this.personalWorkers, this.override], this.home);
+    return workerBundle(this.models, [this.override], this.home, {
+      personal: this.personalWorkers, fragments: fragments ?? this.personalWorkerFragments(),
+    });
   }
 
   resolvedWorkersDrift(state, current) {
@@ -1617,7 +1678,8 @@ export class Setup {
         throw invalid("invalid personal block ownership metadata");
       }
       if (!Array.isArray(need(state, "personal_files"))
-          || state.personal_files.some((name) => !["workers.yml", "AGENTS.md"].includes(name))) {
+          || state.personal_files.some((name) => typeof name !== "string" ||
+            (!["workers.yml", "AGENTS.md"].includes(name) && !/^workers\.d\/[^/]*\.yml$/.test(name)))) {
         throw invalid("invalid personal file metadata");
       }
       const imported = need(state, "claude_import");
@@ -1953,7 +2015,8 @@ export class Setup {
         trustItems.some((item) => item.key === entry.key && item.hash === entry.hash));
       desired = this.desiredAgents();
       this.checkAgents(state, Object.keys(desired));
-      const bundle = this.workersBundle();
+      const fragments = present(this.models) ? this.personalWorkerFragments() : [];
+      const bundle = this.workersBundle({ fragments });
       const workersBytes = bundle ? Buffer.from(dumps(bundle, { indent: 2 }) + "\n") : null;
       const currentWorkers = present(this.workersPath) ? read(this.workersPath) : null;
       const workersDrift = this.resolvedWorkersDrift(state, currentWorkers);
@@ -1974,6 +2037,7 @@ export class Setup {
         schema: 2, version: VERSION, release: RELEASE, template_hash: digest(template),
         personal_block: personalBlock !== null ? { hash: digest(personalBlock), text: personalBlock.toString("utf8") } : null,
         personal_files: [...(bundle && present(this.personalWorkers) ? ["workers.yml"] : []),
+          ...fragments.map((file) => `workers.d/${path.basename(file)}`),
           ...(personalBlock !== null ? ["AGENTS.md"] : [])],
         block_hash: digest(block), block_text: block.toString("utf8"), target: this.target,
         launcher_hash: maintainAlias ? digest(launcher) : null,

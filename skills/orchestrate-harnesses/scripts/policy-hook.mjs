@@ -1560,25 +1560,25 @@ function protectedJobPath(workers) {
   const home = os.homedir();
   const config = process.env.XDG_CONFIG_HOME;
   const installed = path.join(home, ".local/state/agent-workbench");
+  const personal = path.join(home, ".agents/skills/workbench-personal");
   const paths = [workers, path.join(installed, "workers.json"), path.join(installed, "one-shot-claims"),
     path.join(home, ".agents/skills/orchestrate-harnesses/workers.yml"),
-    path.join(home, ".agents/skills/workbench-personal/workers.yml"),
-    path.join(home, ".agents/skills/workbench-personal/automations.yml"),
+    path.join(personal, "workers.yml"), path.join(personal, "workers.d"),
+    path.join(personal, "automations.yml"), path.join(personal, "automations.d"),
     path.join(config && path.isAbsolute(config) ? config : path.join(home, ".config"), "agent-workbench/workers.yml"),
   ].filter(Boolean).flatMap((file) => [path.resolve(file), resolvePath(file)]);
   return (file, cwd, includeAncestor = false) => {
     if (typeof file !== "string" || !file || file.includes("\0")) return false;
-    const target = registeredPath(file, cwd);
-    const pattern = /[*?\[{]/.test(target);
-    return paths.some((entry) => {
+    const targetPath = path.resolve(cwd, expandHome(file));
+    return [targetPath, resolvePath(targetPath)].some((target) => paths.some((entry) => {
       if (containsPath(entry, target) || (includeAncestor && containsPath(target, entry))) return true;
-      if (!pattern) return false;
+      if (!/[*?\[{]/.test(target)) return false;
       // Check a literal glob against protected names without expanding directories.
       for (let candidate = entry; ; candidate = path.dirname(candidate)) {
         if (path.matchesGlob(candidate, target)) return true;
         if (!includeAncestor || candidate === path.dirname(candidate)) return false;
       }
-    });
+    }));
   };
 }
 

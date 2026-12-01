@@ -386,6 +386,8 @@ awb install
 
 Private repos work through `gh` authentication or SSH. To change shared personal settings, edit the package, push, and run `awb update` on each machine. Worker configuration layers distributed defaults, `~/.agents/skills/workbench-personal/workers.yml`, then `~/.config/agent-workbench/workers.yml` (or the absolute `$XDG_CONFIG_HOME` equivalent); the last file remains for machine-specific settings and overrides the package.
 
+Use an optional `workers.d/` directory in the personal skill to keep entries in separate `.yml` files. Each fragment accepts only `policy.schedules`, `policy.manager_threads`, and `policy.manager_model_pairs`, plus an optional `version: 2`. Setup appends entries to the personal lists in filename order before applying machine-specific overrides. Duplicate thread IDs, exact thread and model pairs, and schedules with the same task ID or thread and name fail validation. Run `awb install` after a local edit or `awb update` to fetch and apply edits from the personal package.
+
 ## Apply shared global instructions
 
 The optional setup installer supports Linux, macOS, and Windows and requires Node.js 22.20 or newer. Set up the [optional thermal logger](#thermal-operations) separately on supported Linux machines.

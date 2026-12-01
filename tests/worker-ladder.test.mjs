@@ -19,6 +19,19 @@ describe("worker configuration", () => {
     config = bundle.base;
   });
 
+  test("the overview describes the shipped Worker ladder and rework limit", () => {
+    const overview = fs.readFileSync(path.join(ROOT, "docs/overview.md"), "utf8");
+    assert.ok(overview.includes(`The shipped limit is ${config.policy.max_auto_rework} automatic rework attempts (` +
+      "`policy.max_auto_rework`)."));
+    const [first, second, third] = config.ladder.map(({ level, tiers }) => `\`${tiers[0]}\` at ${level}`);
+    assert.ok(overview.includes(`The base ladder starts with ${first}, ${second}, and ${third}.`));
+    const [lower, upper] = bundle.profiles[bundle.profile].ladder
+      .map(({ level, tiers }) => `\`${tiers[0]}\` first at ${level}`);
+    assert.ok(overview.includes(`The default \`${bundle.profile}\` profile tries ${lower} and ${upper}.`));
+    const approval = config.ladder.find(({ approval }) => approval === "required");
+    assert.ok(overview.includes(`${approval.level} needs your approval.`));
+  });
+
   test("distributed ladder and tiers", () => {
     assert.deepEqual(config.ladder.map((entry) => [entry.level, entry.tiers]),
       [["L1", ["haiku", "haiku-review"]], ["L2", ["sonnet", "sonnet-review"]], ["L3", ["opus"]]]);
