@@ -5,7 +5,7 @@ export const runOnceHelp = "Usage: awb ops run-once <job-id>";
 const thermalHelp = `Usage: awb ops thermal <command>
 
 Commands:
-  now                           Read CPU package temperature
+  now                           Check CPU package temperature and recheck near the limit
   gate [--max-seconds N] -- CMD  Run a command with thermal limits
   status                        Show sensor and logger status
   install                       Enable the optional user logger

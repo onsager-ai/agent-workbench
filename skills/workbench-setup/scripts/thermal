@@ -52,6 +52,11 @@ now() {
     require_sensor
     value=$(temp)
     [ -n "$value" ] || die "sensor exists but cannot be read: $SENSOR" 75
+    if [ "$value" -ge 85 ] && [ "$value" -lt 88 ]; then
+        sleep 2
+        value=$(temp)
+        [ -n "$value" ] || die "sensor exists but cannot be read: $SENSOR" 75
+    fi
     echo "${value}C sensor=$SENSOR"
     [ "$value" -lt 85 ] || exit 75
 }

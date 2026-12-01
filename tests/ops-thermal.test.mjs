@@ -67,17 +67,46 @@ describe("awb ops thermal", { skip: process.platform !== "linux" }, () => {
     return { child, done };
   }
 
-  test("now handles cool, hot, unreadable and unsupported sensors", () => {
-    sensor("52000\n");
-    const cool = thermal(["now"]);
-    assert.equal(cool.status, 0, cool.stderr);
-    assert.match(cool.stdout, /52C sensor=/);
+  for (const [scenario, first, second, status, reported] of [
+    ["accepts a cool first reading", 84999, null, 0, 84],
+    ["rejects a hot first reading", 88000, null, 75, 88],
+    ["accepts a transient spike", 87900, 84999, 0, 84],
+    ["rejects sustained heat", 85000, 85000, 75, 85],
+    ["rejects an unreadable second reading", 87000, "unreadable", 75, null],
+  ]) {
+    test(`now ${scenario}`, () => {
+      const temp = sensor(`${first}\n`);
+      const trace = path.join(root, "trace");
+      const fakeBin = path.join(root, "bin");
+      fs.mkdirSync(fakeBin);
+      fs.writeFileSync(path.join(fakeBin, "cat"), String.raw`#!/bin/sh
+if [ "$1" = "$THERMAL_TEST_SENSOR" ]; then
+    printf 'read\n' >> "$THERMAL_TEST_TRACE"
+fi
+exec /bin/cat "$@"
+`, { mode: 0o700 });
+      fs.writeFileSync(path.join(fakeBin, "sleep"), String.raw`#!/bin/sh
+printf 'sleep %s\n' "$1" >> "$THERMAL_TEST_TRACE"
+printf '%s\n' "$THERMAL_TEST_SECOND" > "$THERMAL_TEST_SENSOR"
+`, { mode: 0o700 });
+      const result = thermal(["now"], { extraEnv: {
+        PATH: `${fakeBin}:${process.env.PATH}`,
+        THERMAL_TEST_SENSOR: temp,
+        THERMAL_TEST_TRACE: trace,
+        THERMAL_TEST_SECOND: second === null ? "" : String(second),
+      } });
+      assert.equal(result.status, status, result.stderr);
+      assert.equal(fs.readFileSync(trace, "utf8"), second === null ? "read\n" : "read\nsleep 2\nread\n");
+      if (reported === null) {
+        assert.equal(result.stdout, "");
+        assert.match(result.stderr, /cannot be read/);
+      } else {
+        assert.equal(result.stdout, `${reported}C sensor=${temp}\n`);
+      }
+    });
+  }
 
-    sensor("85000\n");
-    const hot = thermal(["now"]);
-    assert.equal(hot.status, 75);
-    assert.match(hot.stdout, /85C/);
-
+  test("now handles unreadable and unsupported sensors", () => {
     const temp = sensor("52000\n");
     fs.unlinkSync(temp);
     fs.mkdirSync(temp);
