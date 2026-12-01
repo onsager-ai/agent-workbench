@@ -35,7 +35,11 @@ Include these in every implementation or PR report:
 - Any compactions or context resets during the task.
 - Next action and whether you are still running or have returned.
 
-End your final message with exactly one line in this format:
+For every review of a commit or PR head, review the exact full 40-character lowercase hexadecimal SHA supplied in the brief. Report `pass`, `fail`, or `blocked` for that SHA on one unquoted, unfenced line using the literal ` · ` separator. Place the line directly above the existing `Outcome:` trailer. For example:
+
+Review-Verdict: verdict=pass · head_sha=0123456789abcdef0123456789abcdef01234567
+
+Keep the `Outcome:` trailer byte-for-byte unchanged and use it as the final line. End your final message with exactly one `Outcome:` line in this format:
 
 `Outcome: completed|blocked|cancelled · PR <url> · head <sha> · checks <state>`
 

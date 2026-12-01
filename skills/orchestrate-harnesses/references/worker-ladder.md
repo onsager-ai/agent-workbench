@@ -30,6 +30,8 @@ When `magpie` is installed, check quota using [Magpie guidance](magpie.md). A fr
 
 Apply `policy.max_auto_rework` across tiers after the initial attempt. Reaching the limit is a stuck trigger. Do not reset the count or run endless cheap retries. These are Manager decisions applied through native tools, not controller checks.
 
+For each true retry, recovery, or superseding dispatch, including after escalation, increment `attempt_n` and rotate `attempt_id`. Keep both for the first in-context early-stop continuation and verify the current native run. Review briefs supply the exact head SHA for the [Worker's verdict](worker.md#report-checklist). See the [dispatch and hand-back contract](manager.md#worker-dispatch-and-hand-back-contract).
+
 ## Shape and run assignments
 
 Shape implementation briefs so partial progress counts. Name a concrete first step, such as schema and loader before runtime. Ask for as much of the item list as fits the timebox and require a report on the rest. Require an early WIP commit or push when delivery is authorized. Batch CI fixes per round instead of pushing one fix per run.

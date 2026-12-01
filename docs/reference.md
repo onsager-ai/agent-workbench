@@ -431,6 +431,14 @@ The optional `policy.stop_classifier` workers setting enables model classificati
 
 Workers use a [report checklist](../skills/orchestrate-harnesses/references/worker.md#report-checklist) and end their final response with `Outcome: completed|blocked|cancelled · PR <url> · head <sha> · checks <state>`. Without a PR, only the outcome appears.
 
+The [Worker dispatch and hand-back contract](../skills/orchestrate-harnesses/references/manager.md#worker-dispatch-and-hand-back-contract) uses single unquoted, unfenced lines with literal ` · ` separators.
+
+- The Manager includes `Pilot-Dispatch` (`schema=awb-dispatch/v1`) in the actual child brief. It identifies the attempt by UUID and sequence number and records the effective job kind and configured tier.
+- For every commit or PR head review, the Worker writes `Review-Verdict` with `pass`, `fail`, or `blocked` and the exact full 40-character lowercase hexadecimal SHA from the brief. This goes directly above the unchanged `Outcome:` trailer, which stays last.
+- The Manager writes `Pilot-Handback` (`schema=awb-handback/v1`) after checking the native result against the active `(attempt_id, attempt_n)` and, for a PR review, confirming the reviewed SHA is still the current PR head. The record carries the dispatch fields, the attempt outcome and failure reason, and the verified review verdict and SHA. Non-review attempts use literal `null` for both review fields. A successful review can return `attempt_outcome=accepted` with `verdict=fail` because the verdict assesses the commit and the attempt outcome assesses the assigned job. If the Manager reply has an `Outcome:` trailer, the hand-back goes directly above it and the trailer stays unchanged and last.
+
+True retries, recoveries, and superseding dispatches increment `attempt_n` and rotate `attempt_id`. The first in-context early-stop continuation keeps both and is bound to the current native run. A second early stop closes the attempt as `failed` with reason `early_stop`. An unmatched pre-launch block stays visibly unjoined.
+
 ## Setup commands and behavior
 
 ```sh
