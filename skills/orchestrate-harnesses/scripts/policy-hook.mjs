@@ -532,7 +532,7 @@ function branchFromHead(directory) {
     // The JS realpath implementation normalizes `..` before following symlinks.
     resolved = fs.realpathSync.native(directory);
   } catch {
-    resolved = resolvePath(directory);
+    return null;
   }
   if (!fs.statSync(resolved, { throwIfNoEntry: false })?.isDirectory()) return null;
   for (let candidate = resolved;; candidate = path.dirname(candidate)) {

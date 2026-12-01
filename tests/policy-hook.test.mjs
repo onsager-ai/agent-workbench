@@ -2044,6 +2044,9 @@ describe("policy hook", () => {
     const relativeSubdirectory = path.relative(cwd, subdirectory);
     assert.match(commit(gitPath, relativeSubdirectory)?.permissionDecisionReason, /local main branch is protected/);
     assert.equal(commit(gitPath, "missing-directory"), null);
+    if (!windows) {
+      assert.equal(commit(gitPath, `${path.relative(cwd, repository)}/missing-dir/..`), null);
+    }
 
     await t.test("-C follows a directory link into the repository", (t) => {
       const alias = path.join(cwd, "nested-link");
@@ -3276,6 +3279,7 @@ describe("policy hook", () => {
         assert.match(decision.permissionDecisionReason, /Manager work approval/, write);
       }
       if (windows) {
+        prompt("manager");
         const call = (cmd) => tool("manager", "exec_command", { cmd, workdir: directory });
         assert.equal(call(`AWB.CMD ${args}`), null);
         assert.equal(call(sendAsValue), null);
