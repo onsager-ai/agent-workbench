@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 
 export const opsHelp = "Usage: awb ops thermal <command> [arguments]";
+export const runOnceHelp = "Usage: awb ops run-once <job-id>";
 const thermalHelp = `Usage: awb ops thermal <command>
 
 Commands:
@@ -12,14 +13,24 @@ Commands:
 const helpFlags = ["help", "--help", "-h"];
 const thermal = fileURLToPath(new URL("./thermal", import.meta.url));
 
+export function isRunOnceHelp(arg) {
+  return arg === "--help" || arg === "-h";
+}
+
 export function runOps([group, command, ...args], home) {
   if (group === undefined || helpFlags.includes(group)) {
     console.log(opsHelp);
     return 0;
   }
-  if (group === "run-once" && process.platform !== "linux") {
-    console.error("awb ops run-once requires Linux with user systemd and an enforced cgroup v2 CPU quota. Use CI or an authorized Linux host.");
-    return 69;
+  if (group === "run-once") {
+    if (isRunOnceHelp(command)) {
+      console.log(runOnceHelp);
+      return 0;
+    }
+    if (process.platform !== "linux") {
+      console.error("awb ops run-once requires Linux with user systemd and an enforced cgroup v2 CPU quota. Use CI or an authorized Linux host.");
+      return 69;
+    }
   }
   if (group !== "thermal") {
     console.error(`awb ops: unknown operation '${group}'\n${opsHelp}`);

@@ -51,6 +51,19 @@ function fixture(t) {
   return { home, state, job, install };
 }
 
+test("run-once help works on all platforms", (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "awb-once-help-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  for (const cliArgs of [[awb, "--home", home, "ops", "run-once"],
+    [installedCli, "--home", home, "ops", "run-once"], [runner]]) {
+    for (const flag of ["--help", "-h"]) {
+      const result = spawnSync(process.execPath, [...cliArgs, flag], { encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stdout, /Usage: awb ops run-once <job-id>/);
+    }
+  }
+});
+
 test("run-once reports its Linux requirement on other platforms", { skip: process.platform === "linux" }, (t) => {
   const { home } = fixture(t);
   for (const cli of [awb, installedCli]) {

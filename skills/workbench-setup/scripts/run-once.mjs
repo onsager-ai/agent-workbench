@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { workbenchStateDir } from "./cli.mjs";
+import { isRunOnceHelp, runOnceHelp } from "./ops.mjs";
 
 const JOB_ID = /^[a-z][a-z0-9-]{0,63}$/;
 const SHORT_HOST = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -59,8 +60,12 @@ export function runOnceArguments(job, home) {
 }
 
 export function runOnceCommand(args, home) {
+  if (isRunOnceHelp(args[0])) {
+    console.log(runOnceHelp);
+    return 0;
+  }
   if (args.length === 1 && exactText(args[0], JOB_ID)) return runOnce(args[0], home);
-  console.error("Usage: awb ops run-once <job-id>");
+  console.error(runOnceHelp);
   return 64;
 }
 
@@ -120,7 +125,8 @@ function runInCgroup(encoded, home, afterThermal = false) {
 if (process.argv[1] && path.resolve(process.argv[1]) === modulePath) {
   try {
     const [first, second, third] = process.argv.slice(2);
-    if (first === "--after-thermal") runInCgroup(second, third, true);
+    if (isRunOnceHelp(first)) process.exitCode = runOnceCommand([first]);
+    else if (first === "--after-thermal") runInCgroup(second, third, true);
     else runInCgroup(first, second);
   } catch (error) {
     console.error(`awb ops run-once: ${error.message}`);

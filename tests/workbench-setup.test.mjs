@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -2017,16 +2018,32 @@ describe("workbench setup", () => {
     assert.deepEqual(read(config), original);
   });
 
-  const hasScript = process.platform === "linux" && spawnSync("script", ["--version"]).status === 0;
-  test("codex trust prompt reads the answer from a real terminal", { skip: !hasScript && "util-linux script not available" }, () => {
+  const macScript = process.platform === "darwin";
+  const hasScript = macScript || (process.platform === "linux" && spawnSync("script", ["--version"]).status === 0);
+  test("codex trust prompt reads the answer from a real terminal", { skip: !hasScript && "PTY script unavailable" }, async () => {
     const f = new Fixture();
     f.installOrchestration();
     f.run("install");
-    const command = [process.execPath, f.script, "--home", f.home, "trust"].map(shellQuote).join(" ");
-    const result = spawnSync("script", ["-qec", command, "/dev/null"],
-      { input: "y\n", encoding: "utf8", env: { ...process.env, XDG_CONFIG_HOME: "" } });
-    assert.equal(result.status, 0, result.stdout + result.stderr);
-    assert.match(result.stdout, /Trust awb's Codex hooks now\? \[y\/N\]/);
+    const command = [process.execPath, f.script, "--home", f.home, "trust"];
+    const args = macScript ? ["-q", "/dev/null", ...command] : ["-qec", command.map(shellQuote).join(" "), "/dev/null"];
+    const child = spawn(macScript ? "/usr/bin/script" : "script", args,
+      { timeout: 10_000, env: { ...process.env, XDG_CONFIG_HOME: "" } });
+    const prompt = /Trust awb's Codex hooks now\? \[y\/N\]/;
+    let stdout = "";
+    let stderr = "";
+    let answered = false;
+    child.stdout.setEncoding("utf8").on("data", (chunk) => {
+      stdout += chunk;
+      if (!answered && prompt.test(stdout)) {
+        answered = true;
+        // BSD script can send an EOF to the terminal ahead of a buffered answer.
+        child.stdin.write("y\n");
+      }
+    });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+    const [status] = await once(child, "close");
+    assert.equal(status, 0, stdout + stderr);
+    assert.match(stdout, prompt);
     assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length);
     assert.equal(JSON.parse(f.run("status").stdout).codex_trust.Bash, "trusted");
   });
