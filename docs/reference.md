@@ -90,7 +90,7 @@ User-configured MCP servers can run outside the shell sandbox. Disable each enab
 
 The Manager exemption requires zero flags before `exec`, explicit `-s read-only` and all three `--disable` flags after it, and only allowlisted config overrides. Ordinary `codex exec` relies on Codex's `-s` flag and its own policy for sandbox configuration. The hook denies `--dangerously-bypass-approvals-and-sandbox`, `--full-auto`, and sandbox flag values outside `read-only` and `workspace-write`.
 
-Antigravity's read-only tiers continue to use hook-checked `run_command` until T3 adds native read-only sandboxing for `delegate_task`. [pingdotgg/t3code#46115](https://github.com/pingdotgg/t3code/issues/46115)
+Antigravity's read-only tiers continue to use hook-checked `run_command` until T3 adds native read-only sandboxing for `delegate_task`. [pingdotgg/t3code#46442](https://github.com/pingdotgg/t3code/discussions/46442)
 
 The `PreToolUse` hook denies the native edit tools listed below and shell calls recognized by the same write classifier used for unapproved Managers. Ordinary reads such as `git status`, `git show`, `git log`, `cat`, `grep`, and `gh pr view` remain available under the existing shell rules. Manager work approval and the Manager's memory exception do not grant write access to a read-only Worker.
 
