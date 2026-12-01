@@ -181,7 +181,7 @@ describe("policy hook", () => {
     configureChief(sendChief, [sendPeer]);
     for (const target of [sendPeer, sendChief.thread]) assertWorkerSendModes(worker, target);
     assertSendAllowed(worker(sendInput("unrelated-thread", "auto")), "auto");
-    const manager = call("t3_thread_send", t3Env("claude-manager"));
+    const manager = call("t3_thread_send", { ...t3Env("claude-manager"), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" });
     for (const mode of [undefined, "auto", "steer"]) assertSendAllowed(manager(sendInput(sendPeer, mode)), mode);
     configureChief(sendChief, []);
     assertWorkerSendModes(worker, sendParent);
