@@ -2421,6 +2421,37 @@ describe("policy hook", () => {
       }
     });
 
+    test("Worker policy writes resolve a directory link before POSIX parent traversal", (t) => {
+      const home = path.join(directory, "home");
+      const nested = path.join(home, ".agents/skills/workbench-personal/workers.d/nested");
+      const alias = path.join(directory, "linked-directory");
+      fs.mkdirSync(nested, { recursive: true });
+      try {
+        fs.symlinkSync(nested, alias, windows ? "junction" : "dir");
+      } catch (error) {
+        if (!["EPERM", "EACCES", "ENOSYS", "ENOTSUP"].includes(error.code)) throw error;
+        return t.skip(`symlinks unavailable: ${error.code}`);
+      }
+      const workerEnv = { ...env, HOME: home, USERPROFILE: home, T3CODE_THREAD_ID: writer };
+      const target = windows ? path.join(alias, "example.yml") : `${alias}/../example.yml`;
+      assert.match(antigravity(edit("write_to_file", target), workerEnv).reason, /cannot change the installed one-shot job policy/);
+    });
+
+    test("Worker policy writes resolve a dangling file link", (t) => {
+      const home = path.join(directory, "home");
+      const target = path.join(home, ".agents/skills/workbench-personal/automations.d/new.yml");
+      const alias = path.join(directory, "linked-file");
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      try {
+        fs.symlinkSync(windows ? target : path.relative(directory, target), alias, "file");
+      } catch (error) {
+        if (!["EPERM", "EACCES", "ENOSYS", "ENOTSUP"].includes(error.code)) throw error;
+        return t.skip(`symlinks unavailable: ${error.code}`);
+      }
+      const workerEnv = { ...env, HOME: home, USERPROFILE: home, T3CODE_THREAD_ID: writer };
+      assert.match(antigravity(edit("write_to_file", alias), workerEnv).reason, /cannot change the installed one-shot job policy/);
+    });
+
     test("Antigravity Managers can record goals with standalone counted commands", () => {
       const run = (command) => ({ name: "run_command", args: { CommandLine: command } });
       for (const [index, command] of compoundGoalCommands.entries()) {

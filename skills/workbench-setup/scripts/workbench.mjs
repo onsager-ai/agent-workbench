@@ -28,6 +28,7 @@ export const VERSION = "1";
 export const RELEASE = "0.2.57";
 const SOURCE = "onsager-ai/agent-workbench";
 const WORKERS_SOURCE_MISSING = "regeneration needs workers.yml restored";
+const serializeWorkers = (bundle) => Buffer.from(dumps(bundle, { indent: 2 }) + "\n");
 const BEGIN = Buffer.from("<!-- BEGIN agent-workbench -->");
 const END = Buffer.from("<!-- END agent-workbench -->");
 const PERSONAL_BEGIN = Buffer.from("<!-- BEGIN agent-workbench personal -->");
@@ -1192,8 +1193,7 @@ export class Setup {
   }
 
   // Render the union of tiers routable from Claude across all profiles.
-  desiredAgents({ warn = true, config = true } = {}) {
-    const bundle = this.workersBundle({ config });
+  desiredAgents({ warn = true, config = true, bundle = this.workersBundle({ config }) } = {}) {
     inspect(this.worker, this.home);
     if (bundle === null || !present(this.worker)) return {};
     const body = utf8(read(this.worker));
@@ -1232,8 +1232,7 @@ export class Setup {
     return agents;
   }
 
-  contextValues() {
-    const bundle = this.workersBundle();
+  contextValues(bundle = this.workersBundle()) {
     if (bundle === null) return null;
     const context = bundle.base.policy.context;
     const target = context.max_tokens;
@@ -2017,7 +2016,7 @@ export class Setup {
       this.checkAgents(state, Object.keys(desired));
       const fragments = present(this.models) ? this.personalWorkerFragments() : [];
       const bundle = this.workersBundle({ fragments });
-      const workersBytes = bundle ? Buffer.from(dumps(bundle, { indent: 2 }) + "\n") : null;
+      const workersBytes = bundle ? serializeWorkers(bundle) : null;
       const currentWorkers = present(this.workersPath) ? read(this.workersPath) : null;
       const workersDrift = this.resolvedWorkersDrift(state, currentWorkers);
       if (workersDrift && workersBytes === null) {
@@ -2171,12 +2170,30 @@ export class Setup {
   }
 
   status({ json = false } = {}) {
-    const [state, , private_] = this.preflight({ status: true });
+    const [state, , private_] = this.preflight({ status: true, config: false });
     if (!state) throw new Conflict(NOT_INSTALLED);
     const template = read(this.template);
+    const errors = [];
+    const currentWorkers = present(this.workersPath) ? read(this.workersPath) : null;
+    const workersDrift = this.resolvedWorkersDrift(state, currentWorkers);
+    const workersRecovery = present(this.models) ? "install will regenerate" : WORKERS_SOURCE_MISSING;
+    let workersStatus = workersDrift ? `${workersDrift} (${workersRecovery})` : state.workers_hash ? "applied" : "not installed";
+    let bundle;
+    try {
+      bundle = this.workersBundle();
+      if (!workersDrift && bundle && (!currentWorkers || !serializeWorkers(bundle).equals(currentWorkers))) {
+        workersStatus = "outdated (run awb install to regenerate)";
+      }
+    } catch (error) {
+      const message = `${error.message}; resolve the Worker configuration, then run awb install`;
+      workersStatus = `invalid (${message})`;
+      errors.push(new Conflict(message));
+    }
     let nativeStatus = {};
-    try { [, , nativeStatus] = this.nativePlans(state, this.contextValues(), { status: true }); }
-    catch (error) { nativeStatus = { error: error.message }; }
+    if (bundle !== undefined) {
+      try { [, , nativeStatus] = this.nativePlans(state, this.contextValues(bundle), { status: true }); }
+      catch (error) { nativeStatus = { error: error.message }; }
+    }
     let hookStatus = {};
     try { [, hookStatus] = this.hookPlans(state, new Map(), { status: true }); }
     catch (error) { hookStatus = { error: error.message }; }
@@ -2185,10 +2202,6 @@ export class Setup {
     let codexLists = { PreToolUse: [], Stop: [] };
     try { [codexOwned, codexHookStatus, codexLists] = this.codexHookPlans(state, new Map(), { status: true }); }
     catch (error) { codexHookStatus = { error: error.message }; }
-    const currentWorkers = present(this.workersPath) ? read(this.workersPath) : null;
-    const workersDrift = this.resolvedWorkersDrift(state, currentWorkers);
-    const workersRecovery = present(this.models) ? "install will regenerate" : WORKERS_SOURCE_MISSING;
-    const workersStatus = workersDrift ? `${workersDrift} (${workersRecovery})` : state.workers_hash ? "applied" : "not installed";
     const report = {
       installed_version: state.version, available_version: VERSION,
       installed_release: state.release ?? null, available_release: RELEASE,
@@ -2203,7 +2216,6 @@ export class Setup {
       launcher: this.launcher,
       agents: Object.fromEntries(Object.keys(state.agents).sort().map((name) => [name, this.agentPath(name)])),
     };
-    const errors = [];
     if (windows) {
       const drift = this.codexCopyDrift(state);
       report.codex_instructions = drift ?? "applied";
@@ -2216,8 +2228,10 @@ export class Setup {
       try { report.codex_trust = this.codexTrustStatus(this.codexTrustItems(codexOwned, codexLists)); }
       catch (error) { report.codex_trust_error = error.message; errors.push(new Conflict(`${error.message}; resolve Codex config.toml, then run awb status --json`)); }
     } else report.codex_trust_error = codexHookStatus.error;
-    try { this.checkAgents(state, Object.keys(this.desiredAgents())); }
-    catch (error) { report.agents_error = error.message; errors.push(error); }
+    if (bundle !== undefined) {
+      try { this.checkAgents(state, Object.keys(this.desiredAgents({ bundle }))); }
+      catch (error) { report.agents_error = error.message; errors.push(error); }
+    }
     if (state.template_hash !== digest(template) || state.version !== VERSION) {
       report.update_error = "instruction update is available; run awb install to apply distributed assets";
       errors.push(new Conflict(report.update_error));

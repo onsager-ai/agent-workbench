@@ -1460,6 +1460,50 @@ describe("workbench setup", () => {
     assert.deepEqual(f.json(installed).base.policy.manager_threads, ["example-refreshed"]);
   });
 
+  test("status detects Worker fragments added, edited, and removed after install", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const fragment = f.personalFile("workers.d/example.yml");
+    const config = (thread) => JSON.stringify({ policy: { manager_threads: [thread] } });
+    const status = () => JSON.parse(f.run("status").stdout).resolved_workers;
+    f.run("install");
+    assert.equal(status(), "applied");
+    for (const change of [
+      () => f.write(fragment, config("example-added")),
+      () => f.write(fragment, config("example-edited")),
+      () => fs.unlinkSync(fragment),
+      () => f.write(f.personalFile("workers.yml"), config("example-personal")),
+    ]) {
+      change();
+      assert.equal(status(), "outdated (run awb install to regenerate)");
+      const readable = spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status"], {
+        encoding: "utf8", env: { ...process.env, XDG_CONFIG_HOME: "" },
+      });
+      assert.equal(readable.status, 0, readable.stdout + readable.stderr);
+      assert.match(readable.stdout, /^conflict  resolved Worker configuration: outdated .*awb install/m);
+      f.run("install");
+      assert.equal(status(), "applied");
+    }
+  });
+
+  test("status reports invalid Worker fragments in JSON", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const config = "policy: {manager_threads: [example-thread]}";
+    f.run("install");
+    f.write(f.personalFile("workers.d/a.yml"), config);
+    const fragment = f.personalFile("workers.d/b.yml");
+    for (const [contents, problem] of [["policy: [", /invalid YAML/], [config, /duplicate policy\.manager_threads/]]) {
+      f.write(fragment, contents);
+      const result = f.run("status", [], false);
+      const { resolved_workers } = JSON.parse(result.stdout);
+      assert.match(resolved_workers, /^invalid \(/);
+      assert.match(resolved_workers, problem);
+      assert.match(resolved_workers, /awb install/);
+      assert.match(result.stderr, problem);
+    }
+  });
+
   test("agents are generated for Claude roles by default", () => {
     const f = new Fixture();
     f.installOrchestration();
