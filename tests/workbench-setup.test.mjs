@@ -2018,31 +2018,40 @@ describe("workbench setup", () => {
     assert.deepEqual(read(config), original);
   });
 
-  const macScript = process.platform === "darwin";
-  const hasScript = macScript || (process.platform === "linux" && spawnSync("script", ["--version"]).status === 0);
-  test("codex trust prompt reads the answer from a real terminal", { skip: !hasScript && "PTY script unavailable" }, async () => {
+  const hasPythonPty = process.platform !== "win32" && spawnSync("python3", ["--version"]).status === 0;
+  test("codex trust prompt reads the answer from a real terminal", { skip: !hasPythonPty && "Python PTY unavailable" }, () => {
     const f = new Fixture();
     f.installOrchestration();
     f.run("install");
     const command = [process.execPath, f.script, "--home", f.home, "trust"];
-    const args = macScript ? ["-q", "/dev/null", ...command] : ["-qec", command.map(shellQuote).join(" "), "/dev/null"];
-    const child = spawn(macScript ? "/usr/bin/script" : "script", args,
-      { timeout: 10_000, env: { ...process.env, XDG_CONFIG_HOME: "" } });
-    const prompt = /Trust awb's Codex hooks now\? \[y\/N\]/;
-    let stdout = "";
-    let stderr = "";
-    let answered = false;
-    child.stdout.setEncoding("utf8").on("data", (chunk) => {
-      stdout += chunk;
-      if (!answered && prompt.test(stdout)) {
-        answered = true;
-        // BSD script can send an EOF to the terminal ahead of a buffered answer.
-        child.stdin.write("y\n");
-      }
+    const runner = [
+      "import os, pty, re, select, sys",
+      "pid, fd = pty.fork()",
+      "if pid == 0: os.execvpe(sys.argv[2], sys.argv[2:], os.environ)",
+      "output, answered, status = bytearray(), False, None",
+      "prompt = re.compile(rb\"Trust awb's Codex hooks now\\? \\[y/N\\]\")",
+      "while True:",
+      "    ready, _, _ = select.select([fd], [], [], 0.1)",
+      "    if ready:",
+      "        try: chunk = os.read(fd, 4096)",
+      "        except OSError: break",
+      "        if not chunk: break",
+      "        output.extend(chunk)",
+      "        if not answered and prompt.search(output): os.write(fd, sys.argv[1].encode()); answered = True",
+      "    if not ready:",
+      "        finished, child_status = os.waitpid(pid, os.WNOHANG)",
+      "        if finished: status = child_status; break",
+      "sys.stdout.buffer.write(output)",
+      "if status is None: _, status = os.waitpid(pid, 0)",
+      "sys.exit(os.waitstatus_to_exitcode(status))",
+    ].join("\n");
+    const result = spawnSync("python3", ["-c", runner, "y\n", ...command], {
+      encoding: "utf8", timeout: 10_000, env: { ...process.env, XDG_CONFIG_HOME: "" },
     });
-    child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
-    const [status] = await once(child, "close");
-    assert.equal(status, 0, stdout + stderr);
+    const stdout = result.stdout ?? "";
+    const stderr = result.stderr ?? "";
+    assert.equal(result.status, 0, stdout + stderr);
+    const prompt = /Trust awb's Codex hooks now\? \[y\/N\]/;
     assert.match(stdout, prompt);
     assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length);
     assert.equal(JSON.parse(f.run("status").stdout).codex_trust.Bash, "trusted");
