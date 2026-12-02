@@ -1853,17 +1853,18 @@ function mutatingBash(command, allowMemoryRedirect = false) {
 const OSTROM_GLOBAL_VALUE_FLAGS = new Set(["--db", "--socket"]);
 
 function ostromConnectReason(command, nativeWindows = false) {
+  if (windows || nativeWindows) return null;
   let commands;
   try {
-    commands = shellCommands(command, nativeWindows);
+    commands = shellCommands(command);
   } catch {
-    return /(?:^|[;&|][ \t]*)(?:[^ \t\r\n;&|]*[\\/])?ostrom(?:\.(?:cmd|exe))?\b[^\r\n]*\bconnect\b/i.test(command)
+    return /(?:^|[;&|][ \t]*)(?:[^ \t\r\n;&|]*[\\/])?ostrom\b[^\r\n]*\bconnect\b/i.test(command)
       ? "Direct `ostrom connect pair` and `ostrom connect daemon` commands are disabled in the shell hook. Use the approved connection workflow."
       : null;
   }
   for (const words of commands) {
     const statement = commandWords(afterCdPrefix(words));
-    const program = path.win32.basename(statement[0] ?? "").toLowerCase().replace(/\.(?:cmd|exe)$/, "");
+    const program = path.basename(statement[0] ?? "");
     if (program !== "ostrom") continue;
     let index = 1;
     while (index < statement.length && statement[index].startsWith("-")) {
