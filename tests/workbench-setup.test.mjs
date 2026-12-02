@@ -1498,6 +1498,99 @@ describe("workbench setup", () => {
     }
   });
 
+  test("human status totals past-day denials and shows breakdown only when verbose", () => {
+    const f = new Fixture();
+    f.run("install");
+    const now = Date.now();
+    const stateRoot = path.join(f.temporary, "state-root");
+    const directory = path.join(stateRoot, "agent-workbench", "denials");
+    const entries = [
+      { time: new Date(now - 23 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "protect-main", reason: "private reason", transcript: "private transcript" },
+      { time: new Date(now - 60 * 60 * 1000).toISOString(), host: "claude", rule: "protect-main", config: "private config" },
+      { time: new Date(now - 25 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "too-old" },
+      { time: new Date(now + 60 * 1000).toISOString(), host: "codex", rule: "future" },
+    ];
+    const files = new Map();
+    for (const entry of entries) {
+      const date = entry.time.slice(0, 10);
+      const file = path.join(directory, `${date}.jsonl`);
+      files.set(file, [...(files.get(file) ?? []), JSON.stringify(entry)]);
+    }
+    for (const [file, lines] of files) f.write(file, lines.join("\n") + "\n");
+    const env = { ...process.env, XDG_CONFIG_HOME: "", AGENT_WORKBENCH_STATE_HOME: stateRoot };
+    const textStatus = spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status"], { encoding: "utf8", env });
+    assert.equal(textStatus.status, 0, textStatus.stdout + textStatus.stderr);
+    assert.match(textStatus.stdout, /Recent policy denials \(past 24h\): 2/);
+    assert.doesNotMatch(textStatus.stdout, /protect-main:/);
+    assert.doesNotMatch(textStatus.stdout, /too-old|future|private reason|private transcript|private config/);
+    const verbose = spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status", "--verbose"], { encoding: "utf8", env });
+    assert.equal(verbose.status, 0, verbose.stdout + verbose.stderr);
+    assert.match(verbose.stdout, /protect-main: 2 \(2 denials; harnesses: claude, codex\)/);
+    const json = JSON.parse(f.run("status", [], true, { AGENT_WORKBENCH_STATE_HOME: stateRoot }).stdout);
+    assert.equal(Object.hasOwn(json, "recent_denials"), false);
+  });
+
+  test("status distinguishes missing, malformed, and unreadable denial logs", () => {
+    const f = new Fixture();
+    f.run("install");
+    const stateRoot = path.join(f.temporary, "state-root");
+    const env = { ...process.env, XDG_CONFIG_HOME: "", AGENT_WORKBENCH_STATE_HOME: stateRoot };
+    const status = () => spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status"], { encoding: "utf8", env });
+    assert.equal(status().status, 0);
+    assert.doesNotMatch(status().stdout, /Recent policy denial/);
+
+    const directory = path.join(stateRoot, "agent-workbench", "denials");
+    fs.mkdirSync(directory, { recursive: true });
+    assert.doesNotMatch(status().stdout, /Recent policy denial/);
+    const today = new Date().toISOString().slice(0, 10);
+    f.write(path.join(directory, `${today}.jsonl`), [
+      "not-json",
+      JSON.stringify({ time: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString() }),
+      JSON.stringify({ time: new Date().toISOString(), rule: "missing-host" }),
+    ].join("\n") + "\n");
+    const malformed = status();
+    assert.equal(malformed.status, 0, malformed.stderr);
+    assert.match(malformed.stdout, /Recent policy denials \(past 24h\): 0 \(incomplete\)/);
+
+    fs.unlinkSync(path.join(directory, `${today}.jsonl`));
+    fs.mkdirSync(path.join(directory, `${today}.jsonl`));
+    const unreadable = status();
+    assert.equal(unreadable.status, 0, unreadable.stderr);
+    assert.match(unreadable.stdout, /Recent policy denials \(past 24h\): 0 \(incomplete\)/);
+  });
+
+  test("status tail-reads oversized daily logs and skips symlinked logs", (t) => {
+    const f = new Fixture();
+    f.run("install");
+    const stateRoot = path.join(f.temporary, "state-root");
+    const directory = path.join(stateRoot, "agent-workbench", "denials");
+    const today = new Date().toISOString().slice(0, 10);
+    const env = { ...process.env, XDG_CONFIG_HOME: "", AGENT_WORKBENCH_STATE_HOME: stateRoot };
+    const status = () => spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status"], { encoding: "utf8", env });
+    const recent = { time: new Date().toISOString(), host: "codex", rule: "tail-rule" };
+    f.write(path.join(directory, `${today}.jsonl`), JSON.stringify({
+      time: new Date().toISOString(), host: "codex", rule: "discarded", padding: "x".repeat(9 * 1024 * 1024),
+    }) + "\n" + JSON.stringify(recent) + "\n");
+    const oversized = status();
+    assert.equal(oversized.status, 0, oversized.stdout + oversized.stderr);
+    assert.match(oversized.stdout, /Recent policy denials \(past 24h\): 1 \(incomplete\)/);
+
+    fs.unlinkSync(path.join(directory, `${today}.jsonl`));
+    const outside = path.join(f.temporary, "outside.jsonl");
+    f.write(outside, JSON.stringify({ ...recent, rule: "must-not-be-read" }) + "\n");
+    try {
+      f.linkEntry(outside, path.join(directory, `${today}.jsonl`));
+    } catch (error) {
+      if (!["EPERM", "EACCES", "ENOSYS", "ENOTSUP"].includes(error.code)) throw error;
+      t.skip(`symlinks unavailable: ${error.code}`);
+      return;
+    }
+    const symlinked = status();
+    assert.equal(symlinked.status, 0, symlinked.stdout + symlinked.stderr);
+    assert.match(symlinked.stdout, /Recent policy denials \(past 24h\): 0 \(incomplete\)/);
+    assert.doesNotMatch(symlinked.stdout, /must-not-be-read/);
+  });
+
   test("status reports invalid Worker fragments in JSON", () => {
     const f = new Fixture();
     f.installOrchestration();

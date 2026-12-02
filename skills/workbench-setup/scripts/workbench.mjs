@@ -89,6 +89,96 @@ function parseWorkersYaml(text) {
 
 const isDict = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const has = (object, key) => Object.hasOwn(object, key);
+
+function recentDenialSummary(now = Date.now()) {
+  const day = 24 * 60 * 60 * 1000;
+  const cutoff = now - day;
+  const today = new Date(now).toISOString().slice(0, 10);
+  const yesterday = new Date(now - day).toISOString().slice(0, 10);
+  const root = process.env.AGENT_WORKBENCH_STATE_HOME || process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
+  const directory = path.join(root, "agent-workbench", "denials");
+  const groups = new Map();
+  let total = 0;
+  let incomplete = false;
+  try {
+    if (!fs.lstatSync(directory).isDirectory()) return { groups, total, incomplete: true };
+  } catch (error) {
+    if (error.code === "ENOENT") return { groups, total, incomplete };
+    return { groups, total, incomplete: true };
+  }
+  for (const date of new Set([yesterday, today])) {
+    const file = path.join(directory, `${date}.jsonl`);
+    let descriptor;
+    let text = "";
+    try {
+      const before = fs.lstatSync(file);
+      if (!before.isFile()) { incomplete = true; continue; }
+      const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+      descriptor = fs.openSync(file, fs.constants.O_RDONLY | noFollow);
+      const after = fs.fstatSync(descriptor);
+      if (!after.isFile() || before.dev !== after.dev || before.ino !== after.ino) { incomplete = true; continue; }
+      const limit = 9 * 1024 * 1024;
+      const start = Math.max(0, after.size - limit);
+      if (start > 0) incomplete = true;
+      const buffer = Buffer.alloc(Math.min(after.size, limit));
+      let read = 0;
+      while (read < buffer.length) {
+        const amount = fs.readSync(descriptor, buffer, read, buffer.length - read, start + read);
+        if (!amount) break;
+        read += amount;
+      }
+      text = buffer.subarray(0, read).toString("utf8");
+      if (start > 0) {
+        const previous = Buffer.alloc(1);
+        fs.readSync(descriptor, previous, 0, 1, start - 1);
+        if (previous[0] !== 0x0a) {
+          const newline = text.indexOf("\n");
+          if (newline < 0) { incomplete = true; continue; }
+          text = text.slice(newline + 1);
+        }
+      }
+    }
+    catch (error) {
+      if (error.code !== "ENOENT") incomplete = true;
+      continue;
+    } finally {
+      if (descriptor !== undefined) fs.closeSync(descriptor);
+    }
+    const lines = text.split(/\r?\n/);
+    if (text && !text.endsWith("\n")) {
+      incomplete = true;
+      lines.pop();
+    }
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      let entry;
+      try { entry = JSON.parse(line); }
+      catch {
+        const match = line.match(/"time"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"/);
+        const time = match ? Date.parse(match[1]) : NaN;
+        if (!Number.isFinite(time) || (time >= cutoff && time <= now)) incomplete = true;
+        continue;
+      }
+      const time = typeof entry?.time === "string" ? Date.parse(entry.time) : NaN;
+      if (!Number.isFinite(time)) { incomplete = true; continue; }
+      if (time < cutoff || time > now) continue;
+      if (!isDict(entry) || typeof entry.rule !== "string" || !entry.rule.trim() || typeof entry.host !== "string" || !entry.host.trim()) {
+        incomplete = true;
+        continue;
+      }
+      const rule = entry.rule.replace(/[\r\n\t\x00-\x1f\x7f]/g, " ").slice(0, 120);
+      const harness = entry.host.replace(/[\r\n\t\x00-\x1f\x7f]/g, " ").slice(0, 40);
+      if (!rule || !harness) { incomplete = true; continue; }
+      const group = groups.get(rule) ?? { count: 0, harnesses: new Set() };
+      group.count += 1;
+      total += 1;
+      group.harnesses.add(harness);
+      groups.set(rule, group);
+    }
+  }
+  return { groups, total, incomplete };
+}
+
 const clone = (value) => structuredClone(value);
 const isInt = (value) => Number.isInteger(value);
 
@@ -2308,6 +2398,15 @@ export class Setup {
       for (const row of rows) {
         if (!verbose && row.state === "ok") continue;
         console.log(`${row.state}  ${row.name}: ${row.detail}${row.action ? `; ${row.action}` : ""}`);
+      }
+      const recent = recentDenialSummary();
+      if (recent.total || recent.incomplete) {
+        console.log(`Recent policy denials (past 24h): ${recent.total}${recent.incomplete ? " (incomplete)" : ""}`);
+      }
+      if (verbose && recent.total) {
+        for (const [rule, group] of [...recent.groups].sort(([left], [right]) => left.localeCompare(right))) {
+          console.log(`  ${rule}: ${group.count} (${group.count === 1 ? "denial" : "denials"}; harnesses: ${[...group.harnesses].sort().join(", ")})`);
+        }
       }
     }
     if (errors.length) {
