@@ -49,11 +49,23 @@ function parseConfig(source, file) {
     }
   }
 
+  let config;
   try {
-    return document.toJS();
+    config = document.toJS();
   } catch (cause) {
     throw new RepositoryConfigError(file, `could not convert YAML: ${cause.message}`, { position, cause });
   }
+  if (config === null || typeof config !== "object" || Object.getPrototypeOf(config) !== Object.prototype) {
+    throw new RepositoryConfigError(file, "configuration must be a mapping", { position });
+  }
+
+  // YAML merges can add keys without a corresponding key node in this mapping.
+  for (const key of inheritanceKeys) {
+    if (Object.hasOwn(config, key)) {
+      throw new RepositoryConfigError(file, `${key} is not supported in repository configuration`, { position });
+    }
+  }
+  return config;
 }
 
 /** Load the explicit repository root's optional .awb.yml. */

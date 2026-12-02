@@ -132,6 +132,27 @@ test("reports each inheritance directive at its key even with an empty value", (
   assertDiagnostic(file, 3, 3, /extends is not supported/, () => loadRepositoryConfig(root));
 });
 
+test("rejects inheritance directives added by YAML merges at the mapping position", (t) => {
+  const root = tempDirectory(t);
+  const file = path.join(root, ".awb.yml");
+  fs.writeFileSync(file, "%YAML 1.1\n---\nrules: {}\n<<: { extends: [] }\n");
+  assertDiagnostic(file, 3, 1, /extends is not supported/, () => loadRepositoryConfig(root));
+  fs.writeFileSync(file, "%YAML 1.1\n---\nrules: &defaults { include: null }\n<<: *defaults\n");
+  assertDiagnostic(file, 3, 1, /include is not supported/, () => loadRepositoryConfig(root));
+  fs.writeFileSync(file, "# rules\nrules: &defaults { includes: {} }\n!!merge <<: [{ mode: ask }, *defaults]\n");
+  assertDiagnostic(file, 2, 1, /includes is not supported/, () => loadRepositoryConfig(root));
+});
+
+test("allows ordinary merges and nested keys with directive names", (t) => {
+  const root = tempDirectory(t);
+  const file = path.join(root, ".awb.yml");
+  fs.writeFileSync(file, "!!merge <<: { mode: ask }\nrules: { extends: [], include: null, includes: {} }\n");
+  assert.deepEqual(loadRepositoryConfig(root), {
+    file,
+    config: { mode: "ask", rules: { extends: [], include: null, includes: {} } },
+  });
+});
+
 test("requires a mapping and reports its source position", (t) => {
   const root = tempDirectory(t);
   const file = path.join(root, ".awb.yml");
@@ -139,6 +160,8 @@ test("requires a mapping and reports its source position", (t) => {
   assertDiagnostic(file, 1, 1, /configuration must be a mapping/, () => loadRepositoryConfig(root));
   fs.writeFileSync(file, "# rules\n- mode: ask\n");
   assertDiagnostic(file, 2, 1, /configuration must be a mapping/, () => loadRepositoryConfig(root));
+  fs.writeFileSync(file, "# rules\n!!set { mode: null }\n");
+  assertDiagnostic(file, 2, 7, /configuration must be a mapping/, () => loadRepositoryConfig(root));
   fs.writeFileSync(file, "{}\n");
   assert.deepEqual(loadRepositoryConfig(root), { file, config: {} });
 });
