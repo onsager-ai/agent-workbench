@@ -45,6 +45,8 @@ Agent Workbench 为 Codex 和 Claude Code 提供一组可移植的 skill，帮�
 
 ## 快速开始
 
+你需要 Linux、macOS 或 Windows、Node.js 22.20 或更高版本、Git，以及已安装并登录的 Claude Code 或 Codex CLI。
+
 1. 设置 Agent Workbench：
 
    ```sh
