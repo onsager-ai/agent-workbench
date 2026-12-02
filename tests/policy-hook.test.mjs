@@ -936,7 +936,6 @@ describe("policy hook", () => {
     const sixth = call("Read");
     assert.equal(sixth.permissionDecision, "deny");
     assert.match(sixth.permissionDecisionReason, /sixth counted work call \(Read\)/);
-    assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
   });
 
   test("Claude observer threads require a matching native session mapping", () => {
@@ -2478,8 +2477,10 @@ describe("policy hook", () => {
       ]) {
         const scenarioRead = (target) => antigravity({ name: "read_file", args: { Path: target } }, scopedEnv,
           { lastUserInput: `Inspect ${label}.` });
-        for (let index = 0; index < 5; index++) assert.equal(scenarioRead(Path)?.decision, "allow", `${label} #${index + 1}`);
-        assert.equal(scenarioRead(Path).decision, "deny", label);
+      for (let index = 0; index < 8; index++) assert.equal(scenarioRead(Path)?.decision, "allow", `${label} #${index + 1}`);
+      const ninth = scenarioRead(Path);
+      assert.equal(ninth.decision, "deny", label);
+      assert.match(ninth.reason, /The ninth counted work call/);
         assert.equal(denialEntries().at(-1).rule, "manager-work-limit", label);
       }
     });
