@@ -1095,8 +1095,8 @@ describe("workbench setup", () => {
   test("human status checks for a newer release and keeps working offline", () => {
     const f = new Fixture();
     f.run("install");
-    const release = JSON.parse(fs.readFileSync(path.join(ROOT, "skills/workbench-setup/package.json"), "utf8")).version;
-    const [major, minor, patch] = release.split(".").map(Number);
+    const release = f.run("version").stdout.trim();
+    const [major, minor, patch] = release.split(/[+-]/, 1)[0].split(".").map(Number);
     const newerRelease = `${major}.${minor}.${patch + 1}`;
     const bin = path.join(f.temporary, "mock-bin");
     fs.mkdirSync(bin);
