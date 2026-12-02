@@ -2169,7 +2169,7 @@ export class Setup {
     return command;
   }
 
-  status({ json = false } = {}) {
+  status({ json = false, verbose = false } = {}) {
     const [state, , private_] = this.preflight({ status: true, config: false });
     if (!state) throw new Conflict(NOT_INSTALLED);
     const template = read(this.template);
@@ -2238,38 +2238,78 @@ export class Setup {
     }
     if (json) console.log(dumps(report, { sortKeys: true }));
     else {
-      const line = (name, status, fix) => {
-        const label = status === "applied" || status === "trusted" || status === "not installed" || status.startsWith("skipped:") ? "ok" : status === "missing" || status.startsWith("missing (") || status === "untrusted" ? "missing" : "conflict";
-        console.log(`${label}  ${name}: ${status}${label === "ok" || !fix ? "" : `; ${fix}`}`);
-      };
-      line("setup", state.version === VERSION ? "applied" : "missing", "run awb install to apply update");
-      if (windows) line("Codex instructions", report.codex_instructions, "run awb install to refresh the copy");
-      line("resolved Worker configuration", workersStatus);
+      const rows = [];
+      const add = (state, name, detail, action = "") => rows.push({ state, name, detail, action });
+      const setupCurrent = state.version === VERSION;
+      const templateCurrent = state.template_hash === digest(template);
+      add(setupCurrent ? "ok" : "action needed", "Setup", setupCurrent ? `v${RELEASE} is current` : "setup files need refreshing",
+        setupCurrent ? "" : "run awb install");
+      if (windows) add(report.codex_instructions === "applied" ? "ok" : "action needed", "Codex instructions",
+        report.codex_instructions, report.codex_instructions === "applied" ? "" : "run awb install");
+      if (workersStatus === "applied") add("ok", "Resolved Worker configuration", "applied");
+      else if (workersStatus === "not installed") add("optional", "Resolved Worker configuration", "not installed; orchestrate-harnesses enables Worker configuration");
+      else add("action needed", "Resolved Worker configuration", workersStatus,
+        workersStatus.startsWith("invalid") ? "resolve the Worker configuration, then run awb install" : "run awb install");
       for (const [kind, settings] of Object.entries(nativeStatus)) {
-        if (kind === "error") line("configuration", "conflict", `resolve: ${settings}; run awb install`);
-        else if (typeof settings === "string") line(`${kind} settings`, settings, "run awb install if needed");
-        else for (const [key, status] of Object.entries(settings)) line(`${kind} setting ${key}`, status, status === "conflict" ? "resolve the value, then run awb install" : "run awb install to apply");
+        if (kind === "error") add("action needed", "Native settings", settings, "resolve the configuration, then run awb install");
+        else if (typeof settings === "string") {
+          if (settings.startsWith("skipped:")) add("optional", `${kind} settings`, settings.slice("skipped: ".length), "available when this tool is installed");
+          else add("action needed", `${kind} settings`, settings, "run awb install");
+        } else for (const [key, status] of Object.entries(settings)) {
+          if (status === "applied") add("ok", `${kind} setting ${key}`, status);
+          else add("action needed", `${kind} setting ${key}`, status,
+            status === "conflict" ? "resolve the value, then run awb install" : "run awb install");
+        }
       }
-      for (const [name, status] of Object.entries(hookStatus)) line(`Claude hook ${name}`, status, "run awb install to restore");
-      for (const [name, status] of Object.entries(codexHookStatus)) line(`Codex hook ${name}`, status, "run awb install to restore");
-      const trust = Object.values(report.codex_trust);
-      if (trust.length) {
-        const untrusted = trust.filter((status) => status !== "trusted").length;
+      const addHooks = (kind, hooks) => {
+        for (const [name, status] of Object.entries(hooks)) {
+          if (name === "error") add("action needed", `${kind} hooks`, status, "resolve the hook configuration, then run awb install");
+          else add(status === "applied" ? "ok" : "action needed", `${kind} hook ${name}`, status,
+            status === "applied" ? "" : "run awb install");
+        }
+      };
+      addHooks("Claude", hookStatus);
+      addHooks("Codex", codexHookStatus);
+      if (report.codex_trust_error) add("action needed", "Codex hook trust", report.codex_trust_error, "resolve config.toml, then run awb status --json");
+      else {
+        const trust = Object.values(report.codex_trust);
+        const trusted = trust.filter((status) => status === "trusted").length;
+        const untrusted = trust.filter((status) => status === "untrusted").length;
+        const modified = trust.filter((status) => status === "modified").length;
+        if (trusted) add("ok", "Codex hook trust", `${trusted}/${trust.length} trusted`);
         if (untrusted) {
           const command = this.awbCollision(this.awbLauncherKind(state)) ? this.launcherHint("agent-workbench").command : "awb";
-          console.log(`missing  Codex hook trust: ${untrusted}/${trust.length} untrusted; run ${command} trust (or /hooks in Codex)`);
+          add("action needed", "Codex hook trust", `${untrusted} hook${untrusted === 1 ? " is" : "s are"} untrusted`,
+            `run ${command} trust or review with /hooks in Codex`);
         }
-        else console.log(`ok  Codex hook trust: ${trust.length}/${trust.length} trusted`);
+        if (modified) add("action needed", "Codex hook trust", `${modified} foreign or changed trust entr${modified === 1 ? "y was" : "ies were"} left unchanged`,
+          "review the intended hooks with /hooks in Codex");
       }
-      line("personal package", report.personal_package.present ? "applied" : "not installed", "install workbench-personal if needed");
-      line("instruction template", state.template_hash === report.available_template_hash && state.version === VERSION ? "applied" : "missing", "run awb install to apply update");
-      line(`private instructions (${private_.length} bytes)`, "applied", "");
-      for (const [name, file] of Object.entries(report.agents)) line(`Claude agent ${name}`, fs.existsSync(file) ? "applied" : "missing", "run awb install to restore");
-      if (report.agents_error) console.log(`conflict  Claude agents: ${report.agents_error}; resolve the file conflict, then run awb install`);
-      if (report.codex_trust_error) console.log(`conflict  Codex trust: ${report.codex_trust_error}; resolve Codex config.toml, then run awb status --json`);
+      add(report.personal_package.present ? "ok" : "optional", "Personal package",
+        report.personal_package.present ? "installed" : "not installed; adds private instructions and personal Worker overrides");
+      add(templateCurrent ? "ok" : "action needed", "Instruction template", templateCurrent ? "current" : "update available",
+        templateCurrent ? "" : "run awb install");
+      add("ok", "Private instructions", `${private_.length} bytes`);
+      for (const [name, file] of Object.entries(report.agents)) {
+        const applied = fs.existsSync(file);
+        add(applied ? "ok" : "action needed", `Claude agent ${name}`, applied ? "applied" : "missing",
+          applied ? "" : "run awb install");
+      }
+      if (report.agents_error) add("action needed", "Claude agents", report.agents_error, "resolve the file conflict, then run awb install");
+      const okCount = rows.filter((row) => row.state === "ok").length;
+      const platform = process.platform === "darwin" ? "macOS" : process.platform === "win32" ? "Windows" : process.platform;
+      console.log(`AWB version: ${RELEASE}`);
+      console.log(`Hostname: ${os.hostname()}`);
+      console.log(`OS: ${platform}`);
+      console.log(`Codex home: ${path.dirname(this.codexSettings)}`);
+      console.log(`Claude home: ${path.dirname(this.claudeSettings)}`);
+      console.log(`${okCount} ok`);
+      for (const row of rows) {
+        if (!verbose && row.state === "ok") continue;
+        console.log(`${row.state}  ${row.name}: ${row.detail}${row.action ? `; ${row.action}` : ""}`);
+      }
     }
     if (errors.length) {
-      if (!json) for (const error of errors) console.log(`conflict  status: ${error.message}`);
       throw errors[0];
     }
     return report;
@@ -2352,6 +2392,7 @@ export class Setup {
   update(command) {
     // The installed config may need the refresh before it can be validated.
     this.preflight({ config: false });
+    const priorTrust = this.load()?.codex_trust ?? [];
     if (!this.isRealHome && !command) throw new Conflict("alternate --home requires --skills-cmd; real-user npx was not invoked; rerun with --skills-cmd COMMAND");
     let lockFile = path.join(this.home, ".agents/.skill-lock.json");
     if (this.isRealHome && process.env.XDG_STATE_HOME) {
@@ -2409,7 +2450,24 @@ export class Setup {
     // Fresh process loads the newly distributed code, after releasing our lock.
     const installed = spawnSync(process.execPath, [this.script, "--home", this.home, "install"], { stdio: "inherit" });
     if (installed.error) throw installed.error;
-    return installed.status ?? 1;
+    if (installed.status !== 0 || priorTrust.length === 0) return installed.status ?? 1;
+    // A changed hook loses its old owned trust hash during install. Re-enter the
+    // explicit consent flow only for hashes that this install actually changed.
+    const state = this.load();
+    const [owned, , lists] = this.codexHookPlans(state, new Map(), { status: true });
+    const current = this.codexTrustItems(owned, lists);
+    const changed = current.some((item) => priorTrust.some((entry) => entry.key === item.key && entry.hash !== item.hash));
+    if (!changed) return installed.status;
+    this.withLock(() => {
+      const plans = new Map();
+      const [record, messages] = this.codexTrustPlans({ ...state, codex_trust: priorTrust }, plans, current);
+      if (plans.has(this.codexSettings)) this.backup("codex_settings", this.codexSettings);
+      plans.set(this.statePath, ["file", Buffer.from(dumps({ ...state, codex_trust: record }, { indent: 2, sortKeys: true }) + "\n"), 0o600]);
+      transaction(plans, () => { for (const [file, plan] of plans) atomic(file, plan[1]); });
+      for (const message of messages) console.log(message);
+      if (!messages.length && record.length) console.log("Codex hooks trusted");
+    });
+    return installed.status;
   }
 }
 
@@ -2593,7 +2651,7 @@ const COMMANDS = {
   setup: "Show how to install or refresh skills and setup",
   install: "Apply shared instructions, hooks and settings and regenerate missing or edited workers.json (use --antigravity to include instructions in Antigravity)",
   update: "Update distributed skills, then apply them and regenerate missing or edited workers.json",
-  status: "Check installed files and settings, including whether workers.json needs regeneration (supports --json)",
+  status: "Check setup status (supports --json and --verbose)",
   lanes: "Show open PRs and local worktrees (supports --cwd and --json)",
   trust: "Trust installed Codex policy hooks",
   uninstall: "Remove managed setup while keeping private files",
@@ -2607,7 +2665,7 @@ const USAGE = "usage: awb [--home HOME] [--skills-cmd SKILLS_CMD] [--cwd CWD] " 
   `{${Object.keys(COMMANDS).join(",")}}`;
 
 function parseArguments(argv) {
-  const options = { home: os.homedir(), skillsCmd: undefined, cwd: process.cwd(), workspace: undefined, command: undefined, json: false, antigravity: false, help: false, helpCommand: undefined };
+  const options = { home: os.homedir(), skillsCmd: undefined, cwd: process.cwd(), workspace: undefined, command: undefined, json: false, verbose: false, antigravity: false, help: false, helpCommand: undefined };
   const fail = (message) => {
     console.error(`${USAGE}\nawb: error: ${message}`);
     process.exit(2);
@@ -2620,6 +2678,7 @@ function parseArguments(argv) {
       continue;
     }
     if (argv[index] === "--json") { options.json = true; continue; }
+    if (argv[index] === "--verbose") { options.verbose = true; continue; }
     if (argv[index] === "--from-setup" && options.command === "install") { options.fromSetup = true; continue; }
     if (argv[index] === "--antigravity") { options.antigravity = true; continue; }
     if (argv[index] === "--version" && options.command === undefined) { options.command = "version"; continue; }
@@ -2672,7 +2731,7 @@ function printHelp(command) {
     for (const [name, description] of Object.entries(COMMANDS)) console.log(`  ${name.padEnd(10)} ${description}`);
     console.log("\nUse awb help <command> for command options.");
   } else {
-    const args = command === "lanes" ? " [--cwd CWD] [--json]" : command === "workers" ? " [--cwd CWD]" : command === "update" ? " [--skills-cmd SKILLS_CMD]" : command === "status" ? " [--json]" : command === "install" ? " [--antigravity] [--workspace PATH]" : command === "uninstall" ? " [--antigravity] [--workspace PATH]" : "";
+    const args = command === "lanes" ? " [--cwd CWD] [--json]" : command === "workers" ? " [--cwd CWD]" : command === "update" ? " [--skills-cmd SKILLS_CMD]" : command === "status" ? " [--json] [--verbose]" : command === "install" ? " [--antigravity] [--workspace PATH]" : command === "uninstall" ? " [--antigravity] [--workspace PATH]" : "";
     console.log(`usage: awb ${command}${args} [--home HOME]\n\n${COMMANDS[command]}`);
   }
 }
@@ -2716,7 +2775,7 @@ export function main(argv = process.argv.slice(2)) {
       console.log(`Setup is already installed. Run ${command} update or npx @onsager/awb setup to refresh it.`);
     } else if (args.command === "workers") setup.workers(args.cwd);
     else if (args.command === "update") return setup.update(args.skillsCmd);
-    else if (args.command === "status") setup.status({ json: args.json });
+    else if (args.command === "status") setup.status({ json: args.json, verbose: args.verbose });
     else if (args.command === "install") {
       const command = setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup });
       if (args.fromSetup) {
