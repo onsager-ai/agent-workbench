@@ -1916,18 +1916,13 @@ export class Setup {
     }
   }
 
-  trust({ priorItems = null } = {}) {
+  trust() {
     let trusted = false;
     this.withLock(() => {
       const [state] = this.preflight({ status: true });
       if (!state) throw new Conflict(NOT_INSTALLED);
       const [owned, , lists] = this.codexHookPlans(state, new Map(), { status: true });
       const items = this.codexTrustItems(owned, lists);
-      if (priorItems) {
-        const previous = new Set(priorItems.map((item) => JSON.stringify([item.key, item.hash])));
-        const statuses = this.codexTrustStatus(items);
-        if (!items.some((item) => !previous.has(JSON.stringify([item.key, item.hash])) && statuses[item.label] === "untrusted")) return;
-      }
       const plans = new Map();
       const [record, messages] = this.codexTrustPlans(state, plans, items);
       trusted = messages.length === 0 && record.length > 0;
@@ -2398,9 +2393,6 @@ export class Setup {
   update(command) {
     // The installed config may need the refresh before it can be validated.
     this.preflight({ config: false });
-    const priorState = this.load();
-    const [priorOwned, , priorLists] = this.codexHookPlans(priorState, new Map(), { status: true });
-    const priorItems = this.codexTrustItems(priorOwned, priorLists);
     if (!this.isRealHome && !command) throw new Conflict("alternate --home requires --skills-cmd; real-user npx was not invoked; rerun with --skills-cmd COMMAND");
     let lockFile = path.join(this.home, ".agents/.skill-lock.json");
     if (this.isRealHome && process.env.XDG_STATE_HOME) {
@@ -2458,13 +2450,7 @@ export class Setup {
     // Fresh process loads the newly distributed code, after releasing our lock.
     const installed = spawnSync(process.execPath, [this.script, "--home", this.home, "install"], { stdio: "inherit" });
     if (installed.error) throw installed.error;
-    if (installed.status !== 0) return installed.status ?? 1;
-    // Re-enter the fresh installed CLI for changed, moved, or new owned hooks.
-    // Inherited stdio keeps the explicit consent prompt on the TTY.
-    const env = { ...process.env, AWB_UPDATE_PRIOR_CODEX_TRUST_ITEMS: JSON.stringify(priorItems) };
-    const trust = spawnSync(process.execPath, [this.script, "--home", this.home, "trust"], { stdio: "inherit", env });
-    if (trust.error) throw trust.error;
-    return trust.status ?? 1;
+    return installed.status ?? 1;
   }
 }
 
@@ -2773,14 +2759,7 @@ export function main(argv = process.argv.slice(2)) {
     } else if (args.command === "workers") setup.workers(args.cwd);
     else if (args.command === "update") return setup.update(args.skillsCmd);
     else if (args.command === "status") setup.status({ json: args.json, verbose: args.verbose });
-    else if (args.command === "trust") {
-      let priorItems = null;
-      try {
-        const encoded = process.env.AWB_UPDATE_PRIOR_CODEX_TRUST_ITEMS;
-        if (encoded !== undefined) priorItems = JSON.parse(encoded);
-      } catch {}
-      setup.trust({ priorItems: Array.isArray(priorItems) ? priorItems : null });
-    }
+    else if (args.command === "trust") setup.trust();
     else if (args.command === "install") {
       setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup });
       if (args.fromSetup) {

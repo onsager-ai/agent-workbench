@@ -2355,52 +2355,6 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.equal(JSON.parse(f.run("status").stdout).codex_trust.Bash, "trusted");
   });
 
-  test("update re-prompts for consent when an owned Codex hook hash changes", { skip: !hasPythonPty && "Python PTY unavailable" }, () => {
-    const f = new Fixture();
-    f.installOrchestration();
-    f.nativeLock();
-    f.run("install");
-    const trusted = new Setup(f.home);
-    trusted.confirmCodexTrust = () => true;
-    quiet(() => trusted.trust());
-    const installedScript = f.script;
-    const command = f.fakeCommand(
-      'import fs from "node:fs";\n' +
-      `const file = ${JSON.stringify(installedScript)};\n` +
-      'fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("const CODEX_HOOK_TIMEOUT = 30;", "const CODEX_HOOK_TIMEOUT = 31;"));\n',
-    );
-    const args = [process.execPath, f.script, "--home", f.home, "update", "--skills-cmd", command];
-    const runner = [
-      "import os, pty, re, select, sys",
-      "pid, fd = pty.fork()",
-      "if pid == 0: os.execvpe(sys.argv[2], sys.argv[2:], os.environ)",
-      "output, answered, status = bytearray(), False, None",
-      "prompt = re.compile(rb\"Trust awb's Codex hooks now\\? \\[y/N\\]\")",
-      "while True:",
-      "    ready, _, _ = select.select([fd], [], [], 0.1)",
-      "    if ready:",
-      "        try: chunk = os.read(fd, 4096)",
-      "        except OSError: break",
-      "        if not chunk: break",
-      "        output.extend(chunk)",
-      "        if not answered and prompt.search(output): os.write(fd, b'y\\n'); answered = True",
-      "    if not ready:",
-      "        finished, child_status = os.waitpid(pid, os.WNOHANG)",
-      "        if finished: status = child_status; break",
-      "sys.stdout.buffer.write(output)",
-      "if status is None: _, status = os.waitpid(pid, 0)",
-      "sys.exit(os.waitstatus_to_exitcode(status))",
-    ].join("\n");
-    const result = spawnSync("python3", ["-c", runner, ...args], {
-      encoding: "utf8", timeout: 10_000, env: { ...process.env, XDG_CONFIG_HOME: "" },
-    });
-    const stdout = result.stdout ?? "";
-    const stderr = result.stderr ?? "";
-    assert.equal(result.status, 0, stdout + stderr);
-    assert.match(stdout, /Trust awb's Codex hooks now\? \[y\/N\]/);
-    assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("trusted"));
-  });
-
   test("install leaves Codex hooks untrusted until trust is run", () => {
     const f = new Fixture();
     f.installOrchestration();
