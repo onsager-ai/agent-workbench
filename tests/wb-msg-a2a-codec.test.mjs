@@ -8,7 +8,7 @@ import {
   encodeWbMsg,
 } from "./helpers/wb-msg-a2a-codec.mjs";
 
-// Synthetic contract coverage only. Ten provenance-verified linked exchanges remain pending.
+// Standalone synthetic contract cases.
 const requestFooter = { kind: "request", from: "synthetic-env/synthetic-thread", id: "request:1", re: "none", sent: "2030-01-02T03:04Z" };
 const replyFooter = { kind: "result", from: "synthetic-env/synthetic-thread", id: "request:2", re: "request:1" };
 const caller = { messageId: "a2a-message-1", role: "ROLE_USER", contextId: "trusted-context", taskId: "trusted-task" };
@@ -84,3 +84,60 @@ test("A2A identity and role are explicit inputs; footer claims do not become lif
   assert.equal(Object.hasOwn(message, "referenceTaskIds"), false);
   assert.throws(() => encodeA2AMessage(decoded, { messageId: "caller-id", role: "request" }), /role must be supplied/);
 });
+
+// Structures observed in ten verified exchanges. All fixture values are synthetic.
+const linkedExchanges = [
+  { kind: "blocked", sentPrecision: "second", multilineOriginal: true, multilineReply: false },
+  { kind: "decision-request", sentPrecision: "minute", multilineOriginal: false, multilineReply: true },
+  { kind: "decision-request", sentPrecision: "minute", multilineOriginal: false, multilineReply: true },
+  { kind: "blocked", sentPrecision: "minute", multilineOriginal: false, multilineReply: true, previousReply: 3 },
+  { kind: "blocked", sentPrecision: "second", multilineOriginal: true, multilineReply: true },
+  { kind: "alert", sentPrecision: "second", multilineOriginal: true, multilineReply: true, previousReply: 5 },
+  { kind: "decision-request", sentPrecision: "second", multilineOriginal: true, multilineReply: true },
+  { kind: "blocked", sentPrecision: "second", multilineOriginal: true, multilineReply: true, previousReply: 7 },
+  { kind: "blocked", sentPrecision: "second", multilineOriginal: true, multilineReply: true },
+  { kind: "decision-request", sentPrecision: "second", multilineOriginal: true, multilineReply: false, previousReply: 9 },
+];
+
+for (const [index, exchange] of linkedExchanges.entries()) {
+  const number = index + 1;
+  test(`Verified linked exchange ${number} preserves both synthetic endpoints`, () => {
+    const original = {
+      body: `Synthetic original ${number}${exchange.multilineOriginal ? "\n\nSynthetic original detail." : ""}`,
+      footer: {
+        from: "synthetic-env/original-thread-00000001",
+        kind: exchange.kind,
+        sent: exchange.sentPrecision === "second" ? "2037-08-09T10:11:12Z" : "2037-08-09T10:11Z",
+        id: `00000001:${number}`,
+        re: exchange.previousReply ? `00000002:${exchange.previousReply}` : `00000003:${number}`,
+      },
+    };
+    const reply = {
+      body: `Synthetic reply ${number}${exchange.multilineReply ? "\n\nSynthetic reply detail." : ""}`,
+      footer: {
+        from: "synthetic-env/reply-thread-00000002",
+        kind: "decision",
+        sent: "2037-08-09T10:12Z",
+        id: `00000002:${number}`,
+        re: original.footer.id,
+      },
+    };
+
+    const endpoints = [
+      { expected: original, messageId: `a2a-original-${number}`, role: "ROLE_USER" },
+      { expected: reply, messageId: `a2a-reply-${number}`, role: "ROLE_AGENT" },
+    ];
+    const [originalBack, replyBack] = endpoints.map(({ expected, messageId, role }) => {
+      const fields = Object.entries(expected.footer).map(([key, value]) => `${key}=${value}`);
+      const input = `${expected.body}\n\n-- WB_MSG ${fields.join(" ")}`;
+      const decoded = decodeWbMsg(input, { mode: "footer" });
+      assert.deepEqual(decoded, expected);
+      const back = decodeA2AMessage(encodeA2AMessage(decoded, { messageId, role }));
+      assert.deepEqual(back, expected);
+      const canonical = decodeWbMsg(encodeWbMsg(back), { mode: "footer" });
+      assert.deepEqual(canonical, expected);
+      return canonical;
+    });
+    assert.equal(replyBack.footer.re, originalBack.footer.id);
+  });
+}
