@@ -51,6 +51,8 @@ Publish changes that affect another Manager's decisions: user requirements and s
 
 Put the footer last, after a blank line, so T3 shows the readable text first.
 
+The `WB_MSG` envelope belongs only in `t3_thread_send` message bodies. Replies in your own thread stay plain and short, answer first, and contain no footer, `re=` or `id=` lines, or pasted envelopes.
+
 - In Claude Code, the workbench policy hook fills in `from`, `sent` and `id` on every `t3_thread_send` whose message has a footer line, using T3's real identity and a per-thread counter. Write the footer as `-- WB_MSG kind=<kind> re=<id-or-none>`. Without that hook, as in Codex, write the full footer, reading the `threadId` from `$T3CODE_THREAD_ID` and the `environmentId` from `$T3CODE_HOME/userdata/environment-id` (default `~/.t3`). Never type either from memory or a role name.
 - `sent` is the UTC send time to the minute, such as `sent=2026-11-25T05:40Z`, so a reader can tell how long a queued message waited. Footers without `sent` remain valid.
 - `from` is the sender's full T3 `environmentId` and `threadId`, so the receiver can pass them straight to `t3_thread_send`. Outside T3, use the native address, such as `from=native:claude-code:<name>`.

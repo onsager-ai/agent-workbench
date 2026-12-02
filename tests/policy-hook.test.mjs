@@ -4018,6 +4018,13 @@ describe("policy hook", () => {
       }
       const manager = sendTool("manager", "mcp__t3_code_direct__t3_thread_send", "codex-manager");
       for (const mode of [undefined, "auto", "steer"]) assertSendAllowed(manager(sendInput(sendPeer, mode)), mode);
+      const defaulted = manager({ threadId: sendPeer, message: "Please review this decision." });
+      assert.match(defaulted.updatedInput.message,
+        /^Please review this decision\.\n\n-- WB_MSG from=env-1\/codex-manager kind=request sent=\d{4}-\d\d-\d\dT\d\d:\d\dZ id=-manager:\d+ re=none$/);
+      const unrelated = manager({ threadId: "unregistered-target", message: "Plain message." });
+      assert.equal(unrelated?.updatedInput, undefined);
+      const workerWithoutFooter = workers[0]({ threadId: sendPeer, mode: "queue", message: "Please review this." });
+      assert.equal(workerWithoutFooter?.updatedInput, undefined);
       configureChief(sendChief, []);
       for (const sendWorker of workers) assertWorkerSendModes(sendWorker, sendParent);
     });
