@@ -666,6 +666,18 @@ function lastAssistantText(event) {
   return "";
 }
 
+function hasFinalWbMsgFooter(text) {
+  if (typeof text !== "string" || !text.trim()) return false;
+  const lines = text.split(/\r\n|\r|\n/);
+  while (lines.length && !lines.at(-1).trim()) lines.pop();
+  const footer = lines.at(-1).trimEnd();
+  if (!/^-- WB_MSG\b(?:[ \t].*)?$/.test(footer)) return false;
+  const fenceLines = lines.slice(0, -1).filter((line) => /^[ \t]{0,3}(?:```|~~~)/.test(line));
+  return fenceLines.length % 2 === 0;
+}
+
+const WB_MSG_REPLY_WARNING = "WB_MSG footers belong only in t3_thread_send message bodies. Remove the footer from this reply.";
+
 function normalizeModel(model) {
   return model.replace(/\[1m\]$/, "").split("/").at(-1).replace(/^auto-/, "");
 }
@@ -2004,6 +2016,8 @@ async function main() {
       if (event.stop_hook_active) return;
       try {
         const text = lastAssistantText(event);
+        const managerReply = host === "claude" ? event.agent_id == null : codex && codexManager;
+        const warning = managerReply && hasFinalWbMsgFooter(text) ? WB_MSG_REPLY_WARNING : undefined;
         let classifier = null;
         if (workers) {
           try {
@@ -2011,7 +2025,9 @@ async function main() {
             classifier = selectWorkerProfile(bundle, event).config.policy.stop_classifier;
           } catch {}
         }
-        if (await shouldBlockQuestion(text, classifier)) emit({ decision: "block", reason: stopReason(codex) });
+        if (await shouldBlockQuestion(text, classifier)) {
+          emit({ decision: "block", reason: stopReason(codex), ...(warning ? { systemMessage: warning } : {}) });
+        } else if (warning) emit({ systemMessage: warning });
       } catch {
         return;
       }

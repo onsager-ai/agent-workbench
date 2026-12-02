@@ -2031,6 +2031,23 @@ describe("policy hook", () => {
     assert.match(result.reason, /Do not explain or acknowledge this check/);
   });
 
+  test("stop warns on a final standalone WB_MSG footer in a Claude Manager reply", () => {
+    const result = invokeStop({ hook_event_name: "Stop", last_assistant_message: "Finished.\n\n-- WB_MSG kind=decision re=none" });
+    assert.equal(result.systemMessage, "WB_MSG footers belong only in t3_thread_send message bodies. Remove the footer from this reply.");
+  });
+
+  test("stop ignores WB_MSG examples and Worker replies", () => {
+    for (const message of [
+      "The example is `-- WB_MSG kind=decision re=none`",
+      "> -- WB_MSG kind=decision re=none",
+      "```text\n-- WB_MSG kind=decision re=none\n```",
+    ]) {
+      assert.equal(invokeStop({ hook_event_name: "Stop", last_assistant_message: message }), null, message);
+    }
+    assert.equal(invokeStop({ hook_event_name: "Stop", agent_id: "worker-1",
+      last_assistant_message: "Finished.\n-- WB_MSG kind=decision re=none" }), null);
+  });
+
   test("stop passes reported decisions and quoted or code questions", () => {
     for (const message of [
       reportedDecisions,
@@ -3215,6 +3232,17 @@ describe("policy hook", () => {
       NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
       ...env,
     });
+    const stop = (session, message) => {
+      const result = run(JSON.stringify({ hook_event_name: "Stop", session_id: session, turn_id: "turn-1",
+        last_assistant_message: message }), { args: codexArgs(), env: {
+        ...process.env,
+        AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state"),
+        T3CODE_HOME: t3Home(),
+        T3CODE_THREAD_ID: "",
+        NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+      } });
+      return result.stdout ? JSON.parse(result.stdout) : null;
+    };
     const prompt = (session, text = "Plan and delegate.", details) => event("UserPromptSubmit", session, { prompt: text, ...details });
     const tool = (session, tool_name, tool_input = {}, details) => event("PreToolUse", session, { tool_name, tool_input, ...details });
     const bash = (session, command, details) => tool(session, "Bash", { command }, details);
@@ -3267,6 +3295,15 @@ describe("policy hook", () => {
           } else assert.equal(shell(command), null, command);
         }
       }
+    });
+
+    test("Stop warns only for an enrolled Codex Manager", () => {
+      const reply = "Finished.\n-- WB_MSG kind=decision re=none";
+      enrol("manager");
+      assert.equal(stop("manager", reply).systemMessage,
+        "WB_MSG footers belong only in t3_thread_send message bodies. Remove the footer from this reply.");
+      enrol("another-session");
+      assert.equal(stop("manager", reply), null);
     });
 
     test("Git executable paths protect main for approved Managers and writable Workers", () => {
