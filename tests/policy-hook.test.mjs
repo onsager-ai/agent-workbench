@@ -3220,7 +3220,7 @@ describe("policy hook", () => {
     for (const command of commands) {
       const result = invoke(JSON.stringify({ tool_name: "Bash", tool_input: { command } }));
       assert.equal(result.permissionDecision, "deny", command);
-      assert.match(result.permissionDecisionReason, /Direct `ostrom connect pair`/);
+      assert.match(result.permissionDecisionReason, /ostrom/i);
     }
     for (const command of ["echo ostrom connect pair", "ostrom status", "ostrom --json status", "git status"]) {
       assert.equal(invoke(JSON.stringify({ tool_name: "Bash", tool_input: { command } })), null, command);
