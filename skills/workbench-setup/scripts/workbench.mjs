@@ -136,6 +136,8 @@ function recentDenialSummary(now = Date.now()) {
   const root = process.env.AGENT_WORKBENCH_STATE_HOME || process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
   const directory = path.join(root, "agent-workbench", "denials");
   const groups = new Map();
+  const lanes = new Map();
+  let unlabeled = 0;
   let total = 0;
   let incomplete = false;
   try {
@@ -212,9 +214,14 @@ function recentDenialSummary(now = Date.now()) {
       total += 1;
       group.harnesses.add(harness);
       groups.set(rule, group);
+      if (typeof entry.lane === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(entry.lane)) {
+        lanes.set(entry.lane, (lanes.get(entry.lane) ?? 0) + 1);
+      } else {
+        unlabeled += 1;
+      }
     }
   }
-  return { groups, total, incomplete, exists: true };
+  return { groups, lanes, unlabeled, total, incomplete, exists: true };
 }
 
 const clone = (value) => structuredClone(value);
@@ -2450,6 +2457,12 @@ export class Setup {
       if (verbose && recent.total) {
         for (const [rule, group] of [...recent.groups].sort(([left], [right]) => left.localeCompare(right))) {
           console.log(`  ${rule}: ${group.count} (${group.count === 1 ? "denial" : "denials"}; harnesses: ${[...group.harnesses].sort().join(", ")})`);
+        }
+        for (const [lane, count] of [...recent.lanes].sort(([left], [right]) => left.localeCompare(right))) {
+          console.log(`  lane ${lane}: ${count} ${count === 1 ? "denial" : "denials"}`);
+        }
+        if (recent.unlabeled) {
+          console.log(`  unlabeled lane: ${recent.unlabeled} ${recent.unlabeled === 1 ? "denial" : "denials"}`);
         }
       }
     }

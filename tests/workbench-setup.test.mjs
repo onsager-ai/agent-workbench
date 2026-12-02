@@ -1549,7 +1549,8 @@ describe("workbench setup", () => {
     const stateRoot = path.join(f.temporary, "state-root");
     const directory = path.join(stateRoot, "agent-workbench", "denials");
     const entries = [
-      { time: new Date(now - 23 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "protect-main", reason: "private reason", transcript: "private transcript" },
+      { time: new Date(now - 23 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "protect-main", lane: "lane-one", reason: "private reason", transcript: "private transcript" },
+      { time: new Date(now - 2 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "protect-main", lane: "lane-two" },
       { time: new Date(now - 60 * 60 * 1000).toISOString(), host: "claude", rule: "protect-main", config: "private config" },
       { time: new Date(now - 25 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "too-old" },
       { time: new Date(now + 60 * 1000).toISOString(), host: "codex", rule: "future" },
@@ -1564,12 +1565,16 @@ describe("workbench setup", () => {
     const env = { ...process.env, XDG_CONFIG_HOME: "", AGENT_WORKBENCH_STATE_HOME: stateRoot };
     const textStatus = spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status"], { encoding: "utf8", env });
     assert.equal(textStatus.status, 0, textStatus.stdout + textStatus.stderr);
-    assert.match(textStatus.stdout, /Recent policy denials \(past 24h\): 2/);
+    assert.match(textStatus.stdout, /Recent policy denials \(past 24h\): 3/);
     assert.doesNotMatch(textStatus.stdout, /protect-main:/);
     assert.doesNotMatch(textStatus.stdout, /too-old|future|private reason|private transcript|private config/);
     const verbose = spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status", "--verbose"], { encoding: "utf8", env });
     assert.equal(verbose.status, 0, verbose.stdout + verbose.stderr);
-    assert.match(verbose.stdout, /protect-main: 2 \(denials; harnesses: claude, codex\)/);
+    assert.match(verbose.stdout, /protect-main: 3 \(denials; harnesses: claude, codex\)/);
+    assert.match(verbose.stdout, /lane lane-one: 1 denial/);
+    assert.match(verbose.stdout, /lane lane-two: 1 denial/);
+    assert.match(verbose.stdout, /unlabeled lane: 1 denial/);
+    assert.doesNotMatch(verbose.stdout, /too-old|future|private reason|private transcript|private config/);
     const json = JSON.parse(f.run("status", [], true, { AGENT_WORKBENCH_STATE_HOME: stateRoot }).stdout);
     assert.equal(Object.hasOwn(json, "recent_denials"), false);
   });
