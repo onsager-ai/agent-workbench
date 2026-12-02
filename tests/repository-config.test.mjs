@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { loadRepositoryConfig, RepositoryConfigError } from "../skills/workbench-setup/scripts/repository-config.mjs";
+import { resolveRepositoryPolicy } from "../skills/workbench-setup/scripts/policy-resolver.mjs";
 
 function tempDirectory(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "awb-repository-config-"));
@@ -171,4 +172,91 @@ test("adds source context to YAML conversion failures", (t) => {
   const file = path.join(root, ".awb.yml");
   fs.writeFileSync(file, "mode: *undefined\n");
   assertDiagnostic(file, 1, 1, /could not convert YAML: Unresolved alias/, () => loadRepositoryConfig(root));
+});
+
+function userPolicy() {
+  return {
+    rules: [
+      { id: "synthetic-shell", on: "tool", match: { tool: "shell" }, decide: "ask", origin: { file: "user.yml", line: 4, column: 5 } },
+      { id: "synthetic-block", on: "command", match: { command: "rm" }, decide: "deny", origin: { file: "user.yml", line: 8, column: 5 } },
+    ],
+    policy: { max_auto_rework: 2, origin: { file: "user.yml", line: 12, column: 3 } },
+  };
+}
+
+test("resolves stricter rules and retry limits with repository and shadowed origins", (t) => {
+  const root = tempDirectory(t);
+  const file = path.join(root, ".awb.yml");
+  const user = userPolicy();
+  const before = structuredClone(user);
+  fs.writeFileSync(file, "version: 1\nrules:\n  - id: synthetic-shell\n    decide: deny\npolicy:\n  max_auto_rework: 1\n");
+
+  const resolved = resolveRepositoryPolicy(root, user);
+  assert.deepEqual(user, before);
+  assert.equal(resolved.rules[0].effective.decide, "deny");
+  assert.deepEqual(resolved.rules[0].effective.origin, { file, line: 4, column: 13 });
+  assert.equal(resolved.rules[0].effective.reason, "repository policy tightens ask to deny");
+  assert.deepEqual(resolved.rules[0].effective.shadowed, { decide: "ask", origin: before.rules[0].origin });
+  assert.equal(resolved.rules[1].effective.origin, before.rules[1].origin);
+  assert.equal(resolved.policy.max_auto_rework, 1);
+  assert.deepEqual(resolved.policy.origin, { file, line: 7, column: 20 });
+  assert.deepEqual(resolved.policy.shadowed, { max_auto_rework: 2, origin: before.policy.origin });
+});
+
+test("equal values are no-ops retaining user origins and a lower retry limit is accepted", (t) => {
+  const root = tempDirectory(t);
+  const file = path.join(root, ".awb.yml");
+  const user = userPolicy();
+  fs.writeFileSync(file, "version: 1\nrules: [{id: synthetic-shell, decide: ask}]\npolicy: {max_auto_rework: 2}\n");
+  const resolved = resolveRepositoryPolicy(root, user);
+  assert.deepEqual(resolved.rules[0].effective, { decide: "ask", origin: user.rules[0].origin, reason: "user layer" });
+  assert.deepEqual(resolved.policy, { max_auto_rework: 2, origin: user.policy.origin, reason: "user layer" });
+
+  fs.writeFileSync(file, "version: 1\npolicy: {max_auto_rework: 0}\n");
+  assert.equal(resolveRepositoryPolicy(root, user).policy.max_auto_rework, 0);
+});
+
+test("an absent repository config keeps user values and origins", (t) => {
+  const root = tempDirectory(t);
+  const user = userPolicy();
+  const resolved = resolveRepositoryPolicy(root, user);
+  assert.equal(resolved.rules[0].effective.decide, "ask");
+  assert.equal(resolved.rules[0].effective.origin, user.rules[0].origin);
+  assert.equal(resolved.policy.max_auto_rework, 2);
+  assert.equal(resolved.policy.origin, user.policy.origin);
+});
+
+test("rejects loosening, unsupported decisions, and raised retry limits at exact positions", (t) => {
+  const root = tempDirectory(t);
+  const file = path.join(root, ".awb.yml");
+  const user = userPolicy();
+  const cases = [
+    ["version: 1\nrules:\n  - id: synthetic-block\n    decide: ask\n", 4, 13, /loosens user decision deny/],
+    ["version: 1\nrules:\n  - id: synthetic-shell\n    decide: allow\n", 4, 13, /loosens user decision ask/],
+    ["version: 1\nrules:\n  - id: synthetic-block\n    decide: warn\n", 4, 13, /unsupported decision warn/],
+    ["version: 1\npolicy:\n  max_auto_rework: 3\n", 3, 20, /cannot exceed/],
+  ];
+  for (const [source, line, column, message] of cases) {
+    fs.writeFileSync(file, source);
+    assertDiagnostic(file, line, column, message, () => resolveRepositoryPolicy(root, user));
+  }
+});
+
+test("rejects duplicate and unknown rule IDs, matcher changes, and user-only authority keys", (t) => {
+  const root = tempDirectory(t);
+  const file = path.join(root, ".awb.yml");
+  const user = userPolicy();
+  for (const [source, line, column, message] of [
+    ["version: 2\n", 1, 10, /version must be 1/],
+    ["version: 1\nrules:\n  - id: missing\n    decide: deny\n", 3, 9, /unknown rule id missing/],
+    ["version: 1\nrules:\n  - id: synthetic-shell\n    decide: deny\n  - id: synthetic-shell\n    decide: deny\n", 5, 9, /duplicate rule id synthetic-shell/],
+    ["version: 1\nrules:\n  - id: synthetic-shell\n    on: command\n    decide: deny\n", 4, 5, /unknown rule key on/],
+    ["version: 1\nrules:\n  - id: synthetic-shell\n    match: {tool: command}\n    decide: deny\n", 4, 5, /unknown rule key match/],
+    ["version: 1\npolicy:\n  exceptions: []\n", 3, 3, /unknown policy key exceptions/],
+    ["version: 1\nexceptions: []\n", 2, 1, /exceptions are user-only/],
+    ["version: 1\npolicy:\n  authority: true\n", 3, 3, /unknown policy key authority/],
+  ]) {
+    fs.writeFileSync(file, source);
+    assertDiagnostic(file, line, column, message, () => resolveRepositoryPolicy(root, user));
+  }
 });

@@ -17,7 +17,7 @@ export class RepositoryConfigError extends Error {
   }
 }
 
-function parseConfig(source, file) {
+function parseConfigDocument(source, file) {
   const lines = new LineCounter();
   let document;
   try {
@@ -65,11 +65,18 @@ function parseConfig(source, file) {
       throw new RepositoryConfigError(file, `${key} is not supported in repository configuration`, { position });
     }
   }
-  return config;
+  return { config, document, lines };
 }
 
 /** Load the explicit repository root's optional .awb.yml. */
 export function loadRepositoryConfig(repositoryRoot) {
+  const loaded = loadRepositoryConfigWithDocument(repositoryRoot);
+  if (!loaded) return null;
+  return { file: loaded.file, config: loaded.config };
+}
+
+/** Internal companion for consumers that need exact YAML source positions. */
+export function loadRepositoryConfigWithDocument(repositoryRoot) {
   if (typeof repositoryRoot !== "string" || repositoryRoot.length === 0) {
     throw new TypeError("repositoryRoot must be an explicit path");
   }
@@ -108,5 +115,5 @@ export function loadRepositoryConfig(repositoryRoot) {
   } catch (cause) {
     throw new RepositoryConfigError(file, `could not read repository config: ${cause.message}`, { cause });
   }
-  return { file, config: parseConfig(source, file) };
+  return { file, ...parseConfigDocument(source, file) };
 }
