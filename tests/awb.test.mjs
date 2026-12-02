@@ -303,7 +303,7 @@ test("setup skips personal refresh when the skill is absent, then applies and re
   const result = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], f.env);
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(skillsCalls(f.home).map(([command]) => command), ["add"]);
-  assert.match(result.stdout, /^ok  setup: applied$/m);
+  assert.match(result.stdout, /^\d+ ok$/m);
   assert.equal(fs.readFileSync(path.join(f.home, ".agents", "skills", "skills-home"), "utf8"), f.home);
   for (const command of ["awb", "agent-workbench"]) fs.accessSync(localBin(f.home, command), fs.constants.X_OK);
   const localSetup = runLauncher(localBin(f.home, "awb"), ["setup"], { encoding: "utf8", env: f.env });
@@ -376,10 +376,10 @@ test("setup finds a later foreign awb and points to the compatibility launcher",
   assert.equal(fs.existsSync(localBin(f.home, "awb")), false);
   fs.accessSync(localBin(f.home, "agent-workbench"), fs.constants.X_OK);
   assert.match(setup.stdout, /Add agent-workbench to PATH/);
-  assert.match(setup.stdout, windows ? /Next: run & '.*agent-workbench\.cmd' trust/ : /Next: run ~\/\.local\/bin\/agent-workbench trust/);
+  assert.match(setup.stdout, /Run \/hooks in Codex once to trust awb's Codex hooks\./);
   const status = run(f.home, ["status"], env);
   assert.equal(status.status, 0, status.stderr);
-  assert.match(status.stdout, windows ? /untrusted; run & '.*agent-workbench\.cmd' trust/ : /untrusted; run ~\/\.local\/bin\/agent-workbench trust/);
+  assert.match(status.stdout, /untrusted; run .*agent-workbench.* trust or review with \/hooks in Codex/);
 });
 
 test("setup rejects a foreign compatibility command after the npm alias on PATH", (t) => {
@@ -511,7 +511,7 @@ exec node "$basedir/${target}" "$@"
   assert.equal(fs.readFileSync(command, "utf8"), wrapper);
 });
 
-test("setup prints one PATH hint when needed and directs users to Codex trust", (t) => {
+test("setup prints one PATH hint when needed and gives non-terminal Codex trust guidance", (t) => {
   const cases = windows ? [["powershell", /user Path in Environment Variables/], ["powershell", null]] : [
     ["zsh", />> ~\/\.zshrc/],
     ["fish", /fish_add_path ~\/\.local\/bin/],
@@ -532,12 +532,54 @@ test("setup prints one PATH hint when needed and directs users to Codex trust", 
       assert.match(setup.stdout, hint);
       assert.equal(setup.stdout.match(/Add awb to PATH/g)?.length, 1);
       if (!windows) assert.match(setup.stdout, /Alternatively, run npm install -g @onsager\/awb/);
-      const command = windows ? /& '.*awb\.cmd'/ : /~\/\.local\/bin\/awb/;
-      assert.match(setup.stdout, new RegExp(`Next: run ${command.source} trust to review and trust Codex hooks\\.\\n$`));
+      assert.match(setup.stdout, /Run \/hooks in Codex once to trust awb's Codex hooks\.\n$/);
     } else {
       assert.doesNotMatch(setup.stdout, /Add awb to PATH/);
-      assert.match(setup.stdout, /Next: run awb trust to review and trust Codex hooks\.\n$/);
+      assert.match(setup.stdout, /Run \/hooks in Codex once to trust awb's Codex hooks\.\n$/);
     }
+  }
+});
+
+test("setup entrypoint preserves TTY for explicit Codex trust and leaves foreign trust alone", { skip: windows || spawnSync("python3", ["--version"]).status !== 0 && "Python PTY unavailable" }, (t) => {
+  for (const answer of ["n", "y"]) {
+    const f = fixture();
+    t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(f.home, ".agents", "skills"), { recursive: true });
+    fs.cpSync(path.join(root, "skills", "orchestrate-harnesses"), path.join(f.home, ".agents", "skills", "orchestrate-harnesses"), { recursive: true });
+    const config = path.join(f.home, ".codex", "config.toml");
+    const foreignKey = `${path.join(f.home, ".codex", "hooks.json")}:pre_tool_use:0:0`;
+    fs.mkdirSync(path.dirname(config), { recursive: true });
+    fs.writeFileSync(config, `[hooks.state.${JSON.stringify(foreignKey)}]\ntrusted_hash = "sha256:foreign"\n`);
+    const command = [process.execPath, cli, "--home", f.home, "--skills-cmd", f.skillsCmd, "setup"];
+    const runner = [
+      "import os, pty, re, select, sys",
+      "pid, fd = pty.fork()",
+      "if pid == 0: os.execvpe(sys.argv[2], sys.argv[2:], os.environ)",
+      "output, answered, status = bytearray(), False, None",
+      "prompt = re.compile(rb\"Trust awb's Codex hooks now\\? \\[y/N\\]\")",
+      "while True:",
+      "    ready, _, _ = select.select([fd], [], [], 0.1)",
+      "    if ready:",
+      "        try: chunk = os.read(fd, 4096)",
+      "        except OSError: break",
+      "        if not chunk: break",
+      "        output.extend(chunk)",
+      "        if not answered and prompt.search(output): os.write(fd, (sys.argv[1] + '\\n').encode()); answered = True",
+      "    if not ready:",
+      "        finished, child_status = os.waitpid(pid, os.WNOHANG)",
+      "        if finished: status = child_status; break",
+      "sys.stdout.buffer.write(output)",
+      "if status is None: _, status = os.waitpid(pid, 0)",
+      "sys.exit(os.waitstatus_to_exitcode(status))",
+    ].join("\n");
+    const result = spawnSync("python3", ["-c", runner, answer, ...command], { encoding: "utf8", timeout: 15_000, env: f.env });
+    const stdout = result.stdout ?? "";
+    assert.equal(result.status, 0, stdout + (result.stderr ?? ""));
+    assert.match(stdout, /Trust awb's Codex hooks now\? \[y\/N\]/);
+    assert.ok(fs.readFileSync(config, "utf8").includes(`[hooks.state.${JSON.stringify(foreignKey)}]\ntrusted_hash = "sha256:foreign"\n`));
+    const state = JSON.parse(fs.readFileSync(path.join(f.home, ".local", "state", "agent-workbench", "state.json"), "utf8"));
+    assert.equal(state.codex_trust.length > 0, answer === "y");
+    assert.match(stdout, answer === "y" ? /Codex hooks trusted/ : /Run \/hooks in Codex once to trust awb's Codex hooks\./);
   }
 });
 
@@ -589,7 +631,8 @@ test("status forwards to the installed workbench command", (t) => {
   assert.equal(result.status, 0, result.stderr);
   const status = run(f.home, ["status"]);
   assert.equal(status.status, 0, status.stderr);
-  assert.match(status.stdout, /^ok  setup: applied$/m);
+  assert.match(status.stdout, /^AWB version: /m);
+  assert.match(status.stdout, /^\d+ ok$/m);
 });
 
 test("uninstalled commands explain how to bootstrap", (t) => {

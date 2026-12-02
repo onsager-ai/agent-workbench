@@ -1549,7 +1549,7 @@ export class Setup {
 
   confirmCodexTrust() {
     // tty.isatty, not process.stdin.isTTY: creating the stdin stream makes fd 0 non-blocking, so readSync gets EAGAIN.
-    if (!tty.isatty(0) || !tty.isatty(1)) return false;
+    if (!tty.isatty(0) || !tty.isatty(1) || !tty.isatty(2)) return false;
     process.stdout.write("Trust awb's Codex hooks now? [y/N] ");
     const buffer = Buffer.alloc(256);
     let answer = "";
@@ -1916,14 +1916,20 @@ export class Setup {
     }
   }
 
-  trust() {
+  trust({ priorItems = null } = {}) {
     let trusted = false;
     this.withLock(() => {
       const [state] = this.preflight({ status: true });
       if (!state) throw new Conflict(NOT_INSTALLED);
       const [owned, , lists] = this.codexHookPlans(state, new Map(), { status: true });
+      const items = this.codexTrustItems(owned, lists);
+      if (priorItems) {
+        const previous = new Set(priorItems.map((item) => JSON.stringify([item.key, item.hash])));
+        const statuses = this.codexTrustStatus(items);
+        if (!items.some((item) => !previous.has(JSON.stringify([item.key, item.hash])) && statuses[item.label] === "untrusted")) return;
+      }
       const plans = new Map();
-      const [record, messages] = this.codexTrustPlans(state, plans, this.codexTrustItems(owned, lists));
+      const [record, messages] = this.codexTrustPlans(state, plans, items);
       trusted = messages.length === 0 && record.length > 0;
       if (plans.has(this.codexSettings)) this.backup("codex_settings", this.codexSettings);
       if (plans.size) {
@@ -2241,7 +2247,7 @@ export class Setup {
       const rows = [];
       const add = (state, name, detail, action = "") => rows.push({ state, name, detail, action });
       const setupCurrent = state.version === VERSION;
-      const templateCurrent = state.template_hash === digest(template);
+      const templateCurrent = state.template_hash === digest(template) && state.version === VERSION;
       add(setupCurrent ? "ok" : "action needed", "Setup", setupCurrent ? `v${RELEASE} is current` : "setup files need refreshing",
         setupCurrent ? "" : "run awb install");
       if (windows) add(report.codex_instructions === "applied" ? "ok" : "action needed", "Codex instructions",
@@ -2392,7 +2398,9 @@ export class Setup {
   update(command) {
     // The installed config may need the refresh before it can be validated.
     this.preflight({ config: false });
-    const priorTrust = this.load()?.codex_trust ?? [];
+    const priorState = this.load();
+    const [priorOwned, , priorLists] = this.codexHookPlans(priorState, new Map(), { status: true });
+    const priorItems = this.codexTrustItems(priorOwned, priorLists);
     if (!this.isRealHome && !command) throw new Conflict("alternate --home requires --skills-cmd; real-user npx was not invoked; rerun with --skills-cmd COMMAND");
     let lockFile = path.join(this.home, ".agents/.skill-lock.json");
     if (this.isRealHome && process.env.XDG_STATE_HOME) {
@@ -2450,24 +2458,13 @@ export class Setup {
     // Fresh process loads the newly distributed code, after releasing our lock.
     const installed = spawnSync(process.execPath, [this.script, "--home", this.home, "install"], { stdio: "inherit" });
     if (installed.error) throw installed.error;
-    if (installed.status !== 0 || priorTrust.length === 0) return installed.status ?? 1;
-    // A changed hook loses its old owned trust hash during install. Re-enter the
-    // explicit consent flow only for hashes that this install actually changed.
-    const state = this.load();
-    const [owned, , lists] = this.codexHookPlans(state, new Map(), { status: true });
-    const current = this.codexTrustItems(owned, lists);
-    const changed = current.some((item) => priorTrust.some((entry) => entry.key === item.key && entry.hash !== item.hash));
-    if (!changed) return installed.status;
-    this.withLock(() => {
-      const plans = new Map();
-      const [record, messages] = this.codexTrustPlans({ ...state, codex_trust: priorTrust }, plans, current);
-      if (plans.has(this.codexSettings)) this.backup("codex_settings", this.codexSettings);
-      plans.set(this.statePath, ["file", Buffer.from(dumps({ ...state, codex_trust: record }, { indent: 2, sortKeys: true }) + "\n"), 0o600]);
-      transaction(plans, () => { for (const [file, plan] of plans) atomic(file, plan[1]); });
-      for (const message of messages) console.log(message);
-      if (!messages.length && record.length) console.log("Codex hooks trusted");
-    });
-    return installed.status;
+    if (installed.status !== 0) return installed.status ?? 1;
+    // Re-enter the fresh installed CLI for changed, moved, or new owned hooks.
+    // Inherited stdio keeps the explicit consent prompt on the TTY.
+    const env = { ...process.env, AWB_UPDATE_PRIOR_CODEX_TRUST_ITEMS: JSON.stringify(priorItems) };
+    const trust = spawnSync(process.execPath, [this.script, "--home", this.home, "trust"], { stdio: "inherit", env });
+    if (trust.error) throw trust.error;
+    return trust.status ?? 1;
   }
 }
 
@@ -2776,13 +2773,19 @@ export function main(argv = process.argv.slice(2)) {
     } else if (args.command === "workers") setup.workers(args.cwd);
     else if (args.command === "update") return setup.update(args.skillsCmd);
     else if (args.command === "status") setup.status({ json: args.json, verbose: args.verbose });
+    else if (args.command === "trust") {
+      let priorItems = null;
+      try {
+        const encoded = process.env.AWB_UPDATE_PRIOR_CODEX_TRUST_ITEMS;
+        if (encoded !== undefined) priorItems = JSON.parse(encoded);
+      } catch {}
+      setup.trust({ priorItems: Array.isArray(priorItems) ? priorItems : null });
+    }
     else if (args.command === "install") {
-      const command = setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup });
+      setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup });
       if (args.fromSetup) {
         const report = setup.status();
-        if (Object.values(report.codex_trust).some((status) => status !== "trusted")) {
-          console.log(`Next: run ${command} trust to review and trust Codex hooks.`);
-        }
+        if (Object.values(report.codex_trust).some((status) => status === "untrusted")) setup.trust();
       }
     }
     else setup[args.command]();

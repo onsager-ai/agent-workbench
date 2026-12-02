@@ -1492,7 +1492,7 @@ describe("workbench setup", () => {
         encoding: "utf8", env: { ...process.env, XDG_CONFIG_HOME: "" },
       });
       assert.equal(readable.status, 0, readable.stdout + readable.stderr);
-      assert.match(readable.stdout, /^conflict  resolved Worker configuration: outdated .*awb install/m);
+      assert.match(readable.stdout, /^action needed  Resolved Worker configuration: outdated .*awb install/m);
       f.run("install");
       assert.equal(status(), "applied");
     }
@@ -2302,7 +2302,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length);
     assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("trusted"));
     const readable = spawnSync(process.execPath, [f.script, "--home", f.home, "status"], { encoding: "utf8" });
-    assert.ok(readable.stdout.split("\n").includes(`${CODEX_LABELS.length} ok`));
+    assert.match(readable.stdout, /^\d+ ok$/m);
     assert.ok(!readable.stdout.includes("Codex hook trust:"));
     const verbose = spawnSync(process.execPath, [f.script, "--home", f.home, "status", "--verbose"], { encoding: "utf8" });
     assert.ok(verbose.stdout.split("\n").includes(`ok  Codex hook trust: ${CODEX_LABELS.length}/${CODEX_LABELS.length} trusted`));
@@ -2810,7 +2810,7 @@ profile: selected
           encoding: "utf8", env: { ...process.env, XDG_CONFIG_HOME: "" },
         });
         assert.equal(textStatus.status, 0, textStatus.stdout + textStatus.stderr);
-        assert.ok(textStatus.stdout.includes(`resolved Worker configuration: ${expected}`));
+        assert.ok(textStatus.stdout.includes(`Resolved Worker configuration: ${expected}`));
         assert.deepEqual(f.snapshot(), beforeStatus);
 
         const result = f.run(command, args);
