@@ -579,7 +579,10 @@ test("setup entrypoint preserves TTY for explicit Codex trust and leaves foreign
     assert.ok(fs.readFileSync(config, "utf8").includes(`[hooks.state.${JSON.stringify(foreignKey)}]\ntrusted_hash = "sha256:foreign"\n`));
     const state = JSON.parse(fs.readFileSync(path.join(f.home, ".local", "state", "agent-workbench", "state.json"), "utf8"));
     assert.equal(state.codex_trust.length > 0, answer === "y");
-    assert.match(stdout, answer === "y" ? /Codex hooks trusted/ : /Run \/hooks in Codex once to trust awb's Codex hooks\./);
+    assert.ok(state.codex_trust.every(({ key }) => key !== foreignKey));
+    assert.match(stdout, /left foreign or changed Codex hooks\.state entry unchanged:/);
+    assert.doesNotMatch(stdout, /Codex hooks trusted/);
+    if (answer === "n") assert.match(stdout, /Run \/hooks in Codex once to trust awb's Codex hooks\./);
   }
 });
 
