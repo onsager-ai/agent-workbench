@@ -200,9 +200,9 @@ test("resolves stricter rules and retry limits with repository and shadowed orig
   });
   assert.deepEqual(resolved.rules[1], { ...before.rules[1], origin: before.rules[1].origin, reason: "user layer" });
   assert.equal(resolved.policy.max_auto_rework, 1);
-  assert.deepEqual(resolved.policy.origin, { file, line: 7, column: 20 });
+  assert.deepEqual(resolved.policy.origin, { file, line: 6, column: 20 });
   assert.deepEqual(resolved.policy, {
-    max_auto_rework: 1, origin: { file, line: 7, column: 20 },
+    max_auto_rework: 1, origin: { file, line: 6, column: 20 },
     reason: "repository policy lowers max_auto_rework from 2 to 1",
     shadowed: { max_auto_rework: 2, origin: before.policy.origin },
   });
@@ -258,7 +258,7 @@ test("rejects duplicate and unknown rule IDs, matcher changes, and user-only aut
     ["version: 1\nrules:\n  - id: synthetic-shell\n    decide: deny\n  - id: synthetic-shell\n    decide: deny\n", 5, 9, /duplicate rule id synthetic-shell/],
     ["version: 1\nrules:\n  - id: synthetic-shell\n    on: command\n    decide: deny\n", 4, 5, /unknown rule key on/],
     ["version: 1\nrules:\n  - id: synthetic-shell\n    match: {tool: command}\n    decide: deny\n", 4, 5, /unknown rule key match/],
-    ["version: 1\npolicy:\n  exceptions: []\n", 3, 3, /unknown policy key exceptions/],
+    ["version: 1\npolicy:\n  exceptions: []\n", 3, 3, /exceptions are user-only/],
     ["version: 1\nexceptions: []\n", 2, 1, /exceptions are user-only/],
     ["version: 1\npolicy:\n  authority: true\n", 3, 3, /unknown policy key authority/],
     ["version: 1\nrules:\n  - id: synthetic-shell\n    authority: true\n", 4, 5, /unknown rule key authority/],
@@ -273,7 +273,7 @@ test("rejects malformed schema nodes and missing values at their keys", (t) => {
   const file = path.join(root, ".awb.yml");
   const user = userPolicy();
   for (const [source, line, column, message] of [
-    ["version: 1\npolicy: !!set { max_auto_rework: null }\n", 2, 9, /ordinary mapping/],
+    ["version: 1\npolicy: !!set { max_auto_rework: null }\n", 2, 15, /ordinary mapping/],
     ["version: 1\nrules:\n  - id: synthetic-shell\n    decide:\n", 4, 5, /must have a value/],
     ["version: 1\nrules:\n  - id:\n    decide: deny\n", 3, 5, /must have a value/],
     ["version: 1\npolicy:\n  max_auto_rework:\n", 3, 3, /must have a value/],
@@ -292,7 +292,13 @@ test("repository retry override needs an explicit user retry limit and failures 
   const before = structuredClone(user);
   fs.writeFileSync(file, "version: 1\nrules:\n  - id: synthetic-shell\n    decide: deny\n");
   const rulesOnly = resolveRepositoryPolicy(root, user);
-  assert.deepEqual(rulesOnly.rules[0], { ...user.rules[0], origin: user.rules[0].origin, reason: "user layer" });
+  assert.deepEqual(rulesOnly.rules[0], {
+    ...user.rules[0],
+    decide: "deny",
+    origin: { file, line: 4, column: 13 },
+    reason: "repository policy tightens ask to deny",
+    shadowed: { decide: "ask", origin: user.rules[0].origin },
+  });
   assert.deepEqual(rulesOnly.policy, { origin: user.policy.origin, reason: "user layer" });
   fs.writeFileSync(file, "version: 1\nrules:\n  - id: synthetic-shell\n    decide: deny\npolicy:\n  max_auto_rework: 1\n");
   assertDiagnostic(file, 6, 20, /requires an explicit user retry limit/, () => resolveRepositoryPolicy(root, user));
