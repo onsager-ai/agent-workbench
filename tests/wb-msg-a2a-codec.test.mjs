@@ -54,7 +54,7 @@ test("footer mode accepts the documented final footer and reports malformed fina
     ["Body\n-- WB_MSG kind=request from=env/thread id=x:1", /missing WB_MSG footer field: re/],
     ["Body\n-- WB_MSG kind=request from=env/thread from=other id=x:1 re=none", /duplicate WB_MSG footer field: from/],
     ["Body\n-- WB_MSG kind=request from=env/thread id=x:1 re=none extra=value", /unknown WB_MSG footer field: extra/],
-    ["Body\n-- WB_MSG kind=request from=env/thread id=x:1 re=none\nMore", /malformed WB_MSG footer/],
+    ["Body\n-- WB_MSG kind=request from=env/thread id=x:1 re=none\nMore", /final WB_MSG footer/],
   ];
   for (const [input, diagnostic] of invalid) assert.throws(() => decodeWbMsg(input, { mode: "footer" }), diagnostic);
   assert.throws(() => decodeWbMsg("Body", { mode: "guess" }), /mode must be/);
