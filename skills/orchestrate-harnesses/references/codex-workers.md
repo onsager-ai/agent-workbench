@@ -23,7 +23,7 @@ Return findings with file and line references.
 EOF
 ~~~
 
-Use a single-quoted positional brief or a terminal heredoc with a single-quoted delimiter and `-` as the prompt argument. The quoted delimiter keeps shell syntax in the brief literal. A verified invocation uses one of the Manager's five work calls. It can include a literal leading `cd <dir> &&`, `timeout <duration>`, or `-C <dir>`. Bare `codex` and `timeout` resolve through the Manager's `PATH`. Custom and relative executable paths fall outside the exemption.
+Use a single-quoted positional brief or a terminal heredoc with a single-quoted delimiter and `-` as the prompt argument. The quoted delimiter keeps shell syntax in the brief literal. A verified invocation counts toward the per-turn limit of eight calls for Antigravity Managers and five for Claude and Codex Managers. It can include a literal leading `cd <dir> &&`, `timeout <duration>`, or `-C <dir>`. Bare `codex` and `timeout` resolve through the Manager's `PATH`. Custom and relative executable paths fall outside the exemption.
 
 The Manager exemption requires `codex exec` with zero flags before `exec` and explicit `-s read-only` plus all three `--disable` flags after it. The exemption accepts `-c` or `--config` for a valid `model_reasoning_effort` or a server's literal `enabled=false` override. Shell expansions, additional commands, output redirects, and `-o <file>` fall outside the exemption.
 

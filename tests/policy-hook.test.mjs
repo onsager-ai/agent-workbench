@@ -2466,7 +2466,7 @@ describe("policy hook", () => {
       fs.writeFileSync(outside, "outside");
       const scopedEnv = { ...env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CODEX_HOME: path.join(home, ".codex") };
       const read = (Path) => antigravity({ name: "read_file", args: { Path } }, scopedEnv, { lastUserInput: "Inspect installed policy." });
-      for (let index = 0; index < 7; index++) assert.equal(read(skill)?.decision, "allow");
+      for (let index = 0; index < 9; index++) assert.equal(read(skill)?.decision, "allow");
       const escaped = path.join(home, ".agents/secret.md");
       fs.writeFileSync(escaped, "secret");
       fs.symlinkSync(path.dirname(escaped), path.join(home, ".agents/skills/escape"), windows ? "junction" : "dir");
@@ -2844,7 +2844,7 @@ describe("policy hook", () => {
       configureObservers(manager);
       const prompt = { lastUserInput: "Inspect the workspace." };
       const read = { name: "view_file", args: { AbsolutePath: "/workspace/file.mjs" } };
-      for (let index = 0; index < 6; index++) assert.deepEqual(antigravity(read, env, prompt), { decision: "allow" });
+      for (let index = 0; index < 9; index++) assert.deepEqual(antigravity(read, env, prompt), { decision: "allow" });
       assert.match(antigravity(edit(), env, prompt).reason, /Manager work approval/);
       const run = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine } }, env, prompt);
       assert.match(run("git worktree add task main").reason, /local main branch is protected/);
