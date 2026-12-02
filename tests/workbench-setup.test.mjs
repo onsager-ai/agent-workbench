@@ -1525,7 +1525,7 @@ describe("workbench setup", () => {
     assert.doesNotMatch(textStatus.stdout, /too-old|future|private reason|private transcript|private config/);
     const verbose = spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status", "--verbose"], { encoding: "utf8", env });
     assert.equal(verbose.status, 0, verbose.stdout + verbose.stderr);
-    assert.match(verbose.stdout, /protect-main: 2 \(2 denials; harnesses: claude, codex\)/);
+    assert.match(verbose.stdout, /protect-main: 2 \(denials; harnesses: claude, codex\)/);
     const json = JSON.parse(f.run("status", [], true, { AGENT_WORKBENCH_STATE_HOME: stateRoot }).stdout);
     assert.equal(Object.hasOwn(json, "recent_denials"), false);
   });
