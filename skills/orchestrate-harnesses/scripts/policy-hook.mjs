@@ -1851,6 +1851,7 @@ function mutatingBash(command, allowMemoryRedirect = false) {
 }
 
 const OSTROM_GLOBAL_VALUE_FLAGS = new Set(["--db", "--socket"]);
+const OSTROM_CONNECT_DENIAL = "Direct `ostrom connect` (pairing or daemon) is disabled in the shell hook. Use the approved connection workflow.";
 
 function ostromConnectReason(command, nativeWindows = false) {
   let commands;
@@ -1858,7 +1859,7 @@ function ostromConnectReason(command, nativeWindows = false) {
     commands = shellCommands(command, nativeWindows);
   } catch {
     return /(?:^|[;&|][ \t]*)(?:[^ \t\r\n;&|]*[\\/])?ostrom(?:\.(?:cmd|exe))?\b[^\r\n]*\bconnect\b/i.test(command)
-      ? "Direct `ostrom connect pair` and `ostrom connect daemon` commands are disabled in the shell hook. Use the approved connection workflow."
+      ? OSTROM_CONNECT_DENIAL
       : null;
   }
   for (const words of commands) {
@@ -1874,13 +1875,11 @@ function ostromConnectReason(command, nativeWindows = false) {
         index++;
         continue;
       }
-      if (statement.slice(index).includes("connect")) return "Direct Ostrom connection commands with unparsed global options are disabled in the shell hook.";
+      if (statement.slice(index).includes("connect")) return OSTROM_CONNECT_DENIAL;
       break;
     }
     if (statement[index] !== "connect") continue;
-    if (["pair", "daemon"].includes(statement[index + 1])) {
-      return "Direct `ostrom connect pair` and `ostrom connect daemon` commands are disabled in the shell hook. Use the approved connection workflow.";
-    }
+    return OSTROM_CONNECT_DENIAL;
   }
   return null;
 }

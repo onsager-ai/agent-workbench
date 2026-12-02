@@ -108,10 +108,10 @@ function hookSmoke(home, env) {
     assert.ok(handler?.command, "Missing native PowerShell Codex hook");
     call(handler, { hook_event_name: "UserPromptSubmit", prompt: "Review the local setup." }, true);
     const result = call(handler, { hook_event_name: "PreToolUse", tool_name: "PowerShell",
-      tool_input: { command: "ostrom.cmd --json connect pair" } }, true);
+      tool_input: { command: "ostrom.cmd --json connect --daemon" } }, true);
     const decision = JSON.parse(result).hookSpecificOutput;
     assert.equal(decision.permissionDecision, "deny");
-    assert.match(decision.permissionDecisionReason, /Direct `ostrom connect pair`/);
+    assert.match(decision.permissionDecisionReason, /Direct `ostrom connect` \(pairing or daemon\)/);
     assert.equal(fs.existsSync(marker), false, "The harmless Ostrom shim must never execute");
   }
 }
