@@ -48,12 +48,14 @@ export function decodeWbMsg(input, { mode } = {}) {
   if (mode === "plain-text") return { body: text, footer: null };
   const footerText = text.replace(/\n$/u, "");
 
-  const separator = footerText.lastIndexOf("\n\n");
-  const singleLineSeparator = separator < 0 ? footerText.lastIndexOf("\n") : -1;
-  const footerStart = separator >= 0 ? separator + 2 : singleLineSeparator >= 0 ? singleLineSeparator + 1 : 0;
-  const footerLine = footerText.slice(footerStart);
+  const footerLineStart = footerText.lastIndexOf("\n") + 1;
+  const footerLine = footerText.slice(footerLineStart);
   const footer = parseFooter(footerLine);
-  return { body: footerText.slice(0, footerStart === 0 ? 0 : footerStart - (separator >= 0 ? 2 : 1)), footer };
+  if (footerLineStart === 0) return { body: "", footer };
+
+  let bodyEnd = footerLineStart - 1;
+  if (bodyEnd > 0 && footerText[bodyEnd - 1] === "\n") bodyEnd -= 1;
+  return { body: footerText.slice(0, bodyEnd), footer };
 }
 
 export function encodeA2AMessage(decoded, {

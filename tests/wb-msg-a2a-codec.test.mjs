@@ -60,6 +60,20 @@ test("footer mode accepts the documented final footer and reports malformed fina
   assert.throws(() => decodeWbMsg("Body", { mode: "guess" }), /mode must be/);
 });
 
+test("footer mode isolates the final footer before removing its adjacent delimiter", () => {
+  const footerLine = "-- WB_MSG kind=request from=env/thread id=x:1 re=none";
+  assert.deepEqual(decodeWbMsg(`First paragraph.\n\nSecond paragraph.\n${footerLine}`, { mode: "footer" }), {
+    body: "First paragraph.\n\nSecond paragraph.",
+    footer: { kind: "request", from: "env/thread", id: "x:1", re: "none" },
+  });
+  assert.throws(() => decodeWbMsg(`Body\n\n${footerLine}\nTrailing text`, { mode: "footer" }), /final WB_MSG footer/);
+  assert.deepEqual(decodeWbMsg(`Literal -- WB_MSG line\n-- WB_MSG kind=not-a-footer\n\n${footerLine}`, { mode: "footer" }), {
+    body: "Literal -- WB_MSG line\n-- WB_MSG kind=not-a-footer",
+    footer: { kind: "request", from: "env/thread", id: "x:1", re: "none" },
+  });
+  assert.throws(() => decodeWbMsg("Message with no footer", { mode: "footer" }), /final WB_MSG footer/);
+});
+
 test("A2A decoding reads only the matching extension metadata and preserves optional sent", () => {
   const message = encodeA2AMessage({ body: "Body", footer: requestFooter }, caller);
   message.metadata.unrelated = { id: "wrong-id" };
