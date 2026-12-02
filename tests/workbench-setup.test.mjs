@@ -1541,7 +1541,7 @@ describe("workbench setup", () => {
 
     const directory = path.join(stateRoot, "agent-workbench", "denials");
     fs.mkdirSync(directory, { recursive: true });
-    assert.doesNotMatch(status().stdout, /Recent policy denial/);
+    assert.match(status().stdout, /^Recent policy denials \(past 24h\): none$/m);
     const today = new Date().toISOString().slice(0, 10);
     f.write(path.join(directory, `${today}.jsonl`), [
       "not-json",

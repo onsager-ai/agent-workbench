@@ -176,7 +176,7 @@ function recentDenialSummary(now = Date.now()) {
       groups.set(rule, group);
     }
   }
-  return { groups, total, incomplete };
+  return { groups, total, incomplete, exists: true };
 }
 
 const clone = (value) => structuredClone(value);
@@ -2402,6 +2402,8 @@ export class Setup {
       const recent = recentDenialSummary();
       if (recent.total || recent.incomplete) {
         console.log(`Recent policy denials (past 24h): ${recent.total}${recent.incomplete ? " (incomplete)" : ""}`);
+      } else if (recent.exists) {
+        console.log("Recent policy denials (past 24h): none");
       }
       if (verbose && recent.total) {
         for (const [rule, group] of [...recent.groups].sort(([left], [right]) => left.localeCompare(right))) {
