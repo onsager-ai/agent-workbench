@@ -1857,7 +1857,7 @@ function ostromConnectReason(command, nativeWindows = false) {
   try {
     commands = shellCommands(command, nativeWindows);
   } catch {
-    return /(?:^|[\\/])?ostrom(?:\.(?:cmd|exe))?\b[^\r\n]*\bconnect\b/i.test(command)
+    return /(?:^|[;&|][ \t]*)(?:[^ \t\r\n;&|]*[\\/])?ostrom(?:\.(?:cmd|exe))?\b[^\r\n]*\bconnect\b/i.test(command)
       ? "Direct `ostrom connect pair` and `ostrom connect daemon` commands are disabled in the shell hook. Use the approved connection workflow."
       : null;
   }
