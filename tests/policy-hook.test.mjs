@@ -936,6 +936,7 @@ describe("policy hook", () => {
     const sixth = call("Read");
     assert.equal(sixth.permissionDecision, "deny");
     assert.match(sixth.permissionDecisionReason, /sixth counted work call \(Read\)/);
+    assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
   });
 
   test("Claude observer threads require a matching native session mapping", () => {
@@ -2657,14 +2658,17 @@ describe("policy hook", () => {
       assert.match(antigravity(edit("write_to_file", alias), workerEnv).reason, /cannot change the installed one-shot job policy/);
     });
 
-    test("Antigravity Managers can record goals with standalone counted commands", () => {
+    test("Antigravity Managers can use eight counted work calls and are blocked on the ninth", () => {
       const run = (command) => ({ name: "run_command", args: { CommandLine: command } });
       for (const [index, command] of compoundGoalCommands.entries()) {
         assert.equal(antigravity(run(command), env, { lastUserInput: `Goal check ${index}` }).decision, "deny", command);
       }
       const turn = { lastUserInput: "Record weekly goals." };
-      for (let index = 0; index < 5; index++) assert.deepEqual(antigravity(run(goalCommand), env, turn), { decision: "allow" });
-      assert.match(antigravity(run(goalCommand), env, turn).reason, /sixth counted work call/);
+      for (let index = 0; index < 8; index++) assert.deepEqual(antigravity(run(goalCommand), env, turn), { decision: "allow" });
+      const ninth = antigravity(run(goalCommand), env, turn);
+      assert.equal(ninth.decision, "deny");
+      assert.match(ninth.reason, /The ninth counted work call \(run_command\)/);
+      assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
       assert.match(antigravity(run(goalCommand), { ...env, T3CODE_THREAD_ID: child }).reason, readOnlyDenial);
     });
 
@@ -2726,13 +2730,16 @@ describe("policy hook", () => {
       }
       const prompt = { lastUserInput: "Check task progress." };
       const read = { name: "view_file", args: {} };
-      for (let i = 0; i < 5; i++) assert.deepEqual(antigravity(read, env, prompt), { decision: "allow" });
+      for (let i = 0; i < 8; i++) assert.deepEqual(antigravity(read, env, prompt), { decision: "allow" });
       for (const tool of [{ name: "manage_task", args: { Action: "list" } },
         { name: "manage_task", args: { Action: "status", TaskId: "task" } }, { name: "manage_subagents", args: { Action: "list" } }]) {
         assert.deepEqual(antigravity(tool, env, prompt), { decision: "allow" }, tool.name);
         assert.deepEqual(antigravity(tool, readOnly), { decision: "allow" }, tool.name);
       }
-      assert.match(antigravity(read, env, prompt).reason, /sixth counted work call/);
+      const ninth = antigravity(read, env, prompt);
+      assert.equal(ninth.decision, "deny");
+      assert.match(ninth.reason, /The ninth counted work call \(view_file\)/);
+      assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
     });
 
     test("image output requires approval and has no memory-path exception", () => {
@@ -2778,12 +2785,15 @@ describe("policy hook", () => {
       assert.match(run("codex exec 'Review.'").reason, /Set an explicit Worker model/);
     });
 
-    test("Antigravity Manager read-only Codex dispatches count toward the work limit", () => {
+    test("Antigravity Manager read-only Codex dispatches count toward the eight-call limit", () => {
       const prompt = { lastUserInput: "Review the change." };
       const run = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine } }, env, { ...prompt, cwd: directory });
       for (const command of readOnlyCodexCommands) assert.deepEqual(run(command), { decision: "allow" }, command);
-      for (let i = 0; i < 2; i++) assert.deepEqual(run("git status"), { decision: "allow" });
-      assert.match(run(readOnlyCodexCommands[0]).reason, /sixth counted work call/);
+      for (let i = 0; i < 5; i++) assert.deepEqual(run("git status"), { decision: "allow" });
+      const ninth = run(readOnlyCodexCommands[0]);
+      assert.equal(ninth.decision, "deny");
+      assert.match(ninth.reason, /The ninth counted work call/);
+      assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
     });
 
     test("T3-delegated Claude and Codex sessions can resolve tier without native subagent fields", () => {
@@ -2817,12 +2827,15 @@ describe("policy hook", () => {
       });
     });
 
-    test("the sixth work call is blocked until lastUserInput changes", () => {
+    test("the ninth work call is blocked until lastUserInput changes", () => {
       const read = { name: "view_file", args: { AbsolutePath: "/workspace/file.mjs" } };
       const prompt = { lastUserInput: "Review this." };
-      for (let i = 0; i < 5; i++) assert.deepEqual(antigravity(read, env, prompt), { decision: "allow" });
+      for (let i = 0; i < 8; i++) assert.deepEqual(antigravity(read, env, prompt), { decision: "allow" });
       assert.deepEqual(antigravity(call("t3_thread_send"), env, prompt), { decision: "allow" });
-      assert.match(antigravity(read, env, prompt).reason, /sixth counted work call/);
+      const ninth = antigravity(read, env, prompt);
+      assert.equal(ninth.decision, "deny");
+      assert.match(ninth.reason, /The ninth counted work call \(view_file\)/);
+      assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
       assert.deepEqual(antigravity(read, env, { lastUserInput: "Review the next file." }), { decision: "allow" });
     });
 
@@ -3506,7 +3519,10 @@ describe("policy hook", () => {
         assert.equal(tool("lifecycle", tool_name), null, tool_name);
         assert.equal(JSON.parse(fs.readFileSync(stateFile("lifecycle"), "utf8")).count, 5, tool_name);
       }
-      assert.match(tool("lifecycle", "Read").permissionDecisionReason, /sixth counted work call/);
+      const sixth = tool("lifecycle", "Read");
+      assert.equal(sixth.permissionDecision, "deny");
+      assert.match(sixth.permissionDecisionReason, /sixth counted work call/);
+      assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
     });
 
     test("Codex observer sessions require a matching native session mapping", () => {

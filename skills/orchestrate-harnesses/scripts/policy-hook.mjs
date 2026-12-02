@@ -2291,10 +2291,11 @@ async function main() {
         if (!previewTool && !agy) throw error;
         [decision, reason, rule] = ["deny", "Could not update the Manager turn state.", RULE.managerTurnUpdate];
       }
-      if (!decision && managerState.count > 5) {
+      const workLimit = agy ? 8 : 5;
+      if (!decision && managerState.count > workLimit) {
         decision = "deny";
         rule = RULE.managerWorkLimit;
-        reason = managerGateReason(`The sixth counted work call (${tool})`, stateFile, true);
+        reason = managerGateReason(`The ${agy ? "ninth" : "sixth"} counted work call (${tool})`, stateFile, true);
       }
     }
     if (previewTool) {
