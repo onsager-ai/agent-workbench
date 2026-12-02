@@ -40,6 +40,7 @@ const RULE = {
   unknownAutomation: "unknown-automation", oneShotJob: "one-shot-job", oneShotState: "one-shot-state", policyError: "policy-error",
   chiefInbox: "chief-inbox", workerSendMode: "worker-send-mode",
   antigravityAskQuestion: "antigravity-ask-question",
+  ostromConnect: "ostrom-connect",
 };
 const T3_MODEL = "Set target.model (and effort in target.options) for the Worker tier you chose " +
   "before dispatching with delegate_task.";
@@ -1849,7 +1850,44 @@ function mutatingBash(command, allowMemoryRedirect = false) {
   return false;
 }
 
+const OSTROM_GLOBAL_VALUE_FLAGS = new Set(["--db", "--socket"]);
+
+function ostromConnectReason(command, nativeWindows = false) {
+  let commands;
+  try {
+    commands = shellCommands(command, nativeWindows);
+  } catch {
+    return /(?:^|[\\/])?ostrom(?:\.(?:cmd|exe))?\b[^\r\n]*\bconnect\b/i.test(command)
+      ? "Direct `ostrom connect pair` and `ostrom connect daemon` commands are disabled in the shell hook. Use the approved connection workflow."
+      : null;
+  }
+  for (const words of commands) {
+    const statement = commandWords(afterCdPrefix(words));
+    const program = path.win32.basename(statement[0] ?? "").toLowerCase().replace(/\.(?:cmd|exe)$/, "");
+    if (program !== "ostrom") continue;
+    let index = 1;
+    while (index < statement.length && statement[index].startsWith("-")) {
+      const flag = statement[index++];
+      if (flag === "--json") continue;
+      if (OSTROM_GLOBAL_VALUE_FLAGS.has(flag)) {
+        if (!statement[index] || statement[index].startsWith("-")) return "Direct Ostrom connection commands with unparsed global options are disabled in the shell hook.";
+        index++;
+        continue;
+      }
+      if (statement.slice(index).includes("connect")) return "Direct Ostrom connection commands with unparsed global options are disabled in the shell hook.";
+      break;
+    }
+    if (statement[index] !== "connect") continue;
+    if (["pair", "daemon"].includes(statement[index + 1])) {
+      return "Direct `ostrom connect pair` and `ostrom connect daemon` commands are disabled in the shell hook. Use the approved connection workflow.";
+    }
+  }
+  return null;
+}
+
 function classifyBash(command, event, manager, nativeWindows) {
+  const ostrom = ostromConnectReason(command, nativeWindows);
+  if (ostrom) return [ostrom, RULE.ostromConnect];
   try {
     const branch = protectedBranchGit(command, event, nativeWindows);
     if (branch) return [branch, RULE.protectedBranch];
