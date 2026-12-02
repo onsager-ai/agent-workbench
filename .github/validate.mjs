@@ -97,6 +97,22 @@ function hookSmoke(home, env) {
   verify(codex, codexMatcher, codexTool);
   if (windows) {
     verify(codex, "^exec_command$", "exec_command", true);
+    const shim = path.join(home, "ostrom-shim");
+    const marker = path.join(home, "ostrom-was-run.txt");
+    fs.mkdirSync(shim);
+    fs.writeFileSync(path.join(shim, "ostrom.cmd"), `@echo off\r\necho invoked>${marker}\r\n`);
+    const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path");
+    assert.ok(pathKey, "The Windows environment must contain PATH");
+    env[pathKey] = shim + path.delimiter + env[pathKey];
+    const handler = codex.PreToolUse.find((entry) => entry.matcher === "^(PowerShell|powershell)$")?.hooks[0];
+    assert.ok(handler?.command, "Missing native PowerShell Codex hook");
+    call(handler, { hook_event_name: "UserPromptSubmit", prompt: "Review the local setup." }, true);
+    const result = call(handler, { hook_event_name: "PreToolUse", tool_name: "PowerShell",
+      tool_input: { command: "ostrom.cmd --json connect pair" } }, true);
+    const decision = JSON.parse(result).hookSpecificOutput;
+    assert.equal(decision.permissionDecision, "deny");
+    assert.match(decision.permissionDecisionReason, /Direct `ostrom connect pair`/);
+    assert.equal(fs.existsSync(marker), false, "The harmless Ostrom shim must never execute");
   }
 }
 

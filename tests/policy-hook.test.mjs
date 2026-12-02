@@ -3080,7 +3080,7 @@ describe("policy hook", () => {
     }
   });
 
-  test("Antigravity denies direct Ostrom connections for Managers and Workers", { skip: windows }, () => {
+  test("Antigravity denies direct Ostrom connections for Managers and Workers", () => {
     const command = "ostrom --db state.db connect daemon";
     for (const lastUserInput of [undefined, "Manager work approval: https://example.test/approval", "Role: Worker"]) {
       const result = antigravity({ name: "run_command", args: { CommandLine: command } }, {},
@@ -3211,9 +3211,9 @@ describe("policy hook", () => {
     }
   });
 
-  test("direct Ostrom pair and daemon connections are denied through POSIX shell adapters", { skip: windows }, () => {
+  test("direct Ostrom pair and daemon connections are denied through every shell adapter", () => {
     const commands = [
-      "ostrom connect pair", "/usr/local/bin/ostrom connect pair",
+      "ostrom connect pair", "ostrom.exe connect daemon", "/usr/local/bin/ostrom connect pair",
       "ostrom --json connect daemon", "ostrom --db state.db --socket ostrom.sock connect pair",
       "ostrom --unknown value connect daemon",
     ];
@@ -3327,7 +3327,7 @@ describe("policy hook", () => {
       }
     });
 
-    test("Codex denies direct Ostrom connections for Managers, approved Managers, and Workers", { skip: windows }, () => {
+    test("Codex denies direct Ostrom connections for Managers, approved Managers, and Workers", () => {
       enrol("ostrom-manager");
       const command = "ostrom --json connect pair";
       prompt("ostrom-manager");
