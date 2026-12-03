@@ -17,4 +17,6 @@ EXPO_PUBLIC_ACCESS_CLIENT_ID=
 EXPO_PUBLIC_ACCESS_REDIRECT_URI=example.nativeapp://oauth/callback
 ```
 
+Set `EXPO_PUBLIC_ACCESS_ISSUER` to the full HTTPS origin. For a `https://<team>.cloudflareaccess.com` origin, the starter also accepts the exact bare team hostname in the authorization-server metadata's `issuer` field, as shown in Cloudflare's discovery example. Verify the deployed metadata and sign-in on staging.
+
 Rebuild after changing the scheme or embedded configuration. Without all settings the screen shows that sign-in is unavailable. With settings it only reaches the signed-in screen after the protected resource accepts the bearer.

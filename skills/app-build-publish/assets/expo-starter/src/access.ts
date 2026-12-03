@@ -3,6 +3,8 @@ import { randomUUID } from 'expo-crypto';
 import * as SecureStore from 'expo-secure-store';
 import { fetch } from 'expo/fetch';
 
+import { matchesAuthorizationIssuer } from './access-issuer';
+
 const refreshKey = 'access.refresh';
 const storage = { keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY };
 const requestPolicy = { credentials: 'omit', redirect: 'error' } as const;
@@ -76,7 +78,7 @@ async function discover(config: AccessConfig) {
   }
 
   const metadata = await readMetadata(`${config.issuer}/.well-known/oauth-authorization-server`);
-  if (metadata.issuer !== config.issuer ||
+  if (!matchesAuthorizationIssuer(metadata.issuer, config.issuer) ||
       !metadata.code_challenge_methods_supported?.includes('S256') ||
       !metadata.token_endpoint_auth_methods_supported?.includes('none') ||
       !metadata.grant_types_supported?.includes('authorization_code') ||
