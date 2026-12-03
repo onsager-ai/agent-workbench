@@ -3656,7 +3656,7 @@ describe("policy hook", () => {
       }
       prompt("manager");
       const workerMutation = bash("manager", "touch pilot-worker-write", { agent_id: "read-only-worker", agent_type: "haiku-review" });
-      assert.match(workerMutation.permissionDecisionReason, /read-only Workers cannot edit files/);
+      assert.match(workerMutation.permissionDecisionReason, /Read-only Workers cannot edit files or run shell commands that change files or state/);
     });
 
     test("enrolled Codex Managers can prepare escalations with standalone read-only commands", () => {
