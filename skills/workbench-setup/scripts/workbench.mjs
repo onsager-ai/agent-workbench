@@ -51,11 +51,16 @@ const claudeHookKey = (event, matcher) => matcher === undefined ? event : `${eve
 const windows = process.platform === "win32";
 const CODEX_DIRECT_DELEGATION_MATCHER = "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$";
 const CODEX_265_COMBINED_MATCHER = "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$";
-const CODEX_HOOK_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegate_task", "mcp__t3_code__t3_thread_send", "mcp__t3_code__t3_thread_launch", "mcp__t3_code__t3_thread_configure", "mcp__t3_code__schedule_task", "mcp__t3_code__create_threads", "mcp__t3_code__watch_pull_request", "mcp__t3_code__preview_.*", "mcp__t3_code__t3_preview_.*", "mcp__t3_code_direct__(preview_|t3_preview_).*", "^apply_patch$",
-  CODEX_DIRECT_DELEGATION_MATCHER,
+const CODEX_265_LIST_READ_MATCHER = "mcp__t3_code__t3_thread_(list|read)";
+const CODEX_265_HOOK_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegate_task", "mcp__t3_code__t3_thread_send", CODEX_265_LIST_READ_MATCHER, "mcp__t3_code__t3_thread_launch", "mcp__t3_code__t3_thread_configure", "mcp__t3_code__schedule_task", "mcp__t3_code__create_threads", "mcp__t3_code__watch_pull_request", "mcp__t3_code__preview_.*", "mcp__t3_code__t3_preview_.*", "mcp__t3_code_direct__(preview_|t3_preview_).*", "^apply_patch$",
+  CODEX_265_COMBINED_MATCHER,
   "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$",
   ...(windows ? ["^(PowerShell|powershell)$"] : []), "^mcp__t3_code(?:_direct)?__t3_environment_(?:un)?link$"];
-const CODEX_HOOK_LEGACY_MATCHERS = new Set(["Read|Grep|Glob", "mcp__t3_code__t3_thread_(list|read)", CODEX_265_COMBINED_MATCHER]);
+const CODEX_HOOK_MATCHERS = [
+  ...CODEX_265_HOOK_MATCHERS.filter((matcher) => matcher !== CODEX_265_LIST_READ_MATCHER)
+    .map((matcher) => matcher === CODEX_265_COMBINED_MATCHER ? CODEX_DIRECT_DELEGATION_MATCHER : matcher),
+];
+const CODEX_HOOK_LEGACY_MATCHERS = new Set(["Read|Grep|Glob", CODEX_265_LIST_READ_MATCHER, CODEX_265_COMBINED_MATCHER]);
 
 function semverParts(value) {
   const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(value);
@@ -1657,9 +1662,11 @@ export class Setup {
     const report = {};
     const record = [];
     const lists = {};
+    const previousLists = {};
     const changes = {};
     for (const event of CODEX_POLICY_EVENTS) {
       const current = hooks[event] ?? [];
+      previousLists[event] = current;
       const previous = owned.filter((entry) => codexPolicyEvent(entry) === event);
       const desired = handler === null ? [] : (event === "PreToolUse" ? CODEX_HOOK_MATCHERS : [undefined]).map(entryFor);
       const updated = [...current];
@@ -1696,7 +1703,7 @@ export class Setup {
       parsed.hooks = { ...hooks, ...changes };
       plans.set(this.codexHooks, ["file", Buffer.from(dumps(parsed, { indent: 2, ascii: false }) + "\n"), 0o600]);
     }
-    return [status ? owned : record, report, lists];
+    return [status ? owned : record, report, lists, previousLists];
   }
 
   // Trust key and hash for each owned hook entry at its position in the hooks.json lists.
@@ -1791,12 +1798,12 @@ export class Setup {
   }
 
   // Report trust per owned hook: trusted, untrusted (no state entry) or modified (state names another hash).
-  codexTrustStatus(items) {
+  codexTrustStatus(items, { byKey = false } = {}) {
     const [data] = this.nativeConfig("codex");
     const states = data === null ? {} : this.codexHookStates(data.toString("utf8"));
     return Object.fromEntries(items.map((item) => {
       const existing = states[item.key];
-      return [item.label, existing === undefined ? "untrusted" : isDict(existing) && existing.trusted_hash === item.hash ? "trusted" : "modified"];
+      return [byKey ? item.key : item.label, existing === undefined ? "untrusted" : isDict(existing) && existing.trusted_hash === item.hash ? "trusted" : "modified"];
     }));
   }
 
@@ -2121,6 +2128,8 @@ export class Setup {
     let collision;
     let workersAside;
     let preserveCodex;
+    let setupTrustItems = [];
+    const previous265Keys = new Set();
     this.withLock(() => {
       const [state, oldBlock, private_] = this.preflight();
       // Saving the new release completes the one-time transition.
@@ -2190,9 +2199,19 @@ export class Setup {
       let codexHookRecord = state?.codex_hooks ?? [];
       let codexTrustRecord = state?.codex_trust ?? [];
       if (!preserveCodex) {
-        const [owned, , lists] = this.codexHookPlans(state, nativePlans);
-        codexHookRecord = owned;
+        const [owned, , lists, previousLists] = this.codexHookPlans(state, nativePlans);
         trustItems = this.codexTrustItems(owned, lists);
+        if (fromSetup && codexHookRecord.length) {
+          setupTrustItems = trustItems;
+          // The v0.2.65-only matchers identify prior ownership even without AWB-written trust.
+          if (codexHookRecord.some(({ matcher }) =>
+            matcher === CODEX_265_COMBINED_MATCHER || matcher === CODEX_265_LIST_READ_MATCHER)) {
+            const previous265Hooks = codexHookRecord.filter(({ matcher }) =>
+              matcher === undefined || CODEX_265_HOOK_MATCHERS.includes(matcher));
+            for (const { key } of this.codexTrustItems(previous265Hooks, previousLists)) previous265Keys.add(key);
+          }
+        }
+        codexHookRecord = owned;
         codexTrustRecord = codexTrustRecord.filter((entry) =>
           trustItems.some((item) => item.key === entry.key && item.hash === entry.hash));
       }
@@ -2337,7 +2356,10 @@ export class Setup {
         changed = atomic(this.statePath, statePlan[1]) || changed;
       });
     });
-    if (preserveCodex) {
+    const setupTrust = setupTrustItems.length ? this.codexTrustStatus(setupTrustItems, { byKey: true }) : {};
+    const reviewCodex = preserveCodex || Object.entries(setupTrust).some(([key, status]) =>
+      status === "modified" || (status === "untrusted" && previous265Keys.has(key)));
+    if (reviewCodex) {
       console.log("Open /hooks in Codex to review and trust the existing v0.2.65 hook registrations.");
     }
     if (workersAside) console.log(`Regenerated resolved Worker configuration and saved the previous file to ${workersAside}`);
@@ -2354,7 +2376,7 @@ export class Setup {
     }
     if (this.isRealHome && !onPath) this.printPathHint(name);
     refreshAntigravityWorkspaces(this, { skipWorkspace });
-    if (fromSetup && !preserveCodex) {
+    if (fromSetup && !reviewCodex) {
       const report = this.status({ internalSetup: true });
       if (Object.values(report.codex_trust).some((status) => status === "untrusted")) this.trust();
     }
