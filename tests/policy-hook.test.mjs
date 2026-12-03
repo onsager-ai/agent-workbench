@@ -411,7 +411,9 @@ describe("policy hook", () => {
     bundle = workerBundle(WORKERS, [NEUTRAL_OVERRIDE]);
     bundle.profiles.neutral.tiers.fast.access = "read-only";
     fs.writeFileSync(workers, JSON.stringify(bundle));
-    const call = (tool, input, agent_type) => browserCall("child-session", tool, input, { agent_id: "child", agent_type });
+    const call = (tool, input, agent_type) => browserCall("child-session", tool, input, {
+      cwd: directory, agent_id: "child", agent_type,
+    });
     for (const tool of ["Edit", "Write", "NotebookEdit", "MultiEdit"]) {
       assert.match(call(tool, { file_path: "notes.md" }, "fast").permissionDecisionReason, readOnlyDenial);
       for (const type of ["standard", "unknown", undefined]) assert.equal(call(tool, { file_path: "notes.md" }, type), null);
