@@ -99,4 +99,5 @@ jobs:
         run: npm publish ./ci-package/awb.tgz --ignore-scripts --access public
       - name: Dry run
         if: github.event_name == 'workflow_dispatch'
-        run: npm publish ./ci-package/awb.tgz --ignore-scripts --access public --dry-run
+        # Validate the tarball even when this version is already in the registry.
+        run: npm publish ./ci-package/awb.tgz --ignore-scripts --access public --dry-run --offline --cache "$RUNNER_TEMP/npm-dry-run-cache"
