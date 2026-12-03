@@ -36,14 +36,31 @@ export function selectWorkerProfile(bundle, event) {
 }
 
 
-export function delegateTier(file, event, { model, providerInstanceId, driverKind }, requireTier) {
+export const workerIsolation = (tier) => tier?.isolation ?? (tier?.access === "read-only" ? ["shared"] : ["shared", "worktree"]);
+
+export function workerOptionsMatch(tier, options) {
+  if (!tier?.options) return true;
+  const requested = Array.isArray(options) ? new Map(options.map((option) => [option?.id, option?.value]))
+    : new Map(Object.entries(options ?? {}));
+  return (!Array.isArray(options) || requested.size === options.length) &&
+    Object.entries(tier.options).every(([id, value]) => requested.get(id) === value);
+}
+
+export function delegateTier(file, event, { model, providerInstanceId, driverKind }, requireTier, isolation) {
   try {
     const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(file, "utf8")), event);
     const entries = Object.entries(config.tiers);
     const providerTiers = entries.filter(([, tier]) => tier.provider);
     const providers = new Set(providerTiers.map(([, tier]) => tier.provider));
     if (providers.has(providerInstanceId)) {
-      const match = providerTiers.find(([, tier]) => tier.provider === providerInstanceId && tier.model === model);
+      const matches = providerTiers.filter(([, tier]) => tier.provider === providerInstanceId && tier.model === model);
+      const eligible = isolation === undefined ? matches : matches.filter(([, tier]) => workerIsolation(tier).includes(isolation));
+      if (isolation !== undefined && eligible.length > 1) return { denial: "More than one Worker tier matches this provider, model, and isolation in the active profile." };
+      if (matches.length && !eligible.length) {
+        const allowed = [...new Set(matches.flatMap(([, tier]) => workerIsolation(tier)))];
+        return { isolationDenial: `Worker ${matches.map(([name]) => name).join(", ")} does not allow ${isolation} isolation; use ${allowed.join(" or ")}.` };
+      }
+      const [match] = eligible;
       if (match) return { name: match[0], tier: match[1] };
       return { denial: "For this provider, target.model must exactly match a configured Worker model in the active profile." };
     }
@@ -165,7 +182,60 @@ export async function t3HasActiveBackgroundWork(threadId) {
 
 export const topLevelT3Thread = (row) => row?.lineage === "object" && row.relationshipType === "null";
 
-export function t3WorkerTier(workers, event, row) {
+export function t3WorkerTier(workers, event, row, isolation) {
   if (row?.relationship !== "subagent" || typeof row.model !== "string" || !row.model.trim()) return undefined;
-  return delegateTier(workers, event, row, false).tier;
+  return delegateTier(workers, event, row, false, isolation).tier;
+}
+
+// T3 v0.1.13 shared children inherit branch/worktreePath. Only the first run of
+// a delegate launched with a new checkout carries workspacePreparation.type.
+export async function t3AntigravityWorktree(workers, row) {
+  if (row?.relationship !== "subagent") return undefined;
+  try {
+    const db = await openT3State();
+    if (!db) return undefined;
+    try {
+      const linked = db.prepare(`
+        SELECT json_extract(child.payload_json, '$.worktreePath') AS worktree,
+               json_extract(child.payload_json, '$.branch') AS branch,
+               json_extract(initial.payload_json, '$.modelSelection.options') AS options,
+               coalesce(json_extract(parent.payload_json, '$.worktreePath'), project.workspace_root) AS parentCwd,
+               project.workspace_root AS projectRoot
+        FROM orchestration_v2_projection_threads AS child
+        JOIN orchestration_v2_projection_subagents AS task
+          ON task.subagent_id = json_extract(child.payload_json, '$.forkedFrom.nodeId')
+          AND task.child_thread_id = child.thread_id AND task.origin = 'app_owned'
+          AND task.driver = 'antigravity' AND task.provider_instance_id = child.provider_instance_id
+        JOIN orchestration_v2_projection_threads AS parent
+          ON parent.thread_id = task.thread_id AND parent.project_id = child.project_id
+          AND parent.thread_id = json_extract(child.payload_json, '$.lineage.parentThreadId')
+        JOIN projection_projects AS project ON project.project_id = child.project_id AND project.deleted_at IS NULL
+        JOIN orchestration_v2_projection_runs AS initial
+          ON initial.run_id = (
+            SELECT min(run_id) FROM orchestration_v2_projection_runs
+            WHERE thread_id = child.thread_id AND ordinal = 1 HAVING count(*) = 1
+          )
+          AND initial.provider_instance_id = child.provider_instance_id
+        WHERE child.thread_id = ? AND child.provider_instance_id = ? AND child.deleted_at IS NULL
+          AND json_extract(child.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+          AND json_extract(child.payload_json, '$.forkedFrom.type') = 'node'
+          AND json_extract(initial.payload_json, '$.workspacePreparation.type') = 'worktree'
+          AND json_extract(initial.payload_json, '$.modelSelection.model') = ?
+        LIMIT 2
+      `).all(row.threadId, row.providerInstanceId, row.model);
+      if (linked.length !== 1) return undefined;
+      const { worktree, branch, options, parentCwd, projectRoot } = linked[0];
+      if (![worktree, parentCwd, projectRoot].every((directory) => typeof directory === "string" && path.isAbsolute(directory))) return undefined;
+      if (!fs.lstatSync(worktree).isDirectory()) return undefined;
+      const root = fs.realpathSync.native(worktree);
+      if (root === fs.realpathSync.native(parentCwd) || root === fs.realpathSync.native(projectRoot)) return undefined;
+      const { tier } = delegateTier(workers, { cwd: parentCwd }, row, true, "worktree");
+      if (tier?.access !== "write" || tier.isolation?.length !== 1 || !workerOptionsMatch(tier, JSON.parse(options))) return undefined;
+      return { root, branch, projectRoot };
+    } finally {
+      db.close();
+    }
+  } catch {
+    return undefined;
+  }
 }

@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { denialLane, denialModel } from "./denial-metadata.mjs";
-import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
+import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3AntigravityWorktree, t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier, workerIsolation, workerOptionsMatch } from "./worker-context.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
@@ -41,6 +41,7 @@ const RULE = {
   chiefInbox: "chief-inbox", workerSendMode: "worker-send-mode",
   antigravityAskQuestion: "antigravity-ask-question",
   ostromConnect: "ostrom-connect",
+  checkedWorkerWrite: "checked-worker-write",
 };
 const T3_MODEL = "Set target.model (and effort in target.options) for the Worker tier you chose " +
   "before dispatching with delegate_task.";
@@ -850,11 +851,12 @@ function checkDelegation(workers, event, input, { stampRole, requireTier = false
   if (typeof target.model !== "string" || !target.model.trim()) {
     return { decision: "deny", reason: T3_MODEL, rule: RULE.delegationModel };
   }
-  const { name, tier, denial } = delegateTier(workers, event, target, requireTier);
-  if (denial) return { decision: "deny", reason: denial, rule: denial === CONFIG_MISSING ? RULE.workerConfig : RULE.delegationTier };
-  const readOnly = tier?.access === "read-only";
-  const isolation = tier?.isolation ?? (readOnly ? ["shared"] : ["shared", "worktree"]);
   const requestedIsolation = input.isolation ?? "shared";
+  const { name, tier, denial, isolationDenial } = delegateTier(workers, event, target, requireTier, requestedIsolation);
+  if (denial) return { decision: "deny", reason: denial, rule: denial === CONFIG_MISSING ? RULE.workerConfig : RULE.delegationTier };
+  if (isolationDenial) return { decision: "deny", reason: isolationDenial, rule: RULE.delegationIsolation };
+  const readOnly = tier?.access === "read-only";
+  const isolation = workerIsolation(tier);
   if ((tier?.provider || tier?.isolation || tier?.access) && !isolation.includes(requestedIsolation)) {
     return { decision: "deny", reason: `Worker ${name} does not allow ${requestedIsolation} isolation; use ${isolation.join(" or ")}.`, rule: RULE.delegationIsolation };
   }
@@ -863,6 +865,9 @@ function checkDelegation(workers, event, input, { stampRole, requireTier = false
   });
   if (decision) return { decision, reason, rule };
   const provider = target.providerInstanceId ?? target.driverKind;
+  if ((provider === "antigravity" || target.driverKind === "antigravity") && !workerOptionsMatch(tier, target.options)) {
+    return { decision: "deny", reason: `Set target.options to the configured options for Worker ${name}.`, rule: RULE.workerEffort };
+  }
   const update = {};
   if (provider === "codex" || target.driverKind === "codex" ||
       (codex && provider === undefined && target.model === tier?.model)) {
@@ -1421,8 +1426,8 @@ function antigravityManager(thread, row) {
 async function readOnlyWorker(workers, event, agy, agyManager, agyThread) {
   if (agy) {
     if (agyManager) return false;
-    const tier = t3WorkerTier(workers, event, agyThread);
-    return !tier || tier.access === "read-only";
+    const tier = t3WorkerTier(workers, event, agyThread, "shared");
+    return !tier || tier.access != null || agyThread?.providerInstanceId === "antigravity";
   }
   if (event.agent_type != null || event.agent_id != null) {
     if (typeof event.agent_type !== "string") return false;
@@ -1567,6 +1572,63 @@ function registeredPath(file, cwd) {
 function containsPath(root, file) {
   const relative = path.relative(root, file);
   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+function checkedWorkerPath(root, file, mustExist = false) {
+  if (typeof file !== "string" || !file || /[\\\x00-\x1f]/.test(file) || file.split("/").includes("..")) return false;
+  const target = path.resolve(root, file);
+  if (target === root || !containsPath(root, target)) return false;
+  const components = path.relative(root, target).split(path.sep);
+  const normalized = components.map((part) => part.toLowerCase());
+  if (normalized.includes(".git") || normalized.some((part, i) => part === ".agents" && normalized[i + 1] === "hooks.json")) return false;
+  let current = root;
+  for (const [i, component] of components.entries()) {
+    current = path.join(current, component);
+    // lstat sees dangling symlinks. Directories can be missing for a new file.
+    const entry = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (!entry) return !mustExist;
+    if (i === components.length - 1) return entry.isFile() && entry.nlink === 1;
+    if (!entry.isDirectory()) return false;
+  }
+  return false;
+}
+
+const CHECKED_EDIT_FIELDS = {
+  write_file: new Set(["Path", "Content", "Overwrite", "Append"]),
+  edit_file: new Set(["Path", "Target", "Replacement"]),
+};
+
+function checkedWorkerGit(root, ...args) {
+  const result = spawnSync("git", ["-C", root, ...args], { encoding: "utf8", timeout: 2000, shell: false });
+  return result.status === 0 ? result.stdout.trim() : undefined;
+}
+
+function checkedWorkerCheckout({ root, branch, projectRoot }) {
+  if (windows || typeof branch !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(branch) || PROTECTED_BRANCHES.has(branch)) return false;
+  if (!fs.lstatSync(path.join(root, ".git"), { throwIfNoEntry: false })?.isFile() ||
+      checkedWorkerGit(root, "symbolic-ref", "--quiet", "HEAD") !== `refs/heads/${branch}`) return false;
+  const location = checkedWorkerGit(root, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir");
+  const [top, common] = location?.split("\n") ?? [];
+  return top === root && common && common === checkedWorkerGit(projectRoot, "rev-parse", "--path-format=absolute", "--git-common-dir");
+}
+
+function checkedWorkerShell(input, cwd, { root, branch }) {
+  if (typeof cwd !== "string" || !path.isAbsolute(cwd) || fs.realpathSync.native(cwd) !== root ||
+      !Object.keys(input).every((key) => key === "CommandLine" || key === "WaitMsBeforeAsync") ||
+      typeof input.CommandLine !== "string" || /[\x00-\x1f\x7f]/.test(input.CommandLine)) return false;
+  const command = input.CommandLine;
+  const add = /^git add -- ((?:[A-Za-z0-9_.][A-Za-z0-9_./-]*)(?: [A-Za-z0-9_.][A-Za-z0-9_./-]*)*)$/.exec(command);
+  if (add) return add[1].split(" ").every((file) => checkedWorkerPath(root, file, true));
+  if (/^git commit -m '[^']+'$/.test(command)) return true;
+  const ref = `refs/heads/${branch}`;
+  if (command === `git push --no-follow-tags origin ${ref}:${ref}`) return true;
+  if (/^git (?:status --short|diff(?: --check| --cached)?|log -1|show HEAD)$/.test(command)) return true;
+  const read = /^gh pr (?:view|checks) [1-9][0-9]* --repo ([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/.exec(command);
+  const create = /^gh pr create --draft --base main --head ([A-Za-z0-9._/-]+) --repo ([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+) --title '[^']+' --body '[^']*'$/.exec(command);
+  const repo = read?.[1] ?? (create?.[1] === branch ? create[2] : undefined);
+  if (!repo) return false;
+  const origin = checkedWorkerGit(root, "remote", "get-url", "origin");
+  return /^(?:https:\/\/github\.com\/|git@github\.com:)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?$/.exec(origin)?.[1] === repo;
 }
 
 function isStartupSkillRead(tool, args, cwd, host) {
@@ -1824,7 +1886,7 @@ const WINDOWS_STANDALONE = new RegExp(String.raw`^[ \t]*([a-z.-]+)(?:[ \t]+${WIN
 const WINDOWS_ESCALATION_READ = new RegExp(String.raw`^[ \t]*(?:awb|agent-workbench)(?:\.cmd|\.exe)?[ \t]+escalate(?:[ \t]+${WINDOWS_LITERAL_WORD})*[ \t]*(?![\s\S])`, "i");
 const WINDOWS_READS = new Set([...LOCAL_READS, "get-content", "get-childitem", "get-location"]);
 
-function mutatingBash(command, allowMemoryRedirect = false) {
+function mutatingBash(command, allowMemoryRedirect = false, agyWorker = false) {
   let commands;
   try {
     if (hasOutputRedirect(shlex(command, true, true), allowMemoryRedirect)) return true;
@@ -1843,7 +1905,8 @@ function mutatingBash(command, allowMemoryRedirect = false) {
         (program === "sed" && words.some((word) => word === "-i" || word.startsWith("-i"))) ||
         (["npm", "pnpm", "yarn"].includes(program) && ["install", "publish"].includes(operation)) ||
         (program === "pip" && operation === "install") ||
-        (program === "gh" && (operation === "api" || (operation === "run" && args[0] === "download"))) ||
+        (program === "gh" && (operation === "api" || (operation === "run" && args[0] === "download") ||
+          (agyWorker && statement.some((word, i) => word === "pr" && statement[i + 1] === "create")))) ||
         (["awb", "agent-workbench"].includes(program) && hasEscalationSend(statement.slice(1))) ||
         (program === "ssh" && words.length > 2)) return true;
   }
@@ -2115,6 +2178,27 @@ async function main() {
     const shellCommand = typeof command === "string" ? command : "";
     const suppliedCwd = shellInput.workdir ?? shellInput.Cwd ?? event.cwd;
     const callCwd = typeof suppliedCwd === "string" ? suppliedCwd : process.cwd();
+    const isEdit = (agy ? AGY_EDITS : NATIVE_EDITS).has(tool);
+    const agyManagementTool = agy && (tool === "manage_task" || tool === "manage_subagents");
+    const agyActions = agyManagementTool ? [args.Action, args.action].filter((action) => action !== undefined) : [];
+    const [agyAction] = agyActions;
+    const agyManagementRead = agyActions.length === 1 &&
+      (agyAction === "list" || (tool === "manage_task" && agyAction === "status"));
+    const agyManagementWrite = agyManagementTool && !agyManagementRead;
+    const agyStateWrite = agyManagementWrite;
+    const checkout = agy && !agyManager && (isEdit || shellTool) && await t3AntigravityWorktree(workers, agyThread);
+    if (checkout) {
+      const fields = Object.hasOwn(CHECKED_EDIT_FIELDS, tool) ? CHECKED_EDIT_FIELDS[tool] : undefined;
+      const target = shellInput.Path;
+      const allowed = checkedWorkerCheckout(checkout) && (isEdit
+        ? fields && Object.keys(shellInput).every((key) => fields.has(key)) && typeof target === "string" &&
+          path.isAbsolute(target) && checkedWorkerPath(checkout.root, target)
+        : tool === "run_command" && checkedWorkerShell(shellInput, event.cwd, checkout));
+      if (!allowed) {
+        emitPreToolUse("deny", "Checked Antigravity Workers can only edit explicit files or run approved literal commands in their T3 task worktree and branch.", RULE.checkedWorkerWrite);
+        return;
+      }
+    }
     const oneShot = shellTool && ONE_SHOT_CALL.exec(shellCommand);
     if (oneShot || (shellTool && mentionsOneShotCall(shellCommand))) {
       try {
@@ -2162,20 +2246,12 @@ async function main() {
         "Use a single command without pipes or &&. Send shell work such as rg or git to an L1/L2 Worker.", RULE.codexShellApproval);
       return;
     }
-    const isEdit = (agy ? AGY_EDITS : NATIVE_EDITS).has(tool);
-    const agyManagementTool = agy && (tool === "manage_task" || tool === "manage_subagents");
-    const agyActions = agyManagementTool ? [args.Action, args.action].filter((action) => action !== undefined) : [];
-    const [agyAction] = agyActions;
-    const agyManagementRead = agyActions.length === 1 &&
-      (agyAction === "list" || (tool === "manage_task" && agyAction === "status"));
-    const agyManagementWrite = agyManagementTool && !agyManagementRead;
-    const agyStateWrite = agyManagementWrite;
     const isPatch = codex && tool === "apply_patch";
     const shellWrite = shellTool && !cleanCodexReview && (nativeWindowsShell
       ? !localRead && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) &&
         !(/^[ \t]*gh[ \t]+(?:pr|issue|run)[ \t]/.test(shellCommand) && isOneShotGithubRead(shellCommand))
-      : mutatingBash(shellCommand));
-    if ((isEdit || agyStateWrite || isPatch || shellWrite) &&
+      : mutatingBash(shellCommand, false, agy && !agyManager));
+    if (!checkout && (isEdit || agyStateWrite || isPatch || shellWrite) &&
         await readOnlyWorker(workers, event, agy, agyManager, agyThread)) {
       emitPreToolUse("deny", "Read-only Workers cannot edit files or run shell commands that change files or state.", RULE.readOnlyWorker);
       return;

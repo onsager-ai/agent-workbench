@@ -111,6 +111,23 @@ On Claude and Codex, a T3-delegated thread without native agent fields can also 
 
 The Antigravity workspace matcher uses an explicit list, and write tools omitted from it bypass this hook. Antigravity's native `schedule` tool is denied for both Managers and Workers. Read-only Workers are also blocked from mutating `manage_task` and `manage_subagents` calls; explicit task listing, task status, and subagent listing remain available. T3's ACP `edit`, `delete`, and `move` labels describe file-change events. The hook matches the native `toolCall.name` reported by Antigravity.
 
+### Antigravity Workers with checked writes
+
+Configure an Antigravity tier with `access: write`, `isolation: [worktree]`, and its required `options`. Dispatch it with `delegate_task` and `isolation: worktree`. For tiers with the same provider instance and model, the requested isolation selects the tier before the hook checks options and ladder approval. Ambiguous matches are denied.
+
+The hook checks T3 0.1.13's app-owned Antigravity delegation record, the first run's worktree preparation, and the thread's recorded checkout and branch. Git must report a linked worktree of the T3 project on that branch. Shared children can inherit a parent's checkout and branch fields, so those fields alone cannot authorize edits.
+
+On macOS and Linux, the checked write tools are `write_file` and `edit_file` with an absolute `Path` inside the checkout. Provide one file per call. The hook rejects traversal, links, Git metadata and the workspace hook file. For shells, use `run_command` from the checkout root with `CommandLine` and, if needed, `WaitMsBeforeAsync`. The supported literal commands are:
+
+- `git add -- <file> [<file>...]` with existing files and plain relative paths.
+- `git commit -m '<message>'`.
+- `git push --no-follow-tags origin refs/heads/<branch>:refs/heads/<branch>` using the recorded task branch in both positions.
+- `gh pr create --draft --base main --head <branch> --repo <owner/repo> --title '<title>' --body '<body>'` using the task branch and the GitHub `origin` repository.
+- `gh pr view <number> --repo <owner/repo>` and `gh pr checks <number> --repo <owner/repo>` using the GitHub `origin` repository.
+- `git status --short`, `git diff`, `git diff --check`, `git diff --cached`, `git log -1`, and `git show HEAD`.
+
+Use single-line messages, titles and bodies with no embedded single quote. This policy runs before matched tools. It relies on activating the hook in the child workspace, a trusted T3 state database and Git/GitHub configuration, and unchanged paths between the check and execution. Repository Git hooks and filters can execute programs. T3 MCP operations outside the workspace matcher, including its own PR creation tool, are outside this check. This hook does not provide kernel isolation.
+
 The shell classifier recognizes patterns such as output redirection, mutating Git commands, and common file operations. It does not analyze arbitrary scripts (such as `python -c`) or recognize every CLI mutation (such as `dd`, `install`, and `ln` without a shell output redirection). Writes through tools outside the hook's coverage remain possible. Use native permissions and isolation for a security boundary.
 
 ### Manager models for T3 thread creation

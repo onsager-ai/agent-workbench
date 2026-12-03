@@ -2765,6 +2765,119 @@ describe("policy hook", () => {
       assert.deepEqual(workerCall(writer, shell(shellWrites[0])), { decision: "allow" });
     });
 
+    test("checked Antigravity writes require the app-owned delegate's prepared Git worktree", { skip: windows }, () => {
+      const repository = makeGitRepo(path.join(directory, "project"), "main");
+      const worktree = path.join(directory, "task");
+      const branch = "t3/example-task";
+      execFileSync("git", ["-C", repository, "remote", "add", "origin", "https://github.com/example/project.git"]);
+      execFileSync("git", ["-C", repository, "worktree", "add", "-b", branch, worktree], { stdio: "pipe" });
+      fs.writeFileSync(path.join(worktree, "one.md"), "one");
+      fs.writeFileSync(path.join(worktree, "two.md"), "two");
+      fs.symlinkSync(path.join(repository, "missing.md"), path.join(worktree, "dangling.md"));
+      fs.symlinkSync(repository, path.join(worktree, "outside"));
+      fs.symlinkSync(path.join(worktree, "one.md"), path.join(worktree, "inside.md"));
+
+      const providerInstanceId = "antigravity";
+      const model = "fixture/model";
+      const options = [{ id: "fixture-effort", value: "medium" }];
+      bundle.base.tiers.shared = { provider: providerInstanceId, model, access: "read-only", isolation: ["shared"] };
+      bundle.base.tiers.checked = { provider: providerInstanceId, model, access: "write", isolation: ["worktree"], options: { "fixture-effort": "medium" } };
+      fs.writeFileSync(workers, JSON.stringify(bundle));
+
+      const db = new DatabaseSync(database);
+      db.exec(`
+        ALTER TABLE orchestration_v2_projection_threads ADD COLUMN project_id TEXT;
+        ALTER TABLE orchestration_v2_projection_threads ADD COLUMN provider_instance_id TEXT;
+        ALTER TABLE orchestration_v2_projection_threads ADD COLUMN deleted_at TEXT;
+        CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT, deleted_at TEXT);
+        CREATE TABLE orchestration_v2_projection_subagents (subagent_id TEXT PRIMARY KEY, thread_id TEXT,
+          child_thread_id TEXT, origin TEXT, driver TEXT, provider_instance_id TEXT);
+        CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER,
+          provider_instance_id TEXT, payload_json TEXT);
+      `);
+      db.prepare("INSERT INTO projection_projects VALUES ('project', ?, NULL)").run(repository);
+      db.prepare("UPDATE orchestration_v2_projection_threads SET project_id = 'project' WHERE thread_id = ?").run(manager);
+      const thread = db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, 'project', ?, NULL)");
+      const task = db.prepare("INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?, ?, 'app_owned', 'antigravity', ?)");
+      const initial = db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1, ?, ?)");
+      function seed(id, { prepared = true, linked = true, root = worktree, ref = branch } = {}) {
+        thread.run(id, JSON.stringify({ providerInstanceId, modelSelection: { model, options }, worktreePath: root, branch: ref,
+          lineage: { parentThreadId: manager, relationshipToParent: "subagent" }, forkedFrom: { type: "node", nodeId: `node-${id}` },
+        }), providerInstanceId);
+        if (linked) task.run(`node-${id}`, manager, id, providerInstanceId);
+        initial.run(`run-${id}`, id, providerInstanceId, JSON.stringify({ modelSelection: { model, options },
+          ...(prepared ? { workspacePreparation: { type: "worktree", baseRef: "HEAD" } } : {}),
+        }));
+      }
+      seed("thread-checked");
+      seed("thread-shared", { prepared: false });
+      seed("thread-unlinked", { linked: false });
+      seed("thread-swapped", { root: repository });
+      seed("thread-wrong-ref", { ref: "t3/another-task" });
+      seed("thread-ambiguous");
+      initial.run("run-second", "thread-ambiguous", providerInstanceId, "{}");
+      db.close();
+
+      const invoke = (toolCall, id = "thread-checked", cwd = worktree) =>
+        antigravity(toolCall, { ...env, T3CODE_THREAD_ID: id }, { cwd, lastUserInput: `${approval}\nRole: Worker` });
+      const write = (Path, extra = {}) => ({ name: "write_file", args: { Path, Content: "text", ...extra } });
+      const shell = (CommandLine, extra = {}) => ({ name: "run_command", args: { CommandLine, ...extra } });
+      const allow = (tool) => assert.deepEqual(invoke(tool), { decision: "allow" }, JSON.stringify(tool));
+      const deny = (tool, id, cwd) => assert.match(invoke(tool, id, cwd).reason, /only edit explicit files or run approved literal commands/, JSON.stringify(tool));
+      const one = path.join(worktree, "one.md");
+      const push = `git push --no-follow-tags origin refs/heads/${branch}:refs/heads/${branch}`;
+      const pr = `gh pr create --draft --base main --head ${branch} --repo example/project --title 'Title' --body 'Body'`;
+
+      allow(write(one));
+      allow(write(path.join(worktree, "new", "file.md")));
+      allow({ name: "edit_file", args: { Path: one, Target: "one", Replacement: "new text" } });
+      for (const target of [path.join(repository, "one.md"), `${worktree}/outside/../one.md`,
+        path.join(worktree, "outside", "new.md"), path.join(worktree, "inside.md"), path.join(worktree, "dangling.md"),
+        path.join(worktree, ".git"), path.join(worktree, ".agents/hooks.json"),
+      ]) deny(write(target));
+      deny(write(one, { TargetFile: path.join(repository, "one.md") }));
+      for (const command of ["git add -- one.md two.md", "git commit -m 'Update files'", push, pr,
+        "git status --short", "git diff --check", "gh pr view 12 --repo example/project", "gh pr checks 12 --repo example/project",
+      ]) allow(shell(command));
+      for (const command of ["git add -- one.md ../two.md", "git add -- one.md dangling.md", "git add -- one.md .",
+        push.replace("--no-follow-tags", "--force-with-lease"), push.replace("origin", "upstream"), `${push} && pwd`, `${push} > out`,
+        `${push}:ignored`, push.replace(/:[^:]+$/, ":refs/heads/other"), pr.replace(branch, "t3/wrong"), pr.replace("example/project", "other/project"),
+        "git push origin main", "touch one.md", "python3 -c 'print(1)'", "git diff --ext-diff", "gh pr checks 12 --watch",
+      ]) deny(shell(command));
+      deny(shell(push, { Cwd: repository }));
+      deny(shell(push, { BypassSandbox: true }));
+      deny(shell(push), undefined, repository);
+      deny(shell(push), "thread-wrong-ref");
+      for (const id of ["thread-shared", "thread-unlinked", "thread-swapped", "thread-ambiguous", "thread-no-row"]) {
+        for (const tool of [write(one), shell(push), shell(pr), shell("gh --repo example/project pr create")]) {
+          assert.match(invoke(tool, id).reason, readOnlyDenial, id);
+        }
+        assert.deepEqual(invoke(shell("git status --short"), id), { decision: "allow" }, id);
+      }
+    });
+
+    test("paired provider tiers select isolation before checking options and ladder approval", () => {
+      const target = { providerInstanceId: "antigravity", model: "fixture/model" };
+      bundle.base.tiers.checked = { provider: target.providerInstanceId, model: target.model, access: "write", isolation: ["worktree"], options: { thought: "high" } };
+      bundle.base.tiers.shared = { provider: target.providerInstanceId, model: target.model, access: "read-only", isolation: ["shared"] };
+      bundle.base.ladder[0].tiers.push("shared");
+      bundle.base.ladder[2].tiers.push("checked");
+      const save = () => fs.writeFileSync(workers, JSON.stringify(bundle));
+      const task = "Role: Worker\nEdit the file.";
+      const approved = `${task}\nL3 approval: https://example.test/approval`;
+      const dispatch = (input = {}) => antigravity(call("delegate_task", { target, task, ...input }), env);
+      save();
+      assert.deepEqual(dispatch().overwrite, { task: readOnlyTask.replace("Review this change.", "Edit the file.") });
+      assert.match(dispatch({ isolation: "worktree" }).reason, /needs the user's approval/);
+      assert.match(dispatch({ isolation: "worktree", task: approved }).reason, /configured options for Worker checked/);
+      const writeTarget = { ...target, options: [{ id: "thought", value: "high" }] };
+      assert.deepEqual(dispatch({ isolation: "worktree", target: writeTarget, task: approved }), { decision: "allow" });
+      bundle.base.tiers.ambiguous = { ...bundle.base.tiers.checked };
+      save();
+      assert.match(dispatch({ isolation: "worktree", target: writeTarget, task: approved }).reason, /More than one Worker tier/);
+      assert.equal(dispatch().decision, "allow");
+    });
+
     test("read-only Antigravity Workers cannot run unparseable shell commands", () => {
       const readOnly = { ...env, T3CODE_THREAD_ID: child };
       const run = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine } }, readOnly);
