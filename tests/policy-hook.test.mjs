@@ -3655,7 +3655,7 @@ describe("policy hook", () => {
         assert.match(bash("manager", command).permissionDecisionReason, /Manager work approval/, command);
       }
       prompt("manager");
-      const workerMutation = bash("manager", "touch pilot-worker-write", { agent_id: "read-only-worker", agent_type: "worker" });
+      const workerMutation = bash("manager", "touch pilot-worker-write", { agent_id: "read-only-worker", agent_type: "haiku-review" });
       assert.match(workerMutation.permissionDecisionReason, /read-only Workers cannot edit files/);
     });
 
