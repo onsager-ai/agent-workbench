@@ -107,6 +107,22 @@ export async function t3Thread(id, { sessionDriver } = {}) {
   }
 }
 
+export async function t3ProjectRoot(threadId) {
+  if (!threadId) return undefined;
+  const db = await openT3State();
+  if (!db) return undefined;
+  try {
+    return db.prepare(`
+      SELECT project.workspace_root AS cwd
+      FROM orchestration_v2_projection_threads AS thread
+      JOIN projection_projects AS project ON project.project_id = thread.project_id
+      WHERE thread.thread_id = ? AND thread.deleted_at IS NULL AND project.deleted_at IS NULL
+    `).get(threadId)?.cwd;
+  } finally {
+    db.close();
+  }
+}
+
 export async function t3HasActiveBackgroundWork(threadId) {
   if (!threadId) return false;
   try {

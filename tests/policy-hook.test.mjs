@@ -11,7 +11,7 @@ import { after, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 
-import { windows } from "./fixtures/executables.mjs";
+import { windows, writeNodeTool } from "./fixtures/executables.mjs";
 import { workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -19,6 +19,7 @@ const HOOK = path.join(ROOT, "skills/orchestrate-harnesses/scripts/policy-hook")
 const WORKERS = path.join(ROOT, "skills/orchestrate-harnesses/workers.yml");
 const NEUTRAL_OVERRIDE = path.join(ROOT, "tests/fixtures/neutral-workers.yml");
 const SHARE_ID = "12345678-1234-4234-8234-123456789abc";
+const PR_WATCH_DENIAL = "Watch only PRs waiting on checks or reviews; mark ready / rebase first.";
 const temporaries = [];
 
 const tmp = () => {
@@ -79,6 +80,23 @@ describe("policy hook", () => {
     const result = run(payload, { env: hookEnv });
     return result.stdout ? JSON.parse(result.stdout).hookSpecificOutput : null;
   };
+
+  function mockPrStatus() {
+    const log = path.join(directory, "gh-calls.jsonl");
+    writeNodeTool(directory, "gh", `
+import fs from "node:fs";
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+if (process.env.AWB_TEST_PR_STATUS === "outage") process.exit(1);
+process.stdout.write(process.env.AWB_TEST_PR_STATUS);
+`);
+    return {
+      env: (status) => ({
+        PATH: directory + path.delimiter + process.env.PATH,
+        AWB_TEST_PR_STATUS: typeof status === "string" ? status : JSON.stringify(status),
+      }),
+      calls: () => fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [],
+    };
+  }
 
   const invokeStop = (event) => {
     const result = run(JSON.stringify(event), { args: [] });
@@ -1656,6 +1674,32 @@ describe("policy hook", () => {
     assert.equal(call("wake-cap", "Read").permissionDecision, "deny");
   });
 
+  test("Claude checks GitHub PR state only for supported watches and fails open on unavailable status", { skip: windows }, () => {
+    const gh = mockPrStatus();
+    const open = { state: "OPEN", isDraft: false, mergeable: "MERGEABLE" };
+    const target = { url: "https://github.com/org/project/pull/27" };
+    const call = (status, tool_input = target, tool_name = "mcp__t3-code__watch_pull_request") => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: "watch-manager", tool_name, tool_input,
+    }), { ...process.env, ...gh.env(status), T3CODE_HOME: directory, T3CODE_THREAD_ID: "" });
+    for (const status of [{ ...open, isDraft: true }, { ...open, mergeable: "CONFLICTING" },
+      { ...open, state: "CLOSED", mergeable: "UNKNOWN" }]) {
+      assert.equal(call(status)?.permissionDecisionReason, PR_WATCH_DENIAL);
+    }
+    for (const status of [open, { ...open, mergeable: "UNKNOWN" }, { ...open, state: "MERGED" },
+      { state: "CLOSED" }, "not JSON", "outage"]) {
+      assert.equal(call(status), null);
+    }
+    assert.deepEqual(gh.calls(), Array.from({ length: 9 }, () =>
+      ["pr", "view", "27", "--repo", "github.com/org/project", "--json", "state,isDraft,mergeable"]));
+    for (const input of [{ ...target, environmentId: "linked" }, { threadId: "thread-only" },
+      { url: "https://elsewhere.example/org/project/pull/27" },
+      { repository: "org/../../other", number: 27, host: "github.com" }]) {
+      assert.equal(call({ ...open, isDraft: true }, input), null);
+    }
+    assert.equal(call({ ...open, isDraft: true }, target, "mcp__t3-code__unwatch_pull_request"), null);
+    assert.equal(gh.calls().length, 9);
+  });
+
   test("delegate_task stamps Worker role after its existing checks pass", () => {
     for (const tool_name of ["mcp__t3-code__delegate_task", "mcp__t3_code__delegate_task"]) {
       const result = invoke(JSON.stringify({ tool_name, session_id: "stamp-session", tool_input: {
@@ -2391,6 +2435,31 @@ describe("policy hook", () => {
       const workerDenied = antigravity(call("t3_thread_read", { limit: 21 }), { ...env, T3CODE_THREAD_ID: child });
       assert.equal(workerDenied.decision, "deny");
       assert.match(workerDenied.reason, /at most 20/);
+    });
+
+    test("Antigravity resolves a default watch host from the target thread's project", { skip: windows }, () => {
+      const gh = mockPrStatus();
+      execFileSync("git", ["init", "--quiet", directory]);
+      execFileSync("git", ["-C", directory, "remote", "add", "origin", "git@github.com:org/home.git"]);
+      const db = new DatabaseSync(database);
+      db.exec(`
+        ALTER TABLE orchestration_v2_projection_threads ADD COLUMN project_id TEXT;
+        ALTER TABLE orchestration_v2_projection_threads ADD COLUMN deleted_at TEXT;
+        CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT, deleted_at TEXT);
+      `);
+      db.prepare("INSERT INTO projection_projects VALUES (?, ?, NULL)").run("watch-project", directory);
+      db.prepare("UPDATE orchestration_v2_projection_threads SET project_id = ? WHERE thread_id = ?").run("watch-project", manager);
+      db.close();
+
+      const status = { state: "OPEN", isDraft: true, mergeable: "UNKNOWN" };
+      const hookEnv = { ...env, ...gh.env(status) };
+      const target = { repository: "org/project", number: 27 };
+      assert.deepEqual(antigravity(call("watch_pull_request", target), hookEnv), { decision: "deny", reason: PR_WATCH_DENIAL });
+      assert.deepEqual(antigravity(call("watch_pull_request", { ...target, threadId: "unknown-project-thread" }), hookEnv),
+        { decision: "allow" });
+      execFileSync("git", ["-C", directory, "remote", "set-url", "origin", "https://other.example/org/home.git"]);
+      assert.deepEqual(antigravity(call("watch_pull_request", target), hookEnv), { decision: "allow" });
+      assert.deepEqual(gh.calls(), [["pr", "view", "27", "--repo", "github.com/org/project", "--json", "state,isDraft,mergeable"]]);
     });
 
     test("Antigravity Managers use the same share staging boundary", { skip: windows }, () => {
@@ -4321,6 +4390,20 @@ describe("policy hook", () => {
         assert.equal(tool("manager", watch, target, { agent_id: "child" }).permissionDecision, "deny");
         assert.equal(tool("manager", watch, target, { agent_type: "worker" }).permissionDecision, "deny");
       }
+    });
+
+    test("Codex applies PR status under both installed watch matchers after enrolment checks", { skip: windows }, () => {
+      enrol("manager");
+      prompt("manager");
+      const gh = mockPrStatus();
+      const target = { repository: "org/project", number: 27, host: "github.com" };
+      const env = gh.env({ state: "OPEN", isDraft: false, mergeable: "CONFLICTING" });
+      for (const tool_name of ["mcp__t3_code__watch_pull_request", "mcp__t3_code_direct__watch_pull_request"]) {
+        assert.equal(event("PreToolUse", "manager", { tool_name, tool_input: target }, env)?.permissionDecisionReason, PR_WATCH_DENIAL);
+        assert.match(event("PreToolUse", "worker", { tool_name, tool_input: target, agent_id: "child" }, env)
+          .permissionDecisionReason, /Workers cannot create automation/);
+      }
+      assert.equal(gh.calls().length, 2);
     });
 
     test("only enrolled non-Worker Codex Managers can request secrets through either namespace or the bare tool", () => {
