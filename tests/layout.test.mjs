@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const EXPECTED_SKILLS = [
+  "app-build-publish",
   "host-ops",
   "manage-lane",
   "orchestrate-harnesses",
