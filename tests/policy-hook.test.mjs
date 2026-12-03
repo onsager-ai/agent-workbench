@@ -980,17 +980,21 @@ describe("policy hook", () => {
     }), env);
 
     prompt("manager-observation");
+    const observationInput = (tool) => tool.includes("thread_list")
+      ? { limit: 25, settled: false, statuses: ["running"] }
+      : tool.includes("thread_read") ? { limit: 20, runLimit: 3 }
+        : { view: "activity" };
     for (const tool of [
       "mcp__t3-code__t3_thread_list", "mcp__t3_code__t3_thread_list",
       "mcp__t3-code__t3_thread_read", "mcp__t3_code__t3_thread_search",
       "mcp__t3_code__t3_environment_links",
       "mcp__t3-code__t3_thread_read",
-    ]) assert.equal(call("manager-observation", tool, { view: "activity" }), null, tool);
+    ]) assert.equal(call("manager-observation", tool, observationInput(tool)), null, tool);
     for (let index = 0; index < 5; index++) assert.equal(call("manager-observation", "Read"), null);
     for (const tool of [
       "mcp__t3-code__t3_thread_list", "mcp__t3_code__t3_thread_read",
       "mcp__t3_code__t3_thread_search", "mcp__t3-code__t3_environment_links",
-    ]) assert.equal(call("manager-observation", tool), null, tool);
+    ]) assert.equal(call("manager-observation", tool, observationInput(tool)), null, tool);
     const sixth = call("manager-observation", "Read");
     assert.equal(sixth.permissionDecision, "deny");
     assert.match(sixth.permissionDecisionReason, /sixth counted work call \(Read\)/);
@@ -1040,11 +1044,13 @@ describe("policy hook", () => {
         assert.match(result.permissionDecisionReason, new RegExp(field));
         assert.equal(result.permissionDecisionReason.split("\n").length, 1);
       }
-      for (const [input, field, cap] of [[{ limit: 21 }, "limit", 20], [{ limit: 1, runLimit: 4 }, "runLimit", 3]]) {
-        const result = read(input);
-        assert.equal(result.permissionDecision, "deny");
-        assert.match(result.permissionDecisionReason, new RegExp(`${field}.*${cap}`));
-      }
+      assert.equal(read({ limit: 20, runLimit: 3 }), null);
+      const excessiveRunLimit = read({ limit: 20, runLimit: 4 });
+      assert.equal(excessiveRunLimit.permissionDecision, "deny");
+      assert.match(excessiveRunLimit.permissionDecisionReason, /runLimit.*3/);
+      const excessiveLimit = read({ limit: 21 });
+      assert.equal(excessiveLimit.permissionDecision, "deny");
+      assert.match(excessiveLimit.permissionDecisionReason, /limit.*20/);
     }
   });
 
