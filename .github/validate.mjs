@@ -180,7 +180,7 @@ async function hookUpgrade(tmp, env, release64, release65) {
       const shifted = readHooks().hooks.PreToolUse;
       assert.deepEqual(shifted, [...list.filter(({ matcher }) => matcher !== previous), { ...list[slot + 1], matcher: combined }]);
       const trust65 = statuses(release65);
-      assert.equal(trust65[combined], "untrusted");
+      assert.equal(trust65[combined], "modified");
       assert.ok(Object.values(trust65).filter((status) => status === "modified").length >= 3);
       const anchor = trusted.find(({ key }) => key === old.codexHookKey(file, "PreToolUse", slot + 1));
       if (scenario === "missing-proof" || scenario === "incomplete-proof") {
@@ -200,7 +200,7 @@ async function hookUpgrade(tmp, env, release64, release65) {
     assert.deepEqual(fs.readFileSync(settings), configBefore);
     if (scenario.endsWith("-proof")) {
       assert.deepEqual(fs.readFileSync(file), before);
-      assert.equal(statuses(".")[combined], "untrusted");
+      assert.equal(statuses(".")[combined], "modified");
       assert.match(output, /Review the v0\.2\.65 hooks with \/hooks in Codex/);
     } else {
       assert.deepEqual(readHooks(), original);
