@@ -50,6 +50,8 @@ test("OAuth endpoints require HTTPS at the pinned origin and return the parsed U
   for (const endpoint of [
     blobEndpoint,
     `http://${teamHost}/authorize`,
+    `${teamOrigin}.evil.example/authorize`,
+    `https://evil.${teamHost}/authorize`,
     `${customOrigin}/authorize`,
     `https://${teamHost}:8443/authorize`,
     `https://username:password@${teamHost}/authorize`,
