@@ -570,6 +570,11 @@ describe("workbench setup", () => {
     assert.deepEqual(read(f.codex), read(f.shared));
     assert.deepEqual(read(f.claude), cat(IMPORT, NL));
     const env = { ...process.env, PATH: [path.dirname(process.execPath), process.env.PATH].join(path.delimiter) };
+    const pilot = runLauncher(f.launcher, ["pilot", "dispatch", "123e4567-e89b-42d3-a456-426614174000", "--attempt-n", "1",
+      "--job-kind", "repo-change", "--tier", "luna", "--model", "gpt-6-luna", "--est-min", "null", "--lane", "awb"], { encoding: "utf8", env });
+    assert.equal(pilot.status, 0, pilot.stderr);
+    assert.equal(pilot.stdout, "");
+    assert.equal(JSON.parse(fs.readFileSync(path.join(f.state, "pilot-events.jsonl"), "utf8")).event, "dispatch");
     const result = runLauncher(f.launcher, ["status", "--json"], { encoding: "utf8", env });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(JSON.parse(result.stdout).private_bytes, 0);

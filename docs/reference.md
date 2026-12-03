@@ -433,11 +433,20 @@ The optional `policy.stop_classifier` workers setting enables model classificati
 
 Workers use a [report checklist](../skills/orchestrate-harnesses/references/worker.md#report-checklist) and end their final response with `Outcome: completed|blocked|cancelled · PR <url> · head <sha> · checks <state>`. Without a PR, only the outcome appears.
 
-The [Worker dispatch and hand-back contract](../skills/orchestrate-harnesses/references/manager.md#worker-dispatch-and-hand-back-contract) uses single unquoted, unfenced lines with literal ` · ` separators.
+The [Worker dispatch and hand-back contract](../skills/orchestrate-harnesses/references/manager.md#worker-dispatch-and-hand-back-contract) keeps attempt bookkeeping out of Worker briefs and replies. Record it locally after `delegate_task` returns with `awb pilot dispatch` and `awb pilot handback`; see [Pilot telemetry commands](#pilot-telemetry-commands).
 
-- The Manager includes `Pilot-Dispatch` (`schema=awb-dispatch/v1`) in the actual child brief. It identifies the attempt by UUID and sequence number and records the effective job kind and configured tier.
-- For every commit or PR head review, the Worker writes `Review-Verdict` with `pass`, `fail`, or `blocked` and the exact full 40-character lowercase hexadecimal SHA from the brief. This goes directly above the unchanged `Outcome:` trailer, which stays last.
-- The Manager writes `Pilot-Handback` (`schema=awb-handback/v1`) after checking the native result against the active `(attempt_id, attempt_n)` and, for a PR review, confirming the reviewed SHA is still the current PR head. The record carries the dispatch fields, the attempt outcome and failure reason, and the verified review verdict and SHA. Whenever verified review evidence is absent, use literal `null` for both review fields, including on non-review attempts and on review attempts that stop, fail, or block before emitting a verified `Review-Verdict` (for example, `attempt_outcome=failed · failure_reason=early_stop`). A successful review can return `attempt_outcome=accepted` with `verdict=fail` because the verdict assesses the commit and the attempt outcome assesses the assigned job. If the Manager reply has an `Outcome:` trailer, the hand-back goes directly above it and the trailer stays unchanged and last.
+### Pilot telemetry commands
+
+`awb pilot dispatch` and `awb pilot handback` append one JSONL event to `~/.local/state/agent-workbench/pilot-events.jsonl` (or the selected `--home` state directory). The installed `awb` and `agent-workbench` launchers support both commands.
+
+```sh
+awb pilot dispatch <attempt_id> --attempt-n <n> --job-kind <kind> --tier <tier> --model <model> --est-min <minutes|null> --lane <lane> [--parent-thread-id <id>] [--child-thread-id <id> --child-run-id <id>]
+awb pilot handback <attempt_id> --attempt-n <n> --outcome <outcome> [--failure-reason <reason>] [--verdict <verdict>] [--sha <40-hex>] [--wall-clock-ms <ms>]
+```
+
+Use the attempt UUID and sequence from the underlying work item. A T3 dispatch records its parent thread and actual child thread/run IDs together; standalone `codex exec` may omit those IDs or record only the parent. Never infer child identity or elapsed time from log timestamps. Pass `--wall-clock-ms` only when a standalone run has a measured duration. Omitted hand-back values are stored as JSON `null`.
+
+Legacy dispatch and hand-back readouts remain valid during overlap. When both a legacy event and a JSONL event represent the same `(attempt_id, attempt_n)` event, JSONL takes precedence; retain legacy-only events. An early-stop event may be followed by a terminal event for the same attempt. For T3 duration, use the exact child run's started and completed times.
 
 True retries, recoveries, and superseding dispatches increment `attempt_n` and rotate `attempt_id`. The first in-context early-stop continuation keeps both and is bound to the current native run. A second early stop closes the attempt as `failed` with reason `early_stop`. An unmatched pre-launch block stays visibly unjoined.
 

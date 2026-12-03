@@ -1809,6 +1809,16 @@ function isReadOnlyWorkbenchCommand(command, nativeWindows) {
   return escalation.test(command) && !hasEscalationSend(shlex(command, true, false, false, nativeWindows).slice(1));
 }
 
+function isManagerPilotCommand(command, nativeWindows) {
+  const parsed = (nativeWindows ? WINDOWS_STANDALONE : STANDALONE_SHELL).exec(command);
+  if (!parsed) return false;
+  try {
+    const words = shlex(command, true, false, false, nativeWindows);
+    return /^(?:awb|agent-workbench)(?:\.cmd|\.exe)?$/i.test(words[0] ?? "") &&
+      words[1] === "pilot" && ["dispatch", "handback"].includes(words[2]);
+  } catch { return false; }
+}
+
 // A single argv-style command. Quoted text may contain shell punctuation, but
 // the shell must not be able to run another command or change its redirections.
 const STANDALONE_SHELL_WORD = String.raw`(?:[^ \t\r\n'"\\$\x60<>;&|()*?\[\]{}#!]|\\[^\r\n]|'[^']*'|"(?:[^"\\$\x60]|\\[^\r\n])*")`;
@@ -2149,15 +2159,16 @@ async function main() {
     const standaloneProgram = nativeWindowsShell ? windowsProgram : isShell ? STANDALONE_SHELL.exec(shellCommand)?.[1] : undefined;
     const localRead = (nativeWindowsShell ? WINDOWS_READS : LOCAL_READS).has(standaloneProgram);
     const managerGoalCommand = mainLoop && !workerContext && standaloneProgram === "ostrom-goal";
+    const managerPilotCommand = mainLoop && !workerContext && isShell && isManagerPilotCommand(shellCommand, nativeWindowsShell);
     const managerGithubRead = mainLoop && !workerContext && isShell && isOneShotGithubRead(shellCommand);
     if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand && !managerGithubRead &&
-        !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) && !localRead) {
+        !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) && !managerPilotCommand && !localRead) {
       const [shellReason, shellRule] = classifyBash(shellCommand, shellEvent, false, nativeWindowsShell);
       if (shellReason) emitPreToolUse("deny", shellReason, shellRule);
       else emitPreToolUse("deny", "Enrolled Codex Managers need `Manager work approval: <link>` at the start " +
         "of the turn for other shell work. Allowed standalone commands are cat, grep, head, ls, pwd, tail, wc, ostrom-goal, " +
         "awb or agent-workbench with workers, status [--json], version, lanes [--json], ops thermal now, or escalate, " +
-        "and gh pr view/checks/list, gh issue view/list, gh run view/list, or read-only gh api. " +
+        "and awb or agent-workbench pilot dispatch|handback with literal arguments, and gh pr view/checks/list, gh issue view/list, gh run view/list, or read-only gh api. " +
         "A verified standalone codex exec -s read-only invocation can dispatch a Worker. " +
         "Use a single command without pipes or &&. Send shell work such as rg or git to an L1/L2 Worker.", RULE.codexShellApproval);
       return;
@@ -2326,7 +2337,7 @@ async function main() {
         reason = managerGateReason(agyStateWrite ? tool : `${tool} to ${filePath || "a file"}`, stateFile);
       }
     }
-    if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand && !managerGithubRead &&
+    if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand && !managerGithubRead && !managerPilotCommand &&
         (host !== "claude" || nativeWindowsShell || mutatingBash(shellCommand, true))) {
       decision = "deny";
       rule = RULE.managerShellWrite;
