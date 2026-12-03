@@ -26,7 +26,7 @@ const { parse: parseToml } = await import("../vendor/smol-toml/index.js");
 
 export const VERSION = "1";
 // Agent Workbench release; tests keep it equal to package.json.
-export const RELEASE = "0.2.65";
+export const RELEASE = "0.2.66";
 const SOURCE = "onsager-ai/agent-workbench";
 const WORKERS_SOURCE_MISSING = "regeneration needs workers.yml restored";
 const serializeWorkers = (bundle) => Buffer.from(dumps(bundle, { indent: 2 }) + "\n");
@@ -49,15 +49,13 @@ const CLAUDE_HOOK_MATCHERS = {
 };
 const claudeHookKey = (event, matcher) => matcher === undefined ? event : `${event}:${matcher}`;
 const windows = process.platform === "win32";
+const CODEX_DIRECT_DELEGATION_MATCHER = "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$";
+const CODEX_265_COMBINED_MATCHER = "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$";
 const CODEX_HOOK_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegate_task", "mcp__t3_code__t3_thread_send", "mcp__t3_code__t3_thread_launch", "mcp__t3_code__t3_thread_configure", "mcp__t3_code__schedule_task", "mcp__t3_code__create_threads", "mcp__t3_code__watch_pull_request", "mcp__t3_code__preview_.*", "mcp__t3_code__t3_preview_.*", "mcp__t3_code_direct__(preview_|t3_preview_).*", "^apply_patch$",
-  "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$",
+  CODEX_DIRECT_DELEGATION_MATCHER,
   "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$",
   ...(windows ? ["^(PowerShell|powershell)$"] : []), "^mcp__t3_code(?:_direct)?__t3_environment_(?:un)?link$"];
-const CODEX_HOOK_LEGACY_MATCHERS = new Set(["Read|Grep|Glob", "mcp__t3_code__t3_thread_(list|read)",
-  "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$"]);
-const needsCodex265Review = (state) => state?.release === "0.2.65" && state.codex_hooks_mode === undefined &&
-  Array.isArray(state.codex_hooks) && state.codex_hooks.length > 0;
-const preservesCodexHooks = (state) => state?.codex_hooks_mode === "native-review" || needsCodex265Review(state);
+const CODEX_HOOK_LEGACY_MATCHERS = new Set(["Read|Grep|Glob", "mcp__t3_code__t3_thread_(list|read)", CODEX_265_COMBINED_MATCHER]);
 
 function semverParts(value) {
   const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(value);
@@ -1665,6 +1663,7 @@ export class Setup {
       const previous = owned.filter((entry) => codexPolicyEvent(entry) === event);
       const desired = handler === null ? [] : (event === "PreToolUse" ? CODEX_HOOK_MATCHERS : [undefined]).map(entryFor);
       const updated = [...current];
+      const installedMatchers = new Set();
       for (const ownership of previous) {
         const { event: _event, ...entry } = ownership;
         const matches = updated.filter((item) => isDeepStrictEqual(item, entry));
@@ -1672,14 +1671,21 @@ export class Setup {
           throw new Conflict("owned Codex hook is duplicated; remove the duplicate entry, then rerun awb install");
         }
         report[entry.matcher ?? event] = matches.length ? "applied" : "missing";
-        if (status || !matches.length) continue;
-        if (uninstall) updated.splice(updated.indexOf(matches[0]), 1);
-        else record.push(ownership);
+        if (status) continue;
+        if (uninstall) {
+          if (matches.length) updated.splice(updated.indexOf(matches[0]), 1);
+        } else {
+          // A local edit does not replace the original ownership record.
+          record.push(ownership);
+          if (matches.length) installedMatchers.add(entry.matcher);
+        }
       }
       if (!status) {
         for (const entry of desired) {
-          if (contains(updated, entry) || record.some((owned) => codexPolicyEvent(owned) === event && owned.matcher === entry.matcher)) continue;
-          record.push(event === "UserPromptSubmit" ? { ...entry, event } : entry);
+          if (entry.matcher === CODEX_DIRECT_DELEGATION_MATCHER && installedMatchers.has(CODEX_265_COMBINED_MATCHER)) continue;
+          if (installedMatchers.has(entry.matcher) || contains(updated, entry)) continue;
+          const ownership = event === "UserPromptSubmit" ? { ...entry, event } : entry;
+          if (!contains(previous, ownership)) record.push(ownership);
           updated.push(entry);
         }
         if (!isDeepStrictEqual(updated, current)) changes[event] = updated;
@@ -1809,7 +1815,7 @@ export class Setup {
     }
   }
 
-  load({ install = false } = {}) {
+  load() {
     inspect(this.root, this.home, { directory: true });
     inspect(this.statePath, this.home);
     if (!present(this.statePath)) return null;
@@ -1895,18 +1901,12 @@ export class Setup {
         ...state.hooks.map((entry) => normalizeHook(entry)),
         ...(state.post_hooks ?? []).map((entry) => normalizeHook(entry, "PostToolUse")),
       ];
-      if (has(state, "codex_hooks_mode") && !["append-only", "native-review"].includes(state.codex_hooks_mode)) {
-        throw invalid("invalid Codex hook install mode");
-      }
-      // Preserve the recorded entries during install even if their matchers were edited.
-      const keepCodex = install && preservesCodexHooks(state);
       if (has(state, "codex_hooks") && !Array.isArray(state.codex_hooks)) throw invalid("invalid Codex hook ownership metadata");
       for (const entry of state.codex_hooks ?? []) {
         const names = isDict(entry) ? Object.keys(entry).sort().join(",") : "";
         const inner = isDict(entry) ? entry.hooks : null;
         if (!(names === "hooks,matcher" || names === "hooks" || (names === "event,hooks" && entry.event === "UserPromptSubmit"))
-            || (has(entry, "matcher") && (typeof entry.matcher !== "string" ||
-              (!keepCodex && !CODEX_HOOK_MATCHERS.includes(entry.matcher) && !CODEX_HOOK_LEGACY_MATCHERS.has(entry.matcher))))
+            || (has(entry, "matcher") && !CODEX_HOOK_MATCHERS.includes(entry.matcher) && !CODEX_HOOK_LEGACY_MATCHERS.has(entry.matcher))
             || !Array.isArray(inner) || inner.length !== 1 || !isDict(inner[0])
             || Object.keys(inner[0]).sort().join(",") !== "command,timeout,type"
             || inner[0].type !== "command" || typeof inner[0].command !== "string"
@@ -1946,8 +1946,8 @@ export class Setup {
     return info.isFile() && info.size <= LIMIT && digest(read(this.codex)) === state.codex_hash ? null : "edited";
   }
 
-  preflight({ install = false, uninstall = false, status = false, config = true } = {}) {
-    const state = this.load({ install });
+  preflight({ uninstall = false, status = false, config = true } = {}) {
+    const state = this.load();
     for (const file of [this.shared, this.claude]) inspect(file, this.home);
     inspect(this.launcher, this.home, { link: true });
     const npmAlias = isOwnAwbBin(this.launcher);
@@ -2114,18 +2114,17 @@ export class Setup {
   }
 
   install({ skipWorkspace, fromSetup = false } = {}) {
-    this.preflight({ install: true });
+    this.preflight();
     let changed = false;
     let desired;
     let trustItems = [];
     let collision;
     let workersAside;
     let preserveCodex;
-    let guideCodexReview;
     this.withLock(() => {
-      const [state, oldBlock, private_] = this.preflight({ install: true });
-      preserveCodex = preservesCodexHooks(state);
-      guideCodexReview = needsCodex265Review(state);
+      const [state, oldBlock, private_] = this.preflight();
+      // Saving the new release completes the one-time transition.
+      preserveCodex = state?.release === "0.2.65" && state.codex_hooks?.length > 0;
       const codexBefore = windows ? snapshot(this.codex) : null;
       const maintainAlias = !isOwnAwbBin(this.launcher);
       const awbKind = this.awbLauncherKind(state);
@@ -2245,9 +2244,6 @@ export class Setup {
       } else {
         shared = Buffer.concat([replacement, privateText]);
       }
-      // Keep deferring these registrations to Codex after the installed release advances.
-      if (preserveCodex) record.codex_hooks_mode = "native-review";
-      else if (record.release === "0.2.65" && codexHookRecord.length) record.codex_hooks_mode = "append-only";
       if (windows) record.codex_hash = digest(shared);
       const statePlan = ["file", null, 0o600];
       const codexPlan = windows ? ["file", shared, 0o600] : ["link", this.target, null];
@@ -2341,7 +2337,7 @@ export class Setup {
         changed = atomic(this.statePath, statePlan[1]) || changed;
       });
     });
-    if (guideCodexReview) {
+    if (preserveCodex) {
       console.log("Open /hooks in Codex to review and trust the existing v0.2.65 hook registrations.");
     }
     if (workersAside) console.log(`Regenerated resolved Worker configuration and saved the previous file to ${workersAside}`);
@@ -2617,7 +2613,7 @@ export class Setup {
 
   update(command) {
     // The installed config may need the refresh before it can be validated.
-    this.preflight({ install: true, config: false });
+    this.preflight({ config: false });
     if (!this.isRealHome && !command) throw new Conflict("alternate --home requires --skills-cmd; real-user npx was not invoked; rerun with --skills-cmd COMMAND");
     let lockFile = path.join(this.home, ".agents/.skill-lock.json");
     if (this.isRealHome && process.env.XDG_STATE_HOME) {
@@ -2651,7 +2647,7 @@ export class Setup {
     const args = command ? shellSplit(command) : ["npx", "--yes", "skills@1.7.4"];
     if (!args.length) throw new Conflict("empty skills command; provide an executable command with --skills-cmd");
     this.withLock(() => {
-      this.preflight({ install: true, config: false });
+      this.preflight({ config: false });
       if (stale.length) {
         for (const name of stale) delete native.skills[name];
         const temporary = `${lockFile}.${process.pid}.tmp`;
@@ -2670,7 +2666,7 @@ export class Setup {
       }
       // Revalidate updated canonical resource paths without executing replaced symlinks.
       // Config is left to the fresh install process: this process may predate new keys.
-      this.preflight({ install: true, config: false });
+      this.preflight({ config: false });
     });
     // Fresh process loads the newly distributed code, after releasing our lock.
     const installed = spawnSync(process.execPath, [this.script, "--home", this.home, "install"], { stdio: "inherit" });

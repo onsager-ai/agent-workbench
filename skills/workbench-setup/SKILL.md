@@ -53,7 +53,7 @@ When `~/.codex` also exists, setup writes the policy to `~/.codex/hooks.json` (C
 
 Codex stores hook trust by registration position. Normal installs and updates keep existing Codex registrations, including their command, timeout, and position, even when you remove orchestration. A deliberate handler replacement requires a new appended registration and native trust approval. Explicit uninstall removes Workbench-owned Codex registrations.
 
-If the published v0.2.65 installer recorded Codex hook ownership, `awb install` updates the rest of setup and preserves the Codex registrations and trust settings. The first update prompts you to open `/hooks` in Codex and review the existing registrations in their current order.
+The first install from a saved v0.2.65 setup with owned Codex hooks updates the rest of setup to v0.2.66 and preserves the Codex registrations and trust settings. It prompts you to open `/hooks` in Codex and review the existing registrations in their current order. Later installs append newly needed registrations. The owned v0.2.65 combined matcher still covers the direct-delegation tools as long as its registration remains intact.
 
 `awb uninstall` removes the managed instruction blocks, owned import, and managed launchers. It preserves current private text and removes instruction files that setup created when no private text remains. Codex private text is saved as a regular file. Backups remain private under `~/.local/state/agent-workbench/backups` for manual recovery.
 
