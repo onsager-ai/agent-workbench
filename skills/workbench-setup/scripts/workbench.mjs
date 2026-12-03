@@ -51,11 +51,12 @@ const claudeHookKey = (event, matcher) => matcher === undefined ? event : `${eve
 const windows = process.platform === "win32";
 const CODEX_DIRECT_DELEGATION_MATCHER = "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$";
 const CODEX_265_COMBINED_MATCHER = "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$";
+const CODEX_CLASSIC_LIST_READ_MATCHER = "mcp__t3_code__t3_thread_(list|read)";
 const CODEX_HOOK_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegate_task", "mcp__t3_code__t3_thread_send", "mcp__t3_code__t3_thread_launch", "mcp__t3_code__t3_thread_configure", "mcp__t3_code__schedule_task", "mcp__t3_code__create_threads", "mcp__t3_code__watch_pull_request", "mcp__t3_code__preview_.*", "mcp__t3_code__t3_preview_.*", "mcp__t3_code_direct__(preview_|t3_preview_).*", "^apply_patch$",
   CODEX_DIRECT_DELEGATION_MATCHER,
   "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$",
   ...(windows ? ["^(PowerShell|powershell)$"] : []), "^mcp__t3_code(?:_direct)?__t3_environment_(?:un)?link$"];
-const CODEX_HOOK_LEGACY_MATCHERS = new Set(["Read|Grep|Glob", "mcp__t3_code__t3_thread_(list|read)", CODEX_265_COMBINED_MATCHER]);
+const CODEX_HOOK_LEGACY_MATCHERS = new Set(["Read|Grep|Glob", CODEX_CLASSIC_LIST_READ_MATCHER, CODEX_265_COMBINED_MATCHER]);
 function semverParts(value) {
   const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(value);
   return match && [Number(match[1]), Number(match[2]), Number(match[3]), match[4]?.split(".") ?? null];
@@ -1625,16 +1626,25 @@ export class Setup {
     const updated = [...current];
     updated.splice(from, 1);
     updated.splice(slot, 0, restored);
+    const verified = new Set();
     for (let index = slot; index <= from; index++) {
       const entry = updated[index];
-      if (!Array.isArray(entry?.hooks) || !entry.hooks.length || !entry.hooks.every((handler, handlerIndex) =>
-        handler?.type === "command" && typeof handler.command === "string" &&
-        states[codexHookKey(this.codexHooks, event, index, handlerIndex)]?.trusted_hash === codexHookHash(event, entry.matcher, handler))) {
-        return null;
+      // Fleet's v0.2.64 baseline has this exact classic registration at the end of the moved range.
+      const trailingClassic = index === from &&
+        isDeepStrictEqual(entry, { ...combined, matcher: CODEX_CLASSIC_LIST_READ_MATCHER });
+      if (!Array.isArray(entry?.hooks) || !entry.hooks.length) return null;
+      for (const [handlerIndex, handler] of entry.hooks.entries()) {
+        const key = codexHookKey(this.codexHooks, event, index, handlerIndex);
+        if (trailingClassic && !has(states, key)) continue;
+        if (handler?.type !== "command" || typeof handler.command !== "string" ||
+            states[key]?.trusted_hash !== codexHookHash(event, entry.matcher, handler)) return null;
+        verified.add(key);
       }
-      const oldHandlers = current[index]?.hooks;
-      if (Array.isArray(oldHandlers) && oldHandlers.some((_, handlerIndex) => handlerIndex >= entry.hooks.length &&
-          states[codexHookKey(this.codexHooks, event, index, handlerIndex)]?.trusted_hash !== undefined)) return null;
+    }
+    for (const key of Object.keys(states)) {
+      if (!key.startsWith(prefix)) continue;
+      const index = Number(key.slice(prefix.length).split(":", 1)[0]);
+      if (index >= slot && index <= from && !verified.has(key)) return null;
     }
     return updated;
   }
@@ -1706,9 +1716,12 @@ export class Setup {
       for (const ownership of previous) {
         const { event: _event, ...entry } = ownership;
         const matches = updated.filter((item) => isDeepStrictEqual(item, entry));
-        if (matches.length > 1) throw new Conflict("owned Codex hook is duplicated; remove the duplicate entry, then rerun awb install");
+        const unresolvedCombined = !uninstall && keepCombined && entry.matcher === CODEX_265_COMBINED_MATCHER;
+        if (matches.length > 1 && !unresolvedCombined) {
+          throw new Conflict("owned Codex hook is duplicated; remove the duplicate entry, then rerun awb install");
+        }
         report[entry.matcher ?? event] = matches.length ? "applied" : "missing";
-        if (status || !matches.length) continue;
+        if (status || (!matches.length && !unresolvedCombined)) continue;
         if (uninstall) updated.splice(updated.indexOf(matches[0]), 1);
         else record.push(ownership);
       }
