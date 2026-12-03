@@ -18,6 +18,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOOK = path.join(ROOT, "skills/orchestrate-harnesses/scripts/policy-hook");
 const WORKERS = path.join(ROOT, "skills/orchestrate-harnesses/workers.yml");
 const NEUTRAL_OVERRIDE = path.join(ROOT, "tests/fixtures/neutral-workers.yml");
+const SHARE_ID = "12345678-1234-4234-8234-123456789abc";
 const temporaries = [];
 
 const tmp = () => {
@@ -3791,11 +3792,24 @@ describe("policy hook", () => {
         tool_name: "exec_command", tool_input: { cmd, workdir }, ...details,
       }, { HOME: homeAlias });
       const url = "https://example.invalid/bucket/id?X-Amz-Expires=900&X-Amz-Signature=fake";
+      const npmBin = shellQuote(path.join(ROOT, "bin/awb.mjs"));
+      const installedScript = shellQuote(path.join(ROOT, "skills/workbench-setup/scripts/workbench.mjs"));
+      const launchers = [
+        "awb", "agent-workbench",
+        shellQuote(path.join(homeAlias, ".local/bin/awb")),
+        shellQuote(path.join(homeAlias, ".local/bin/agent-workbench")),
+        `node ${npmBin}`, `node ${installedScript}`,
+        "npx agent-workbench", "pnpm dlx agent-workbench",
+      ];
+      const withHome = `--home ${shellQuote(directory)}`;
+      const alternateStaging = shareStaging(directory);
       for (const command of [
         "awb share put 'report (draft).txt'",
         `agent-workbench share get '${url}' --out 'report & notes.txt'`,
         `awb share get "${url}"`,
         "awb help share",
+        ...launchers.slice(0, 6).map((launcher) => `${launcher} ${withHome} share get ${SHARE_ID}`),
+        `node ${installedScript} --cwd ${shellQuote(directory)} share get ${SHARE_ID}`,
       ]) {
         prompt("manager");
         assert.equal(runShare("manager", command, alias), null, command);
@@ -3816,6 +3830,8 @@ describe("policy hook", () => {
         ["awb share get id --out outside/new"],
         ["awb share get id --out missing/new"],
         ["awb share get id --out ~/.local/share/agent-workbench/share/new"],
+        ...launchers.map((launcher) => [`${launcher} ${withHome} share get ${SHARE_ID}`, directory]),
+        [`node ${installedScript} ${withHome} share get ${SHARE_ID}`, alternateStaging],
       ]) {
         prompt("manager");
         const denied = runShare("manager", command, cwd);
@@ -3831,7 +3847,10 @@ describe("policy hook", () => {
         "awb share get ID | cat",
         "awb share put test\npwd",
         "awb share put test extra",
-        "awb --home other share put test",
+        "awb --home other share put test extra",
+        "node /unknown/workbench.mjs share get id",
+        "npx agent-workbench share get id",
+        "pnpm dlx agent-workbench share get id",
       ]) {
         prompt("manager");
         assert.match(runShare("manager", command, staging).permissionDecisionReason, /Manager work approval/, command);
@@ -3839,8 +3858,13 @@ describe("policy hook", () => {
       const outside = `awb share put ${shellQuote(config)}`;
       assert.equal(runShare("unenrolled", outside, directory), null);
       assert.equal(runShare("manager", outside, directory, { agent_id: "writer", agent_type: "haiku" }), null);
-      for (const command of ["awb share put test", "agent-workbench share get test",
-        "awb --home other share get test", "./awb share get test"]) {
+      for (const command of [
+        ...launchers.flatMap((launcher) => [
+          `${launcher} ${withHome} share put 'report (draft).txt'`,
+          `${launcher} ${withHome} share get ${SHARE_ID}`,
+        ]),
+        "./awb share get test",
+      ]) {
         const result = runShare("manager", command, staging, { agent_id: "read-only-worker", agent_type: "haiku-review" });
         assert.match(result.permissionDecisionReason, /Read-only Workers cannot edit files or run shell commands/, command);
       }
@@ -3850,6 +3874,50 @@ describe("policy hook", () => {
       prompt("manager");
       assert.match(runShare("manager", "awb share put file", staging).permissionDecisionReason,
         /~\/\.local\/share\/agent-workbench\/share\//);
+    });
+
+    test("share downloads obey normal Worker protections for explicit and default destinations", { skip: windows }, () => {
+      const protectedCwd = path.join(directory, ".agents/skills/workbench-personal/automations.d");
+      fs.mkdirSync(protectedCwd, { recursive: true });
+      const protectedFile = path.join(protectedCwd, "new.yml");
+      const installedScript = shellQuote(path.join(ROOT, "skills/workbench-setup/scripts/workbench.mjs"));
+      const runShare = (cmd, workdir = directory) => event("PreToolUse", "writer", {
+        tool_name: "exec_command", tool_input: { cmd, workdir }, agent_id: "writer", agent_type: "haiku",
+      }, { HOME: directory });
+      const url = shellQuote(`https://example.invalid/bucket/${SHARE_ID}?X-Amz-Signature=fixture`);
+      for (const command of [
+        `awb --home /elsewhere share get ${SHARE_ID} --out ${shellQuote(protectedFile)}`,
+        `npx agent-workbench share get ${SHARE_ID} --out ${shellQuote(protectedFile)}`,
+      ]) {
+        assert.match(runShare(command).permissionDecisionReason, /cannot change the installed one-shot job policy/, command);
+      }
+      for (const command of [
+        `pnpm dlx agent-workbench share get ${SHARE_ID}`,
+        `node ${installedScript} --cwd ${shellQuote(directory)} share get ${SHARE_ID}`,
+        `agent-workbench share get ${url}`,
+      ]) {
+        assert.match(runShare(command, protectedCwd).permissionDecisionReason, /cannot change the installed one-shot job policy/, command);
+      }
+      assert.match(runShare(`cd ${shellQuote(protectedCwd)} && awb share get ${SHARE_ID}`).permissionDecisionReason,
+        /cannot change the installed one-shot job policy/);
+      assert.equal(runShare(`awb share get ${SHARE_ID}`), null);
+      assert.equal(runShare(`awb share get ${SHARE_ID} --out ${shellQuote(path.join(directory, "received.pdf"))}`, protectedCwd), null);
+      assert.equal(fs.existsSync(protectedFile), false);
+      assert.equal(fs.existsSync(path.join(protectedCwd, SHARE_ID)), false);
+    });
+
+    test("share transfers explain the Windows restriction", { skip: !windows }, () => {
+      enrol("manager");
+      for (const cmd of [
+        "awb.cmd --home alternate share put report.pdf",
+        `node "C:\\cli\\bin\\awb.mjs" share get ${SHARE_ID}`,
+        `npx agent-workbench share get ${SHARE_ID}`,
+      ]) {
+        prompt("manager");
+        const result = tool("manager", "exec_command", { cmd, workdir: directory });
+        assert.equal(result.permissionDecision, "deny", cmd);
+        assert.match(result.permissionDecisionReason, /requires POSIX file permissions.*unsupported on Windows/, cmd);
+      }
     });
 
     test("enrolled Codex Managers can prepare escalations with standalone read-only commands", () => {
