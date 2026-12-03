@@ -1,0 +1,19 @@
+{
+  "expo": {
+    "name": "Native Starter",
+    "slug": "native-app-starter",
+    "version": "0.1.0",
+    "scheme": "example.nativeapp",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "bundleIdentifier": "com.example.nativeapp"
+    },
+    "android": {
+      "package": "com.example.nativeapp"
+    },
+    "plugins": [
+      "expo-dev-client",
+      "expo-secure-store"
+    ]
+  }
+}
