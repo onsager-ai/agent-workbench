@@ -28,6 +28,8 @@ Return changed paths and actual artifacts/revision, verification performed, unre
 
 Include these in every implementation or PR report:
 
+- A `Review-Verdict: pass` must cite independent evidence you checked on the requested head, such as a diff hunk, tool output, or a specific CI job and line. Treat Worker prose as a claim to verify. For a fresh re-review, use the diff and findings while omitting earlier PASS/FAIL verdicts.
+
 - Branch and full head SHA, whether the remote matches, and counts of unpushed commits and dirty files.
 - CI for that exact SHA. For every job on that head, mark whether it is required and give its state and, if it failed, its first failure as `file:line` plus a one-line message (say if the location is unavailable), whether it is new or a known flake, and whether you already reran or fixed it.
 - Verification still missing, including what has yet to compile or run in tests.

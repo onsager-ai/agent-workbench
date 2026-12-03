@@ -43,6 +43,9 @@ Copy and fill in for each dispatch:
 - Formatter evidence: command and quoted exit code, e.g. `cargo fmt --all -- --check; echo exit=$?`.
 - Reporting: include the [Worker report checklist](worker.md#report-checklist) and end with `Outcome: completed|blocked|cancelled · PR <url> · head <sha> · checks <state>`; omit the PR suffix when there is no PR.
 - PR delivery: `~/.agents/skills/orchestrate-harnesses/references/pr-ci-trigger.md`; recovery authority: ___; remaining push allowance: ___. Worker iterates until required CI is green on the exact head; Manager verifies once before merge. On failure, resume/dispatch a Worker with the run URL.
+- Log excerpts in `ci-log` and review briefs: preserve stderr and source context; for long excerpts include the head, `[clipped N chars]`, and tail, with `N` equal to the actual number of omitted characters, while retaining failure evidence.
+- Internal pilot, probe, or experiment: state its stop date and the concrete criterion it must clear to continue.
+- Review brief: follow the evidence and fresh re-review requirements in the [Worker report checklist](worker.md#report-checklist).
 - Named output files authorized for creation:
 - Dispatch description/title: `<verb> … · <tier>`.
 - Dispatch record: include `Pilot-Dispatch` in the actual child brief. For a commit or PR head review, also supply the exact full 40-character lowercase hexadecimal SHA to review.
