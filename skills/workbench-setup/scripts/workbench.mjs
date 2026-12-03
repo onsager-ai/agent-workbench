@@ -55,8 +55,9 @@ const CODEX_HOOK_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegat
   ...(windows ? ["^(PowerShell|powershell)$"] : []), "^mcp__t3_code(?:_direct)?__t3_environment_(?:un)?link$"];
 const CODEX_HOOK_LEGACY_MATCHERS = new Set(["Read|Grep|Glob", "mcp__t3_code__t3_thread_(list|read)",
   "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$"]);
-const needsCodex265Review = (state) => state?.release === "0.2.65" && state.codex_hooks_append_only !== true &&
+const needsCodex265Review = (state) => state?.release === "0.2.65" && state.codex_hooks_mode === undefined &&
   Array.isArray(state.codex_hooks) && state.codex_hooks.length > 0;
+const preservesCodexHooks = (state) => state?.codex_hooks_mode === "native-review" || needsCodex265Review(state);
 
 function semverParts(value) {
   const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(value);
@@ -1495,12 +1496,16 @@ export class Setup {
     return result;
   }
 
-  nativePlans(state, desired, { uninstall = false, status = false } = {}) {
+  nativePlans(state, desired, { uninstall = false, status = false, preserveCodex = false } = {}) {
     const owned = state?.native ?? {};
     const plans = new Map();
     const record = {};
     const report = {};
     for (const kind of ["claude", "codex"]) {
+      if (kind === "codex" && preserveCodex) {
+        if (has(owned, kind)) record[kind] = owned[kind];
+        continue;
+      }
       const old = owned[kind] ?? {};
       const wanted = uninstall || desired === null ? {} : desired[kind];
       const settingKeys = [...new Set([...Object.keys(old), ...Object.keys(wanted)])].sort();
@@ -1890,15 +1895,18 @@ export class Setup {
         ...state.hooks.map((entry) => normalizeHook(entry)),
         ...(state.post_hooks ?? []).map((entry) => normalizeHook(entry, "PostToolUse")),
       ];
-      // The install no-op needs the ownership record's presence, even if its matcher was edited.
-      if (install && needsCodex265Review(state)) return state;
+      if (has(state, "codex_hooks_mode") && !["append-only", "native-review"].includes(state.codex_hooks_mode)) {
+        throw invalid("invalid Codex hook install mode");
+      }
+      // Preserve the recorded entries during install even if their matchers were edited.
+      const keepCodex = install && preservesCodexHooks(state);
       if (has(state, "codex_hooks") && !Array.isArray(state.codex_hooks)) throw invalid("invalid Codex hook ownership metadata");
       for (const entry of state.codex_hooks ?? []) {
         const names = isDict(entry) ? Object.keys(entry).sort().join(",") : "";
         const inner = isDict(entry) ? entry.hooks : null;
         if (!(names === "hooks,matcher" || names === "hooks" || (names === "event,hooks" && entry.event === "UserPromptSubmit"))
-            || (has(entry, "matcher") && !CODEX_HOOK_MATCHERS.includes(entry.matcher) &&
-              !CODEX_HOOK_LEGACY_MATCHERS.has(entry.matcher))
+            || (has(entry, "matcher") && (typeof entry.matcher !== "string" ||
+              (!keepCodex && !CODEX_HOOK_MATCHERS.includes(entry.matcher) && !CODEX_HOOK_LEGACY_MATCHERS.has(entry.matcher))))
             || !Array.isArray(inner) || inner.length !== 1 || !isDict(inner[0])
             || Object.keys(inner[0]).sort().join(",") !== "command,timeout,type"
             || inner[0].type !== "command" || typeof inner[0].command !== "string"
@@ -1940,7 +1948,6 @@ export class Setup {
 
   preflight({ install = false, uninstall = false, status = false, config = true } = {}) {
     const state = this.load({ install });
-    if (install && needsCodex265Review(state)) return [state];
     for (const file of [this.shared, this.claude]) inspect(file, this.home);
     inspect(this.launcher, this.home, { link: true });
     const npmAlias = isOwnAwbBin(this.launcher);
@@ -2107,20 +2114,18 @@ export class Setup {
   }
 
   install({ skipWorkspace, fromSetup = false } = {}) {
-    const guide = () => {
-      console.log("Open /hooks in Codex to review and trust the existing v0.2.65 hook registrations.");
-      return null;
-    };
-    const [before] = this.preflight({ install: true });
-    if (needsCodex265Review(before)) return guide();
+    this.preflight({ install: true });
     let changed = false;
     let desired;
-    let trustItems;
+    let trustItems = [];
     let collision;
     let workersAside;
-    const applied = this.withLock(() => {
+    let preserveCodex;
+    let guideCodexReview;
+    this.withLock(() => {
       const [state, oldBlock, private_] = this.preflight({ install: true });
-      if (needsCodex265Review(state)) return false;
+      preserveCodex = preservesCodexHooks(state);
+      guideCodexReview = needsCodex265Review(state);
       const codexBefore = windows ? snapshot(this.codex) : null;
       const maintainAlias = !isOwnAwbBin(this.launcher);
       const awbKind = this.awbLauncherKind(state);
@@ -2181,12 +2186,17 @@ export class Setup {
           agySeparator = false;
         }
       }
-      const [nativePlans, nativeRecord] = this.nativePlans(state, this.contextValues());
+      const [nativePlans, nativeRecord] = this.nativePlans(state, this.contextValues(), { preserveCodex });
       const [hookRecord] = this.hookPlans(state, nativePlans);
-      const [codexHookRecord, , codexLists] = this.codexHookPlans(state, nativePlans);
-      trustItems = this.codexTrustItems(codexHookRecord, codexLists);
-      const codexTrustRecord = (state?.codex_trust ?? []).filter((entry) =>
-        trustItems.some((item) => item.key === entry.key && item.hash === entry.hash));
+      let codexHookRecord = state?.codex_hooks ?? [];
+      let codexTrustRecord = state?.codex_trust ?? [];
+      if (!preserveCodex) {
+        const [owned, , lists] = this.codexHookPlans(state, nativePlans);
+        codexHookRecord = owned;
+        trustItems = this.codexTrustItems(owned, lists);
+        codexTrustRecord = codexTrustRecord.filter((entry) =>
+          trustItems.some((item) => item.key === entry.key && item.hash === entry.hash));
+      }
       desired = this.desiredAgents();
       this.checkAgents(state, Object.keys(desired));
       const fragments = present(this.models) ? this.personalWorkerFragments() : [];
@@ -2235,8 +2245,9 @@ export class Setup {
       } else {
         shared = Buffer.concat([replacement, privateText]);
       }
-      // This source still reports 0.2.65. Distinguish its own installs from the published installer.
-      if (record.release === "0.2.65" && codexHookRecord.length) record.codex_hooks_append_only = true;
+      // Keep deferring these registrations to Codex after the installed release advances.
+      if (preserveCodex) record.codex_hooks_mode = "native-review";
+      else if (record.release === "0.2.65" && codexHookRecord.length) record.codex_hooks_mode = "append-only";
       if (windows) record.codex_hash = digest(shared);
       const statePlan = ["file", null, 0o600];
       const codexPlan = windows ? ["file", shared, 0o600] : ["link", this.target, null];
@@ -2329,9 +2340,10 @@ export class Setup {
         statePlan[1] = Buffer.from(dumps(record, { indent: 2, sortKeys: true }) + "\n");
         changed = atomic(this.statePath, statePlan[1]) || changed;
       });
-      return true;
     });
-    if (!applied) return guide();
+    if (guideCodexReview) {
+      console.log("Open /hooks in Codex to review and trust the existing v0.2.65 hook registrations.");
+    }
     if (workersAside) console.log(`Regenerated resolved Worker configuration and saved the previous file to ${workersAside}`);
     console.log(changed ? "installed" : "no-op: already installed");
     const names = Object.keys(desired).sort();
@@ -2346,7 +2358,7 @@ export class Setup {
     }
     if (this.isRealHome && !onPath) this.printPathHint(name);
     refreshAntigravityWorkspaces(this, { skipWorkspace });
-    if (fromSetup) {
+    if (fromSetup && !preserveCodex) {
       const report = this.status({ internalSetup: true });
       if (Object.values(report.codex_trust).some((status) => status === "untrusted")) this.trust();
     }
@@ -2605,7 +2617,7 @@ export class Setup {
 
   update(command) {
     // The installed config may need the refresh before it can be validated.
-    this.preflight({ config: false });
+    this.preflight({ install: true, config: false });
     if (!this.isRealHome && !command) throw new Conflict("alternate --home requires --skills-cmd; real-user npx was not invoked; rerun with --skills-cmd COMMAND");
     let lockFile = path.join(this.home, ".agents/.skill-lock.json");
     if (this.isRealHome && process.env.XDG_STATE_HOME) {
@@ -2639,7 +2651,7 @@ export class Setup {
     const args = command ? shellSplit(command) : ["npx", "--yes", "skills@1.7.4"];
     if (!args.length) throw new Conflict("empty skills command; provide an executable command with --skills-cmd");
     this.withLock(() => {
-      this.preflight({ config: false });
+      this.preflight({ install: true, config: false });
       if (stale.length) {
         for (const name of stale) delete native.skills[name];
         const temporary = `${lockFile}.${process.pid}.tmp`;
@@ -2658,7 +2670,7 @@ export class Setup {
       }
       // Revalidate updated canonical resource paths without executing replaced symlinks.
       // Config is left to the fresh install process: this process may predate new keys.
-      this.preflight({ config: false });
+      this.preflight({ install: true, config: false });
     });
     // Fresh process loads the newly distributed code, after releasing our lock.
     const installed = spawnSync(process.execPath, [this.script, "--home", this.home, "install"], { stdio: "inherit" });
@@ -2977,9 +2989,7 @@ export function main(argv = process.argv.slice(2)) {
     else if (args.command === "update") return setup.update(args.skillsCmd);
     else if (args.command === "status") setup.status({ json: args.json, verbose: args.verbose });
     else if (args.command === "trust") setup.trust();
-    else if (args.command === "install") {
-      if (setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup }) === null) return 0;
-    }
+    else if (args.command === "install") setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup });
     else setup[args.command]();
     if (args.workspace !== undefined) antigravityWorkspace(args.workspace, setup);
     return 0;
