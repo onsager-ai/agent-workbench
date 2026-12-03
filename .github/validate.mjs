@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { npmInvocation } from "../skills/workbench-setup/scripts/cli.mjs";
+import { launcherName, runLauncher } from "../tests/fixtures/executables.mjs";
 
 const skills = ["app-build-publish", "host-ops", "manage-lane", "orchestrate-harnesses", "prompt-for-decisions", "review-storybook", "workbench-setup"];
 
@@ -66,7 +67,11 @@ function installedCli(tmp, tarball, env) {
   const entry = path.join(pkg, manifest.bin.awb);
   const options = { cwd: project, env };
   const version = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
-  assert.equal(run(process.execPath, [entry, "--home", home, "--version"], options).trim(), version);
+  const launcher = path.join(project, "node_modules", ".bin", launcherName("awb"));
+  const result = runLauncher(launcher, ["--version"], { ...options, encoding: "utf8" });
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, [launcher, result.stdout, result.stderr].join("\n"));
+  assert.equal(result.stdout.trim(), version);
   assert.match(run(process.execPath, [entry, "--home", home, "help", "share"], options), /Usage: awb share put/);
   return { entry, home, project };
 }
@@ -362,8 +367,8 @@ if (check === "tests") {
       if (check === "packed-smoke") {
         env.HOME = home;
         env.USERPROFILE = home;
-        discoverSkills(env);
         // Skills ship separately from the npm bootstrap. Use the same checkout as the pack job.
+        discoverSkills(env);
         hookSmoke(home, env, entry, project);
       }
     } else {

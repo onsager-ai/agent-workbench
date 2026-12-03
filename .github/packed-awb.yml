@@ -2,10 +2,10 @@ verification: Packed AWB installation
 
 criteria:
   - id: AC-1
-    description: The npm artifact launches the CLI, discovers the matching skills, and installs working Claude Code and Codex hooks for use in a project.
+    description: The npm artifact launches the project-local CLI. Skill discovery and Claude Code and Codex hook assets use the matching source checkout because skills ship separately.
     checks:
       - id: AC-1.1
-        description: Install the tarball in a clean project and run the existing CLI, discovery, and hook checks.
+        description: Install the tarball in a clean project, run its npm launcher, and verify discovery and hooks with the matching skills.
         steps:
           - id: smoke
             uses: cli/invoke

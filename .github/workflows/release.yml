@@ -53,14 +53,28 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - name: Set up Node.js for verification
+        uses: actions/setup-node@v4
         with:
           node-version: '22.20'
-      - uses: actions/download-artifact@v4
+      - name: Download packed npm tarball
+        uses: actions/download-artifact@v4
         with:
           name: awb-npm-tarball
           path: ci-package
+      - name: Download and verify Duhem v0.9.7
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          archive="$RUNNER_TEMP/duhem-0.9.7-linux-x64.tar.gz"
+          curl --fail --silent --show-error --location --output "$archive" \
+            https://github.com/onsager-ai/duhem/releases/download/v0.9.7/duhem-0.9.7-linux-x64.tar.gz
+          printf '%s  %s\n' '17917df93f0a7eccdba393de32e9114a44a854851f7ae0c0b735c4d41b21095a' "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" ./duhem
+      - name: Verify packed AWB with Duhem
+        if: matrix.os == 'ubuntu-latest'
+        run: '"$RUNNER_TEMP/duhem" run .github/packed-awb.yml'
       - name: Verify installed npm tarball, skill discovery, and project hooks
+        if: matrix.os != 'ubuntu-latest'
         run: node .github/validate.mjs packed-smoke ci-package/awb.tgz
 
   publish:
@@ -75,7 +89,8 @@ jobs:
           # Trusted publishing needs npm 11.5.1 or newer, which Node 24 ships.
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
-      - uses: actions/download-artifact@v4
+      - name: Download packed npm tarball
+        uses: actions/download-artifact@v4
         with:
           name: awb-npm-tarball
           path: ci-package

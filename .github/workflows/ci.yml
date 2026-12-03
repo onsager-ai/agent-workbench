@@ -53,7 +53,7 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP" ./duhem
       - name: Verify packed AWB with Duhem
         if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-latest'
-        run: '"$RUNNER_TEMP/duhem" run .duhem/packed-awb.yml'
+        run: '"$RUNNER_TEMP/duhem" run .github/packed-awb.yml'
       - uses: actions/checkout@v4
         with:
           repository: onsager-ai/agent-workbench
