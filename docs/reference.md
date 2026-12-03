@@ -84,6 +84,8 @@ Antigravity CLI can use a workspace `PreToolUse` hook with the installed `policy
 
 A corrupt WB_MSG send-counter file causes Antigravity to deny a `t3_thread_send` that needs a stamp rather than send it unstamped.
 
+The common T3 observation policy bounds `t3_thread_list` (`limit` at most 25) and `t3_thread_read` (`limit` at most 20, explicit `runLimit` at most 3), with lower-only `policy.thread_limits` overrides. Lists need a useful settled/status filter and extra project/title scope for broad listing; subagent inclusion requires `projectId`. The shared policy hook checks these calls for Managers and Workers before role-specific allow paths. Hook coverage depends on harness registration: Claude Code matches all PreToolUse tools, Codex requires the installed and trusted hook, and Antigravity requires its opt-in workspace hook and a matching tool name. Without those events, shared instructions provide guidance only. The exact override shape and CI fixture coverage are documented in [configuration](../skills/orchestrate-harnesses/references/configuration.md#worker-configuration-and-native-controls).
+
 Run `awb install --antigravity` to enable shared instructions account-wide. To also register the policy hook for a workspace, add `--workspace PATH` and select the hook in Antigravity before activation. Both plain install and update refresh tracked, unchanged workspace registrations, including the earlier Manager matcher that lacks ACP file tool names. If the registration is missing `--workers` or its `workers.json` cannot be read, T3 delegation is denied. Rerun the workspace install command to repair the registration. Remove the workspace registration with `awb uninstall --antigravity --workspace PATH`.
 
 

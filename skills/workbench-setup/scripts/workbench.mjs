@@ -38,6 +38,7 @@ const IMPORT = Buffer.from("@~/.agents/AGENTS.md");
 const AGY_IMPORT = Buffer.from("@[Work instructions](~/.agents/AGENTS.md)");
 const LIMIT = 10 * 1024 * 1024;
 const ROLE = /^[a-z][a-z0-9-]*$/;
+const THREAD_LIMIT_KEYS = ["list_limit", "read_limit", "run_limit"];
 const LEGACY_PRETOOLUSE_MATCHERS = new Set(["Agent|Task", "Bash", "mcp__t3-code__delegate_task", "mcp__t3-code__t3_thread_send"]);
 const CLAUDE_HOOK_MATCHERS = {
   PreToolUse: [".*"],
@@ -47,8 +48,8 @@ const CLAUDE_HOOK_MATCHERS = {
 };
 const claudeHookKey = (event, matcher) => matcher === undefined ? event : `${event}:${matcher}`;
 const windows = process.platform === "win32";
-const CODEX_HOOK_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegate_task", "mcp__t3_code__t3_thread_send", "mcp__t3_code__t3_thread_launch", "mcp__t3_code__t3_thread_configure", "mcp__t3_code__schedule_task", "mcp__t3_code__create_threads", "mcp__t3_code__watch_pull_request", "mcp__t3_code__preview_.*", "mcp__t3_code__t3_preview_.*", "mcp__t3_code_direct__(preview_|t3_preview_).*", "^apply_patch$",
-  "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$",
+const CODEX_HOOK_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegate_task", "mcp__t3_code__t3_thread_send", "mcp__t3_code__t3_thread_(list|read)", "mcp__t3_code__t3_thread_launch", "mcp__t3_code__t3_thread_configure", "mcp__t3_code__schedule_task", "mcp__t3_code__create_threads", "mcp__t3_code__watch_pull_request", "mcp__t3_code__preview_.*", "mcp__t3_code__t3_preview_.*", "mcp__t3_code_direct__(preview_|t3_preview_).*", "^apply_patch$",
+  "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$",
   "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$",
   ...(windows ? ["^(PowerShell|powershell)$"] : []), "^mcp__t3_code(?:_direct)?__t3_environment_(?:un)?link$"];
 function semverParts(value) {
@@ -261,7 +262,16 @@ export function mergeWorkers(base, overlay) {
   // Mappings merge recursively; lists replace; null deletes a tier.
   const result = clone(base);
   for (const [key, value] of Object.entries(overlay)) {
-    if (key === "tiers" && isDict(value)) {
+    if (key === "thread_limits" && isDict(value) && isDict(result[key])) {
+      for (const name of THREAD_LIMIT_KEYS) {
+        if (!has(value, name)) continue;
+        const prior = result[key][name];
+        const next = value[name];
+        if (Number.isSafeInteger(next) && next > 0) {
+          result[key][name] = Number.isSafeInteger(prior) && prior > 0 ? Math.min(prior, next) : next;
+        }
+      }
+    } else if (key === "tiers" && isDict(value)) {
       if (!has(result, key)) result[key] = {};
       const tiers = result[key];
       if (!isDict(tiers)) throw new Conflict("tiers must be a mapping; edit workers.yml to use a mapping, then rerun the command");
@@ -304,8 +314,17 @@ function validateWorkerShape(config, { profile = false } = {}) {
     }
   }
   if (has(config, "policy")) {
-    keys(config.policy, ["max_auto_rework", "context", "stop_classifier", "browser", "schedules", "manager_models",
+    keys(config.policy, ["max_auto_rework", "thread_limits", "context", "stop_classifier", "browser", "schedules", "manager_models",
       "manager_threads", "observer_threads", "manager_model_pairs", "one_shot_jobs", "chief_pm"], "policy");
+    if (has(config.policy, "thread_limits")) {
+      keys(config.policy.thread_limits, THREAD_LIMIT_KEYS, "policy.thread_limits");
+      for (const key of THREAD_LIMIT_KEYS) {
+        const value = config.policy.thread_limits[key];
+        if (has(config.policy.thread_limits, key) && (!Number.isSafeInteger(value) || value <= 0)) {
+          throw new Conflict(`policy.thread_limits.${key} must be a positive integer; correct it in workers.yml`);
+        }
+      }
+    }
     if (has(config.policy, "chief_pm")) {
       const chief = config.policy.chief_pm;
       keys(chief, ["environment", "thread"], "policy.chief_pm");
@@ -2622,7 +2641,7 @@ function stripTrailingNewlines(data) {
 const LEGACY_ANTIGRAVITY_MATCHER = "^(run_command|mcp_t3-code_(delegate_task|t3_thread_send)|invoke_subagent|define_subagent|swarm|run_workflow)$";
 const ANTIGRAVITY_MANAGER_TOOLS = "run_command|write_to_file|replace_file_content|multi_replace_file_content|generate_image|" +
   "view_file|list_dir|find_by_name|grep_search|read_url_content|" +
-  "mcp_t3-code_(delegate_task|t3_thread_(send|launch|configure)|create_threads|schedule_task|watch_pull_request|(t3_)?preview_.+)|" +
+  "mcp_t3-code_(delegate_task|t3_thread_(list|read|send|launch|configure)|create_threads|schedule_task|watch_pull_request|(t3_)?preview_.+)|" +
   "invoke_subagent|define_subagent|swarm|run_workflow";
 const LEGACY_ANTIGRAVITY_MANAGER_MATCHER = `^(${ANTIGRAVITY_MANAGER_TOOLS})$`;
 const ANTIGRAVITY_WORKSPACE_TOOLS = "write_file|edit_file|create_file|delete_file|file_delete|client_edit_file|" +

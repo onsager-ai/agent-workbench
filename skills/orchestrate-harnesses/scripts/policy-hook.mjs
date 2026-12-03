@@ -41,7 +41,9 @@ const RULE = {
   chiefInbox: "chief-inbox", workerSendMode: "worker-send-mode",
   antigravityAskQuestion: "antigravity-ask-question",
   ostromConnect: "ostrom-connect",
+  threadObservation: "thread-observation",
 };
+const THREAD_LIMIT_MAXIMA = { list_limit: 25, read_limit: 20, run_limit: 3 };
 const T3_MODEL = "Set target.model (and effort in target.options) for the Worker tier you chose " +
   "before dispatching with delegate_task.";
 const READ_ONLY_STAMP = "This Worker is read-only: no file writes or edits (including write_file and edit_file), commits, pushes, PRs, or other state changes. " +
@@ -95,6 +97,39 @@ const isDict = (value) => value !== null && typeof value === "object" && !Array.
 function dict(value) {
   if (!isDict(value)) throw new TypeError("expected an object");
   return value;
+}
+
+function threadObservationDenial(tool, input, workers, event) {
+  if (!/^mcp__t3_code(?:_direct)?__t3_thread_(?:list|read)$/.test(tool)) return undefined;
+  const isList = tool.endsWith("_list");
+  const inputArgs = isDict(input) ? input : {};
+  let limits = THREAD_LIMIT_MAXIMA;
+  try {
+    const bundle = JSON.parse(fs.readFileSync(workers, "utf8"));
+    const configured = selectWorkerProfile(bundle, event).config.policy?.thread_limits;
+    if (isDict(configured)) limits = Object.fromEntries(Object.entries(THREAD_LIMIT_MAXIMA).map(([name, maximum]) => {
+      const value = configured[name];
+      return [name, Number.isSafeInteger(value) && value > 0 ? Math.min(maximum, value) : maximum];
+    }));
+  } catch {}
+  const limitCap = limits[isList ? "list_limit" : "read_limit"];
+  if (!Number.isSafeInteger(inputArgs.limit) || inputArgs.limit <= 0 || inputArgs.limit > limitCap) {
+    return `Set limit to a positive integer at most ${limitCap}.`;
+  }
+  if (!isList) {
+    if (Object.hasOwn(inputArgs, "runLimit") && typeof inputArgs.runLimit === "number" && inputArgs.runLimit > limits.run_limit) {
+      return `Set runLimit to at most ${limits.run_limit}, or omit runLimit.`;
+    }
+    return undefined;
+  }
+  const statuses = Array.isArray(inputArgs.statuses) && inputArgs.statuses.some((value) => typeof value === "string" && value.trim());
+  const title = typeof inputArgs.titleContains === "string" && inputArgs.titleContains.trim();
+  if (inputArgs.settled !== false && !statuses) return "Set settled to false or statuses to a nonempty list of status strings.";
+  if (inputArgs.allProjects === true && !title && !statuses) return "Set titleContains to a nonblank string or statuses to a nonempty list of status strings when allProjects is true.";
+  if (inputArgs.includeSubagents === true && !(typeof inputArgs.projectId === "string" && inputArgs.projectId.trim())) {
+    return "Set projectId to a nonblank project ID when includeSubagents is true.";
+  }
+  return undefined;
 }
 
 function t3Identity() {
@@ -2093,6 +2128,12 @@ async function main() {
     }
     const workerContext = (agy && !agyManager) || managerState.worker || Boolean(event.agent_id) || (codex && event.agent_type != null);
     if (!agy) role = workerContext ? "worker" : mainLoop ? "manager" : "unknown";
+    const observationTool = typeof tool === "string" ? tool.replaceAll("-", "_") : "";
+    const observationDenial = threadObservationDenial(observationTool, args, workers, event);
+    if (observationDenial) {
+      emitPreToolUse("deny", observationDenial, RULE.threadObservation);
+      return;
+    }
     if (agy && mainLoop && !workerContext && tool === "ask_question") {
       if (await t3HasActiveBackgroundWork(thread)) {
         emitPreToolUse("deny", "Cannot call ask_question in native Antigravity while an async delegated task or watched PR is active (T3 #44729: completion notices steer and break the session). End your turn and ask after it finishes.",

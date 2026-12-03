@@ -9,7 +9,7 @@ import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-import { Setup, cliErrorMessage, codexHookHash, codexHookKey, effectiveWorkers, shellQuote, shellSplit } from "../skills/workbench-setup/scripts/workbench.mjs";
+import { Setup, cliErrorMessage, codexHookHash, codexHookKey, effectiveWorkers, mergeWorkers, shellQuote, shellSplit } from "../skills/workbench-setup/scripts/workbench.mjs";
 
 import { launcherName, runLauncher, windows, writeNodeTool } from "./fixtures/executables.mjs";
 
@@ -202,10 +202,21 @@ describe("workbench setup", () => {
     assert.ok(!exists(path.join(workspace, ".agents/hooks.json")));
   });
 
+  test("thread observation limits only merge toward stricter valid values", () => {
+    const base = { policy: { thread_limits: { list_limit: 25, read_limit: 20, run_limit: 3 } } };
+    assert.deepEqual(mergeWorkers(base, { policy: { thread_limits: { list_limit: 8, read_limit: 12, run_limit: 1 } } }).policy.thread_limits,
+      { list_limit: 8, read_limit: 12, run_limit: 1 });
+    assert.deepEqual(mergeWorkers(base, { policy: { thread_limits: { list_limit: 40, read_limit: 0, run_limit: "bad" } } }).policy.thread_limits,
+      base.policy.thread_limits);
+    const strict = { policy: { thread_limits: { list_limit: 6, read_limit: 9, run_limit: 2 } } };
+    assert.deepEqual(mergeWorkers(strict, { policy: { thread_limits: { list_limit: 25, read_limit: "bad", run_limit: 8 } } }).policy.thread_limits,
+      strict.policy.thread_limits);
+  });
+
   const legacyAntigravityMatcher = "^(run_command|mcp_t3-code_(delegate_task|t3_thread_send)|invoke_subagent|define_subagent|swarm|run_workflow)$";
   const managerAntigravityMatcher = "^(run_command|write_to_file|replace_file_content|multi_replace_file_content|generate_image|" +
     "view_file|list_dir|find_by_name|grep_search|read_url_content|" +
-    "mcp_t3-code_(delegate_task|t3_thread_(send|launch|configure)|create_threads|schedule_task|watch_pull_request|(t3_)?preview_.+)|" +
+    "mcp_t3-code_(delegate_task|t3_thread_(list|read|send|launch|configure)|create_threads|schedule_task|watch_pull_request|(t3_)?preview_.+)|" +
     "invoke_subagent|define_subagent|swarm|run_workflow)$";
   const addedAntigravityTools = ["write_file", "edit_file", "create_file", "delete_file", "file_delete", "client_edit_file",
     "schedule", "manage_task", "manage_subagents"];
@@ -228,7 +239,7 @@ describe("workbench setup", () => {
     f.run("install", ["--antigravity", "--workspace", workspace]);
     const expectedGroup = antigravityGroup(f);
     const matcher = new RegExp(f.json(hooksFile)["agent-workbench"].PreToolUse[0].matcher);
-    for (const tool of ["run_command", "mcp_t3-code_delegate_task", "mcp_t3-code_t3_thread_send", "t3_thread_send", "ask_question",
+    for (const tool of ["run_command", "mcp_t3-code_delegate_task", "mcp_t3-code_t3_thread_send", "mcp_t3-code_t3_thread_list", "mcp_t3-code_t3_thread_read", "t3_thread_send", "ask_question",
       "write_to_file", "replace_file_content", "multi_replace_file_content", "generate_image", "view_file", "list_dir", "find_by_name", "grep_search",
       "read_url_content", "mcp_t3-code_t3_thread_launch", "mcp_t3-code_t3_thread_configure", "mcp_t3-code_create_threads",
       "mcp_t3-code_schedule_task", "mcp_t3-code_watch_pull_request", "mcp_t3-code_preview_open", "mcp_t3-code_t3_preview_close",
@@ -2243,8 +2254,8 @@ process.stdout.write(${JSON.stringify(stdout)});
 
   const codexHandler = (f) => ({ type: "command", command: f.codexHookCommand, timeout: 30 });
   const codexEnvironmentMatcher = "^mcp__t3_code(?:_direct)?__t3_environment_(?:un)?link$";
-  const CODEX_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegate_task", "mcp__t3_code__t3_thread_send", "mcp__t3_code__t3_thread_launch", "mcp__t3_code__t3_thread_configure", "mcp__t3_code__schedule_task", "mcp__t3_code__create_threads", "mcp__t3_code__watch_pull_request", "mcp__t3_code__preview_.*", "mcp__t3_code__t3_preview_.*", "mcp__t3_code_direct__(preview_|t3_preview_).*", "^apply_patch$",
-    "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$",
+  const CODEX_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegate_task", "mcp__t3_code__t3_thread_send", "mcp__t3_code__t3_thread_(list|read)", "mcp__t3_code__t3_thread_launch", "mcp__t3_code__t3_thread_configure", "mcp__t3_code__schedule_task", "mcp__t3_code__create_threads", "mcp__t3_code__watch_pull_request", "mcp__t3_code__preview_.*", "mcp__t3_code__t3_preview_.*", "mcp__t3_code_direct__(preview_|t3_preview_).*", "^apply_patch$",
+    "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$",
     "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$"];
   if (windows) CODEX_MATCHERS.push("^(PowerShell|powershell)$");
   CODEX_MATCHERS.push(codexEnvironmentMatcher);
