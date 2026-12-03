@@ -18,6 +18,8 @@ Implementation authority does not imply commit, push, merge, deployment or publi
 
 When a brief asks for a design or contract, tie each mechanism to a requirement or threat the brief names, say what the design leaves out, and report any further mechanism you think is needed to Manager as a proposal rather than building it in. A reviewer who keeps finding the same kind of defect should say whether the design itself looks like the cause.
 
+Before pushing a change that removes or renames UI text, selectors, API fields, or types, grep tests and fixtures for the old names. Update stale assertions and fixtures in the same commit, while preserving coverage that intentionally checks old formats. CI remains the execution gate.
+
 An output file or report named in the brief, such as FINDINGS.md, is an authorized output even when generic harness guidance discourages creating documentation files.
 
 Write long outputs to their destination incrementally rather than at the end. Read large files through bounded ranges or searches, not whole. Keep working until every assigned item is done or a concrete blocker stops you: missing authority, an unavailable capability, a false premise or a decision only the Manager can make. Do not end your turn with a progress report while you can still make progress. A large scope or CI-only verification is not a blocker; implement the work and leave verification to CI as the brief directs. Report completion against the assigned item list and name every item not finished, with the blocker for each; a header or partial file is not completion.
