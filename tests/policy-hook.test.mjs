@@ -447,8 +447,9 @@ describe("policy hook", () => {
       assert.equal(browserCall(session, tool, { command: read }, worker), null);
       for (const command of ["Set-Content notes.md value", "Get-Location | Out-File notes.md",
         "Get-Content $(New-Item notes.md)", "unknown-command"]) {
-        assert.match(browserCall(session, tool, { command }).permissionDecisionReason, /Manager work approval/);
-        assert.match(browserCall(session, tool, { command }, worker).permissionDecisionReason, readOnlyDenial);
+        const extras = command === "unknown-command" ? {} : { cwd: directory };
+        assert.match(browserCall(session, tool, { command }, extras).permissionDecisionReason, /Manager work approval/);
+        assert.match(browserCall(session, tool, { command }, { ...worker, ...extras }).permissionDecisionReason, readOnlyDenial);
       }
     }
   });
@@ -486,7 +487,7 @@ describe("policy hook", () => {
     fs.mkdirSync(state, { recursive: true });
     const log = path.join(state, "denials");
     fs.writeFileSync(log, "not a directory");
-    const result = browserCall("denial-manager", "Bash", { command: "touch notes.md" });
+    const result = browserCall("denial-manager", "Bash", { command: "touch notes.md" }, { cwd: directory });
     assert.equal(result.permissionDecision, "deny");
     assert.match(result.permissionDecisionReason, /changes files or state/);
     assert.equal(fs.readFileSync(log, "utf8"), "not a directory");
@@ -885,8 +886,11 @@ describe("policy hook", () => {
     assert.equal(call("Bash", { command: "git status" }), null);
     for (const command of ["git add file", "echo hi > output", "echo hi >> output", "tee output",
       "sed -i s/a/b/ file", "rm file", "mv a b", "cp a b", "mkdir dir", "touch file",
-      "chmod 600 file", "git stash", "npm install", "pnpm publish", "yarn install", "pip install x",
-      "ssh host 'touch file'"]) {
+      "chmod 600 file", "git stash"]) {
+      prompt("Fresh command check.");
+      assert.equal(call("Bash", { command }, { cwd: directory }).permissionDecision, "deny", command);
+    }
+    for (const command of ["npm install", "pnpm publish", "yarn install", "pip install x", "ssh host 'touch file'"]) {
       prompt("Fresh command check.");
       assert.equal(call("Bash", { command }).permissionDecision, "deny", command);
     }
@@ -957,11 +961,12 @@ describe("policy hook", () => {
         continue;
       }
       assert.equal(read(), null);
-      for (const [command, reason] of [["git worktree add task main", /local main branch is protected/],
-        ["while true; do sleep 1; done", /Sleep loops are disabled/]]) {
-        assert.match(call({ tool_name: "Bash", tool_input: { command } }).permissionDecisionReason, reason);
-      }
-      assert.match(call({ tool_name: "Edit", tool_input: { file_path: "notes.md" } }).permissionDecisionReason, /Manager work approval/);
+      assert.match(call({ tool_name: "Bash", tool_input: { command: "git worktree add task main" } })
+        .permissionDecisionReason, /local main branch is protected/);
+      assert.match(call({ tool_name: "Bash", tool_input: { command: "while true; do sleep 1; done" } })
+        .permissionDecisionReason, /Sleep loops are disabled/);
+      assert.match(call({ tool_name: "Edit", cwd: directory,
+        tool_input: { file_path: "notes.md" } }).permissionDecisionReason, /Manager work approval/);
     }
     mapT3Sessions(env.T3CODE_HOME, observer, lineage, ["ambiguous-native"], "claudeAgent");
     mapT3Sessions(env.T3CODE_HOME, "other-observer-thread", lineage, ["ambiguous-native"], "claudeAgent");
@@ -3231,14 +3236,15 @@ describe("policy hook", () => {
     for (const command of ["echo x >/dev/null-extra", "echo x &>out.txt", 'echo "$(date >out.txt)"',
       "gh run view 123 --log-failed > failed.log", "gh run download 123", "gh api -X POST repos/o/r"]) {
       browserPrompt("manager-shell-writes", "Review only.");
-      assert.match(browserCall("manager-shell-writes", "Bash", { command }).permissionDecisionReason, /changes files or state/, command);
+      assert.match(browserCall("manager-shell-writes", "Bash", { command }, { cwd: directory })
+        .permissionDecisionReason, /changes files or state/, command);
     }
   });
 
   test("Claude Managers delegate shell commands when redirect parsing fails", () => {
     const session = "manager-shell-parse";
     for (const command of ["cat > f <<EOF\nit's\nEOF", `echo "unfinished > f`]) {
-      const result = browserCall(session, "Bash", { command });
+      const result = browserCall(session, "Bash", { command }, { cwd: directory });
       assert.equal(result.permissionDecision, "deny", command);
       assert.match(result.permissionDecisionReason, /changes files or state/, command);
     }
@@ -3251,7 +3257,8 @@ describe("policy hook", () => {
     const homeRelative = "~/" + shellQuote(path.relative(os.homedir(), memory));
     const call = (command) => {
       browserPrompt("manager-memory", "Update memory.");
-      return browserCall("manager-memory", "Bash", { command });
+      const cwd = /outside\.md/.test(command) ? { cwd: directory } : {};
+      return browserCall("manager-memory", "Bash", { command }, cwd);
     };
     assert.equal(call(`printf note >> ${shellQuote(memory)} 2>/dev/null`), null);
     assert.equal(call(`printf note >> ${homeRelative}`), null);
