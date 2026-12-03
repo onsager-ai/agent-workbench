@@ -1,9 +1,9 @@
 # Expo native starter
 
-Copy this directory into your consumer repository. Preserve the ignore rules and replace the example name, slug, bundle ID, Android package and reverse-domain scheme in `app.json`. Install with Node 22.20 or newer, following your project's Expo SDK compatibility requirements. Commit the generated lockfile in the consumer repository and use `npm ci` there.
+Copy this directory into your consumer repository. Preserve the lockfile and ignore rules and replace the example name, slug, bundle ID, Android package and reverse-domain scheme in `app.json`. Install with Node 22.20 or newer, following your project's Expo SDK compatibility requirements.
 
 ```sh
-npm install
+npm ci
 ```
 
 The sign-in screen opens in a native build with or without staging settings. For a local development build on an equipped machine use `npx expo run:ios` or `npx expo run:android`. For later JavaScript edits use `npm start` with the installed development client. Expo Go cannot run the app's privately registered OAuth callback. For a standalone simulator app or a signed artifact, use the profiles in `eas.json` with the `app-build-publish` skill's `references/delivery.md` guide.

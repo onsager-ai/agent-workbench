@@ -47,9 +47,11 @@ Use this as an inert job outline in the consumer repository. Fleet activates job
 
 Use the regular iOS store candidate for App Review and an AAB for Play. Public Apple submission requires an App Manager, Admin or Account Holder. Give the Play release identity only the rights to the approved app and track. Require a protected release environment with owner approval recorded against the exact artifact and destination before exposing credentials. A change of artifact or destination requires a new approval. Keep auto-submit off and keep external TestFlight separate from internal distribution. Never embed signing or store credentials in the app or give the internal job access to release credentials. [Apple submission roles](https://developer.apple.com/help/app-store-connect/manage-submissions-to-app-review/submit-an-app/) · [Apple external testing](https://developer.apple.com/help/app-store-connect/test-a-beta-version/invite-external-testers/) · [Expo Android submission](https://docs.expo.dev/submit/android/) · [GitHub deployment environments](https://docs.github.com/en/actions/deployment/targeting-different-environments/using-environments-for-deployment)
 
+Under Coase decision 3cbc4675:1478, use the starter's custom URI scheme on Android only for staging and internal testing. The app checks the exact callback and state and uses S256, but another app may claim the same scheme. Before any public Play release, configure and verify Android App Links or an equivalent claimed HTTPS redirect for the release artifact. Keep the exact callback and state checks and S256 with the claimed redirect. [Android App Links](https://developer.android.com/training/app-links)
+
 ## First-consumer acceptance
 
-Fleet and the consumer still need to run these checks against their configured environment.
+The starter's credential-free CI runs the locked install, TypeScript check, native project generation and Metro export for iOS and Android. Device validation and signed delivery depend on Fleet provisioning the Expo device host and the consumer's accounts and signing. Fleet and the consumer still need to run these checks against their configured environment.
 
 - [ ] CI checks the committed dependency lockfile and types and produces an iOS simulator archive and APK. Record both exact builds and the iOS and Android Device-panel smoke evidence.
 - [ ] Staging Access verifies the discovery contract, exact callback, valid sign-in, cancellation and expired grant. Confirm the expected upstream identity and API permissions on the server.

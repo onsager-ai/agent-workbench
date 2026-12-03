@@ -162,7 +162,7 @@ if (check === "tests") {
         for (const skill of skills) assert.ok(installed.has(skill), `project install did not copy ${skill}/SKILL.md`);
         for (const agent of [".agents", ".claude"]) {
           const starter = path.join(project, agent, "skills", "app-build-publish", "assets", "expo-starter");
-          for (const asset of ["package.json", "app.json", "eas.json", "src/App.tsx"]) {
+          for (const asset of ["package.json", "package-lock.json", "app.json", "eas.json", "src/App.tsx"]) {
             assert.ok(fs.existsSync(path.join(starter, asset)), `project install did not copy the starter's ${asset} for ${agent}`);
           }
         }
