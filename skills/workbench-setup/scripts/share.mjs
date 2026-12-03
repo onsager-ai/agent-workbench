@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { link, lstat, mkdtemp, open, realpath, rm } from "node:fs/promises";
+import { link, mkdtemp, open, realpath, rm } from "node:fs/promises";
 import path from "node:path";
 
 const MAX_BYTES = 50_000_000;
@@ -169,7 +169,6 @@ async function saveDownload(filename, content) {
   try {
     const parent = path.dirname(filename);
     if (await realpath(parent) !== parent) throw new Error();
-    if (await lstat(filename, { throwIfNoEntry: false })) throw new Error();
     directory = await mkdtemp(path.join(parent, ".awb-share-"));
     const temporary = path.join(directory, "download");
     const file = await open(temporary, "wx", 0o600);
