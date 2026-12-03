@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -63,6 +64,17 @@ describe("public layout", () => {
     const expected = [".github", ".gitignore", "LICENSE", "README.md", "README.zh-CN.md", "bin", "docs", "package.json", "skills", "tests"];
     const actual = fs.readdirSync(ROOT).filter((name) => name !== ".git").sort();
     assert.deepEqual(actual, expected.sort());
+  });
+
+  test("installed scripts retain executable Git modes", { skip: !fs.existsSync(path.join(ROOT, ".git")) }, () => {
+    for (const script of [
+      "skills/orchestrate-harnesses/scripts/policy-hook",
+      "skills/orchestrate-harnesses/scripts/policy-hook.mjs",
+      "skills/workbench-setup/scripts/workbench.mjs",
+    ]) {
+      const entry = execFileSync("git", ["ls-files", "--stage", "--", script], { cwd: ROOT, encoding: "utf8" });
+      assert.match(entry, /^100755 [a-f0-9]+ 0\t/, script);
+    }
   });
 
   test("exact skill directories have matching frontmatter", () => {
