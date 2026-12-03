@@ -2319,15 +2319,15 @@ process.stdout.write(${JSON.stringify(stdout)});
     const hooks = f.json(f.codexHooksPath);
     const state = f.stateJson();
     const previousMatcher = "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$";
-    const oldDirectMatcher = "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$";
+    const currentMatcher = "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$";
     const foreign = { matcher: "Bash", hooks: [{ type: "command", command: "personal-hook" }] };
     hooks.hooks.PreToolUse.push(foreign);
     hooks.hooks.PreToolUse = hooks.hooks.PreToolUse
       .filter((entry) => entry.matcher !== "mcp__t3_code__t3_thread_(list|read)")
-      .map((entry) => entry.matcher === oldDirectMatcher ? { ...entry, matcher: previousMatcher } : entry);
+      .map((entry) => entry.matcher === currentMatcher ? { ...entry, matcher: previousMatcher } : entry);
     state.codex_hooks = state.codex_hooks
       .filter((entry) => entry.matcher !== "mcp__t3_code__t3_thread_(list|read)")
-      .map((entry) => entry.matcher === oldDirectMatcher ? { ...entry, matcher: previousMatcher } : entry);
+      .map((entry) => entry.matcher === currentMatcher ? { ...entry, matcher: previousMatcher } : entry);
     f.write(f.codexHooksPath, JSON.stringify(hooks));
     f.write(path.join(f.state, "state.json"), JSON.stringify(state));
 
@@ -2336,9 +2336,8 @@ process.stdout.write(${JSON.stringify(stdout)});
 
     const upgraded = f.json(f.codexHooksPath);
     const matchers = upgraded.hooks.PreToolUse.map((entry) => entry.matcher);
-    assert.deepEqual(matchers.filter((matcher) => matcher === previousMatcher || matcher === oldDirectMatcher), []);
-    assert.deepEqual(matchers.filter((matcher) => matcher === "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$"),
-      ["^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$"]);
+    assert.equal(matchers.filter((matcher) => matcher === previousMatcher).length, 0);
+    assert.equal(matchers.filter((matcher) => matcher === currentMatcher).length, 1);
     assert.deepEqual(f.stateJson().codex_hooks.map((entry) => entry.matcher).filter(Boolean).sort(), [...CODEX_MATCHERS].sort());
     assert.ok(upgraded.hooks.PreToolUse.some((entry) => isDeepStrictEqual(entry, foreign)));
     assert.equal(upgraded.hooks.PreToolUse.filter((entry) => isDeepStrictEqual(entry, foreign)).length, 1);
