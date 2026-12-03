@@ -4,7 +4,6 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { denialLane, denialModel } from "./denial-metadata.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
@@ -1709,14 +1708,6 @@ function shellWritesJobPath(command, cwd, isProtected, nativeWindows = false) {
       }
       const body = literalShellBody(statement);
       if (body && shellWritesJobPath(body, here, isProtected)) return true;
-      const share = parseShareInvocation([program, ...args]);
-      if (share?.operation === "get") {
-        const destination = share.destination ?? shareId(share.source);
-        const directory = words[2] === "||" && statement !== words ? cwd : here;
-        // Share resolves the destination lexically before opening its parent.
-        if (destination && [destination, expandHome(destination)].some((file) =>
-          isProtected(path.resolve(directory, file), directory))) return true;
-      }
       if (["cp", "install", "ln"].includes(name)) {
         const directoryFlag = args.findIndex((arg) => /^(?:-t|--target-directory)(?:=|$)/.test(arg));
         let destination = args.at(-1);
@@ -1867,7 +1858,10 @@ function isManagerPilotCommand(command, nativeWindows) {
 // Reject shell-specific expansion and escaping. In this subset shlex returns
 // the same argv as the shell, including spaces and URL punctuation in quotes.
 const SHARE_LITERAL = String.raw`(?:~?[A-Za-z0-9_./+@-][A-Za-z0-9_./+=@-]*|'[^'\\\r\n\x00]*'|"[^"\\$\x60!\r\n\x00]*")`;
-const STANDALONE_SHARE = new RegExp(String.raw`^[ \t]*${SHARE_LITERAL}(?:[ \t]+${SHARE_LITERAL})+[ \t]*(?![\s\S])`);
+const STANDALONE_SHARE = new RegExp(String.raw`^[ \t]*(?:awb|agent-workbench)[ \t]+share(?:[ \t]+${SHARE_LITERAL})+[ \t]*(?![\s\S])`);
+const SHARE_HELP = /^[ \t]*(?:awb|agent-workbench)[ \t]+(?:help[ \t]+share|share(?:[ \t]+(?:help|--help|-h))?)[ \t]*(?![\s\S])/;
+const SHARE_COMMAND_REASON = "Use the canonical `awb share put|get` from ~/.local/share/agent-workbench/share/.";
+const READ_ONLY_WRITE_REASON = "Read-only Workers cannot edit files or run shell commands that change files or state.";
 const SHARE_PATH_REASON = "Use an existing ~/.local/share/agent-workbench/share/ staging directory and a file inside it. " +
   "Use a literal absolute path (spell out the home directory) or a relative path from the shell working directory.";
 const SHARE_WINDOWS_REASON = "Share requires POSIX file permissions and is unsupported on Windows.";
@@ -1880,85 +1874,30 @@ function shareId(source) {
   return SHARE_ID.test(id) ? id : undefined;
 }
 
-function parseShareInvocation(argv) {
-  const [launcher] = argv;
-  const program = executableName(launcher).replace(/\.cmd$/, "");
-  let index = 1;
-  let installed = true;
-  let entry = launcher;
-  let packageRunner = false;
-  if (program === "node") {
-    if (argv[index] === "--") index++;
-    entry = argv[index++];
-    const script = executableName(entry);
-    if (script !== "awb.mjs" && script !== "workbench.mjs") return null;
-    installed = script === "workbench.mjs";
-  } else if (program === "npx" || (program === "pnpm" && argv[index] === "dlx")) {
-    if (program === "pnpm") index++;
-    else if (["--yes", "-y"].includes(argv[index])) index++;
-    if (argv[index] === "--") index++;
-    if (!["agent-workbench", "@onsager/awb"].includes(argv[index++])) return null;
-    installed = false;
-    packageRunner = true;
-  } else if (program !== "awb" && program !== "agent-workbench") {
-    return null;
+function mentionsShareTransfer(command, nativeWindows) {
+  try {
+    return shellCommands(command, nativeWindows).some((words) => {
+      const launcher = words.findIndex((word) =>
+        /^(?:(?:awb|agent-workbench)(?:\.cmd|@.+)?|(?:awb|workbench)\.mjs)$/.test(executableName(word)));
+      if (launcher !== -1 && words.some((word, index) =>
+        index > launcher && word === "share" && ["put", "get"].includes(words[index + 1]))) return true;
+      const body = literalShellBody(afterCdPrefix(words));
+      return Boolean(body && mentionsShareTransfer(body, nativeWindows));
+    });
+  } catch {
+    return false;
   }
-
-  // The npm bin consumes only --home and --skills-cmd. The installed CLI
-  // also accepts --cwd, which runShare never uses to change directories.
-  let help = false;
-  for (; index < argv.length; index++) {
-    const word = argv[index];
-    const [flag] = word.split("=", 1);
-    if (WORKBENCH_GLOBAL_VALUE_OPTIONS.has(flag) &&
-        (installed || (word === flag && ["--home", "--skills-cmd"].includes(flag)))) {
-      if (word === flag && argv[++index] === undefined) return null;
-    } else if (installed && (WORKBENCH_GLOBAL_BOOLEAN_OPTIONS.has(word) || word === "--verbose")) {
-      help ||= word === "--help" || word === "-h";
-    } else break;
-  }
-  const invocation = { launcher, entry, packageRunner };
-  if (argv[index] === "help" && argv[index + 1] === "share" && argv.length === index + 2) {
-    return { ...invocation, help: true };
-  }
-  const exactGroup = argv[index] === "share";
-  if (!exactGroup) {
-    // An unresolved prefix can still become a transfer after shell expansion.
-    // Keep the mutation and destination checks without granting an exemption.
-    index = argv.findIndex((word, at) => at > index && word === "share" && ["put", "get"].includes(argv[at + 1]));
-    if (index === -1) return null;
-  }
-  const [, operation, source, out, value, ...extra] = argv.slice(index);
-  if (exactGroup && (help || ([undefined, "help", "--help", "-h"].includes(operation) && source === undefined))) {
-    return { ...invocation, help: true };
-  }
-  if (!["put", "get"].includes(operation)) return null;
-  if (out === undefined && ["--help", "-h"].includes(source)) return { ...invocation, help: true };
-  const destination = operation === "get" && out === "--out" ? value : undefined;
-  const valid = Boolean(exactGroup && source && (out === undefined || (destination && !extra.length)));
-  return { ...invocation, operation, source, destination, valid };
 }
 
-function managerShareCall(command, nativeWindows, cwd) {
-  if (nativeWindows || !STANDALONE_SHARE.test(command)) return null;
-  const share = parseShareInvocation(shlex(command, true));
-  if (!share || !(share.help || share.valid)) return null;
-  const { launcher, entry, packageRunner } = share;
-  const setupScript = fileURLToPath(new URL("../../workbench-setup/scripts/workbench.mjs", import.meta.url));
-  const npmBin = fileURLToPath(new URL("../../../bin/awb.mjs", import.meta.url));
-  const installedBin = path.join(os.homedir(), ".local", "bin");
-  // Recognize other locations for denials without exempting unknown executables.
-  const exempt = !packageRunner && (["awb", "agent-workbench"].includes(launcher) ||
-    (path.isAbsolute(launcher) && entry === launcher &&
-      [path.join(installedBin, "awb"), path.join(installedBin, "agent-workbench")].includes(path.resolve(launcher))) ||
-    ((launcher === "node" || (path.isAbsolute(launcher) &&
-      registeredPath(launcher, cwd) === registeredPath(process.execPath, cwd))) &&
-      !entry.startsWith("-") && !entry.startsWith("~") &&
-      [setupScript, npmBin].some((file) => registeredPath(entry, cwd) === registeredPath(file, cwd))));
-  return { ...share, exempt };
+function standaloneShare(command) {
+  if (!STANDALONE_SHARE.test(command)) return null;
+  const [, , operation, source, out, destination, ...extra] = shlex(command, true);
+  if (!source || !["put", "get"].includes(operation) ||
+      (out !== undefined && !(operation === "get" && out === "--out" && destination && !extra.length))) return null;
+  return { operation, source, destination };
 }
 
-function managerSharePathAllowed({ operation, source, destination }, cwd) {
+function sharePathAllowed({ operation, source, destination }, cwd) {
   const file = operation === "put" ? source : destination;
   if (source.startsWith("~") || destination?.startsWith("~")) return false;
   try {
@@ -2008,9 +1947,7 @@ function mutatingBash(command, allowMemoryRedirect = false) {
     if (argv && MUTATING_GIT.has(argv[0])) return true;
     const [executable, operation, ...args] = statement;
     const program = executableName(executable);
-    const share = parseShareInvocation(statement);
     if (["tee", "rm", "mv", "cp", "mkdir", "touch", "chmod"].includes(program) ||
-        share?.operation ||
         program === "ostrom-goal" ||
         (program === "sed" && words.some((word) => word === "-i" || word.startsWith("-i"))) ||
         (["npm", "pnpm", "yarn"].includes(program) && ["install", "publish"].includes(operation)) ||
@@ -2293,6 +2230,32 @@ async function main() {
     const shellCommand = typeof command === "string" ? command : "";
     const suppliedCwd = shellInput.workdir ?? shellInput.Cwd ?? event.cwd;
     const callCwd = typeof suppliedCwd === "string" ? suppliedCwd : process.cwd();
+    let share;
+    if (shellTool && mentionsShareTransfer(shellCommand, nativeWindowsShell)) {
+      if (windows || nativeWindowsShell) {
+        emitPreToolUse("deny", SHARE_WINDOWS_REASON, RULE.managerSharePath);
+        return;
+      }
+      share = standaloneShare(shellCommand);
+      if (!share) {
+        emitPreToolUse("deny", SHARE_COMMAND_REASON, RULE.managerSharePath);
+        return;
+      }
+      if (await readOnlyWorker(workers, event, agy, agyManager, agyThread)) {
+        emitPreToolUse("deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker);
+        return;
+      }
+      const destination = share.operation === "get" && (share.destination ?? shareId(share.source));
+      // Share resolves the destination lexically before opening its parent.
+      if (destination && protectedJobPath(workers)(path.resolve(callCwd, destination), callCwd)) {
+        emitPreToolUse("deny", "Share downloads cannot change the installed one-shot job policy, registry, or claims.", RULE.oneShotState);
+        return;
+      }
+      if (!sharePathAllowed(share, callCwd)) {
+        emitPreToolUse("deny", SHARE_PATH_REASON, RULE.managerSharePath);
+        return;
+      }
+    }
     const oneShot = shellTool && ONE_SHOT_CALL.exec(shellCommand);
     if (oneShot || (shellTool && mentionsOneShotCall(shellCommand))) {
       try {
@@ -2328,20 +2291,8 @@ async function main() {
     const localRead = (nativeWindowsShell ? WINDOWS_READS : LOCAL_READS).has(standaloneProgram);
     const managerGoalCommand = mainLoop && !workerContext && standaloneProgram === "ostrom-goal";
     const managerPilotCommand = mainLoop && !workerContext && isShell && isManagerPilotCommand(shellCommand, nativeWindowsShell);
-    if (windows && shellTool) {
-      let commands = [];
-      try { commands = shellCommands(shellCommand, nativeWindowsShell); } catch {}
-      if (commands.some((words) => parseShareInvocation(commandWords(afterCdPrefix(words)))?.operation)) {
-        emitPreToolUse("deny", SHARE_WINDOWS_REASON, RULE.managerSharePath);
-        return;
-      }
-    }
-    const managerShare = mainLoop && !workerContext && isShell && managerShareCall(shellCommand, nativeWindowsShell, callCwd);
-    if (managerShare && !managerShare.help && !managerSharePathAllowed(managerShare, callCwd)) {
-      emitPreToolUse("deny", SHARE_PATH_REASON, RULE.managerSharePath);
-      return;
-    }
-    const managerShareCommand = managerShare?.exempt;
+    const managerShareCommand = mainLoop && !workerContext && isShell &&
+      (Boolean(share) || (!windows && !nativeWindowsShell && SHARE_HELP.test(shellCommand)));
     const managerGithubRead = mainLoop && !workerContext && isShell && isOneShotGithubRead(shellCommand);
     if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand && !managerGithubRead &&
         !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) && !managerPilotCommand && !managerShareCommand && !localRead) {
@@ -2371,7 +2322,7 @@ async function main() {
       : mutatingBash(shellCommand));
     if ((isEdit || agyStateWrite || isPatch || shellWrite) &&
         await readOnlyWorker(workers, event, agy, agyManager, agyThread)) {
-      emitPreToolUse("deny", "Read-only Workers cannot edit files or run shell commands that change files or state.", RULE.readOnlyWorker);
+      emitPreToolUse("deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker);
       return;
     }
     let jobPathMatcher;
