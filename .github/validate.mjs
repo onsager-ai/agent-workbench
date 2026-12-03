@@ -118,166 +118,110 @@ function hookSmoke(home, env) {
 }
 
 async function hookUpgrade(tmp, env, release64, release65) {
-  if (process.platform !== "linux") {
-    console.log("The v0.2.65 Fleet layout was recorded on Linux.");
-    return;
-  }
-  const previous = "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$";
   const combined = "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$";
-  const classic = "mcp__t3_code__t3_thread_(list|read)";
   for (const key of ["AGENT_WORKBENCH_STATE_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "T3CODE_HOME", "T3CODE_THREAD_ID"]) {
     delete env[key];
   }
   const installer = "skills/workbench-setup/scripts/workbench.mjs";
-  const old = await import(pathToFileURL(path.resolve(release64, installer)).href);
-  const current = await import(pathToFileURL(path.resolve(installer)).href);
-  function identities(file, hooks) {
-    return Object.entries(hooks).flatMap(([event, entries]) => entries.flatMap(({ matcher, hooks }, index) =>
-      hooks.map((handler, handlerIndex) => ({ key: old.codexHookKey(file, event, index, handlerIndex),
-        hash: old.codexHookHash(event, matcher, handler) }))));
-  }
-  const table = ({ key, hash }) => `\n[hooks.state.${JSON.stringify(key)}]\ntrusted_hash = ${JSON.stringify(hash)}\n`;
-  const early = ["schedule_task", "create_threads", "watch_pull_request", "t3_thread_configure"]
-    .map((tool) => "mcp__t3_code__" + tool);
-  const shiftedTail = ["^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$",
-    "^mcp__t3_code(?:_direct)?__t3_environment_(?:un)?link$", classic, combined];
-  for (const scenario of ["fleet", "stock", "foreign", "edited", "duplicate", "missing-entry", "missing-owner",
-    "missing-hash", "wrong-hash", "missing-stop-key", "extra-handler-key", "extra-classic-key"]) {
+  const { Setup, codexHookHash, codexHookKey } = await import(pathToFileURL(path.resolve(installer)).href);
+  const foreign = { matcher: "^fixture-first$", hooks: [{ type: "command", command: "foreign-first" }] };
+  const guide = "Open /hooks in Codex to review and trust the existing v0.2.65 hook registrations.";
+  for (const [scenario, release, version] of [
+    ["append-only", release64, "0.2.64"],
+    ["stock", release65, "0.2.65"],
+    ["edited-combined", release65, "0.2.65"],
+  ]) {
     const home = path.join(tmp, scenario);
     const skills = path.join(home, ".agents", "skills");
-    const codex = path.join(home, ".codex");
-    const file = path.join(codex, "hooks.json");
-    const settings = path.join(codex, "config.toml");
-    const { statePath, workersPath } = new current.Setup(home);
+    const { codexHooks, codexSettings, statePath, workersPath, shared } = new Setup(home);
     const awb = (release, ...args) => run(process.execPath, [path.join(release, "bin/awb.mjs"), "--home", home, ...args],
       { env: { ...env, HOME: home, USERPROFILE: home } });
     const deploy = (release) => fs.cpSync(path.join(release, "skills"), skills, { recursive: true });
-    const readHooks = () => JSON.parse(fs.readFileSync(file, "utf8"));
-    const writeHooks = (hooks) => fs.writeFileSync(file, old.dumps(hooks, { indent: 2, ascii: false }) + "\n");
-    const ownership = () => JSON.parse(fs.readFileSync(statePath, "utf8")).codex_hooks;
-    const statuses = (release) => JSON.parse(awb(release, "status", "--json")).codex_trust;
-    const files = () => [file, settings, statePath].map((target) => fs.readFileSync(target));
+    const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+    const writeJson = (file, value) => fs.writeFileSync(file, JSON.stringify(value) + "\n");
+    const files = () => [codexHooks, codexSettings, statePath, shared].map((file) => fs.readFileSync(file));
 
-    fs.mkdirSync(codex, { recursive: true });
-    let originalBytes, originalOwners, trust64, classicGroup, trusted, classicKey;
-    if (scenario !== "stock") {
-      deploy(release64);
-      assert.equal(awb(release64, "--version").trim(), "0.2.64");
-      awb(release64, "install");
-      const original = readHooks();
-      const list = original.hooks.PreToolUse;
-      assert.equal(list[13].matcher, previous);
-      const policyHook = path.join(skills, "orchestrate-harnesses/scripts/policy-hook");
-      const command = [policyHook, "--host", "codex", "--workers", workersPath].map(old.shellQuote).join(" ");
-      assert.deepEqual(list[13].hooks, [{ type: "command", command, timeout: 30 }]);
-      list.splice(5, 4, ...list.slice(6, 9), list[5]);
-      assert.deepEqual(list.slice(5, 9).map(({ matcher }) => matcher), early);
-      classicGroup = { matcher: classic, hooks: list[13].hooks };
-      list.push(classicGroup);
-      assert.equal(list[18], classicGroup);
-      classicKey = old.codexHookKey(file, "PreToolUse", 18);
-      writeHooks(original);
-      originalBytes = fs.readFileSync(file);
-      trusted = identities(file, original.hooks).filter(({ key }) => key !== classicKey);
-      assert.deepEqual(trusted.map(({ key }) => key), [
-        ...Array.from({ length: 18 }, (_, index) => old.codexHookKey(file, "PreToolUse", index)),
-        old.codexHookKey(file, "Stop", 0), old.codexHookKey(file, "UserPromptSubmit", 0),
-      ]);
-      fs.appendFileSync(settings, trusted.map(table).join(""));
-      trust64 = statuses(release64);
-      assert.ok(Object.values(trust64).every((status) => status === "trusted"));
-
-      // Reconstruct the classic hook's pre-existing ownership before the released upgrade reads it.
-      const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
-      originalOwners = state.codex_hooks;
-      originalOwners.splice(4, 0, classicGroup);
-      fs.writeFileSync(statePath, old.dumps(state, { indent: 2, sortKeys: true }) + "\n");
-    }
-
-    deploy(release65);
-    assert.equal(awb(release65, "--version").trim(), "0.2.65");
-    awb(release65, "install");
-    const shifted = readHooks();
-    const list = shifted.hooks.PreToolUse;
-    if (scenario === "stock") {
-      assert.equal(list[4].matcher, classic);
-      assert.equal(list[14].matcher, combined);
-      assert.deepEqual(ownership().slice(0, 19), list);
-      fs.appendFileSync(settings, identities(file, shifted.hooks).map(table).join(""));
+    fs.mkdirSync(path.dirname(codexHooks), { recursive: true });
+    writeJson(codexHooks, { hooks: { PreToolUse: [foreign] } });
+    deploy(release);
+    assert.equal(awb(release, "--version").trim(), version);
+    awb(release, "install");
+    const state = readJson(statePath);
+    assert.equal(state.release, version);
+    const installed = readJson(codexHooks);
+    const list = installed.hooks.PreToolUse;
+    assert.deepEqual(list[0], foreign);
+    let toAppend;
+    if (scenario === "append-only") {
+      // A locally absent registration must be appended after both existing and foreign entries.
+      [toAppend] = list.splice(1, 1);
+      assert.equal(toAppend.matcher, "Agent|spawn_agent");
     } else {
-      const original = JSON.parse(originalBytes).hooks;
-      const combinedGroup = { ...classicGroup, matcher: combined };
-      assert.deepEqual(list.slice(5, 9).map(({ matcher }) => matcher), early);
-      assert.deepEqual(list.slice(13).map(({ matcher }) => matcher), shiftedTail);
-      assert.deepEqual(shifted.hooks, { ...original, PreToolUse: [
-        ...original.PreToolUse.slice(0, 13), ...original.PreToolUse.slice(14), combinedGroup,
-      ] });
-      const owners = ownership();
-      assert.deepEqual(owners[4], classicGroup);
-      assert.equal(owners[6].matcher, early[3]);
-      assert.equal(owners[7].matcher, early[0]);
-      assert.deepEqual(owners[14], combinedGroup);
-      assert.deepEqual(owners[19], original.Stop[0]);
-      assert.deepEqual(owners[20], { ...original.UserPromptSubmit[0], event: "UserPromptSubmit" });
-      assert.deepEqual(owners, originalOwners.with(14, combinedGroup));
-      assert.equal(statuses(release65)[combined], "untrusted");
+      assert.ok(list.some(({ matcher }) => matcher === combined));
+      assert.ok(list.some(({ matcher }) => matcher === "mcp__t3_code__t3_thread_(list|read)"));
     }
-
-    if (scenario === "foreign") {
-      list.unshift({ matcher: "^fixture-first$", hooks: [{ type: "command", command: "foreign-first" }] });
-      writeHooks(shifted);
-    } else if (scenario === "edited") {
-      shifted.hooks.Stop[0].hooks[0].timeout++;
-      writeHooks(shifted);
-    } else if (scenario === "duplicate") {
-      list.push(list.at(-1));
-      writeHooks(shifted);
-    } else if (scenario === "missing-entry") {
-      list.shift();
-      writeHooks(shifted);
-    } else if (scenario === "missing-owner") {
-      const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
-      state.codex_hooks.splice(14, 1);
-      fs.writeFileSync(statePath, JSON.stringify(state));
-    } else if (["missing-hash", "wrong-hash", "missing-stop-key"].includes(scenario)) {
-      const key = scenario === "missing-stop-key" ? old.codexHookKey(file, "Stop", 0) : old.codexHookKey(file, "PreToolUse", 14);
-      const saved = trusted.find((entry) => entry.key === key);
-      const config = fs.readFileSync(settings, "utf8");
-      assert.ok(config.includes(table(saved)));
-      const replacement = scenario === "wrong-hash" ? table({ ...saved, hash: trusted[0].hash }) : "";
-      fs.writeFileSync(settings, config.replace(table(saved), replacement));
-    } else if (scenario === "extra-classic-key") {
-      fs.appendFileSync(settings, table({ key: classicKey, hash: old.codexHookHash("PreToolUse", classic, classicGroup.hooks[0]) }));
-    } else if (scenario === "extra-handler-key") {
-      fs.appendFileSync(settings, table({ ...trusted[0], key: old.codexHookKey(file, "PreToolUse", 0, 1) }));
+    const trust = Object.entries(installed.hooks).flatMap(([event, entries]) =>
+      entries.map(({ matcher, hooks: [handler] }, index) => {
+        const key = codexHookKey(codexHooks, event, index);
+        return `\n[hooks.state.${JSON.stringify(key)}]\ntrusted_hash = ${JSON.stringify(codexHookHash(event, matcher, handler))}\n`;
+      })).join("");
+    fs.appendFileSync(codexSettings, trust);
+    let edited;
+    if (scenario === "edited-combined") {
+      const registration = list.find(({ matcher }) => matcher === combined);
+      const ownership = state.codex_hooks.find(({ matcher }) => matcher === combined);
+      assert.deepEqual(registration, ownership);
+      edited = { ...registration, matcher: "^fixture-combined-edited$" };
+      list[list.indexOf(registration)] = edited;
+      const editedState = { ...state, codex_hooks: state.codex_hooks.map((entry) => entry === ownership ? edited : entry) };
+      writeJson(statePath, editedState);
     }
+    writeJson(codexHooks, installed);
 
     deploy(".");
-    if (scenario === "fleet") {
-      const [, configBefore] = files();
-      const output = awb(".", "install", "--from-setup");
-      assert.deepEqual(fs.readFileSync(file), originalBytes);
-      assert.deepEqual(fs.readFileSync(settings), configBefore);
-      assert.deepEqual(ownership(), originalOwners);
-      assert.deepEqual(statuses("."), { ...trust64, [classic]: "untrusted" });
-      assert.doesNotMatch(output, /\/hooks in Codex|Trust awb's Codex hooks/);
-      const restored = files();
-      awb(".", "install");
-      assert.deepEqual(files(), restored);
-      awb(".", "uninstall");
-      assert.deepEqual(readHooks().hooks, { PreToolUse: [], Stop: [], UserPromptSubmit: [] });
+    if (scenario === "append-only") {
+      const configBefore = fs.readFileSync(codexSettings);
+      assert.doesNotMatch(awb(".", "install"), /existing v0\.2\.65 hook registrations/);
+      list.push(toAppend);
+      assert.deepEqual(readJson(codexHooks), installed);
+      assert.deepEqual(fs.readFileSync(codexSettings), configBefore);
+
+      fs.unlinkSync(workersPath);
+      assert.equal(awb(".", "install").split(/\r?\n/, 1)[0], "installed");
+      assert.equal(fs.existsSync(workersPath), true);
+      assert.deepEqual(readJson(codexHooks), installed);
+      assert.deepEqual(fs.readFileSync(codexSettings), configBefore);
     } else {
-      // Missing resolved workers would normally be regenerated as part of install.
+      if (scenario === "stock") {
+        const editedWorkers = "local Worker configuration\n";
+        fs.writeFileSync(workersPath, editedWorkers);
+        const before = files();
+        assert.throws(() => awb(".", "uninstall"), /resolved Worker configuration is edited or foreign/);
+        assert.equal(fs.readFileSync(workersPath, "utf8"), editedWorkers);
+        assert.deepEqual(files(), before);
+      }
+      // Install would normally regenerate this file. The v0.2.65 no-op leaves it absent.
       fs.unlinkSync(workersPath);
       const before = files();
-      const output = awb(".", "install", "--from-setup");
+      assert.equal(awb(".", "install", "--from-setup").trim(), guide);
+      assert.equal(awb(".", "install").trim(), guide);
       assert.deepEqual(files(), before);
       assert.equal(fs.existsSync(workersPath), false);
-      assert.match(output, /Review the v0\.2\.65 hooks with \/hooks in Codex/);
-      assert.equal(output.match(/\/hooks in Codex/g).length, 1);
-      assert.doesNotMatch(output, /Trust awb's Codex hooks/);
+
+      if (edited) {
+        assert.throws(() => awb(".", "uninstall"), /invalid setup state/);
+        assert.deepEqual(files(), before);
+        // Restore the original ownership record so uninstall can recognize the edited group as foreign.
+        writeJson(statePath, state);
+      }
     }
-    console.log(`Verified Codex hook upgrade (${scenario})`);
+
+    awb(".", "uninstall");
+    assert.deepEqual(readJson(codexHooks).hooks, { PreToolUse: edited ? [foreign, edited] : [foreign], Stop: [], UserPromptSubmit: [] });
+    assert.ok(fs.readFileSync(codexSettings, "utf8").includes(trust));
+    assert.equal(fs.existsSync(statePath), false);
+    assert.equal(fs.existsSync(workersPath), false);
+    console.log(`Verified Codex hook install and uninstall (${scenario})`);
   }
 }
 
