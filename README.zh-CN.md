@@ -58,7 +58,7 @@ Agent Workbench 为 Codex 和 Claude Code 提供一组可移植的 skill，帮�
 
    <img src="docs/media/demo.svg" alt="终端演示：setup 安装 skill、Worker subagent 和策略 hook。在智能体会话中，hook 会阻止在 main 上提交和轮询 CI，在启动 Opus Worker 前询问，并让它改用提问工具，而不是在正文里提问。" width="720">
 
-2. 如果你使用 Codex，先检查并信任它的 hook：
+2. 如果你使用 Codex，请在 Codex 里用 `/hooks` 检查并批准这些 hook，也可以手动运行以下命令。
 
    ```sh
    awb trust
@@ -80,7 +80,8 @@ Agent Workbench 为 Codex 和 Claude Code 提供一组可移植的 skill，帮�
 | --- | --- |
 | `~/.agents/skills`、`~/.claude/skills` | 下方列出的 skill |
 | `~/.agents/AGENTS.md` | [共享说明](skills/workbench-setup/assets/AGENTS.md)，从 `~/.claude/CLAUDE.md` 导入，并以标记区块添加到 `~/.codex/AGENTS.md`。这些文件中你自己的文本会保留。 |
-| `~/.claude/settings.json`、`~/.codex/hooks.json` | 策略 hook（见下文）和 300,000 token 的自动压缩上下文窗口 |
+| `~/.claude/settings.json` | 策略 hook（见下文）和 300,000 token 的自动压缩目标 |
+| `~/.codex/hooks.json` | 策略 hook。用 `awb install` 应用 Codex 的压缩目标。 |
 | `~/.claude/agents` | `haiku`、`sonnet` 和 `opus` Worker subagent |
 | `~/.local/bin` | `awb` 启动器和兼容命令 `agent-workbench` |
 
