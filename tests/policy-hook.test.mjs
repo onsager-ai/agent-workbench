@@ -900,7 +900,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   test("Manager turn state gates main-loop work, counts calls, and honors approval", () => {
     const session = "manager-session";
     const stateHome = path.join(directory, "state");
-    const env = { AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: stateHome, T3CODE_HOME: directory, T3CODE_THREAD_ID: "" };
     const prompt = (text) => invoke(JSON.stringify({
       hook_event_name: "UserPromptSubmit", session_id: session, prompt: text,
     }), env);
@@ -948,7 +948,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       "unwatch_pull_request", "pull_request_create"]) {
       assert.equal(call(tool), null, tool);
     }
-    assert.equal(call("watch_pull_request", { repository: "org/project", number: 1 }), null);
+    assert.equal(call("watch_pull_request", { repository: "org/project", number: 1, host: "cafe" }), null);
     for (let i = 0; i < 5; i++) assert.equal(call("Read"), null);
     assert.equal(call("mcp__t3-code__t3_thread_configure"), null);
     const afterConfigure = call("Read");
@@ -1649,16 +1649,18 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   });
 
   test("Managers can use current-thread wakeups and existing watches; Workers cannot create them", () => {
+    const env = { ...process.env, T3CODE_HOME: directory, T3CODE_THREAD_ID: "" };
     const call = (session_id, tool_name, tool_input = {}) => invoke(JSON.stringify({
       hook_event_name: "PreToolUse", session_id, tool_name, tool_input,
-    }));
+    }), env);
     invoke(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "local-manager", prompt: "Continue." }));
     assert.equal(call("local-manager", "CronCreate", { cron: "7 * * * *", prompt: "Check status." }), null);
     assert.equal(call("local-manager", "Skill", { skill: "loop", args: "Check status." }), null);
     assert.equal(call("local-manager", "Bash", { command: "systemd-run --unit=job true" }), null);
     assert.equal(call("local-manager", "watch_pull_request").permissionDecision, "deny");
-    assert.equal(call("local-manager", "watch_pull_request", { repository: "org/project", number: 1 }), null);
-    assert.equal(call("local-manager", "mcp__t3-code__watch_pull_request", { repository: "org/project", number: 1 }), null);
+    const target = { repository: "org/project", number: 1, host: "cafe" };
+    assert.equal(call("local-manager", "watch_pull_request", target), null);
+    assert.equal(call("local-manager", "mcp__t3-code__watch_pull_request", target), null);
 
     invoke(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "local-worker",
       prompt: "Manager work approval: https://example.test/approval\nRole: Worker\nCheck status." }));
@@ -1681,23 +1683,29 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const call = (status, tool_input = target, tool_name = "mcp__t3-code__watch_pull_request") => invoke(JSON.stringify({
       hook_event_name: "PreToolUse", session_id: "watch-manager", tool_name, tool_input,
     }), { ...process.env, ...gh.env(status), T3CODE_HOME: directory, T3CODE_THREAD_ID: "" });
-    for (const status of [{ ...open, isDraft: true }, { ...open, mergeable: "CONFLICTING" },
-      { ...open, state: "CLOSED", mergeable: "UNKNOWN" }]) {
-      assert.equal(call(status)?.permissionDecisionReason, PR_WATCH_DENIAL);
+    const draft = { ...open, isDraft: true };
+    assert.equal(call(draft, { ...target, until: "merged" })?.permissionDecisionReason, PR_WATCH_DENIAL);
+    assert.equal(call(draft, { ...target, until: "checks" }), null);
+    assert.equal(call(draft), null);
+    for (const status of [{ ...open, mergeable: "CONFLICTING" }, { ...open, state: "CLOSED", mergeable: "UNKNOWN" }]) {
+      for (const until of ["checks", "merged"]) {
+        assert.equal(call(status, { ...target, until })?.permissionDecisionReason, PR_WATCH_DENIAL);
+      }
     }
     for (const status of [open, { ...open, mergeable: "UNKNOWN" }, { ...open, state: "MERGED" },
       { state: "CLOSED" }, "not JSON", "outage"]) {
       assert.equal(call(status), null);
     }
-    assert.deepEqual(gh.calls(), Array.from({ length: 9 }, () =>
-      ["pr", "view", "27", "--repo", "github.com/org/project", "--json", "state,isDraft,mergeable"]));
     for (const input of [{ ...target, environmentId: "linked" }, { threadId: "thread-only" },
       { url: "https://elsewhere.example/org/project/pull/27" },
+      { ...target, repository: "org/../../other" }, { ...target, repository: 27 },
+      { ...target, number: "27" }, { ...target, number: 0 },
       { repository: "org/../../other", number: 27, host: "github.com" }]) {
-      assert.equal(call({ ...open, isDraft: true }, input), null);
+      assert.equal(call({ ...open, state: "CLOSED" }, input), null);
     }
-    assert.equal(call({ ...open, isDraft: true }, target, "mcp__t3-code__unwatch_pull_request"), null);
-    assert.equal(gh.calls().length, 9);
+    assert.equal(call({ ...open, state: "CLOSED" }, target, "mcp__t3-code__unwatch_pull_request"), null);
+    assert.deepEqual(gh.calls(), Array.from({ length: 13 }, () =>
+      ["pr", "view", "27", "--repo", "github.com/org/project", "--json", "state,isDraft,mergeable"]));
   });
 
   test("delegate_task stamps Worker role after its existing checks pass", () => {
@@ -2437,28 +2445,13 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(workerDenied.reason, /at most 20/);
     });
 
-    test("Antigravity resolves a default watch host from the target thread's project", { skip: windows }, () => {
+    test("Antigravity assumes GitHub when a numbered watch omits the host", { skip: windows }, () => {
       const gh = mockPrStatus();
-      execFileSync("git", ["init", "--quiet", directory]);
-      execFileSync("git", ["-C", directory, "remote", "add", "origin", "git@github.com:org/home.git"]);
-      const db = new DatabaseSync(database);
-      db.exec(`
-        ALTER TABLE orchestration_v2_projection_threads ADD COLUMN project_id TEXT;
-        ALTER TABLE orchestration_v2_projection_threads ADD COLUMN deleted_at TEXT;
-        CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT, deleted_at TEXT);
-      `);
-      db.prepare("INSERT INTO projection_projects VALUES (?, ?, NULL)").run("watch-project", directory);
-      db.prepare("UPDATE orchestration_v2_projection_threads SET project_id = ? WHERE thread_id = ?").run("watch-project", manager);
-      db.close();
-
       const status = { state: "OPEN", isDraft: true, mergeable: "UNKNOWN" };
       const hookEnv = { ...env, ...gh.env(status) };
-      const target = { repository: "org/project", number: 27 };
+      const target = { repository: "org/project", number: 27, until: "merged" };
       assert.deepEqual(antigravity(call("watch_pull_request", target), hookEnv), { decision: "deny", reason: PR_WATCH_DENIAL });
-      assert.deepEqual(antigravity(call("watch_pull_request", { ...target, threadId: "unknown-project-thread" }), hookEnv),
-        { decision: "allow" });
-      execFileSync("git", ["-C", directory, "remote", "set-url", "origin", "https://other.example/org/home.git"]);
-      assert.deepEqual(antigravity(call("watch_pull_request", target), hookEnv), { decision: "allow" });
+      assert.deepEqual(antigravity(call("watch_pull_request", { ...target, host: "cafe" }), hookEnv), { decision: "allow" });
       assert.deepEqual(gh.calls(), [["pr", "view", "27", "--repo", "github.com/org/project", "--json", "state,isDraft,mergeable"]]);
     });
 
@@ -4383,7 +4376,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     test("Codex PR watches require an enrolled Manager under both T3 namespaces", () => {
       enrol("manager");
       prompt("manager");
-      const target = { repository: "org/project", number: 1 };
+      const target = { repository: "org/project", number: 1, host: "cafe" };
       for (const watch of ["mcp__t3_code__watch_pull_request", "mcp__t3_code_direct__watch_pull_request"]) {
         assert.equal(tool("manager", watch, target), null);
         assert.equal(tool("outside", watch, target).permissionDecision, "deny");

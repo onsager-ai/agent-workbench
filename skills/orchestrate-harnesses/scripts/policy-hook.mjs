@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { denialLane, denialModel } from "./denial-metadata.mjs";
-import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3ProjectRoot, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
+import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
@@ -50,7 +50,7 @@ const PR_WATCH_STATUS_RULE = {
   reason: "Watch only PRs waiting on checks or reviews; mark ready / rebase first.",
   blocked: [
     { state: "CLOSED" },
-    { state: "OPEN", isDraft: true },
+    { state: "OPEN", isDraft: true, until: "merged" },
     { state: "OPEN", mergeable: "CONFLICTING" },
   ],
 };
@@ -1245,27 +1245,9 @@ function hasPrWatchTarget(input) {
 
 const PR_REPOSITORY = /^[a-z\d][a-z\d-]{0,38}\/(?!\.{1,2}$)[a-z\d_.-]{1,100}$/i;
 const GITHUB_PR_URL = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/([1-9]\d*)\/?$/i;
-const GITHUB_REMOTE = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)[^/\s]+\/[^/\s]+$/i;
 const PR_STATUS_FIELDS = "state,isDraft,mergeable";
 
-async function watchProjectIsOnGitHub(threadId) {
-  const cwd = await t3ProjectRoot(threadId);
-  if (typeof cwd !== "string" || !path.isAbsolute(cwd)) return false;
-  const read = (args) => spawnSync("git", args, {
-    cwd, encoding: "utf8", timeout: 500, killSignal: "SIGKILL", maxBuffer: 16 * 1024,
-  });
-  // T3 may select a configured URL or the effective fetch URL. Infer its host only when they agree.
-  const configured = read(["config", "--get-regexp", "^remote\\..*\\.url$"]);
-  if (configured.status !== 0 || !configured.stdout.trim().split("\n")
-    .every((line) => GITHUB_REMOTE.test(line.trim().replace(/^\S+\s+/, "")))) return false;
-  const effective = read(["remote", "-v"]);
-  const fetchUrls = effective.status === 0
-    ? [...effective.stdout.matchAll(/^[^\t\r\n]+\t([^\r\n]+) \(fetch\)(?: \[[^\]\r\n]+\])?\r?$/gm)]
-    : [];
-  return fetchUrls.length > 0 && fetchUrls.every((match) => GITHUB_REMOTE.test(match[1]));
-}
-
-async function matchesPrWatchStatusRule(input, currentThread, codexSession) {
+function matchesPrWatchStatusRule(input) {
   try {
     // The watch schema routes any supplied environmentId through a linked environment.
     if (!isDict(input) || input.environmentId !== undefined ||
@@ -1274,23 +1256,19 @@ async function matchesPrWatchStatusRule(input, currentThread, codexSession) {
     const host = typeof input.host === "string" ? input.host.trim().toLowerCase() : input.host;
     if (host !== undefined && host !== "github.com") return false;
 
-    let repository, number;
+    let repository = typeof input.repository === "string" ? input.repository.trim() : undefined;
+    let number = input.number;
+    if (input.repository !== undefined && !PR_REPOSITORY.test(repository ?? "")) return false;
+    if (number !== undefined && (!Number.isSafeInteger(number) || number <= 0)) return false;
     if (input.url !== undefined) {
       const match = typeof input.url === "string" && GITHUB_PR_URL.exec(input.url.trim());
       if (!match) return false;
       repository = match[1];
       number = Number(match[2]);
-    } else {
-      repository = typeof input.repository === "string" ? input.repository.trim() : undefined;
-      number = input.number;
     }
     if (!PR_REPOSITORY.test(repository ?? "") || !Number.isSafeInteger(number) || number <= 0) return false;
 
-    if (input.url === undefined && host === undefined) {
-      const threadId = input.threadId?.trim() ?? currentThread ??
-        (codexSession ? (await t3Thread(codexSession, { sessionDriver: "codex" }))?.threadId : undefined);
-      if (!await watchProjectIsOnGitHub(threadId)) return false;
-    }
+    // When the caller omits the host, assume GitHub without inspecting the target thread's project.
     const result = spawnSync("gh", ["pr", "view", String(number), "--repo", `github.com/${repository}`,
       "--json", PR_STATUS_FIELDS], {
       encoding: "utf8", timeout: 3000, killSignal: "SIGKILL", maxBuffer: 16 * 1024,
@@ -1300,8 +1278,10 @@ async function matchesPrWatchStatusRule(input, currentThread, codexSession) {
     const status = JSON.parse(result.stdout);
     if (!isDict(status) || !["OPEN", "CLOSED", "MERGED"].includes(status.state) ||
         typeof status.isDraft !== "boolean" || !["MERGEABLE", "CONFLICTING", "UNKNOWN"].includes(status.mergeable)) return false;
+    // A new watch defaults to checks. Without an explicit until, the hook cannot infer a merge watch.
+    const observed = { ...status, until: input.until };
     return PR_WATCH_STATUS_RULE.blocked.some((match) =>
-      Object.entries(match).every(([field, value]) => status[field] === value));
+      Object.entries(match).every(([field, value]) => observed[field] === value));
   } catch {
     return false;
   }
@@ -2497,8 +2477,7 @@ async function main() {
     } else if (codex && !codexManager && !event.agent_id && (isPrWatch || isLocalAutomation)) {
       [decision, reason, rule] = ["deny", "Codex hook events do not expose reliable standalone Manager/Worker role metadata; ambiguous automation creation is denied here.", RULE.unknownAutomation];
     }
-    if (!decision && isPrWatch &&
-        await matchesPrWatchStatusRule(args, codexThread?.threadId ?? (thread || undefined), codex ? event.session_id : undefined)) {
+    if (!decision && isPrWatch && matchesPrWatchStatusRule(args)) {
       emitPreToolUse("deny", PR_WATCH_STATUS_RULE.reason, PR_WATCH_STATUS_RULE.id);
       return;
     }
