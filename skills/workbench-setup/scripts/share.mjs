@@ -1,11 +1,13 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { link, mkdtemp, open, realpath, rm } from "node:fs/promises";
+import { link, lstat, mkdtemp, open, realpath, rm } from "node:fs/promises";
 import path from "node:path";
 
 const MAX_BYTES = 50_000_000;
 const EXPIRY_SECONDS = 15 * 60;
-const SCOPE = "auto/s3/aws4_request";
+const REGION = "auto";
+const SERVICE_SCOPE = "s3/aws4_request";
+const SCOPE = `${REGION}/${SERVICE_SCOPE}`;
 const ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const SHA256 = /^[a-f0-9]{64}$/i;
 const HASH_HEADER = "x-amz-meta-sha256";
@@ -13,13 +15,18 @@ export const shareHelp = `Usage: awb share put <file>
        awb share get <url|id> [--out <path>]
 
 Transfer up to 50,000,000 bytes through a configured private R2 bucket.
-Requires ~/.config/agent-workbench/share.json with mode 0600.`;
+Requires ~/.config/agent-workbench/share.json with mode 0600 in a directory with mode 0700.`;
 
 class ShareError extends Error {}
 
 async function readConfig(home) {
   try {
-    const file = await open(path.join(home, ".config", "agent-workbench", "share.json"),
+    const directory = path.join(home, ".config", "agent-workbench");
+    const parent = await lstat(directory);
+    if (!parent.isDirectory() || (parent.mode & 0o7777) !== 0o700 || parent.uid !== process.geteuid()) {
+      throw new Error();
+    }
+    const file = await open(path.join(directory, "share.json"),
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const stat = await file.stat();
@@ -39,7 +46,7 @@ async function readConfig(home) {
       await file.close();
     }
   } catch {
-    throw new ShareError("expected a valid ~/.config/agent-workbench/share.json owned by the current user with mode 0600");
+    throw new ShareError("expected a valid ~/.config/agent-workbench/share.json with mode 0600 in a directory with mode 0700, both owned by the current user");
   }
 }
 
@@ -55,11 +62,11 @@ function timestamp(now) {
   return now.toISOString().replace(/[:-]|\.\d{3}/g, "");
 }
 
-function signature(config, date, canonical) {
+function signature(config, date, canonical, region = REGION) {
   const day = date.slice(0, 8);
-  const scope = `${day}/${SCOPE}`;
+  const scope = `${day}/${region}/${SERVICE_SCOPE}`;
   const message = `AWS4-HMAC-SHA256\n${date}\n${scope}\n${sha256(canonical)}`;
-  const key = hmac(hmac(hmac(hmac(`AWS4${config.secretAccessKey}`, day), "auto"), "s3"), "aws4_request");
+  const key = hmac(hmac(hmac(hmac(`AWS4${config.secretAccessKey}`, day), region), "s3"), "aws4_request");
   return hmac(key, message).toString("hex");
 }
 
@@ -86,16 +93,16 @@ function signedHeaders(config, method, pathname, payloadHash, date) {
   return headers;
 }
 
-function presign(config, pathname, date) {
+export function presign(config, pathname, date, { region = REGION, expires = EXPIRY_SECONDS } = {}) {
   const query = queryString({
     "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
-    "X-Amz-Credential": `${config.accessKeyId}/${date.slice(0, 8)}/${SCOPE}`,
+    "X-Amz-Credential": `${config.accessKeyId}/${date.slice(0, 8)}/${region}/${SERVICE_SCOPE}`,
     "X-Amz-Date": date,
-    "X-Amz-Expires": EXPIRY_SECONDS,
+    "X-Amz-Expires": expires,
     "X-Amz-SignedHeaders": "host",
   });
   const canonical = ["GET", pathname, query, `host:${new URL(config.origin).host}\n`, "host", "UNSIGNED-PAYLOAD"].join("\n");
-  return `${config.origin}${pathname}?${query}&X-Amz-Signature=${signature(config, date, canonical)}`;
+  return `${config.origin}${pathname}?${query}&X-Amz-Signature=${signature(config, date, canonical, region)}`;
 }
 
 function downloadTarget(config, source) {
@@ -134,8 +141,9 @@ async function readContents(stream) {
 async function readUpload(filename) {
   try {
     const resolved = path.resolve(filename);
-    if (await realpath(resolved) !== resolved) throw new Error();
-    const file = await open(resolved, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const parent = await realpath(path.dirname(resolved));
+    const file = await open(path.join(parent, path.basename(resolved)),
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const stat = await file.stat();
       if (!stat.isFile()) throw new Error();
@@ -146,7 +154,7 @@ async function readUpload(filename) {
     }
   } catch (error) {
     if (error instanceof ShareError) throw error;
-    throw new ShareError("upload source must be a readable regular file with no symlinks in its path");
+    throw new ShareError("upload source must be a readable regular file and cannot be a symlink");
   }
 }
 
@@ -167,8 +175,7 @@ async function request(fetch, url, options) {
 async function saveDownload(filename, content) {
   let directory;
   try {
-    const parent = path.dirname(filename);
-    if (await realpath(parent) !== parent) throw new Error();
+    const parent = await realpath(path.dirname(filename));
     directory = await mkdtemp(path.join(parent, ".awb-share-"));
     const temporary = path.join(directory, "download");
     const file = await open(temporary, "wx", 0o600);
@@ -179,9 +186,9 @@ async function saveDownload(filename, content) {
       await file.close();
     }
     // A hard link publishes the complete file and fails if anything occupies the destination.
-    await link(temporary, filename);
+    await link(temporary, path.join(parent, path.basename(filename)));
   } catch {
-    throw new ShareError("could not create download at a new path with no symlinks");
+    throw new ShareError("could not create download at an unoccupied path in an existing directory");
   } finally {
     if (directory) await rm(directory, { recursive: true, force: true }).catch(() => {});
   }

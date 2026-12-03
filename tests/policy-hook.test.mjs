@@ -84,6 +84,21 @@ describe("policy hook", () => {
     return result.stdout ? JSON.parse(result.stdout) : null;
   };
 
+  function shareStaging(home = directory) {
+    const staging = path.join(home, ".local", "share", "agent-workbench", "share");
+    fs.mkdirSync(staging, { recursive: true });
+    return staging;
+  }
+
+  test("Claude Managers can download only into the share staging directory", { skip: windows }, () => {
+    const staging = shareStaging();
+    const shell = (cwd) => invoke(JSON.stringify({
+      session_id: "share-manager", tool_name: "Bash", tool_input: { command: "awb share get id" }, cwd,
+    }), { ...process.env, HOME: directory });
+    assert.equal(shell(staging), null);
+    assert.match(shell(directory).permissionDecisionReason, /~\/\.local\/share\/agent-workbench\/share\//);
+  });
+
   const invokeStopAsync = (event) => new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [HOOK, "--workers", workers]);
     let stdout = "";
@@ -2377,6 +2392,17 @@ describe("policy hook", () => {
       assert.match(workerDenied.reason, /at most 20/);
     });
 
+    test("Antigravity Managers use the same share staging boundary", { skip: windows }, () => {
+      const staging = shareStaging();
+      const shell = (Cwd, thread = manager) => antigravity({
+        name: "run_command", args: { CommandLine: "awb share get id", Cwd },
+      }, { ...env, HOME: directory, T3CODE_THREAD_ID: thread });
+      assert.equal(shell(staging).decision, "allow");
+      assert.match(shell(directory).reason, /~\/\.local\/share\/agent-workbench\/share\//);
+      assert.match(shell(staging, child).reason, /Read-only Workers/);
+      assert.equal(shell(directory, writer).decision, "allow");
+    });
+
     test("only enrolled top-level T3 threads have the Manager role", () => {
       // A conversation ID is the native ID, not a substitute for the T3 thread ID.
       assert.deepEqual(antigravity(launch, env, { conversationId: child }), { decision: "allow" });
@@ -3743,8 +3769,27 @@ describe("policy hook", () => {
       assert.match(workerMutation.permissionDecisionReason, /Read-only Workers cannot edit files or run shell commands that change files or state/);
     });
 
-    test("share transfer gets a standalone Manager allowance and remains a write for read-only Workers", () => {
+    test("share transfers require literal argv and stay within the Manager staging directory", { skip: windows }, () => {
       enrol("manager");
+      const home = path.join(directory, "home");
+      const staging = shareStaging(home);
+      const homeAlias = path.join(directory, "home-alias");
+      fs.symlinkSync(home, homeAlias);
+      const sibling = staging + "-other";
+      fs.mkdirSync(sibling);
+      const config = path.join(home, ".config", "agent-workbench", "share.json");
+      const init = path.join(home, ".zshrc");
+      fs.mkdirSync(path.dirname(config), { recursive: true });
+      for (const file of [config, init, path.join(sibling, "file"), path.join(staging, "report (draft).txt")]) {
+        fs.writeFileSync(file, "fixture");
+      }
+      fs.symlinkSync(sibling, path.join(staging, "outside"));
+      fs.symlinkSync(config, path.join(staging, "source-link"));
+      fs.symlinkSync(path.join(home, "absent"), path.join(staging, "destination-link"));
+      const alias = path.join(homeAlias, path.relative(home, staging));
+      const runShare = (session, cmd, workdir, details) => event("PreToolUse", session, {
+        tool_name: "exec_command", tool_input: { cmd, workdir }, ...details,
+      }, { HOME: homeAlias });
       const url = "https://example.invalid/bucket/id?X-Amz-Expires=900&X-Amz-Signature=fake";
       for (const command of [
         "awb share put 'report (draft).txt'",
@@ -3753,7 +3798,29 @@ describe("policy hook", () => {
         "awb help share",
       ]) {
         prompt("manager");
-        assert.equal(bash("manager", command), null, command);
+        assert.equal(runShare("manager", command, alias), null, command);
+      }
+      prompt("manager");
+      assert.equal(runShare("manager", `awb share put ${shellQuote(path.join(alias, "report (draft).txt"))}`, directory), null);
+
+      for (const [command, cwd = staging] of [
+        [`awb share put ${shellQuote(config)}`],
+        [`awb share get id --out ${shellQuote(init)}`],
+        ["awb share get id", directory],
+        ["awb share put ../share-other/file"],
+        [`awb share put ${shellQuote(path.join(sibling, "file"))}`],
+        ["awb share put outside/file"],
+        ["awb share put source-link"],
+        ["awb share put missing"],
+        ["awb share get id --out destination-link"],
+        ["awb share get id --out outside/new"],
+        ["awb share get id --out missing/new"],
+        ["awb share get id --out ~/.local/share/agent-workbench/share/new"],
+      ]) {
+        prompt("manager");
+        const denied = runShare("manager", command, cwd);
+        assert.equal(denied.permissionDecision, "deny", command);
+        assert.match(denied.permissionDecisionReason, /~\/\.local\/share\/agent-workbench\/share\//, command);
       }
       for (const command of [
         "awb share put test && pwd",
@@ -3767,13 +3834,22 @@ describe("policy hook", () => {
         "awb --home other share put test",
       ]) {
         prompt("manager");
-        assert.match(bash("manager", command).permissionDecisionReason, /Manager work approval/, command);
+        assert.match(runShare("manager", command, staging).permissionDecisionReason, /Manager work approval/, command);
       }
+      const outside = `awb share put ${shellQuote(config)}`;
+      assert.equal(runShare("unenrolled", outside, directory), null);
+      assert.equal(runShare("manager", outside, directory, { agent_id: "writer", agent_type: "haiku" }), null);
       for (const command of ["awb share put test", "agent-workbench share get test",
         "awb --home other share get test", "./awb share get test"]) {
-        const result = bash("manager", command, { agent_id: "read-only-worker", agent_type: "haiku-review" });
+        const result = runShare("manager", command, staging, { agent_id: "read-only-worker", agent_type: "haiku-review" });
         assert.match(result.permissionDecisionReason, /Read-only Workers cannot edit files or run shell commands/, command);
       }
+
+      fs.renameSync(staging, staging + "-original");
+      fs.symlinkSync(sibling, staging);
+      prompt("manager");
+      assert.match(runShare("manager", "awb share put file", staging).permissionDecisionReason,
+        /~\/\.local\/share\/agent-workbench\/share\//);
     });
 
     test("enrolled Codex Managers can prepare escalations with standalone read-only commands", () => {

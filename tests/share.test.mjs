@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { runShare } from "../skills/workbench-setup/scripts/share.mjs";
+import { presign, runShare } from "../skills/workbench-setup/scripts/share.mjs";
 
 const endpoint = "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com";
 const bucket = "private-shares";
@@ -21,7 +21,7 @@ function fixture(t) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "awb-share-test-")));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const config = path.join(home, ".config", "agent-workbench", "share.json");
-  fs.mkdirSync(path.dirname(config), { recursive: true });
+  fs.mkdirSync(path.dirname(config), { recursive: true, mode: 0o700 });
   const writeConfig = (changes = {}) => fs.writeFileSync(config,
     JSON.stringify({ endpoint, bucket, accessKeyId, secretAccessKey, ...changes }), { mode: 0o600 });
   writeConfig();
@@ -34,6 +34,20 @@ function fixture(t) {
     error: () => stderr.mock.calls.at(-1)?.arguments[0],
   };
 }
+
+test("GET presign matches the published Amazon S3 SigV4 example", () => {
+  // https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sigv4-query-string-auth.html
+  const config = {
+    origin: "https://examplebucket.s3.amazonaws.com",
+    accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+    secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+  };
+  assert.equal(presign(config, "/test.txt", "20130524T000000Z", { region: "us-east-1", expires: 86400 }),
+    "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&" +
+    "X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&" +
+    "X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&" +
+    "X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404");
+});
 
 function verifySignature(canonical, signature) {
   const scope = "20261203/auto/s3/aws4_request";
@@ -196,6 +210,16 @@ test("configuration, source and destination enforce file type, permissions and t
     assert.match(f.error(), /valid ~\/\.config/);
   }
   f.writeConfig();
+  const configDirectory = path.dirname(f.config);
+  fs.chmodSync(configDirectory, 0o755);
+  assert.equal(await f.run(["put", source], fetch), 1);
+  assert.match(f.error(), /directory with mode 0700/);
+  fs.chmodSync(configDirectory, 0o700);
+  fs.renameSync(configDirectory, configDirectory + ".real");
+  fs.symlinkSync(configDirectory + ".real", configDirectory);
+  assert.equal(await f.run(["put", source], fetch), 1);
+  fs.unlinkSync(configDirectory);
+  fs.renameSync(configDirectory + ".real", configDirectory);
   fs.chmodSync(f.config, 0o644);
   assert.equal(await f.run(["put", source], fetch), 1);
   fs.chmodSync(f.config, 0o600);
@@ -216,7 +240,7 @@ test("configuration, source and destination enforce file type, permissions and t
   const alias = path.join(f.home, "alias");
   fs.symlinkSync(path.join(f.home, "missing"), dangling);
   fs.symlinkSync(f.home, alias);
-  for (const output of [source, link, dangling, path.join(alias, "new")]) {
+  for (const output of [source, link, dangling, path.join(alias, "missing-parent", "new")]) {
     assert.equal(await f.run(["get", id, "--out", output], fetch), 1);
     assert.match(f.error(), /could not create download/);
   }
@@ -225,4 +249,10 @@ test("configuration, source and destination enforce file type, permissions and t
   assert.equal(fs.existsSync(path.join(f.home, "new")), false);
   assert.equal(fs.existsSync(path.join(f.home, "missing")), false);
   assert.equal(fs.readdirSync(f.home).some((file) => file.startsWith(".awb-share-")), false);
+
+  assert.equal(await runShare(["put", path.join(alias, "source")], alias, { fetch, now }), 0, f.error());
+  const output = path.join(alias, "new");
+  assert.equal(await runShare(["get", id, "--out", output], alias, { fetch, now }), 0, f.error());
+  assert.equal(f.result().path, output);
+  assert.deepEqual(fs.readFileSync(path.join(f.home, "new")), payload);
 });

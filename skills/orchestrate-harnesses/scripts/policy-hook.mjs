@@ -33,6 +33,7 @@ const RULE = {
   workerEffort: "worker-effort", workerSandbox: "worker-sandbox",
   threadLaunch: "thread-launch", schedule: "schedule", browserManager: "browser-manager",
   managerWorkLimit: "manager-work-limit", managerEdit: "manager-edit", managerShellWrite: "manager-shell-write",
+  managerSharePath: "manager-share-path",
   codexShellApproval: "codex-shell-approval", modelOverride: "model-override", inheritedModel: "inherited-model",
   nativeSubagent: "native-subagent", managerTurnReset: "manager-turn-reset", managerTurnUpdate: "manager-turn-update",
   readOnlyWorker: "read-only-worker", workerSecret: "worker-secret", prWatchTarget: "pr-watch-target", workerAutomation: "worker-automation",
@@ -1854,18 +1855,46 @@ function isManagerPilotCommand(command, nativeWindows) {
   } catch { return false; }
 }
 
-function isManagerShareCommand(command, nativeWindows) {
-  if (nativeWindows || /[\r\n]/.test(command)) return false;
-  const program = STANDALONE_SHELL.exec(command)?.[1];
-  if (program !== "awb" && program !== "agent-workbench") return false;
+// Reject shell-specific expansion and escaping. In this subset shlex returns
+// the same argv as the shell, including spaces and URL punctuation in quotes.
+const SHARE_LITERAL = String.raw`(?:~?[A-Za-z0-9_./+-]+|'[^'\\\r\n\x00]*'|"[^"\\$\x60!\r\n\x00]*")`;
+const STANDALONE_SHARE = new RegExp(String.raw`^[ \t]*(?:awb|agent-workbench)(?:[ \t]+${SHARE_LITERAL})+[ \t]*(?![\s\S])`);
+const SHARE_PATH_REASON = "Use an existing ~/.local/share/agent-workbench/share/ staging directory and a file inside it. " +
+  "Use a literal absolute path (spell out the home directory) or a relative path from the shell working directory.";
+
+function managerShareCall(command, nativeWindows) {
+  if (nativeWindows || !STANDALONE_SHARE.test(command)) return null;
+  const [, group, operation, source, out, destination, ...extra] = shlex(command, true);
+  if (group === "help" && operation === "share" && source === undefined) return { help: true };
+  if (group !== "share") return null;
+  if ([undefined, "help", "--help", "-h"].includes(operation) && source === undefined) return { help: true };
+  if (!source || !["put", "get"].includes(operation)) return null;
+  if (out === undefined && ["--help", "-h"].includes(source)) return { help: true };
+  if (out === undefined || (operation === "get" && out === "--out" && destination && !extra.length)) {
+    return { operation, file: operation === "put" ? source : destination,
+      hasTilde: source.startsWith("~") || destination?.startsWith("~") };
+  }
+  return null;
+}
+
+function managerSharePathAllowed({ operation, file, hasTilde }, cwd) {
+  if (hasTilde) return false;
   try {
-    const [, group, operation, source, out, destination, ...extra] = shlex(command, true, false);
-    if (group === "help") return operation === "share" && source === undefined;
-    if (group !== "share") return false;
-    if ([undefined, "help", "--help", "-h"].includes(operation)) return source === undefined;
-    if (!source || !["put", "get"].includes(operation)) return false;
-    return out === undefined || (operation === "get" && out === "--out" && Boolean(destination) && !extra.length);
-  } catch { return false; }
+    const expected = path.join(fs.realpathSync.native(os.homedir()), ".local", "share", "agent-workbench", "share");
+    const root = fs.realpathSync.native(expected);
+    if (root !== expected) return false;
+    const workingDirectory = fs.realpathSync.native(cwd);
+    const filename = file === undefined ? undefined : path.resolve(workingDirectory, file);
+    const parent = filename === undefined ? workingDirectory : fs.realpathSync.native(path.dirname(filename));
+    const relative = path.relative(root, parent);
+    if (path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep) ||
+        !fs.statSync(parent).isDirectory()) return false;
+    if (filename === undefined) return true;
+    const entry = fs.lstatSync(path.join(parent, path.basename(filename)), { throwIfNoEntry: false });
+    return operation === "put" ? entry?.isFile() === true : entry === undefined;
+  } catch {
+    return false;
+  }
 }
 
 // A single argv-style command. Quoted text may contain shell punctuation, but
@@ -2218,7 +2247,11 @@ async function main() {
     const localRead = (nativeWindowsShell ? WINDOWS_READS : LOCAL_READS).has(standaloneProgram);
     const managerGoalCommand = mainLoop && !workerContext && standaloneProgram === "ostrom-goal";
     const managerPilotCommand = mainLoop && !workerContext && isShell && isManagerPilotCommand(shellCommand, nativeWindowsShell);
-    const managerShareCommand = mainLoop && !workerContext && isShell && isManagerShareCommand(shellCommand, nativeWindowsShell);
+    const managerShareCommand = mainLoop && !workerContext && isShell && managerShareCall(shellCommand, nativeWindowsShell);
+    if (managerShareCommand && !managerShareCommand.help && !managerSharePathAllowed(managerShareCommand, callCwd)) {
+      emitPreToolUse("deny", SHARE_PATH_REASON, RULE.managerSharePath);
+      return;
+    }
     const managerGithubRead = mainLoop && !workerContext && isShell && isOneShotGithubRead(shellCommand);
     if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand && !managerGithubRead &&
         !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) && !managerPilotCommand && !managerShareCommand && !localRead) {
@@ -2227,7 +2260,8 @@ async function main() {
       else emitPreToolUse("deny", "Enrolled Codex Managers need `Manager work approval: <link>` at the start " +
         "of the turn for other shell work. Allowed standalone commands are cat, grep, head, ls, pwd, tail, wc, ostrom-goal, " +
         "awb or agent-workbench with workers, status [--json], version, lanes [--json], ops thermal now, or escalate, " +
-        "awb pilot dispatch|handback and awb share put|get with literal arguments, and gh pr view/checks/list, gh issue view/list, gh run view/list, or read-only gh api. " +
+        "awb pilot dispatch|handback and awb share put|get with literal paths inside ~/.local/share/agent-workbench/share/, " +
+        "and gh pr view/checks/list, gh issue view/list, gh run view/list, or read-only gh api. " +
         "A verified standalone codex exec -s read-only invocation can dispatch a Worker. " +
         "Use a single command without pipes or &&. Send shell work such as rg or git to an L1/L2 Worker.", RULE.codexShellApproval);
       return;

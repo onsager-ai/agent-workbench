@@ -442,16 +442,25 @@ The [Worker dispatch and hand-back contract](../skills/orchestrate-harnesses/ref
 
 `awb share` transfers files on Linux and macOS using Node.js. Use the standalone `awb` or `agent-workbench` command from the `@onsager/awb` npm package, or either launcher installed by Workbench setup. The npm command also works without installed Workbench skills. Run `awb help share` for usage.
 
-Each host needs a regular, nonsymlink `~/.config/agent-workbench/share.json` owned by the CLI user with mode `0600`. Set the four JSON strings `endpoint` (the account's HTTPS R2 S3 origin, without a path), `bucket` (a private R2 bucket), `accessKeyId`, and `secretAccessKey`. Use credentials scoped to the bucket and keep the file out of source control. SigV4 uses region `auto` and service `s3`.
+Each host needs an owner-controlled `~/.config/agent-workbench` directory with mode `0700` and a regular `share.json` with mode `0600`. Both must belong to the CLI user. Place the file directly in the directory and keep both free of symlinks. Set the four JSON strings `endpoint` (the account's HTTPS R2 S3 origin, without a path), `bucket` (a private R2 bucket), `accessKeyId`, and `secretAccessKey`. Use credentials scoped to the bucket and keep the file out of source control. SigV4 uses region `auto` and service `s3`.
+
+For Managers, create the fixed staging directory before transferring and use it for both uploads and downloads. Run these setup commands in your own shell. Keep the staging directory and its subdirectories under your control.
+
+```sh
+mkdir -p -m 700 "$HOME/.local/share/agent-workbench/share"
+cd "$HOME/.local/share/agent-workbench/share"
+```
+
+Run each transfer as a standalone command. Use a literal relative path from the shell working directory or spell out the absolute path. With `--out` omitted, run the download from within the staging directory.
 
 ```sh
 awb share put 'report.pdf'
-awb share get '<id-or-presigned-url>' --out 'report.pdf'
+awb share get '<id>' --out 'received-report.pdf'
 ```
 
-Put uploads up to 50,000,000 bytes and prints one JSON object with `id`, `url`, `sha256`, and `size`. The URL grants access for 15 minutes and should be kept private. Share the opaque ID when both hosts are configured for the same bucket.
+Put uploads up to 50,000,000 bytes and prints one JSON object with `id`, `url`, `sha256`, and `size`. The URL is a bearer credential that grants access for 15 minutes. Passing the URL as a command argument makes it visible in command activity. Prefer the opaque ID when both hosts are configured for the same bucket.
 
-Get verifies the SHA-256 stored in the object's R2 metadata and prints `id`, `path`, `sha256`, and `size`. The target is a new private file, with the ID as the filename in the current directory when `--out` is omitted. Use an existing, trusted destination directory. The bucket's lifecycle controls object retention. A 30-day expiry comes from a bucket lifecycle rule administered by the operator.
+Get verifies the SHA-256 stored in the object's R2 metadata to detect corruption and prints `id`, `path`, `sha256`, and `size`. Anyone with bucket write access controls both the object bytes and its metadata. The target is a new private file, with the ID as the filename in the current directory when `--out` is omitted. Use an existing, trusted destination directory. The bucket's lifecycle controls object retention. A 30-day expiry comes from a bucket lifecycle rule administered by the operator.
 
 ### Pilot telemetry commands
 
