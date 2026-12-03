@@ -221,9 +221,15 @@ async function hookUpgrade(tmp, env, release64, release65) {
       }
       fs.unlinkSync(workersPath);
       const [hooksBefore, configBefore, , sharedBefore] = files();
-      assertNativeReview(awb(".", "install", "--from-setup"));
+      const upgradeOutput = awb(".", "install", "--from-setup");
+      assertNativeReview(upgradeOutput);
+      if (scenario === "stock") {
+        assert.equal(upgradeOutput.split(/\r?\n/).filter((line) => /^\d+ ok$/.test(line)).length, 1,
+          "Stock first-upgrade install must print exactly one status summary");
+      }
       assert.deepEqual(fs.readFileSync(codexHooks), hooksBefore);
       assert.deepEqual(fs.readFileSync(codexSettings), configBefore);
+      if (scenario === "stock") assert.equal(trustTables(fs.readFileSync(codexSettings)), trustTables(configBefore));
       assert.notDeepEqual(fs.readFileSync(shared), sharedBefore);
       assert.equal(fs.existsSync(workersPath), true);
       const upgradedState = readJson(statePath);
@@ -235,9 +241,6 @@ async function hookUpgrade(tmp, env, release64, release65) {
         const pending = fs.readFileSync(codexSettings);
         const setupOutput = awb(".", "setup", "--skills-cmd", skillsCmd);
         assertNativeReview(setupOutput);
-        assert.equal(setupOutput.match(/^\d+ ok$/gm)?.length, 1, "Stock first-upgrade setup must print exactly one status summary");
-        assert.equal(setupOutput.match(/Open \/hooks in Codex to review awb's hook registrations\./g)?.length, 1,
-          "Stock first-upgrade setup must print exactly one /hooks instruction");
         const configured = fs.readFileSync(codexSettings);
         assert.deepEqual(readJson(codexHooks), installed);
         assert.deepEqual(configured, pending);
