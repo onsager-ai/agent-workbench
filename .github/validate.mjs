@@ -47,14 +47,39 @@ function copiedSkills(directory, found = new Set()) {
   return found;
 }
 
-function hookSmoke(home, env) {
+function discoverSkills(env) {
+  const output = npm("npx", ["--yes", "skills@1.7.4", "add", process.cwd(), "--list"], { env });
+  process.stdout.write(output);
+  for (const skill of skills) assert.ok(output.includes(skill), `skills CLI did not discover ${skill}`);
+}
+
+function installedCli(tmp, tarball, env) {
+  const project = path.join(tmp, "project");
+  const home = path.join(tmp, "hook smoke's % home");
+  fs.mkdirSync(project);
+  fs.mkdirSync(home);
+  fs.writeFileSync(path.join(project, "package.json"), JSON.stringify({ private: true }));
+  npm("npm", ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", path.resolve(tarball)],
+    { cwd: project, env });
+  const pkg = path.join(project, "node_modules", "@onsager", "awb");
+  const manifest = JSON.parse(fs.readFileSync(path.join(pkg, "package.json"), "utf8"));
+  const entry = path.join(pkg, manifest.bin.awb);
+  const options = { cwd: project, env };
+  const version = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+  assert.equal(run(process.execPath, [entry, "--home", home, "--version"], options).trim(), version);
+  assert.match(run(process.execPath, [entry, "--home", home, "help", "share"], options), /Usage: awb share put/);
+  return { entry, home, project };
+}
+
+function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
   for (const key of ["AGENT_WORKBENCH_STATE_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "T3CODE_HOME", "T3CODE_THREAD_ID"]) {
     delete env[key];
   }
   fs.cpSync("skills", path.join(home, ".agents", "skills"), { recursive: true });
   fs.mkdirSync(path.join(home, ".codex"));
-  run(process.execPath, ["bin/awb.mjs", "install"], { env });
-  const status = JSON.parse(run(process.execPath, ["bin/awb.mjs", "status", "--json"], { env }));
+  const awb = (...args) => run(process.execPath, [path.resolve(entry), ...args], { cwd: project, env });
+  awb("install");
+  const status = JSON.parse(awb("status", "--json"));
   assert.equal(status.hooks[".*"], "applied");
   assert.equal(status.codex_hooks["^exec_command$"], "applied");
 
@@ -66,12 +91,12 @@ function hookSmoke(home, env) {
   const codexTool = windows ? "PowerShell" : "exec_command";
   const read = windows ? "Get-Location" : "pwd";
   const write = windows ? "Set-Content smoke.txt value" : "touch smoke.txt";
-  const session = { cwd: home, session_id: "hook-smoke", turn_id: "smoke-turn" };
+  const session = { cwd: project, session_id: "hook-smoke", turn_id: "smoke-turn" };
   fs.writeFileSync(path.join(home, ".local", "state", "agent-workbench", "codex-managers.json"),
     JSON.stringify({ sessions: [session.session_id] }));
 
   function call(handler, payload, powershell = false) {
-    const options = { cwd: home, env, input: JSON.stringify({ ...session, ...payload }), timeout: 30_000 };
+    const options = { cwd: project, env, input: JSON.stringify({ ...session, ...payload }), timeout: 30_000 };
     const { command, args } = handler;
     if (args) return run(command, args, options); // Claude Code exec form.
     if (!windows) return run("/bin/sh", ["-c", command], options);
@@ -313,8 +338,11 @@ if (check === "tests") {
     const env = { ...process.env, npm_config_cache: path.join(tmp, "npm-cache") };
     if (check === "hook-upgrade") {
       await hookUpgrade(tmp, env, ...process.argv.slice(3));
-    } else if (check === "package") {
-      const output = npm("npm", ["pack", "--json", "--pack-destination", tmp], { env });
+    } else if (check === "pack") {
+      const destination = path.resolve(process.argv[3]);
+      const directory = path.dirname(destination);
+      fs.mkdirSync(directory, { recursive: true });
+      const output = npm("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", directory], { env });
       const [tarball] = JSON.parse(output);
       const files = tarball.files.map((item) => item.path).sort();
       const expected = [
@@ -328,11 +356,16 @@ if (check === "tests") {
         "skills/workbench-setup/scripts/thermal",
       ];
       assert.deepEqual(files, expected.sort());
-      npm("npm", ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund",
-        "--prefix", tmp, path.join(tmp, tarball.filename)], { env });
-      const entry = path.join(tmp, "node_modules", "@onsager", "awb", "bin", "awb.mjs");
-      const help = run(process.execPath, [entry, "--home", tmp, "help", "share"], { env });
-      assert.match(help, /Usage: awb share put/);
+      fs.renameSync(path.join(directory, tarball.filename), destination);
+    } else if (check === "packed-cli" || check === "packed-smoke") {
+      const { entry, home, project } = installedCli(tmp, process.argv[3], env);
+      if (check === "packed-smoke") {
+        env.HOME = home;
+        env.USERPROFILE = home;
+        discoverSkills(env);
+        // Skills ship separately from the npm bootstrap. Use the same checkout as the pack job.
+        hookSmoke(home, env, entry, project);
+      }
     } else {
       const home = path.join(tmp, check === "hook-smoke" ? "hook smoke's % home" : "home");
       fs.mkdirSync(home);
@@ -342,9 +375,7 @@ if (check === "tests") {
       if (check === "hook-smoke") {
         hookSmoke(home, env);
       } else if (check === "discovery") {
-        const output = npm("npx", [...args, "--list"], { env });
-        process.stdout.write(output);
-        for (const skill of skills) assert.ok(output.includes(skill), `skills CLI did not discover ${skill}`);
+        discoverSkills(env);
       } else if (check === "copy") {
         const project = path.join(tmp, "project");
         fs.mkdirSync(project);

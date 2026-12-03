@@ -30,15 +30,30 @@ jobs:
           node-version: '22.20'
       - name: Run retained tests
         run: node .github/validate.mjs tests
-      - name: Verify npm package contents
-        run: node .github/validate.mjs package
+      - name: Pack npm tarball and verify contents
+        run: node .github/validate.mjs pack ci-package/awb.tgz
+      - name: Verify installed npm CLI
+        if: github.event_name != 'pull_request' || matrix.os != 'ubuntu-latest'
+        run: node .github/validate.mjs packed-cli ci-package/awb.tgz
       - name: Verify skill discovery
+        if: github.event_name != 'pull_request' || matrix.os != 'ubuntu-latest'
         run: node .github/validate.mjs discovery
       - name: Verify project-local copy installation
         run: node .github/validate.mjs copy
       - name: Verify installed Claude Code and Codex hooks
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || matrix.os != 'ubuntu-latest') }}
         run: node .github/validate.mjs hook-smoke
+      - name: Download and verify Duhem v0.9.7
+        if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-latest'
+        run: |
+          archive="$RUNNER_TEMP/duhem-0.9.7-linux-x64.tar.gz"
+          curl --fail --silent --show-error --location --output "$archive" \
+            https://github.com/onsager-ai/duhem/releases/download/v0.9.7/duhem-0.9.7-linux-x64.tar.gz
+          printf '%s  %s\n' '17917df93f0a7eccdba393de32e9114a44a854851f7ae0c0b735c4d41b21095a' "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" ./duhem
+      - name: Verify packed AWB with Duhem
+        if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-latest'
+        run: '"$RUNNER_TEMP/duhem" run .duhem/packed-awb.yml'
       - uses: actions/checkout@v4
         with:
           repository: onsager-ai/agent-workbench
