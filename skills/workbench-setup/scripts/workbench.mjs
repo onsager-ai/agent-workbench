@@ -2351,7 +2351,7 @@ export class Setup {
     }
     if (this.isRealHome && !onPath) this.printPathHint(name);
     refreshAntigravityWorkspaces(this, { skipWorkspace });
-    if (fromSetup && !preserveCodex) this.status({ internalSetup: true });
+    if (fromSetup) this.status({ internalSetup: true });
     if (preserveCodex || (fromSetup && needsTrust)) {
       console.log("Open /hooks in Codex to review awb's hook registrations.");
     }

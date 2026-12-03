@@ -233,8 +233,14 @@ async function hookUpgrade(tmp, env, release64, release65) {
 
       if (scenario === "stock") {
         const pending = fs.readFileSync(codexSettings);
-        assertNativeReview(awb(".", "setup", "--skills-cmd", skillsCmd));
+        const setupOutput = awb(".", "setup", "--skills-cmd", skillsCmd);
+        assertNativeReview(setupOutput);
+        assert.equal(setupOutput.match(/^\d+ ok$/gm)?.length, 1, "Stock first-upgrade setup must print exactly one status summary");
+        assert.equal(setupOutput.match(/Open \/hooks in Codex to review awb's hook registrations\./g)?.length, 1,
+          "Stock first-upgrade setup must print exactly one /hooks instruction");
         const configured = fs.readFileSync(codexSettings);
+        assert.deepEqual(readJson(codexHooks), installed);
+        assert.deepEqual(configured, pending);
         assert.equal(trustTables(configured), trustTables(pending));
 
         const modifiedTrust = tables[combinedIndex].replace(/trusted_hash = "[^"]+"/, 'trusted_hash = "sha256:changed"');
