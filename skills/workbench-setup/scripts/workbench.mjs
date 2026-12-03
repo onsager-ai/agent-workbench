@@ -15,6 +15,7 @@ import { Conflict, homeEnvironment, NOT_INSTALLED, npmInvocation, runFixedComman
 import { runPrune } from "./prune.mjs";
 import { escalateHelp, runEscalate } from "./escalate.mjs";
 import { runPilot } from "./pilot.mjs";
+import { runShare, shareHelp } from "./share.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
@@ -2861,6 +2862,7 @@ const COMMANDS = {
   ops: "Run host operations",
   escalate: "Prepare an escalation for the Chief PM",
   pilot: "Record pilot dispatch and handback telemetry",
+  share: "Transfer files through a private R2 bucket",
   version: "Print the installed Agent Workbench version",
 };
 const USAGE = "usage: awb [--home HOME] [--skills-cmd SKILLS_CMD] [--cwd CWD] " +
@@ -2894,7 +2896,7 @@ function parseArguments(argv) {
       fail(`unrecognized arguments: ${argv[index]}`);
     } else if (options.command === undefined) {
       options.command = flag;
-      if (["ops", "prune", "escalate", "pilot"].includes(flag)) {
+      if (["ops", "prune", "escalate", "pilot", "share"].includes(flag)) {
         options.subcommandArgs = argv.slice(index + 1);
         break;
       }
@@ -2930,6 +2932,8 @@ function printHelp(command) {
     console.log(escalateHelp);
   } else if (command === "pilot") {
     runPilot(["--help"], os.homedir());
+  } else if (command === "share") {
+    console.log(shareHelp);
   } else if (!command) {
     console.log(`${USAGE}\n\nCommands:`);
     for (const [name, description] of Object.entries(COMMANDS)) console.log(`  ${name.padEnd(10)} ${description}`);
@@ -2956,6 +2960,7 @@ export function main(argv = process.argv.slice(2)) {
     if (args.command === "prune") return runPrune(args.subcommandArgs);
     if (args.command === "escalate") return runEscalate(args.subcommandArgs, { home: args.home });
     if (args.command === "pilot") return runPilot(args.subcommandArgs, args.home);
+    if (args.command === "share") return runShare(args.subcommandArgs, args.home);
     if (args.command === "ops") {
       const home = path.resolve(args.home);
       if ([undefined, "help", "--help", "-h"].includes(args.subcommandArgs[0])) {

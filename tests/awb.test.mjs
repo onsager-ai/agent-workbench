@@ -104,6 +104,21 @@ test("setup and version help exit without running setup or printing the version"
   assert.doesNotMatch(version.stdout, new RegExp(packageVersion.replaceAll(".", "\\.")));
 });
 
+test("npm CLI exposes share and handles a missing configuration without installed skills", (t) => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+  for (const args of [["help", "share"], ["share", "--help"]]) {
+    const result = run(f.home, args, f.env);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Usage: awb share put/);
+  }
+  const result = run(f.home, ["share", "put", "file"], f.env);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /awb share: .*share\.json|awb share: share requires POSIX/);
+  assert.equal(fs.existsSync(path.join(f.home, ".agents")), false);
+});
+
 test("pilot commands append exact dispatch and handback JSONL records and reject invalid input before writing", (t) => {
   const f = fixture();
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));

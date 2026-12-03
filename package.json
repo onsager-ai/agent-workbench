@@ -22,6 +22,7 @@
     "skills/workbench-setup/scripts/prune.mjs",
     "skills/workbench-setup/scripts/ops.mjs",
     "skills/workbench-setup/scripts/pilot.mjs",
+    "skills/workbench-setup/scripts/share.mjs",
     "skills/workbench-setup/scripts/thermal"
   ],
   "publishConfig": {

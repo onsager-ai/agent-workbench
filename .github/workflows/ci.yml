@@ -53,6 +53,13 @@ jobs:
           persist-credentials: false
       - name: Verify Codex hook trust across released installer upgrades
         run: node .github/validate.mjs hook-upgrade .ci-awb-v0.2.64 .ci-awb-v0.2.65
+      - uses: actions/setup-node@v4
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          node-version: '24'
+      - name: Verify share transfers on Node 24
+        if: matrix.os == 'ubuntu-latest'
+        run: node --test tests/share.test.mjs
 
   expo-starter:
     name: Expo starter (${{ matrix.platform }})

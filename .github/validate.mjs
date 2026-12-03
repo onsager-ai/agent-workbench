@@ -314,18 +314,25 @@ if (check === "tests") {
     if (check === "hook-upgrade") {
       await hookUpgrade(tmp, env, ...process.argv.slice(3));
     } else if (check === "package") {
-      const output = npm("npm", ["pack", "--dry-run", "--json"], { env });
-      const files = JSON.parse(output)[0].files.map((item) => item.path).sort();
+      const output = npm("npm", ["pack", "--json", "--pack-destination", tmp], { env });
+      const [tarball] = JSON.parse(output);
+      const files = tarball.files.map((item) => item.path).sort();
       const expected = [
         "LICENSE", "README.md", "README.zh-CN.md", "bin/awb.mjs", "bin/prune.mjs", "package.json",
         "skills/workbench-setup/scripts/cli.mjs",
         "skills/workbench-setup/scripts/escalate.mjs",
         "skills/workbench-setup/scripts/pilot.mjs",
+        "skills/workbench-setup/scripts/share.mjs",
         "skills/workbench-setup/scripts/prune.mjs",
         "skills/workbench-setup/scripts/ops.mjs",
         "skills/workbench-setup/scripts/thermal",
       ];
       assert.deepEqual(files, expected.sort());
+      npm("npm", ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund",
+        "--prefix", tmp, path.join(tmp, tarball.filename)], { env });
+      const entry = path.join(tmp, "node_modules", "@onsager", "awb", "bin", "awb.mjs");
+      const help = run(process.execPath, [entry, "--home", tmp, "help", "share"], { env });
+      assert.match(help, /Usage: awb share put/);
     } else {
       const home = path.join(tmp, check === "hook-smoke" ? "hook smoke's % home" : "home");
       fs.mkdirSync(home);

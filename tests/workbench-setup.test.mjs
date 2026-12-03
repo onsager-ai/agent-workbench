@@ -586,6 +586,13 @@ describe("workbench setup", () => {
     assert.equal(pilot.status, 0, pilot.stderr);
     assert.equal(pilot.stdout, "");
     assert.equal(JSON.parse(fs.readFileSync(path.join(f.state, "pilot-events.jsonl"), "utf8")).event, "dispatch");
+    const shareHelp = runLauncher(f.launcher, ["help", "share"], { encoding: "utf8", env });
+    assert.equal(shareHelp.status, 0, shareHelp.stderr);
+    assert.match(shareHelp.stdout, /Usage: awb share put/);
+    const share = runLauncher(f.launcher, ["share", "get", "invalid"], { encoding: "utf8", env });
+    assert.equal(share.status, 1);
+    assert.equal(share.stdout, "");
+    assert.match(share.stderr, /awb share: .*share\.json|awb share: share requires POSIX/);
     const result = runLauncher(f.launcher, ["status", "--json"], { encoding: "utf8", env });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(JSON.parse(result.stdout).private_bytes, 0);

@@ -1854,6 +1854,20 @@ function isManagerPilotCommand(command, nativeWindows) {
   } catch { return false; }
 }
 
+function isManagerShareCommand(command, nativeWindows) {
+  if (nativeWindows || /[\r\n]/.test(command)) return false;
+  const program = STANDALONE_SHELL.exec(command)?.[1];
+  if (program !== "awb" && program !== "agent-workbench") return false;
+  try {
+    const [, group, operation, source, out, destination, ...extra] = shlex(command, true, false);
+    if (group === "help") return operation === "share" && source === undefined;
+    if (group !== "share") return false;
+    if ([undefined, "help", "--help", "-h"].includes(operation)) return source === undefined;
+    if (!source || !["put", "get"].includes(operation)) return false;
+    return out === undefined || (operation === "get" && out === "--out" && Boolean(destination) && !extra.length);
+  } catch { return false; }
+}
+
 // A single argv-style command. Quoted text may contain shell punctuation, but
 // the shell must not be able to run another command or change its redirections.
 const STANDALONE_SHELL_WORD = String.raw`(?:[^ \t\r\n'"\\$\x60<>;&|()*?\[\]{}#!]|\\[^\r\n]|'[^']*'|"(?:[^"\\$\x60]|\\[^\r\n])*")`;
@@ -1883,7 +1897,10 @@ function mutatingBash(command, allowMemoryRedirect = false) {
     if (argv && MUTATING_GIT.has(argv[0])) return true;
     const [executable, operation, ...args] = statement;
     const program = executableName(executable);
+    const shareTransfer = ["awb", "agent-workbench"].includes(program) &&
+      statement.some((word, index) => index > 0 && word === "share" && ["put", "get"].includes(statement[index + 1]));
     if (["tee", "rm", "mv", "cp", "mkdir", "touch", "chmod"].includes(program) ||
+        shareTransfer ||
         program === "ostrom-goal" ||
         (program === "sed" && words.some((word) => word === "-i" || word.startsWith("-i"))) ||
         (["npm", "pnpm", "yarn"].includes(program) && ["install", "publish"].includes(operation)) ||
@@ -2201,15 +2218,16 @@ async function main() {
     const localRead = (nativeWindowsShell ? WINDOWS_READS : LOCAL_READS).has(standaloneProgram);
     const managerGoalCommand = mainLoop && !workerContext && standaloneProgram === "ostrom-goal";
     const managerPilotCommand = mainLoop && !workerContext && isShell && isManagerPilotCommand(shellCommand, nativeWindowsShell);
+    const managerShareCommand = mainLoop && !workerContext && isShell && isManagerShareCommand(shellCommand, nativeWindowsShell);
     const managerGithubRead = mainLoop && !workerContext && isShell && isOneShotGithubRead(shellCommand);
     if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand && !managerGithubRead &&
-        !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) && !managerPilotCommand && !localRead) {
+        !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) && !managerPilotCommand && !managerShareCommand && !localRead) {
       const [shellReason, shellRule] = classifyBash(shellCommand, shellEvent, false, nativeWindowsShell);
       if (shellReason) emitPreToolUse("deny", shellReason, shellRule);
       else emitPreToolUse("deny", "Enrolled Codex Managers need `Manager work approval: <link>` at the start " +
         "of the turn for other shell work. Allowed standalone commands are cat, grep, head, ls, pwd, tail, wc, ostrom-goal, " +
         "awb or agent-workbench with workers, status [--json], version, lanes [--json], ops thermal now, or escalate, " +
-        "and awb or agent-workbench pilot dispatch|handback with literal arguments, and gh pr view/checks/list, gh issue view/list, gh run view/list, or read-only gh api. " +
+        "awb pilot dispatch|handback and awb share put|get with literal arguments, and gh pr view/checks/list, gh issue view/list, gh run view/list, or read-only gh api. " +
         "A verified standalone codex exec -s read-only invocation can dispatch a Worker. " +
         "Use a single command without pipes or &&. Send shell work such as rg or git to an L1/L2 Worker.", RULE.codexShellApproval);
       return;
@@ -2378,7 +2396,7 @@ async function main() {
         reason = managerGateReason(agyStateWrite ? tool : `${tool} to ${filePath || "a file"}`, stateFile);
       }
     }
-    if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand && !managerGithubRead && !managerPilotCommand &&
+    if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand && !managerGithubRead && !managerPilotCommand && !managerShareCommand &&
         (host !== "claude" || nativeWindowsShell || mutatingBash(shellCommand, true))) {
       decision = "deny";
       rule = RULE.managerShellWrite;

@@ -8,6 +8,7 @@ import { runPrune } from "../skills/workbench-setup/scripts/prune.mjs";
 import { runOps } from "../skills/workbench-setup/scripts/ops.mjs";
 import { runEscalate } from "../skills/workbench-setup/scripts/escalate.mjs";
 import { runPilot } from "../skills/workbench-setup/scripts/pilot.mjs";
+import { runShare } from "../skills/workbench-setup/scripts/share.mjs";
 
 const commands = ["install", "update", "status", "lanes", "trust", "uninstall", "workers", "ops"];
 const usage = `Usage: awb <command> [options]
@@ -25,6 +26,7 @@ Commands:
   ops        Run host operations
   escalate   Prepare an escalation for the Chief PM
   pilot      Record pilot dispatch and handback telemetry
+  share      Transfer files through a private R2 bucket
   version    Show the awb version
   help       Show this help`;
 
@@ -40,6 +42,8 @@ for (let i = 0; i < argv.length; i += 1) {
     process.exit(runEscalate(argv.slice(i + 1), { home }));
   } else if (!args.length && argv[i] === "pilot") {
     process.exit(runPilot(argv.slice(i + 1), home));
+  } else if (!args.length && argv[i] === "share") {
+    process.exit(await runShare(argv.slice(i + 1), home));
   } else if (!args.length && argv[i] === "ops") {
     args.push(...argv.slice(i));
     break;
@@ -106,6 +110,7 @@ if (command === "help" || command === "--help" || command === "-h") {
   if (topic === "prune") process.exit(runPrune(["--help"]));
   if (topic === "escalate") process.exit(runEscalate(["--help"]));
   if (topic === "pilot") process.exit(runPilot(["--help"], home));
+  if (topic === "share") process.exit(await runShare(["--help"], home));
   if ([...commands, "setup", "version"].includes(topic) && pathExists(script)) {
     process.exit(runWorkbench([topic, "--help"]));
   }

@@ -438,6 +438,21 @@ Workers use a [report checklist](../skills/orchestrate-harnesses/references/work
 
 The [Worker dispatch and hand-back contract](../skills/orchestrate-harnesses/references/manager.md#worker-dispatch-and-hand-back-contract) keeps attempt bookkeeping out of Worker briefs and replies. Record it locally after `delegate_task` returns with `awb pilot dispatch` and `awb pilot handback`; see [Pilot telemetry commands](#pilot-telemetry-commands).
 
+### Private file transfers
+
+`awb share` transfers files on Linux and macOS using Node.js. Use the standalone `awb` or `agent-workbench` command from the `@onsager/awb` npm package, or either launcher installed by Workbench setup. The npm command also works without installed Workbench skills. Run `awb help share` for usage.
+
+Each host needs a regular, nonsymlink `~/.config/agent-workbench/share.json` owned by the CLI user with mode `0600`. Set the four JSON strings `endpoint` (the account's HTTPS R2 S3 origin, without a path), `bucket` (a private R2 bucket), `accessKeyId`, and `secretAccessKey`. Use credentials scoped to the bucket and keep the file out of source control. SigV4 uses region `auto` and service `s3`.
+
+```sh
+awb share put 'report.pdf'
+awb share get '<id-or-presigned-url>' --out 'report.pdf'
+```
+
+Put uploads up to 50,000,000 bytes and prints one JSON object with `id`, `url`, `sha256`, and `size`. The URL grants access for 15 minutes and should be kept private. Share the opaque ID when both hosts are configured for the same bucket.
+
+Get verifies the SHA-256 stored in the object's R2 metadata and prints `id`, `path`, `sha256`, and `size`. The target is a new private file, with the ID as the filename in the current directory when `--out` is omitted. Use an existing, trusted destination directory. The bucket's lifecycle controls object retention. A 30-day expiry comes from a bucket lifecycle rule administered by the operator.
+
 ### Pilot telemetry commands
 
 `awb pilot dispatch` and `awb pilot handback` append one JSONL event to `~/.local/state/agent-workbench/pilot-events.jsonl` (or the selected `--home` state directory). The installed `awb` and `agent-workbench` launchers support both commands.

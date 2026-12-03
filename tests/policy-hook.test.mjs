@@ -3743,6 +3743,39 @@ describe("policy hook", () => {
       assert.match(workerMutation.permissionDecisionReason, /Read-only Workers cannot edit files or run shell commands that change files or state/);
     });
 
+    test("share transfer gets a standalone Manager allowance and remains a write for read-only Workers", () => {
+      enrol("manager");
+      const url = "https://example.invalid/bucket/id?X-Amz-Expires=900&X-Amz-Signature=fake";
+      for (const command of [
+        "awb share put 'report (draft).txt'",
+        `agent-workbench share get '${url}' --out 'report & notes.txt'`,
+        `awb share get "${url}"`,
+        "awb help share",
+      ]) {
+        prompt("manager");
+        assert.equal(bash("manager", command), null, command);
+      }
+      for (const command of [
+        "awb share put test && pwd",
+        "awb share put test > log.txt",
+        `awb share get ${url}`,
+        'awb share put "$(pwd)"',
+        "awb share get ID; pwd",
+        "awb share get ID | cat",
+        "awb share put test\npwd",
+        "awb share put test extra",
+        "awb --home other share put test",
+      ]) {
+        prompt("manager");
+        assert.match(bash("manager", command).permissionDecisionReason, /Manager work approval/, command);
+      }
+      for (const command of ["awb share put test", "agent-workbench share get test",
+        "awb --home other share get test", "./awb share get test"]) {
+        const result = bash("manager", command, { agent_id: "read-only-worker", agent_type: "haiku-review" });
+        assert.match(result.permissionDecisionReason, /Read-only Workers cannot edit files or run shell commands/, command);
+      }
+    });
+
     test("enrolled Codex Managers can prepare escalations with standalone read-only commands", () => {
       enrol("manager");
       prompt("manager");
