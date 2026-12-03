@@ -134,6 +134,7 @@ if (check === "tests") {
         "LICENSE", "README.md", "README.zh-CN.md", "bin/awb.mjs", "bin/prune.mjs", "package.json",
         "skills/workbench-setup/scripts/cli.mjs",
         "skills/workbench-setup/scripts/escalate.mjs",
+        "skills/workbench-setup/scripts/pilot.mjs",
         "skills/workbench-setup/scripts/prune.mjs",
         "skills/workbench-setup/scripts/ops.mjs",
         "skills/workbench-setup/scripts/thermal",
