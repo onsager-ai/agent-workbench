@@ -3827,6 +3827,7 @@ describe("policy hook", () => {
         assert.equal(denied.permissionDecision, "deny", command);
         assert.match(denied.permissionDecisionReason, /~\/\.local\/share\/agent-workbench\/share\//, command);
       }
+      const canonicalHint = "Use the canonical `awb share put|get` from ~/.local/share/agent-workbench/share/.";
       for (const command of [
         `${installedScript} share get ${SHARE_ID}`,
         `node ${installedScript} share get ${SHARE_ID}`,
@@ -3849,8 +3850,11 @@ describe("policy hook", () => {
         for (const session of ["manager", "unenrolled"]) {
           const denied = runShare(session, command, staging);
           assert.equal(denied.permissionDecision, "deny", command);
-          assert.equal(denied.permissionDecisionReason,
-            "Use the canonical `awb share put|get` from ~/.local/share/agent-workbench/share/.", command);
+          assert.equal(denied.permissionDecisionReason.slice(0, canonicalHint.length), canonicalHint, command);
+          const enrolmentSuffix = session === "unenrolled"
+            ? " This top-level Codex session is not enrolled as a Manager. To use Manager rules, ask the harness owner to enrol session unenrolled."
+            : "";
+          assert.equal(denied.permissionDecisionReason.slice(canonicalHint.length), enrolmentSuffix, command);
         }
       }
       const outside = `awb share put ${shellQuote(config)}`;

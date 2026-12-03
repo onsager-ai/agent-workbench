@@ -458,6 +458,9 @@ awb share put 'report.pdf'
 awb share get '<id>' --out 'received-report.pdf'
 ```
 
+Aliases and variables can hide the launcher from this check. The Codex read-only sandbox and Claude read-only profiles enforce their own access rules.
+The hook errs on the side of denial. An ordinary command such as `ls awb share put` can be denied when its arguments look like a transfer.
+
 Put uploads up to 50,000,000 bytes and prints one JSON object with `id`, `url`, `sha256`, and `size`. Passing the URL as a command argument makes it visible in command activity. Prefer the opaque ID when both hosts are configured for the same bucket.
 The printed presigned URL is a bearer link valid for 15 minutes. Share it only with the intended recipient through T3 or agent messages and keep it out of public issues and PRs.
 
