@@ -118,141 +118,164 @@ function hookSmoke(home, env) {
 }
 
 async function hookUpgrade(tmp, env, release64, release65) {
+  if (process.platform !== "linux") {
+    console.log("The v0.2.65 Fleet layout was recorded on Linux.");
+    return;
+  }
   const previous = "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$";
   const combined = "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$";
-  const observation = "mcp__t3_code__t3_thread_(list|read)";
+  const classic = "mcp__t3_code__t3_thread_(list|read)";
   for (const key of ["AGENT_WORKBENCH_STATE_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "T3CODE_HOME", "T3CODE_THREAD_ID"]) {
     delete env[key];
   }
   const installer = "skills/workbench-setup/scripts/workbench.mjs";
   const old = await import(pathToFileURL(path.resolve(release64, installer)).href);
   const current = await import(pathToFileURL(path.resolve(installer)).href);
-  function identities(api, file, hooks) {
+  function identities(file, hooks) {
     return Object.entries(hooks).flatMap(([event, entries]) => entries.flatMap(({ matcher, hooks }, index) =>
-      hooks.map((handler, handlerIndex) => ({ key: api.codexHookKey(file, event, index, handlerIndex),
-        hash: api.codexHookHash(event, matcher, handler) }))));
+      hooks.map((handler, handlerIndex) => ({ key: old.codexHookKey(file, event, index, handlerIndex),
+        hash: old.codexHookHash(event, matcher, handler) }))));
   }
   const table = ({ key, hash }) => `\n[hooks.state.${JSON.stringify(key)}]\ntrusted_hash = ${JSON.stringify(hash)}\n`;
-  for (const scenario of ["direct", "shifted", "fleet", "missing-proof", "ambiguous-proof", "incomplete-proof",
-    "fleet-incomplete-proof", "fleet-mismatched-proof", "edited-combined", "duplicate-combined"]) {
-    const fleet = scenario.startsWith("fleet");
+  const early = ["schedule_task", "create_threads", "watch_pull_request", "t3_thread_configure"]
+    .map((tool) => "mcp__t3_code__" + tool);
+  const shiftedTail = ["^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$",
+    "^mcp__t3_code(?:_direct)?__t3_environment_(?:un)?link$", classic, combined];
+  for (const scenario of ["fleet", "stock", "foreign", "edited", "duplicate", "missing-entry", "missing-owner",
+    "missing-hash", "wrong-hash", "missing-stop-key", "extra-handler-key", "extra-classic-key"]) {
     const home = path.join(tmp, scenario);
     const skills = path.join(home, ".agents", "skills");
     const codex = path.join(home, ".codex");
     const file = path.join(codex, "hooks.json");
     const settings = path.join(codex, "config.toml");
-    const state = new current.Setup(home).statePath;
+    const { statePath, workersPath } = new current.Setup(home);
     const awb = (release, ...args) => run(process.execPath, [path.join(release, "bin/awb.mjs"), "--home", home, ...args],
       { env: { ...env, HOME: home, USERPROFILE: home } });
     const deploy = (release) => fs.cpSync(path.join(release, "skills"), skills, { recursive: true });
     const readHooks = () => JSON.parse(fs.readFileSync(file, "utf8"));
-    const writeHooks = (value) => fs.writeFileSync(file, JSON.stringify(value));
-    const ownership = () => JSON.parse(fs.readFileSync(state, "utf8")).codex_hooks;
+    const writeHooks = (hooks) => fs.writeFileSync(file, old.dumps(hooks, { indent: 2, ascii: false }) + "\n");
+    const ownership = () => JSON.parse(fs.readFileSync(statePath, "utf8")).codex_hooks;
     const statuses = (release) => JSON.parse(awb(release, "status", "--json")).codex_trust;
-    const allTrusted = (trust) => assert.ok(Object.values(trust).length && Object.values(trust).every((status) => status === "trusted"),
-      JSON.stringify(trust));
+    const files = () => [file, settings, statePath].map((target) => fs.readFileSync(target));
 
     fs.mkdirSync(codex, { recursive: true });
-    writeHooks({ note: "foreign configuration", hooks: { PreToolUse: [
-      { matcher: "^fixture-first$", hooks: [{ type: "command", command: "foreign-first" }] },
-    ] } });
-    deploy(release64);
-    assert.equal(awb(release64, "--version").trim(), "0.2.64");
-    awb(release64, "install");
-    const original = readHooks();
-    const list = original.hooks.PreToolUse;
-    const slot = list.findIndex(({ matcher }) => matcher === previous);
-    assert.ok(slot > 0);
-    list.push({ matcher: "^fixture-last$", hooks: [
-      { type: "command", command: "foreign-last-a" }, { type: "command", command: "foreign-last-b", timeout: 9 },
-    ] });
-    if (fleet) {
-      // The classic registration already existed at the end of Fleet's v0.2.64 list, without native trust.
-      list.push({ matcher: observation, hooks: list[slot].hooks });
-    } else if (scenario !== "direct") {
-      // Model a preexisting exact observation hook. v0.2.65 will only append its combined group.
-      list.splice(1, 0, { matcher: observation, hooks: list[slot].hooks });
-    }
-    writeHooks(original);
-    const originalBytes = fs.readFileSync(file);
-    const originalIdentities = identities(old, file, original.hooks);
-    const classicKey = old.codexHookKey(file, "PreToolUse", list.length - 1);
-    const trusted = fleet ? originalIdentities.filter(({ key }) => key !== classicKey) : originalIdentities;
-    fs.appendFileSync(settings, trusted.map(table).join(""));
-    const trust64 = statuses(release64);
-    allTrusted(trust64);
+    let originalBytes, originalOwners, trust64, classicGroup, trusted, classicKey;
+    if (scenario !== "stock") {
+      deploy(release64);
+      assert.equal(awb(release64, "--version").trim(), "0.2.64");
+      awb(release64, "install");
+      const original = readHooks();
+      const list = original.hooks.PreToolUse;
+      assert.equal(list[13].matcher, previous);
+      const policyHook = path.join(skills, "orchestrate-harnesses/scripts/policy-hook");
+      const command = [policyHook, "--host", "codex", "--workers", workersPath].map(old.shellQuote).join(" ");
+      assert.deepEqual(list[13].hooks, [{ type: "command", command, timeout: 30 }]);
+      list.splice(5, 4, ...list.slice(6, 9), list[5]);
+      assert.deepEqual(list.slice(5, 9).map(({ matcher }) => matcher), early);
+      classicGroup = { matcher: classic, hooks: list[13].hooks };
+      list.push(classicGroup);
+      assert.equal(list[18], classicGroup);
+      classicKey = old.codexHookKey(file, "PreToolUse", 18);
+      writeHooks(original);
+      originalBytes = fs.readFileSync(file);
+      trusted = identities(file, original.hooks).filter(({ key }) => key !== classicKey);
+      assert.deepEqual(trusted.map(({ key }) => key), [
+        ...Array.from({ length: 18 }, (_, index) => old.codexHookKey(file, "PreToolUse", index)),
+        old.codexHookKey(file, "Stop", 0), old.codexHookKey(file, "UserPromptSubmit", 0),
+      ]);
+      fs.appendFileSync(settings, trusted.map(table).join(""));
+      trust64 = statuses(release64);
+      assert.ok(Object.values(trust64).every((status) => status === "trusted"));
 
-    if (scenario !== "direct") {
-      deploy(release65);
-      assert.equal(awb(release65, "--version").trim(), "0.2.65");
-      awb(release65, "install");
-      const shifted = readHooks().hooks.PreToolUse;
-      const originalSlot = fleet ? slot : slot + 1;
-      const combinedEntry = { ...list[originalSlot], matcher: combined };
-      assert.deepEqual(shifted, [...list.filter(({ matcher }) => matcher !== previous), combinedEntry]);
-      const trust65 = statuses(release65);
-      assert.equal(trust65[combined], fleet ? "untrusted" : "modified");
-      assert.ok(Object.values(trust65).filter((status) => status === "modified").length >= 3);
-      const anchor = trusted.find(({ key }) => key === old.codexHookKey(file, "PreToolUse", originalSlot));
-      if (scenario === "missing-proof" || scenario === "incomplete-proof") {
-        const evidence = scenario === "missing-proof" ? anchor : trusted.find(({ key }) =>
-          key === old.codexHookKey(file, "PreToolUse", list.length - 1, 1));
-        const before = fs.readFileSync(settings, "utf8");
-        assert.ok(before.includes(table(evidence)));
-        fs.writeFileSync(settings, before.replace(table(evidence), ""));
-      } else if (scenario === "ambiguous-proof") {
-        fs.appendFileSync(settings, table({ ...anchor, key: old.codexHookKey(file, "PreToolUse", list.length + 2) }));
-      } else if (scenario === "fleet-incomplete-proof") {
-        fs.appendFileSync(settings, `\n[hooks.state.${JSON.stringify(classicKey)}]\n`);
-      } else if (scenario === "fleet-mismatched-proof") {
-        fs.appendFileSync(settings, table({ key: classicKey, hash: trusted[0].hash }));
-      } else if (scenario === "edited-combined" || scenario === "duplicate-combined") {
-        const savedOwners = ownership();
-        assert.deepEqual(savedOwners.filter(({ matcher }) => matcher === combined), [combinedEntry]);
-        const shiftedHooks = readHooks();
-        const edited = structuredClone(shiftedHooks);
-        if (scenario === "edited-combined") edited.hooks.PreToolUse.at(-1).hooks[0].command += " --edited";
-        else edited.hooks.PreToolUse.push(combinedEntry);
-        writeHooks(edited);
-        const before = fs.readFileSync(file);
-        const configBefore = fs.readFileSync(settings);
-        deploy(".");
-        const output = awb(".", "install");
-        assert.deepEqual(fs.readFileSync(file), before);
-        assert.deepEqual(fs.readFileSync(settings), configBefore);
-        assert.deepEqual(ownership(), savedOwners);
-        assert.match(output, /Review the v0\.2\.65 hooks with \/hooks in Codex/);
-        assert.equal(output.match(/\/hooks in Codex/g).length, 1);
-        if (scenario === "duplicate-combined") {
-          console.log(`Verified Codex hook upgrade (${scenario})`);
-          continue;
-        }
-        writeHooks(shiftedHooks);
-      }
+      // Reconstruct the classic hook's pre-existing ownership before the released upgrade reads it.
+      const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      originalOwners = state.codex_hooks;
+      originalOwners.splice(4, 0, classicGroup);
+      fs.writeFileSync(statePath, old.dumps(state, { indent: 2, sortKeys: true }) + "\n");
     }
-    const before = fs.readFileSync(file);
-    const configBefore = fs.readFileSync(settings);
-    deploy(".");
-    const output = awb(".", "install");
-    assert.deepEqual(fs.readFileSync(settings), configBefore);
-    if (scenario.endsWith("-proof")) {
-      assert.deepEqual(fs.readFileSync(file), before);
-      assert.equal(statuses(".")[combined], "modified");
-      assert.match(output, /Review the v0\.2\.65 hooks with \/hooks in Codex/);
+
+    deploy(release65);
+    assert.equal(awb(release65, "--version").trim(), "0.2.65");
+    awb(release65, "install");
+    const shifted = readHooks();
+    const list = shifted.hooks.PreToolUse;
+    if (scenario === "stock") {
+      assert.equal(list[4].matcher, classic);
+      assert.equal(list[14].matcher, combined);
+      assert.deepEqual(ownership().slice(0, 19), list);
+      fs.appendFileSync(settings, identities(file, shifted.hooks).map(table).join(""));
     } else {
-      assert.deepEqual(readHooks(), original);
-      const restoredIdentities = identities(current, file, readHooks().hooks);
-      assert.deepEqual(restoredIdentities, originalIdentities);
-      if (fleet) {
-        const savedHashes = new Map(trusted.map(({ key, hash }) => [key, hash]));
-        const untrusted = restoredIdentities.filter(({ key }) => !savedHashes.has(key));
-        const modified = restoredIdentities.filter(({ key, hash }) => savedHashes.has(key) && savedHashes.get(key) !== hash);
-        assert.deepEqual(untrusted.map(({ key }) => key), [classicKey]);
-        assert.equal(modified.length, 0);
-      }
-      assert.deepEqual(statuses("."), trust64);
-      assert.doesNotMatch(output, /\/hooks in Codex/);
-      if (scenario === "direct") assert.deepEqual(fs.readFileSync(file), originalBytes);
+      const original = JSON.parse(originalBytes).hooks;
+      const combinedGroup = { ...classicGroup, matcher: combined };
+      assert.deepEqual(list.slice(5, 9).map(({ matcher }) => matcher), early);
+      assert.deepEqual(list.slice(13).map(({ matcher }) => matcher), shiftedTail);
+      assert.deepEqual(shifted.hooks, { ...original, PreToolUse: [
+        ...original.PreToolUse.slice(0, 13), ...original.PreToolUse.slice(14), combinedGroup,
+      ] });
+      const owners = ownership();
+      assert.deepEqual(owners[4], classicGroup);
+      assert.equal(owners[6].matcher, early[3]);
+      assert.equal(owners[7].matcher, early[0]);
+      assert.deepEqual(owners[14], combinedGroup);
+      assert.deepEqual(owners[19], original.Stop[0]);
+      assert.deepEqual(owners[20], { ...original.UserPromptSubmit[0], event: "UserPromptSubmit" });
+      assert.deepEqual(owners, originalOwners.with(14, combinedGroup));
+      assert.equal(statuses(release65)[combined], "untrusted");
+    }
+
+    if (scenario === "foreign") {
+      list.unshift({ matcher: "^fixture-first$", hooks: [{ type: "command", command: "foreign-first" }] });
+      writeHooks(shifted);
+    } else if (scenario === "edited") {
+      shifted.hooks.Stop[0].hooks[0].timeout++;
+      writeHooks(shifted);
+    } else if (scenario === "duplicate") {
+      list.push(list.at(-1));
+      writeHooks(shifted);
+    } else if (scenario === "missing-entry") {
+      list.shift();
+      writeHooks(shifted);
+    } else if (scenario === "missing-owner") {
+      const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      state.codex_hooks.splice(14, 1);
+      fs.writeFileSync(statePath, JSON.stringify(state));
+    } else if (["missing-hash", "wrong-hash", "missing-stop-key"].includes(scenario)) {
+      const key = scenario === "missing-stop-key" ? old.codexHookKey(file, "Stop", 0) : old.codexHookKey(file, "PreToolUse", 14);
+      const saved = trusted.find((entry) => entry.key === key);
+      const config = fs.readFileSync(settings, "utf8");
+      assert.ok(config.includes(table(saved)));
+      const replacement = scenario === "wrong-hash" ? table({ ...saved, hash: trusted[0].hash }) : "";
+      fs.writeFileSync(settings, config.replace(table(saved), replacement));
+    } else if (scenario === "extra-classic-key") {
+      fs.appendFileSync(settings, table({ key: classicKey, hash: old.codexHookHash("PreToolUse", classic, classicGroup.hooks[0]) }));
+    } else if (scenario === "extra-handler-key") {
+      fs.appendFileSync(settings, table({ ...trusted[0], key: old.codexHookKey(file, "PreToolUse", 0, 1) }));
+    }
+
+    deploy(".");
+    if (scenario === "fleet") {
+      const [, configBefore] = files();
+      const output = awb(".", "install", "--from-setup");
+      assert.deepEqual(fs.readFileSync(file), originalBytes);
+      assert.deepEqual(fs.readFileSync(settings), configBefore);
+      assert.deepEqual(ownership(), originalOwners);
+      assert.deepEqual(statuses("."), { ...trust64, [classic]: "untrusted" });
+      assert.doesNotMatch(output, /\/hooks in Codex|Trust awb's Codex hooks/);
+      const restored = files();
+      awb(".", "install");
+      assert.deepEqual(files(), restored);
+      awb(".", "uninstall");
+      assert.deepEqual(readHooks().hooks, { PreToolUse: [], Stop: [], UserPromptSubmit: [] });
+    } else {
+      // Missing resolved workers would normally be regenerated as part of install.
+      fs.unlinkSync(workersPath);
+      const before = files();
+      const output = awb(".", "install", "--from-setup");
+      assert.deepEqual(files(), before);
+      assert.equal(fs.existsSync(workersPath), false);
+      assert.match(output, /Review the v0\.2\.65 hooks with \/hooks in Codex/);
+      assert.equal(output.match(/\/hooks in Codex/g).length, 1);
+      assert.doesNotMatch(output, /Trust awb's Codex hooks/);
     }
     console.log(`Verified Codex hook upgrade (${scenario})`);
   }

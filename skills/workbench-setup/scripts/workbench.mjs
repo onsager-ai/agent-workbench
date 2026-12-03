@@ -1608,45 +1608,34 @@ export class Setup {
     return [status ? owned : record, report];
   }
 
-  // v0.2.65 moved one group. Recover its old slot only when native trust proves the whole move.
-  recoverCodex265Hooks(current, combined) {
-    const event = "PreToolUse";
-    const [data] = this.nativeConfig("codex");
-    const states = this.codexHookStates(utf8(data));
-    const restored = { ...combined, matcher: CODEX_DIRECT_DELEGATION_MATCHER };
-    const hash = codexHookHash(event, restored.matcher, restored.hooks[0]);
-    const prefix = `${this.codexHooks}:${CODEX_EVENT_LABELS[event]}:`;
-    const slots = Object.keys(states).filter((key) => key.startsWith(prefix) && key.endsWith(":0") &&
-      states[key]?.trusted_hash === hash);
-    if (slots.length !== 1) return null;
-    const slot = Number(slots[0].slice(prefix.length, -2));
-    const from = current.indexOf(combined);
-    if (!Number.isInteger(slot) || slot < 0 || slot >= from || slots[0] !== codexHookKey(this.codexHooks, event, slot)) return null;
+  // Fleet's live order differs from the order recorded by the v0.2.65 installer.
+  recoverCodex265Hooks(hooks, owned, entryFor) {
+    const builtIn = CODEX_HOOK_MATCHERS.map(entryFor);
+    const classic = entryFor(CODEX_CLASSIC_LIST_READ_MATCHER);
+    const combined = entryFor(CODEX_265_COMBINED_MATCHER);
+    const eventGroup = entryFor();
+    const early = [...builtIn.slice(0, 5), ...builtIn.slice(6, 9), builtIn[5], ...builtIn.slice(9, 13)];
+    const original = [...early, ...builtIn.slice(13), classic];
+    const shifted = {
+      PreToolUse: [...early, ...builtIn.slice(14), classic, combined],
+      Stop: [eventGroup],
+      UserPromptSubmit: [eventGroup],
+    };
+    const restoredOwners = [
+      ...builtIn.slice(0, 4), classic, ...builtIn.slice(4), eventGroup, { ...eventGroup, event: "UserPromptSubmit" },
+    ];
+    if (!isDeepStrictEqual([hooks, owned], [shifted, restoredOwners.with(14, combined)])) return null;
 
-    const updated = [...current];
-    updated.splice(from, 1);
-    updated.splice(slot, 0, restored);
-    const verified = new Set();
-    for (let index = slot; index <= from; index++) {
-      const entry = updated[index];
-      // Fleet's v0.2.64 baseline has this exact classic registration at the end of the moved range.
-      const trailingClassic = index === from &&
-        isDeepStrictEqual(entry, { ...combined, matcher: CODEX_CLASSIC_LIST_READ_MATCHER });
-      if (!Array.isArray(entry?.hooks) || !entry.hooks.length) return null;
-      for (const [handlerIndex, handler] of entry.hooks.entries()) {
-        const key = codexHookKey(this.codexHooks, event, index, handlerIndex);
-        if (trailingClassic && !has(states, key)) continue;
-        if (handler?.type !== "command" || typeof handler.command !== "string" ||
-            states[key]?.trusted_hash !== codexHookHash(event, entry.matcher, handler)) return null;
-        verified.add(key);
-      }
+    const [, config] = this.nativeConfig("codex");
+    const saved = config.hooks?.state ?? {};
+    const preKeys = original.slice(0, 18).map((_, index) => codexHookKey(this.codexHooks, "PreToolUse", index));
+    const keys = [...preKeys, codexHookKey(this.codexHooks, "Stop", 0), codexHookKey(this.codexHooks, "UserPromptSubmit", 0)];
+    if (Object.keys(saved).length !== keys.length || keys.some((key) => typeof saved[key]?.trusted_hash !== "string")) return null;
+    // The saved hashes at 13–17 must identify the restored hooks. The classic group at 18 was never trusted.
+    for (const [offset, { matcher, hooks: [handler] }] of original.slice(13, 18).entries()) {
+      if (saved[preKeys[13 + offset]].trusted_hash !== codexHookHash("PreToolUse", matcher, handler)) return null;
     }
-    for (const key of Object.keys(states)) {
-      if (!key.startsWith(prefix)) continue;
-      const index = Number(key.slice(prefix.length).split(":", 1)[0]);
-      if (index >= slot && index <= from && !verified.has(key)) return null;
-    }
-    return updated;
+    return { original, restoredOwners };
   }
 
   // Codex keys native trust by group and handler index. Keep existing entries and append new ones.
@@ -1689,6 +1678,13 @@ export class Setup {
       } else command = args.map(shellQuote).join(" ");
       handler = { type: "command", command, timeout: CODEX_HOOK_TIMEOUT };
     }
+    const entryFor = (matcher) => ({ ...(matcher === undefined ? {} : { matcher }), hooks: [{ ...handler }] });
+    const affected = !status && !uninstall && state?.release === "0.2.65" &&
+      [...owned, ...(hooks.PreToolUse ?? [])].some((entry) => entry?.matcher === CODEX_265_COMBINED_MATCHER);
+    const recovery = affected && process.platform === "linux" && handler !== null
+      ? this.recoverCodex265Hooks(hooks, owned, entryFor) : null;
+    if (affected && recovery === null) return null;
+
     const contains = (list, entry) => list.some((item) => isDeepStrictEqual(item, entry));
     const report = {};
     const record = [];
@@ -1696,38 +1692,22 @@ export class Setup {
     const changes = {};
     for (const event of CODEX_POLICY_EVENTS) {
       const current = hooks[event] ?? [];
-      let previous = owned.filter((entry) => codexPolicyEvent(entry) === event);
-      const desired = handler === null ? [] : (event === "PreToolUse" ? CODEX_HOOK_MATCHERS : [undefined])
-        .map((matcher) => ({ ...(matcher === undefined ? {} : { matcher }), hooks: [{ ...handler }] }));
-      let updated = [...current];
-      const combined = event === "PreToolUse" ? current.filter((entry) => entry?.matcher === CODEX_265_COMBINED_MATCHER) : [];
-      const combinedOwners = previous.filter((entry) => entry.matcher === CODEX_265_COMBINED_MATCHER);
-      let keepCombined = combined.length > 0;
-      if (!status && handler !== null && combined.length === 1 && combinedOwners.length === 1 &&
-          isDeepStrictEqual(combined[0], combinedOwners[0]) &&
-          ![...current, ...previous].some((entry) => entry?.matcher === CODEX_DIRECT_DELEGATION_MATCHER)) {
-        const recovered = this.recoverCodex265Hooks(current, combined[0]);
-        if (recovered) {
-          updated = recovered;
-          previous = previous.map((entry) => entry === combinedOwners[0] ? { ...entry, matcher: CODEX_DIRECT_DELEGATION_MATCHER } : entry);
-          keepCombined = false;
-        }
-      }
+      const previous = (recovery?.restoredOwners ?? owned).filter((entry) => codexPolicyEvent(entry) === event);
+      const desired = handler === null ? [] : (event === "PreToolUse" ? CODEX_HOOK_MATCHERS : [undefined]).map(entryFor);
+      const updated = event === "PreToolUse" && recovery ? recovery.original : [...current];
       for (const ownership of previous) {
         const { event: _event, ...entry } = ownership;
         const matches = updated.filter((item) => isDeepStrictEqual(item, entry));
-        const unresolvedCombined = !uninstall && keepCombined && entry.matcher === CODEX_265_COMBINED_MATCHER;
-        if (matches.length > 1 && !unresolvedCombined) {
+        if (matches.length > 1) {
           throw new Conflict("owned Codex hook is duplicated; remove the duplicate entry, then rerun awb install");
         }
         report[entry.matcher ?? event] = matches.length ? "applied" : "missing";
-        if (status || (!matches.length && !unresolvedCombined)) continue;
+        if (status || !matches.length) continue;
         if (uninstall) updated.splice(updated.indexOf(matches[0]), 1);
         else record.push(ownership);
       }
       if (!status) {
         for (const entry of desired) {
-          if (keepCombined && entry.matcher === CODEX_DIRECT_DELEGATION_MATCHER) continue;
           if (contains(updated, entry) || record.some((owned) => codexPolicyEvent(owned) === event && owned.matcher === entry.matcher)) continue;
           record.push(event === "UserPromptSubmit" ? { ...entry, event } : entry);
           updated.push(entry);
@@ -1740,7 +1720,7 @@ export class Setup {
       parsed.hooks = { ...hooks, ...changes };
       plans.set(this.codexHooks, ["file", Buffer.from(dumps(parsed, { indent: 2, ascii: false }) + "\n"), 0o600]);
     }
-    return [status ? owned : record, report, lists];
+    return [status ? owned : record, report, lists, Boolean(recovery)];
   }
 
   // Trust key and hash for each owned hook entry at its position in the hooks.json lists.
@@ -2161,11 +2141,14 @@ export class Setup {
     let changed = false;
     let desired;
     let trustItems;
-    let needsCodexHookReview;
     let collision;
     let workersAside;
-    this.withLock(() => {
+    const recoveredCodexHooks = this.withLock(() => {
       const [state, oldBlock, private_] = this.preflight();
+      const codexPlans = new Map();
+      const codexHookPlan = this.codexHookPlans(state, codexPlans);
+      if (codexHookPlan === null) return null;
+      const [codexHookRecord, , codexLists, recovered] = codexHookPlan;
       const codexBefore = windows ? snapshot(this.codex) : null;
       const maintainAlias = !isOwnAwbBin(this.launcher);
       const awbKind = this.awbLauncherKind(state);
@@ -2228,8 +2211,7 @@ export class Setup {
       }
       const [nativePlans, nativeRecord] = this.nativePlans(state, this.contextValues());
       const [hookRecord] = this.hookPlans(state, nativePlans);
-      const [codexHookRecord, , codexLists] = this.codexHookPlans(state, nativePlans);
-      needsCodexHookReview = codexLists.PreToolUse.some((entry) => entry?.matcher === CODEX_265_COMBINED_MATCHER);
+      for (const [file, plan] of codexPlans) nativePlans.set(file, plan);
       trustItems = this.codexTrustItems(codexHookRecord, codexLists);
       const codexTrustRecord = (state?.codex_trust ?? []).filter((entry) =>
         trustItems.some((item) => item.key === entry.key && item.hash === entry.hash));
@@ -2373,7 +2355,12 @@ export class Setup {
         statePlan[1] = Buffer.from(dumps(record, { indent: 2, sortKeys: true }) + "\n");
         changed = atomic(this.statePath, statePlan[1]) || changed;
       });
+      return recovered;
     });
+    if (recoveredCodexHooks === null) {
+      console.log("Could not verify the original Codex hook positions from config.toml. Review the v0.2.65 hooks with /hooks in Codex.");
+      return null;
+    }
     if (workersAside) console.log(`Regenerated resolved Worker configuration and saved the previous file to ${workersAside}`);
     console.log(changed ? "installed" : "no-op: already installed");
     const names = Object.keys(desired).sort();
@@ -2382,13 +2369,16 @@ export class Setup {
     if (collision) console.warn(`warning: foreign awb found at ${collision}; use agent-workbench instead.`);
     const name = collision ? "agent-workbench" : "awb";
     const { command, onPath } = this.launcherHint(name);
-    if (needsCodexHookReview) {
-      console.log("Could not verify the original Codex hook positions from config.toml. Review the v0.2.65 hooks with /hooks in Codex.");
-    } else if (!fromSetup && trustItems.length && Object.values(this.codexTrustStatus(trustItems)).some((status) => status !== "trusted")) {
+    if (!fromSetup && !recoveredCodexHooks && trustItems.length &&
+        Object.values(this.codexTrustStatus(trustItems)).some((status) => status !== "trusted")) {
       console.log(`Run ${collision ? command : name} trust (or /hooks in Codex once) to trust awb's Codex hooks.`);
     }
     if (this.isRealHome && !onPath) this.printPathHint(name);
     refreshAntigravityWorkspaces(this, { skipWorkspace });
+    if (fromSetup && !recoveredCodexHooks) {
+      const report = this.status({ internalSetup: true });
+      if (Object.values(report.codex_trust).some((status) => status === "untrusted")) this.trust();
+    }
     return command;
   }
 
@@ -3008,12 +2998,7 @@ export function main(argv = process.argv.slice(2)) {
     else if (args.command === "status") setup.status({ json: args.json, verbose: args.verbose });
     else if (args.command === "trust") setup.trust();
     else if (args.command === "install") {
-      setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup });
-      if (args.fromSetup) {
-        const report = setup.status({ internalSetup: true });
-        if (!has(report.codex_hooks, CODEX_265_COMBINED_MATCHER) &&
-            Object.values(report.codex_trust).some((status) => status === "untrusted")) setup.trust();
-      }
+      if (setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup }) === null) return 0;
     }
     else setup[args.command]();
     if (args.workspace !== undefined) antigravityWorkspace(args.workspace, setup);
