@@ -87,7 +87,7 @@ For handoffs and comparisons with other tools, see the [overview](docs/overview.
 
 ## What setup changes
 
-Setup writes to your home directory. It installs the skills and launcher, adds shared instructions while preserving your own text, and registers the policy hook. For Claude Code it configures a default 300,000-token compaction target and adds Haiku, Sonnet, and Opus Worker definitions. Run `awb install` to apply the Codex compaction target. See the [list of files and settings](docs/reference.md#apply-shared-global-instructions).
+Setup writes to your home directory. It installs the skills and launcher, adds shared instructions while preserving your own text, and registers the policy hook. It configures a default 300,000-token compaction target for Claude Code and for Codex when its config directory exists. The first upgrade from v0.2.65 with managed Codex hooks preserves the existing Codex config. Setup adds Haiku, Sonnet, and Opus Worker definitions for Claude Code. Setup never writes Codex hook trust. See the [list of files and settings](docs/reference.md#apply-shared-global-instructions).
 
 ## What the policy hook enforces
 

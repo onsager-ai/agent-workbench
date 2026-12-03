@@ -2185,9 +2185,7 @@ export class Setup {
           agySeparator = false;
         }
       }
-      const [nativePlans, nativeRecord] = this.nativePlans(state, this.contextValues(), {
-        preserveCodex: preserveCodex || fromSetup,
-      });
+      const [nativePlans, nativeRecord] = this.nativePlans(state, this.contextValues(), { preserveCodex });
       const [hookRecord] = this.hookPlans(state, nativePlans);
       let codexHookRecord = state?.codex_hooks ?? [];
       let codexTrustRecord = state?.codex_trust ?? [];
@@ -2353,13 +2351,14 @@ export class Setup {
     }
     if (this.isRealHome && !onPath) this.printPathHint(name);
     refreshAntigravityWorkspaces(this, { skipWorkspace });
+    if (fromSetup && !preserveCodex) this.status({ internalSetup: true });
     if (preserveCodex || (fromSetup && needsTrust)) {
       console.log("Open /hooks in Codex to review awb's hook registrations.");
     }
     return command;
   }
 
-  status({ json = false, verbose = false } = {}) {
+  status({ json = false, verbose = false, internalSetup = false } = {}) {
     const [state, , private_] = this.preflight({ status: true, config: false });
     if (!state) throw new Conflict(NOT_INSTALLED);
     const template = read(this.template);
@@ -2392,7 +2391,7 @@ export class Setup {
     let codexLists = { PreToolUse: [], Stop: [] };
     try { [codexOwned, codexHookStatus, codexLists] = this.codexHookPlans(state, new Map(), { status: true }); }
     catch (error) { codexHookStatus = { error: error.message }; }
-    const latestRelease = json ? null : latestPublishedRelease();
+    const latestRelease = json || internalSetup ? null : latestPublishedRelease();
     const report = {
       installed_version: state.version, available_version: VERSION,
       installed_release: state.release ?? null, available_release: RELEASE,
@@ -2471,10 +2470,10 @@ export class Setup {
         if (untrusted) {
           const command = this.awbCollision(this.awbLauncherKind(state)) ? this.launcherHint("agent-workbench").command : "awb";
           add("action needed", "Codex hook trust", `${untrusted} hook${untrusted === 1 ? " is" : "s are"} untrusted`,
-            `run ${command} trust or review with /hooks in Codex`);
+            internalSetup ? "" : `run ${command} trust or review with /hooks in Codex`);
         }
         if (modified) add("action needed", "Codex hook trust", `${modified} foreign or changed trust entr${modified === 1 ? "y was" : "ies were"} left unchanged`,
-          "review the intended hooks with /hooks in Codex");
+          internalSetup ? "" : "review the intended hooks with /hooks in Codex");
       }
       add(report.personal_package.present ? "ok" : "optional", "Personal package",
         report.personal_package.present ? "installed" : "not installed; adds private instructions and personal Worker overrides");

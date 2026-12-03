@@ -53,6 +53,12 @@ function run(home, args, env = process.env) {
   return spawnSync(process.execPath, [cli, "--home", home, ...args], { encoding: "utf8", env });
 }
 
+function assertCodexReviewHint(output) {
+  assert.deepEqual(output.split(/\r?\n/).filter((line) => line.includes("/hooks")), [
+    "Open /hooks in Codex to review awb's hook registrations.",
+  ]);
+}
+
 function localBin(home, command) {
   return path.join(home, ".local", "bin", launcherName(command));
 }
@@ -408,7 +414,7 @@ test("setup finds a later foreign awb and points to the compatibility launcher",
   assert.equal(fs.existsSync(localBin(f.home, "awb")), false);
   fs.accessSync(localBin(f.home, "agent-workbench"), fs.constants.X_OK);
   assert.match(setup.stdout, /Add agent-workbench to PATH/);
-  assert.match(setup.stdout, /Run \/hooks in Codex once to trust awb's Codex hooks\./);
+  assertCodexReviewHint(setup.stdout);
   const status = run(f.home, ["status"], env);
   assert.equal(status.status, 0, status.stderr);
   assert.match(status.stdout, /untrusted; run .*agent-workbench.* trust or review with \/hooks in Codex/);
@@ -567,12 +573,14 @@ test("setup prints one PATH hint when needed and gives non-terminal Codex trust 
     } else {
       assert.doesNotMatch(setup.stdout, /Add awb to PATH/);
     }
-    assert.match(setup.stdout, /^Open \/hooks in Codex to review awb's hook registrations\.$/m);
-    assert.equal(fs.existsSync(path.join(f.home, ".codex", "config.toml")), false);
+    assertCodexReviewHint(setup.stdout);
+    const config = fs.readFileSync(path.join(f.home, ".codex", "config.toml"), "utf8");
+    assert.match(config, /^model_auto_compact_token_limit = 300000$/m);
+    assert.doesNotMatch(config, /^\[hooks\.state\./m);
   }
 });
 
-test("setup leaves Codex config byte-identical even with a TTY", { skip: windows || spawnSync("python3", ["--version"]).status !== 0 && "Python PTY unavailable" }, (t) => {
+test("setup applies Codex context settings and preserves hook trust bytes even with a TTY", { skip: windows || spawnSync("python3", ["--version"]).status !== 0 && "Python PTY unavailable" }, (t) => {
   const f = fixture();
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(f.home, ".agents", "skills"), { recursive: true });
@@ -607,9 +615,11 @@ test("setup leaves Codex config byte-identical even with a TTY", { skip: windows
   const result = spawnSync("python3", ["-c", runner, ...command], { encoding: "utf8", timeout: 15_000, env: f.env });
   const stdout = result.stdout ?? "";
   assert.equal(result.status, 0, stdout + (result.stderr ?? ""));
-  assert.match(stdout, /^Open \/hooks in Codex to review awb's hook registrations\.$/m);
+  assertCodexReviewHint(stdout);
   assert.doesNotMatch(stdout, /Trust awb's Codex hooks now|Codex hooks trusted/);
-  assert.deepEqual(fs.readFileSync(config), before);
+  const after = fs.readFileSync(config, "latin1");
+  assert.match(after, /^model_auto_compact_token_limit = 300000$/m);
+  assert.equal(after.match(/^\[hooks\.state\.[\s\S]*/m)?.[0], before.toString("latin1"));
   const state = JSON.parse(fs.readFileSync(path.join(f.home, ".local", "state", "agent-workbench", "state.json"), "utf8"));
   assert.deepEqual(state.codex_trust, []);
 });

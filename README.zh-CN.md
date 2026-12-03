@@ -81,7 +81,8 @@ Agent Workbench 为 Codex 和 Claude Code 提供一组可移植的 skill，帮�
 | `~/.agents/skills`、`~/.claude/skills` | 下方列出的 skill |
 | `~/.agents/AGENTS.md` | [共享说明](skills/workbench-setup/assets/AGENTS.md)，从 `~/.claude/CLAUDE.md` 导入，并以标记区块添加到 `~/.codex/AGENTS.md`。这些文件中你自己的文本会保留。 |
 | `~/.claude/settings.json` | 策略 hook（见下文）和 300,000 token 的自动压缩目标 |
-| `~/.codex/hooks.json` | 策略 hook。用 `awb install` 应用 Codex 的压缩目标。 |
+| `~/.codex/hooks.json` | 策略 hook。设置时不会写入 hook 信任记录。 |
+| `~/.codex/config.toml` | Codex 配置目录存在时，设置会应用自动压缩目标和可选的上下文窗口。从 v0.2.65 首次升级时，如果已有 Workbench 管理的 Codex hook，则保留原配置。 |
 | `~/.claude/agents` | `haiku`、`sonnet` 和 `opus` Worker subagent |
 | `~/.local/bin` | `awb` 启动器和兼容命令 `agent-workbench` |
 
