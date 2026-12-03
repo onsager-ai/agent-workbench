@@ -145,14 +145,6 @@ Managers never contact the owner directly. From Claude Code, Codex, or Antigravi
 
 Without `--json`, the command prints the target and message as plain text. The `awb-escalation/v1` payload includes a request ID, the escalation inputs, and the UTC send time. T3 message hooks may stamp the footer with their own transport ID. Use the payload's `requestId` to identify the escalation and the received footer's `id` when replying with `re`.
 
-### Outbound message limits
-
-The policy hook limits caller text in each matched outbound body to 15.5 KiB of UTF-8 for all roles, leaving room for standard hook stamps. Custom tier stamps are outside the count. It denies contiguous Base64, Base64URL, and `data:` URI runs over 1 KiB. It also counts encoded characters across consecutive rows of Base64 tokens or space-separated hex bytes, including `hexdump -C` rows. Exactly-at-limit bodies and runs are allowed.
-
-Matched fields are `t3_thread_send.message`, `t3_thread_launch.message`, `delegate_task.task`, `schedule_task.prompt`, each `create_threads.threads[].prompt`, and native Claude `SendMessage` text and preview fields. One oversized prompt denies the entire `create_threads` call. `t3_thread_configure` has no free-form message field and stays outside this guard.
-
-Claude uses its broad PreToolUse matcher. Antigravity uses its opt-in matcher for T3 calls. Codex's existing matchers cover the underscore and direct aliases. Run `awb install` and trust the new hook entry to run all applicable rules on the registered hyphenated aliases. If upgrading from v0.2.65 with Codex hooks installed, the first install preserves the existing hook list and the next install appends the new entry. Unparseable hook input fails open. Human messages, attachment sends, and changes to already queued messages are outside this guard.
-
 ### Registered T3 schedules
 
 For an automation already listed in the private registry, put its `name`, T3 `thread` ID, and exact `schedule` in `policy.schedules` in your `workers.yml` override, then rerun `awb install`. No schedules are allowlisted by default, and the hook does not read the registry. A Claude Manager main loop or an enrolled Antigravity or Codex Manager can create or re-enable schedules only from that T3 thread and within a current Manager turn. Codex uses the T3 thread mapped to its native session and denies the call if there is no unique top-level match. Codex can create `fixed_time` and `once` schedules. Workers cannot create or re-enable schedules.

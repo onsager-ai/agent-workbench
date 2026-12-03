@@ -69,7 +69,7 @@ For a peer listed natively in the same harness and machine, use native messaging
 
 ### File handoffs
 
-Keep binaries, whole files, and long logs out of agent messages. Use inline snippets of at most 40 lines. For same-host handoffs, attach files with `t3_attachment_prepare_upload` and `t3_thread_send_attachments`. For cross-host handoffs, use `awb share put <file>` to upload and `awb share get <url|id>` to retrieve. For repository files, send the path, commit, and SHA-256. When installed and trusted for the sending harness, the policy hook limits caller text to 15.5 KiB, leaving room for standard hook stamps. Custom tier stamps are outside the count. The hook denies encoded runs over 1 KiB, including wrapped Base64 and spaced hex. Exactly-at-limit bodies and runs are allowed.
+Keep binaries, whole files, and long logs out of agent messages. Use inline snippets of at most 40 lines. For same-host handoffs, attach files with `t3_attachment_prepare_upload` and `t3_thread_send_attachments`. For cross-host handoffs, use `awb share put <file>` to upload and `awb share get <url|id>` to retrieve. For repository files, send the path, commit, and SHA-256.
 
 ### Announcements and meetings
 
