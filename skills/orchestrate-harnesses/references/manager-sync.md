@@ -183,14 +183,14 @@ Then verify that the exact target thread and model are authorized by `policy.man
 
 ### Choose the T3 delivery mode
 
-Workers always use `mode: "queue"` for `t3_thread_send` hand-backs to a Manager. Managers use this fixed rule for messages to other Managers:
+Workers always use `mode: "queue"` for `t3_thread_send` hand-backs to a Manager. Managers choose the `t3_thread_send` mode by message type:
 
 - **`steer`** when changing or canceling work in progress, including a stop, amendment or scope change, or when relaying an owner decision that unblocks a lane waiting for it. Steering requires a running target turn.
 - **`queue`** for new tasks, FYIs, acknowledgements and results. If T3 rejects a `steer` send because there is no running turn that can be steered, resend the same message with `queue`; this starts a turn on an idle target.
 - Never use **`auto`**: its behavior depends on the target thread's state.
 - **`restart`** never for relay; it interrupts the peer's work. Use it only on the user's explicit instruction.
 
-Before steering a native Antigravity target, check whether it has an open question card; if so, use `queue` and say that the message was queued because the question is open. More generally, when the target thread has a pending request, use `queue` whatever the content: steering or starting a turn cancels its open question. When you replace or correct a message of yours still queued there, `t3_queue edit` it, or `cancel` it and send the new one, rather than sending a second message beside it; never leave a superseded message queued. When an urgent message was queued and the target is running with no pending request, use `t3_queue promote_to_steer` rather than leaving it behind a long turn.
+Before steering a native Antigravity target, check whether it has an open question card; if so, use `queue` and say that the message was queued because the question is open. More generally, when the target thread has a pending request, use `queue` whatever the content: steering or starting a turn cancels its open question. When you replace or correct a message of yours still queued there, `t3_queue edit` it, or `cancel` it and send the new one, rather than sending a second message beside it; never leave a superseded message queued. Promote a queued message with `t3_queue promote_to_steer` only if it meets the `steer` rule above and the target has a running turn with no pending request.
 
 Do not send to settled or archived Managers for routine sync; they catch up on resume. Steering does not abort the peer's turn or guarantee an immediate reply.
 

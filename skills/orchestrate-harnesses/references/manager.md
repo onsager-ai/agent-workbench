@@ -45,7 +45,7 @@ Copy and fill in for each dispatch:
 - PR delivery: `~/.agents/skills/orchestrate-harnesses/references/pr-ci-trigger.md`; recovery authority: ___; remaining push allowance: ___. Worker iterates until required CI is green on the exact head; Manager verifies once before merge. On failure, resume/dispatch a Worker with the run URL.
 - Log excerpts in `ci-log` and review briefs: preserve stderr and source context; for long excerpts include the head, `[clipped N chars]`, and tail, with `N` equal to the actual number of omitted characters, while retaining failure evidence.
 - Internal pilot, probe, or experiment: state its stop date and the concrete criterion it must clear to continue.
-- Review brief: follow the evidence and fresh re-review requirements in the [Worker report checklist](worker.md#report-checklist).
+- Review brief: require the whole PR diff and all findings together on the first review, including pre-existing defects in code the PR touches. For a re-review, require the fix delta and anything else the fix touched. Follow the evidence requirements in the [Worker report checklist](worker.md#report-checklist).
 - Named output files authorized for creation:
 - Dispatch description/title: `<verb> … · <tier>`.
 - Dispatch telemetry: after the native dispatch returns, record its actual IDs with `awb pilot dispatch`. For a commit or PR head review, give the Worker the exact full 40-character lowercase hexadecimal SHA to review.
