@@ -17,6 +17,7 @@ import { escalateHelp, runEscalate } from "./escalate.mjs";
 import { runPilot } from "./pilot.mjs";
 import { runShare, shareHelp } from "./share.mjs";
 import { runRulesTest } from "./rules-test.mjs";
+import { CLAUDE_T3_SEND_MATCHER } from "./claude-hook-matchers.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
@@ -46,7 +47,7 @@ const LEGACY_PRETOOLUSE_MATCHERS = new Set(["Agent|Task", "Bash", "mcp__t3-code_
 const CLAUDE_HOOK_MATCHERS = {
   PreToolUse: [".*"],
   UserPromptSubmit: [undefined],
-  PostToolUse: ["Agent|Task", "mcp__t3[-_]code(?:_direct)?__t3_thread_send"],
+  PostToolUse: ["Agent|Task", CLAUDE_T3_SEND_MATCHER.source],
   Stop: [undefined],
 };
 const claudeHookKey = (event, matcher) => matcher === undefined ? event : `${event}:${matcher}`;

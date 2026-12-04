@@ -749,6 +749,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }
     for (const message of ["Plain message", "Sent.\n-- WB_MSG kind=result id=74859825:1 re=none",
       `${stamped}\n-- WB_MSG kind=result`, stamped.replace("from=env-1/", "from=other/"),
+      stamped.replace("from=", "from=extra from="), stamped.replace("sent=", "sent=extra sent="),
       stamped.replace(`id=${id}`, "id=foreign:1")]) {
       assert.equal(post("mcp__t3_code__t3_thread_send", message), null);
     }

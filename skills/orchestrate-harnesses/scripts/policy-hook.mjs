@@ -101,7 +101,7 @@ const stopReason = (codex) => `If this asks the user something, re-ask it with $
   "Do not explain or acknowledge this check.";
 const TRANSCRIPT_TAIL_BYTES = 256 * 1024;
 const FOOTER = /(?<![^\n])-- WB_MSG\b[^\n]*/g;
-const FOOTER_FIELD = /\s(kind|id|re|from|sent)=(\S+)/g;
+const FOOTER_FIELD = /\s(kind|id|re)=(\S+)/g;
 
 const isDict = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -314,12 +314,17 @@ function finalFooter(message) {
   if (entries.length === Object.keys(fields).length) return fields;
 }
 
-function sentMessageId(event) {
-  if (!/^mcp__t3[-_]code(?:_direct)?__t3_thread_send$/.test(event.tool_name)) return undefined;
-  const footer = finalFooter(event.tool_input?.message);
+function sentMessageId(message) {
+  const footer = finalFooter(message);
+  if (!footer) return undefined;
+  const trimmed = message.trimEnd();
+  const line = trimmed.slice(trimmed.lastIndexOf("\n") + 1);
+  const fields = [...line.matchAll(/\s(from|sent)=(\S+)/g)];
+  if (fields.length !== 2) return undefined;
+  const { from, sent } = Object.fromEntries(fields.map(([, key, value]) => [key, value]));
   const identity = t3Identity();
-  if (!footer || !identity?.[0] || !identity[1] || footer.from !== `${identity[0]}/${identity[1]}` ||
-      !footer.sent || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z$/.test(footer.sent)) return undefined;
+  if (!identity?.[0] || !identity[1] || from !== `${identity[0]}/${identity[1]}` ||
+      !sent || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z$/.test(sent)) return undefined;
   const prefix = footerIdPrefix(identity[1]);
   if (typeof footer.id !== "string" || !footer.id.startsWith(prefix) ||
       !/^[1-9]\d*$/.test(footer.id.slice(prefix.length))) return undefined;
@@ -2258,14 +2263,13 @@ async function main() {
       return;
     }
     if (event.hook_event_name === "PostToolUse") {
-      if (event.tool_name === "mcp__t3_code__t3_thread_send" || event.tool_name === "mcp__t3_code_direct__t3_thread_send" ||
-          event.tool_name === "mcp__t3-code__t3_thread_send" || event.tool_name === "mcp__t3-code_direct__t3_thread_send") {
-        const id = sentMessageId(event);
-        if (id) emit({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: id } });
-        return;
+      let context;
+      if (event.tool_name === "Agent" || event.tool_name === "Task") {
+        context = postToolModelContext(workers, event);
+      } else {
+        const { CLAUDE_T3_SEND_MATCHER } = await import("../../workbench-setup/scripts/claude-hook-matchers.mjs").catch(() => ({}));
+        if (CLAUDE_T3_SEND_MATCHER?.test(event.tool_name)) context = sentMessageId(event.tool_input?.message);
       }
-      if (event.tool_name !== "Agent" && event.tool_name !== "Task") return;
-      const context = postToolModelContext(workers, event);
       if (context) emit({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: context } });
       return;
     }
