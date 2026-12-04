@@ -814,7 +814,7 @@ function endsWithUserQuestion(text) {
     .replace(/(`+)[^\n]+?\1|"[^"\n]*"|“[^”\n]*”|‘[^’\n]*’|(?<!\w)'[^\n]*?'(?!\w)/g, "[quoted text]");
   const paragraphs = prose.replace(/[\s*_`~]+$/, "").split(/\r?\n\s*\r?\n/);
   const paragraph = paragraphs.at(-1).trim();
-  const sentences = paragraph.split(/(?<=[.!?。！？])\s*(?=[\p{L}\p{N}])/u);
+  const sentences = paragraph.split(/(?<=[.!?。！？])\s*(?=[\p{L}\p{N}])|\r?\n/u);
   const askIndex = sentences.length - 1;
   let candidate = sentences[askIndex].trim();
   const clarification = /^(?:if\b|unless\b|otherwise\b|in that case\b|如果|若|否则|要是|如果只是)/iu;

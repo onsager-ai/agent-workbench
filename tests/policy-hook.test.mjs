@@ -2317,11 +2317,14 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       "Waiting on your OK to proceed.",
       "Decision needed: approve the change or defer.",
       "- Waiting on your approval to continue",
+      "Next:\n- Let me know whether to deploy",
+      "Status:\n- Waiting on your OK to proceed",
     ]) {
       assert.equal(invokeStop({ hook_event_name: "Stop", last_assistant_message: message }).decision, "block", message);
     }
     for (const message of [
       "Decisions: approve the change or defer.",
+      "Status: Why did CI retry?\nThe latest run is still in progress.",
       "The reviewer is waiting on your approval to proceed.",
       "They ask you to approve the change.",
       'The example is `Decision needed: approve or defer.`',
@@ -2343,6 +2346,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       "需要你确认是否继续。",
       "需要你决定下一步。",
       "请确认默认规则是否适用。",
+      "进度：\n请确认默认规则是否适用。",
       "Would you like to record this? If this is only for this spec, there is no need.",
     ]) {
       assert.equal(invokeStop({ hook_event_name: "Stop", last_assistant_message: message }).decision, "block", message);
