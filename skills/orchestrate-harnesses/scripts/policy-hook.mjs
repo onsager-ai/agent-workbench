@@ -816,7 +816,10 @@ function endsWithUserQuestion(text) {
   const sentence = tail.replace(/^(?:(?:[-+*]|\d+\))\s+)?[*_~]*/, "");
   // A third party's request is reported speech, even with a trailing question mark.
   if (/^(?:[Tt]hey ask(?:ed)?|(?:[Tt]he [\w -]+|(?!I\b|We\b|You\b)\p{Lu}[\p{L}'’-]*(?: \p{Lu}[\p{L}'’-]*)*) (?:asks|asked)) you to\b/u.test(sentence)) return false;
-  return /[?？]$/.test(sentence) || /^(?:should I|do you want|let me know whether)\b/i.test(sentence);
+  if (/^(?:[Tt]hey|[Tt]he [\w -]+) (?:is|are) (?:waiting on|awaiting) (?:your )?(?:ok|approval|confirmation)\b/u.test(sentence)) return false;
+  return /[?？]$/.test(sentence) || /^(?:should I|do you want|let me know whether)\b/i.test(sentence) ||
+    /^(?:waiting on|awaiting) (?:your )?(?:ok|approval|confirmation)\b/i.test(sentence) ||
+    /^decision needed\s*:/i.test(sentence);
 }
 
 function installedClaudeModel(cwd, named, expected) {

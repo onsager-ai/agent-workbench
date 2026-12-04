@@ -2312,6 +2312,26 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }
   });
 
+  test("stop blocks explicit unpunctuated decision requests but ignores lists and reported speech", () => {
+    for (const message of [
+      "Waiting on your OK to proceed.",
+      "Decision needed: approve the change or defer.",
+      "- Waiting on your approval to continue",
+    ]) {
+      assert.equal(invokeStop({ hook_event_name: "Stop", last_assistant_message: message }).decision, "block", message);
+    }
+    for (const message of [
+      "Decisions: approve the change or defer.",
+      "The reviewer is waiting on your approval to proceed.",
+      "They ask you to approve the change.",
+      'The example is `Decision needed: approve or defer.`',
+      'The quoted request is "Waiting on your OK to proceed."',
+      "```text\nDecision needed: approve or defer.\n```",
+    ]) {
+      assert.equal(invokeStop({ hook_event_name: "Stop", last_assistant_message: message }), null, message);
+    }
+  });
+
   test("stop blocks a question from the transcript tail", () => {
     const transcript = path.join(tmp(), "transcript.jsonl");
     fs.writeFileSync(transcript, JSON.stringify({
