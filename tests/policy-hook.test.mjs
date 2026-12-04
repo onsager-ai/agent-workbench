@@ -222,6 +222,8 @@ describe("policy hook", () => {
       assert.match(result.updatedInput.message, new RegExp(`kind=${kind}`));
     }
     for (const message of [status, "Digest without a footer.", "Digest.\n-- WB_MSG kind=decision",
+      "Routine status.\n\n-- WB_MSG kind=status re=abcd1234:1",
+      "ETA: 2026-12-04T14:00Z\n\n-- WB_MSG kind=status",
       "Ambiguous.\n-- WB_MSG kind=alert kind=status", "Digest.\n-- WB_MSG kind=alert\nFurther status.",
       "Digest.\n-- WB_MSG kind=alert\n-- WB_MSG kind=status", "-- WB_MSG kind=alert"]) {
       assert.match(call(message).permissionDecisionReason, /in Ostrom or your own thread/, message);
@@ -233,23 +235,36 @@ describe("policy hook", () => {
   test("Chief results require the registered WB_MSG ID format without message history", () => {
     const chief = { environment: "chief-env", thread: "chief-thread-abcd1234" };
     const env = t3Env("manager-thread");
-    const call = (footer, input = {}) => invoke(JSON.stringify({
+    const call = (footer, kind = "result", input = {}) => invoke(JSON.stringify({
       hook_event_name: "PreToolUse", session_id: "manager-session", tool_name: "mcp__t3-code__t3_thread_send",
       tool_input: { threadId: chief.thread, environmentId: chief.environment,
-        message: `Result.\n\n-- WB_MSG kind=result${footer}`, ...input },
+        message: `Result.\n\n-- WB_MSG kind=${kind}${footer}`, ...input },
     }), env);
     configureChief(chief);
     assert.equal(fs.existsSync(path.join(env.T3CODE_HOME, "userdata/statev2.sqlite")), false);
     for (const ordinal of [1, 27]) {
       assert.ok(call(` re=abcd1234:${ordinal}`).updatedInput.message.endsWith(`re=abcd1234:${ordinal}`));
     }
+    assert.equal(call("", "status").permissionDecision, "deny");
+    assert.equal(call(" re=abcd1234:7", "status").permissionDecision, "deny");
+    assert.equal(call(" eta=2026-12-04T14:00Z", "status").permissionDecision, "deny");
+    const inferredStatus = invoke(JSON.stringify({ hook_event_name: "PreToolUse", session_id: "manager-session",
+      tool_name: "mcp__t3-code__t3_thread_send", tool_input: { threadId: chief.thread,
+        environmentId: chief.environment, mode: "queue",
+        message: "Revised deadline. ETA: 2026-12-04T14:00Z\n\n-- WB_MSG kind=status re=abcd1234:7" } }), env);
+    assert.match(inferredStatus.updatedInput.message, /kind=status .*re=abcd1234:7 eta=2026-12-04T14:00Z$/);
+    assert.match(inferredStatus.updatedInput.message, /id=\S+:3 /);
+    assert.equal(inferredStatus.updatedInput.mode, "queue");
+    assert.ok(call(" re=abcd1234:7 eta=2026-12-04T15:00Z", "status").updatedInput);
+    assert.equal(call(" re=other123:7 eta=2026-12-04T15:00Z", "status").permissionDecision, "deny");
+    assert.equal(call(" re=abcd1234:7 eta=2026-02-30T15:00Z", "status").permissionDecision, "deny");
     for (const footer of ["", " re=none", " re=abcd1234", " re=abcd1234:", " re=ABCD1234:1",
       " re=other123:1", " re=chief-thread-abcd1234:1", " re=abcd1234:+1", " re=abcd1234:0", " re=abcd1234:01",
       " re=abcd1234:1.5", " re=abcd1234:1foo", " re=abcd1234:1 re=abcd1234:2", " re=abcd1234:1\nWrong position."]) {
       assert.equal(call(footer).permissionDecision, "deny", footer);
     }
     configureChief({ ...chief, environment: "env-1" });
-    assert.match(call(" re=abcd1234:7", { environmentId: undefined }).updatedInput.message, /re=abcd1234:7$/);
+    assert.match(call(" re=abcd1234:7", "result", { environmentId: undefined }).updatedInput.message, /re=abcd1234:7$/);
   });
 
   const BOT = "bot-github";
@@ -698,6 +713,28 @@ describe("policy hook", () => {
     assert.equal(second.updatedInput.message,
       `Decided.\n\n-- WB_MSG from=env-1/${thread} kind=decision sent=${sent(second.updatedInput.message)} id=74859825:2 re=none`);
     assert.notEqual(sent(second.updatedInput.message), "2000-01-01T00:00Z");
+  });
+
+  test("task ETA and goal survive stamping, and correlated replies infer only one valid ETA", () => {
+    const env = t3Env();
+    const task = send("Please handle this.\n\n-- WB_MSG kind=task goal=weekly-42 eta=2026-12-04T13:15Z", env);
+    assert.match(task.updatedInput.message, /kind=task sent=\S+ id=\S+ re=none eta=2026-12-04T13:15Z goal=weekly-42$/);
+    const legacy = send("Older task.\n\n-- WB_MSG kind=task", env);
+    assert.match(legacy.updatedInput.message, /kind=task sent=\S+ id=\S+ re=none$/);
+    const reply = send("I will finish soon. ETA: 2026-12-04T14:00Z\n\n-- WB_MSG kind=status re=74859825:1", env);
+    assert.match(reply.updatedInput.message, /kind=status sent=\S+ id=\S+ re=74859825:1 eta=2026-12-04T14:00Z$/);
+    assert.doesNotMatch(reply.updatedInput.message, /goal=/);
+    const noEta = send("Still working.\n\n-- WB_MSG kind=status re=74859825:1", env);
+    assert.match(noEta.updatedInput.message, / re=74859825:1$/);
+    assert.equal(noEta.permissionDecisionReason, undefined);
+    const ambiguous = send("ETA: 2026-12-04T14:00Z then ETA: 2026-12-04T15:00Z\n\n-- WB_MSG kind=result re=74859825:1", env);
+    assert.match(ambiguous.updatedInput.message, / re=74859825:1$/);
+    assert.match(ambiguous.permissionDecisionReason, /could not add an ETA/);
+    const invalid = send("ETA: 2026-02-30T14:00Z\n\n-- WB_MSG kind=result re=74859825:1", env);
+    assert.match(invalid.permissionDecisionReason, /could not add an ETA/);
+    const authoredInvalid = send("Done.\n\n-- WB_MSG kind=result re=74859825:1 eta=2026-02-30T14:00Z", env);
+    assert.doesNotMatch(authoredInvalid.updatedInput.message, / eta=/);
+    assert.match(authoredInvalid.permissionDecisionReason, /valid UTC timestamp/);
   });
 
   test("thread send without footer or identity is unchanged", () => {

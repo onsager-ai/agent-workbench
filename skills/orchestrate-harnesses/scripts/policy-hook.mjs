@@ -88,7 +88,7 @@ const stopReason = (codex) => `If this asks the user something, re-ask it with $
   "Do not explain or acknowledge this check.";
 const TRANSCRIPT_TAIL_BYTES = 256 * 1024;
 const FOOTER = /(?<![^\n])-- WB_MSG\b[^\n]*/g;
-const FOOTER_FIELD = /\s(kind|id|re)=(\S+)/g;
+const FOOTER_FIELD = /\s(kind|id|re|eta|goal)=(\S+)/g;
 
 const isDict = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -251,11 +251,36 @@ function stampFooter(args, stateDir, defaultRequest = false) {
   const last = matches[matches.length - 1];
   const fields = {};
   for (const [, key, value] of last[0].matchAll(FOOTER_FIELD)) fields[key] = value;
+  const { eta, advisory } = resolveEta(message, fields, last.index);
   const [environment, thread] = identity;
   const sent = new Date().toISOString().slice(0, 16) + "Z";
   const footer = `-- WB_MSG from=${environment}/${thread} kind=${fields.kind ?? "decision"} sent=${sent} ` +
-    `id=${footerIdPrefix(thread)}${nextSequence(stateDir, thread)} re=${fields.re ?? "none"}`;
-  return { ...args, message: message.slice(0, last.index) + footer + message.slice(last.index + last[0].length) };
+    `id=${footerIdPrefix(thread)}${nextSequence(stateDir, thread)} re=${fields.re ?? "none"}` +
+    `${eta ? ` eta=${eta}` : ""}${fields.kind === "task" && fields.goal ? ` goal=${fields.goal}` : ""}`;
+  return { updated: { ...args, message: message.slice(0, last.index) + footer + message.slice(last.index + last[0].length) }, advisory };
+}
+
+function etaIsValid(value) {
+  if (!/^\d{4}-\d\d-\d\dT\d\d:\d\dZ$/.test(value ?? "")) return false;
+  const date = new Date(value);
+  return Number.isFinite(date.valueOf()) && date.toISOString().slice(0, 16) + "Z" === value;
+}
+
+function resolveEta(message, fields, footerIndex) {
+  let eta = fields.eta;
+  const invalidAuthoredEta = Boolean(eta && !etaIsValid(eta));
+  let advisory;
+  if (invalidAuthoredEta) {
+    advisory = "WB_MSG ETA must be a valid UTC timestamp in YYYY-MM-DDTHH:MMZ format; the message was sent without eta.";
+    eta = undefined;
+  }
+  const correlatedReply = ["status", "result"].includes(fields.kind) && fields.re && fields.re !== "none";
+  if (!eta && !invalidAuthoredEta && correlatedReply) {
+    const candidates = [...message.slice(0, footerIndex).matchAll(/\bETA\s*:\s*(\S+)/gi)];
+    if (candidates.length === 1 && etaIsValid(candidates[0][1])) eta = candidates[0][1];
+    else if (candidates.length > 0) advisory = "WB_MSG could not add an ETA: include one unambiguous, valid UTC timestamp such as ETA: 2026-12-04T13:15Z.";
+  }
+  return { eta, advisory };
 }
 
 function finalFooter(message) {
@@ -282,7 +307,13 @@ function chiefInboxBlocks(workers, input) {
   const footer = finalFooter(input.message);
   if (["decision-request", "blocked", "alert"].includes(footer?.kind)) return false;
   const prefix = footerIdPrefix(chief.thread);
-  return !(footer?.kind === "result" && footer.re?.startsWith(prefix) && /^[1-9]\d*$/.test(footer.re.slice(prefix.length)));
+  const correlated = footer?.re?.startsWith(prefix) && /^[1-9]\d*$/.test(footer.re.slice(prefix.length));
+  if (footer?.kind === "result" && correlated) return false;
+  if (footer?.kind === "status" && correlated) {
+    const match = [...input.message.matchAll(FOOTER)][0];
+    return !resolveEta(input.message, footer, match.index).eta;
+  }
+  return true;
 }
 
 function isManagerSendTarget(workers, event, input, targetThread, caller) {
@@ -1966,8 +1997,9 @@ async function main() {
       hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision, permissionDecisionReason: reason },
     });
   };
-  const emitUpdate = (input, overwrite) => emit(agy ? { decision: "allow", overwrite } : {
-    hookSpecificOutput: { hookEventName: "PreToolUse", ...(codex ? { permissionDecision: "allow" } : {}), updatedInput: input },
+  const emitUpdate = (input, overwrite, advisory) => emit(agy ? { decision: "allow", overwrite, ...(advisory ? { reason: advisory } : {}) } : {
+    hookSpecificOutput: { hookEventName: "PreToolUse", ...(codex ? { permissionDecision: "allow" } : {}), updatedInput: input,
+      ...(advisory ? { permissionDecisionReason: advisory } : {}) },
   });
   let decision = null;
   let reason = null;
@@ -2358,7 +2390,7 @@ async function main() {
       const defaultRequest = mainLoop && !workerContext && target &&
         isManagerSendTarget(workers, event, args, target, caller);
       const stamped = stampFooter(args, workers ? path.dirname(workers) : null, defaultRequest);
-      if (stamped) emitUpdate(stamped, { message: stamped.message });
+      if (stamped) emitUpdate(stamped.updated, { message: stamped.updated.message }, stamped.advisory);
       else if (agy) emitPreToolUse("allow");
       return;
     }

@@ -42,11 +42,13 @@ Claude Code's hook limits Manager turns to deciding and delegating; Codex Manage
 
 Publish changes that affect another Manager's decisions: user requirements and sources, settled choices, task ownership/handover, blockers, accepted results and verified branch/revision/CI evidence. Routine tool output, full transcripts and secrets do not belong in peer messages. Every message to another Manager, over T3 or native messaging, is self-contained plain text that a person can read first, and ends with one metadata footer line:
 
+### WB_MSG footer
+
 ~~~text
 <One plain sentence saying what you need, found or decided.>
 <Details. For a decision, name the user source.>
 
--- WB_MSG from=<environmentId>/<threadId> kind=request|result|decision|decision-request|blocked|status|alert sent=<YYYY-MM-DDTHH:MMZ> id=<last8>:<n> re=<id-or-none>
+-- WB_MSG from=<environmentId>/<threadId> kind=request|task|result|decision|decision-request|blocked|status|alert sent=<YYYY-MM-DDTHH:MMZ> id=<last8>:<n> re=<id-or-none> [eta=<YYYY-MM-DDTHH:MMZ>] [goal=<opaque-id>]
 ~~~
 
 Put the footer last, after a blank line, so T3 shows the readable text first.
@@ -58,6 +60,9 @@ The `WB_MSG` envelope belongs only in `t3_thread_send` message bodies. Replies i
 - `from` is the sender's full T3 `environmentId` and `threadId`, so the receiver can pass them straight to `t3_thread_send`. Outside T3, use the native address, such as `from=native:claude-code:<name>`.
 - `kind=request` asks the receiver to do or find something and send a `result` back. `kind=result` answers a request; set `re` to the request's `id`. `kind=decision` shares a decision, blocker or handover and needs no answer; set `re` to the decision it replaces, if any.
 - `kind=alert` carries a [lane alert](#lane-status-and-alerts) to the Chief PM and needs no answer. `kind=status` marks a status block sent to a Manager that asked for one; routine lane status stays in your own thread.
+- `kind=task` opens a task and may carry `goal=<opaque-id>` when it serves a weekly goal. A task without `goal` is unplanned under this contract. `eta=<YYYY-MM-DDTHH:MMZ>` is an optional completion forecast, not active effort; active effort requires runtime telemetry. Reply to the exact task ID with `re=<id>`: a `kind=status` reply may revise ETA, and the first `kind=result` closes the task. Carry no `goal` on replies; downstream readers join them to the opening task. A status or result may include ETA only when it is one unambiguous, explicit UTC `ETA: 2026-12-04T13:15Z` in the prose; the hook may add it to the footer. The hook does not read message history, verify that the referenced message is a task, or infer dates or timezones. Invalid, ambiguous, or absent ETA is advisory and does not change delivery. Older footers without `eta` or `goal` remain valid and keep their original stamped wire output.
+
+For example, open a planned task with `-- WB_MSG kind=task goal=weekly-42 eta=2026-12-04T13:15Z`. A later reply can revise its forecast without repeating the goal: `-- WB_MSG kind=status re=<exact-task-id> eta=2026-12-04T14:00Z`. A completion closes it with `kind=result` and the same `re`.
 - `id` is the last eight characters of the sender's `threadId` and that thread's own message sequence starting at 1, for example `id=89effeb3:4`. Use the last characters, because many thread IDs share a prefix such as `mcp:launch:`.
 - Copy `re` from the `id` in the footer of the message you answer, as it arrived. Never reconstruct it.
 
@@ -91,7 +96,7 @@ Known limits: there are no read receipts, and the send result (steered, started 
 
 Send harness issues to the harness owner named in personal configuration (peers or team policy): wrong denials with the exact denial text, unclear rules, missing routes, and harness-caused stuck turns. If no harness owner is named, escalate them to the Chief PM.
 
-When a Chief PM Manager is registered, use exactly one final `WB_MSG` footer for sends to that inbox. Use `kind=decision-request` for one decision you need from Chief PM or the owner and include your recommendation. Use `kind=blocked` for a blocker you cannot clear and `kind=alert` for a lane alert. When answering a Chief PM request, use `kind=result` and copy the request's exact `id` to `re`. The hook checks the ID format against the registered Chief PM thread. Confirm the original request before replying.
+When a Chief PM Manager is registered, use exactly one final `WB_MSG` footer for sends to that inbox. Use `kind=decision-request` for one decision you need from Chief PM or the owner and include your recommendation. Use `kind=blocked` for a blocker you cannot clear and `kind=alert` for a lane alert. When answering a Chief PM request, use `kind=result` and copy the request's exact `id` to `re`. A `kind=status` task ETA revision is allowed only with a valid `eta` and `re` in the registered Chief PM thread's ID format. The hook checks ID syntax without reading history; it cannot verify that `re` is the exact task, so copy that task's ID and let downstream reporting join the status to the task. Confirm the original request before replying.
 
 Publish routine lane status and heartbeats in Ostrom. Keep your own thread current for handover. Apply the same routing on scheduled Manager turns.
 
