@@ -2332,6 +2332,30 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }
   });
 
+  test("stop blocks direct Chinese asks with a short conditional tail", () => {
+    const colleagueMessage = `其他要求不变：…推完后检查 CI。进度在这里：<link>
+
+要不要把"以后新功能只管 V2"记下来，作为之后派任务的默认规则？如果只是这个 Spec 这样处理，就不用记。`;
+    for (const message of [
+      colleagueMessage,
+      "要不要继续？",
+      "是否需要把规则写进指南？",
+      "需要你确认是否继续。",
+      "需要你决定下一步。",
+      "请确认默认规则是否适用。",
+      "Would you like to record this? If this is only for this spec, there is no need.",
+    ]) {
+      assert.equal(invokeStop({ hook_event_name: "Stop", last_assistant_message: message }).decision, "block", message);
+    }
+    for (const message of [
+      "状态：CI 还在运行。刚才讨论的问题是“要不要把规则记下来？”，这里只同步进度。",
+      "记录：说明文档讨论了是否适用这条规则。",
+      "有人问是否需要记录；当前只是在描述讨论内容。",
+    ]) {
+      assert.equal(invokeStop({ hook_event_name: "Stop", last_assistant_message: message }), null, message);
+    }
+  });
+
   test("stop blocks a question from the transcript tail", () => {
     const transcript = path.join(tmp(), "transcript.jsonl");
     fs.writeFileSync(transcript, JSON.stringify({

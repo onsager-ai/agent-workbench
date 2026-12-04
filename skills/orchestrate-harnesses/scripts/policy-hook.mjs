@@ -812,14 +812,23 @@ function endsWithUserQuestion(text) {
     .replace(/^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?^ {0,3}\1[ `~]*$/gm, "[code]")
     .replace(/^\s*>[^\n]*/gm, "[quote]")
     .replace(/(`+)[^\n]+?\1|"[^"\n]*"|“[^”\n]*”|‘[^’\n]*’|(?<!\w)'[^\n]*?'(?!\w)/g, "[quoted text]");
-  const tail = prose.replace(/[\s*_`~]+$/, "").split(/[.!?。！？]\s+|\r?\n/).at(-1).trim();
-  const sentence = tail.replace(/^(?:(?:[-+*]|\d+\))\s+)?[*_~]*/, "");
+  const paragraphs = prose.replace(/[\s*_`~]+$/, "").split(/\r?\n\s*\r?\n/);
+  const paragraph = paragraphs.at(-1).trim();
+  const sentences = paragraph.split(/(?<=[.!?。！？])\s*(?=[\p{L}\p{N}])/u);
+  const askIndex = sentences.length - 1;
+  let candidate = sentences[askIndex].trim();
+  const clarification = /^(?:if\b|unless\b|otherwise\b|in that case\b|如果|若|否则|要是|如果只是)/iu;
+  if (!/[?？]$/.test(candidate) && askIndex > 0 &&
+      /[?？]$/.test(sentences[askIndex - 1].trim()) && candidate.length <= 80 &&
+      clarification.test(candidate)) candidate = sentences[askIndex - 1].trim();
+  candidate = candidate.replace(/^(?:(?:[-+*]|\d+\))\s+)?[*_~]*/, "");
   // A third party's request is reported speech, even with a trailing question mark.
-  if (/^(?:[Tt]hey ask(?:ed)?|(?:[Tt]he [\w -]+|(?!I\b|We\b|You\b)\p{Lu}[\p{L}'’-]*(?: \p{Lu}[\p{L}'’-]*)*) (?:asks|asked)) you to\b/u.test(sentence)) return false;
-  if (/^(?:[Tt]hey|[Tt]he [\w -]+) (?:is|are) (?:waiting on|awaiting) (?:your )?(?:ok|approval|confirmation)\b/u.test(sentence)) return false;
-  return /[?？]$/.test(sentence) || /^(?:should I|do you want|let me know whether)\b/i.test(sentence) ||
-    /^(?:waiting on|awaiting) (?:your )?(?:ok|approval|confirmation)\b/i.test(sentence) ||
-    /^decision needed\s*:/i.test(sentence);
+  if (/^(?:[Tt]hey ask(?:ed)?|(?:[Tt]he [\w -]+|(?!I\b|We\b|You\b)\p{Lu}[\p{L}'’-]*(?: \p{Lu}[\p{L}'’-]*)*) (?:asks|asked)) you to\b/u.test(candidate)) return false;
+  if (/^(?:[Tt]hey|[Tt]he [\w -]+) (?:is|are) (?:waiting on|awaiting) (?:your )?(?:ok|approval|confirmation)\b/u.test(candidate)) return false;
+  return /[?？]$/.test(candidate) || /^(?:should I|do you want|let me know whether)\b/i.test(candidate) ||
+    /^(?:waiting on|awaiting) (?:your )?(?:ok|approval|confirmation)\b/i.test(candidate) ||
+    /^decision needed\s*:/i.test(candidate) ||
+    /^(?:要不要|需要你(?:确认|決定|决定)|請确认|请确认|请你确认|请你决定)/u.test(candidate);
 }
 
 function installedClaudeModel(cwd, named, expected) {
