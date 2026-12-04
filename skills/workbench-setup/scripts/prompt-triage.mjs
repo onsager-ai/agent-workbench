@@ -1,13 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
-import { evaluateItem, readDecisionConfig } from "./decide.mjs";
 
-const MODEL = "typesafe/jev-latest";
-const TIMEOUT_MS = 2_000;
-const DROP_THRESHOLD = 0.8;
 const DAY_MS = 86_400_000;
 const THREAD_ID = /^[A-Za-z0-9_:-]{1,160}$/;
-const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,95}$/;
 const PROTECTED = new Set(["decision-request", "blocked", "review-request", "alert", "result"]);
 
 // T3 Code withMessageSenderNote in packages/contracts/src/orchestrationV2.ts.
@@ -16,9 +11,7 @@ const TOOLS = "[T3 Code: this message came through T3 Code's tools, not from the
 const FOOTER_SOURCE = /^[A-Za-z0-9_:-]{1,160}\/([A-Za-z0-9_:-]{1,160})$/;
 const FOOTER_ID = /^[A-Za-z0-9_:-]{1,8}:[1-9]\d{0,15}$/;
 
-const QUESTION = "Should the recipient keep this message for attention or consider dropping it as routine noise? Keep it if the description leaves any doubt.";
 const ACKNOWLEDGMENT = /^(?:ack|acknowledged|got it|noted|received|thanks|thank you)[.!]?$/i;
-const STATUS_HEADING = /^(?:routine status(?: update)?|status update|heartbeat)(?:[ \t]*:[^\r\n]*)?$/i;
 
 function finalFooter(lines) {
   const markers = lines.filter((line) => /^[ \t]*-- WB_MSG\b/.test(line));
@@ -53,17 +46,12 @@ function inspectPrompt(prompt) {
   const footer = finalFooter(lines);
   const ids = { message_id: footer?.id ?? null, sender_thread_id: preamble && sender ? sender[1] : null };
   if (!preamble) return { ...ids, reason: "owner/no-preamble" };
-  if (!footer || lines.length < 4) return { ...ids, reason: "no-valid-footer" };
+  if (!footer) return { ...ids, reason: "no-valid-footer" };
   if (PROTECTED.has(footer.kind)) return { ...ids, reason: "protected-kind" };
-  if (footer.kind !== "status" && footer.kind !== "decision") return { ...ids, reason: "ineligible-kind" };
 
   const body = lines.slice(2, -1).join("\n").trim();
-  // These branches return complete fixed descriptions. No matched text is sent.
-  if (ACKNOWLEDGMENT.test(body)) return { ...ids, description: "A standalone acknowledgment." };
-  if (footer.kind === "status" && STATUS_HEADING.test(body.split("\n", 1)[0])) {
-    return { ...ids, description: "A message marked as status that opens with a routine status heading. Further detail is unavailable." };
-  }
-  return { ...ids, reason: "no-safe-description" };
+  const candidate = footer.kind === "status" || ACKNOWLEDGMENT.test(body);
+  return { ...ids, reason: candidate ? null : "no-local-match" };
 }
 
 function auditFile(stateDirectory, day) {
@@ -95,47 +83,22 @@ function appendAudit(stateDirectory, entry) {
   privateAudit(file, O_WRONLY | O_APPEND | O_CREAT, (fd) => fs.writeFileSync(fd, JSON.stringify(entry) + "\n"));
 }
 
-function resolvedModel(model) {
-  return typeof model === "string" && model === model.trim() && MODEL_ID.test(model) &&
-    model.split("/").at(-1) !== "jev-latest";
-}
-
-export async function advisePrompt(prompt, { home, stateDirectory }) {
+export function advisePrompt(prompt, { stateDirectory }) {
   const started = performance.now();
-  const { description, reason, ...ids } = inspectPrompt(prompt);
-  const entry = { ...ids, reason: reason ?? null, action: "keep", probability: null, model: null };
-  if (description) {
-    let config;
-    try { config = readDecisionConfig(home); } catch {}
-    if (config?.model !== MODEL) {
-      entry.reason = "decision-config";
-    } else {
-      const signal = AbortSignal.timeout(TIMEOUT_MS);
-      try {
-        const answer = await evaluateItem({ state: description, question: QUESTION, options: ["keep", "drop"] },
-          config, { signal });
-        const probability = answer.options.find(({ option }) => option === "drop").probability;
-        if (!resolvedModel(answer.model)) {
-          entry.reason = "missing-resolved-model";
-        } else {
-          entry.model = answer.model;
-          entry.probability = probability;
-          if (probability >= DROP_THRESHOLD) entry.action = "drop-candidate";
-        }
-      } catch {
-        entry.reason = signal.aborted ? "decision-timeout" : "decision-error";
-      }
-    }
-  }
-  entry.time = new Date().toISOString();
-  entry.latency_ms = Math.round(performance.now() - started);
+  const inspection = inspectPrompt(prompt);
+  const entry = {
+    ...inspection,
+    action: inspection.reason ? "keep" : "drop-candidate",
+    time: new Date().toISOString(),
+    latency_ms: Math.round(performance.now() - started),
+  };
   try {
     appendAudit(stateDirectory, entry);
   } catch {
     return "awb triage: keep (guard: audit-write)";
   }
   if (entry.reason) return `awb triage: keep (guard: ${entry.reason})`;
-  return `awb triage: ${entry.action} p=${entry.probability} model=${entry.model}`;
+  return `awb triage: ${entry.action}`;
 }
 
 function reportRows(stateDirectory, day) {
@@ -167,24 +130,17 @@ export function runTriageReport(args, home, env = process.env) {
   try {
     const days = Array.from({ length: 7 }, (_, index) => reportRows(stateDirectory, dayAt(6 - index)));
     const today = days.at(-1);
-    const scored = (entry) => resolvedModel(entry?.model) && Number.isFinite(entry.probability);
-    const candidate = (entry) => scored(entry) && entry.action === "drop-candidate" && entry.probability >= DROP_THRESHOLD;
+    const candidate = (entry) => entry?.action === "drop-candidate";
     const ranked = new Map();
-    let previousModel;
-    let model;
     for (const entry of days.flat()) {
-      if (scored(entry) && model !== entry.model) {
-        previousModel = model;
-        model = entry.model;
-      }
       if (candidate(entry)) {
-        const sender = typeof entry.sender_thread_id === "string" && THREAD_ID.test(entry.sender_thread_id) &&
-          entry.sender_thread_id === entry.sender_thread_id.trim() ? entry.sender_thread_id : "unknown";
+        const sender = typeof entry.sender_thread_id === "string" && THREAD_ID.test(entry.sender_thread_id)
+          ? entry.sender_thread_id : "unknown";
         ranked.set(sender, (ranked.get(sender) ?? 0) + 1);
       }
     }
-    console.log(`${dayAt(0)} UTC · ${today.filter(candidate).length} drop candidates · ${today.filter(scored).length} scored · ${today.length} audited`);
-    if (model) console.log(`Resolved model ${model}${previousModel ? ` (changed from ${previousModel})` : ""}`);
+    const candidatesToday = today.filter(candidate).length;
+    console.log(`${dayAt(0)} UTC · ${candidatesToday} drop candidates · ${today.length - candidatesToday} kept · ${today.length} audited`);
     console.log(`Drop candidates by sender · ${dayAt(6)} to ${dayAt(0)} UTC`);
     for (const [sender, count] of [...ranked].sort(([a, x], [b, y]) => y - x || a.localeCompare(b))) {
       console.log(`  ${count}  ${sender}`);

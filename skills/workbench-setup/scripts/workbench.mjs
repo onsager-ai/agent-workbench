@@ -327,7 +327,7 @@ function validateWorkerShape(config, { profile = false } = {}) {
   if (has(config, "policy")) {
     keys(config.policy, ["max_auto_rework", "thread_limits", "context", "stop_classifier", "browser", "schedules", "manager_models",
       "manager_threads", "observer_threads", "manager_model_pairs", "one_shot_jobs", "chief_pm", "prompt_triage"], "policy");
-    if (has(config.policy, "prompt_triage") && (profile || typeof config.policy.prompt_triage !== "boolean")) {
+    if (has(config.policy, "prompt_triage") && typeof config.policy.prompt_triage !== "boolean") {
       throw new Conflict("policy.prompt_triage must be a boolean in the base policy");
     }
     if (has(config.policy, "thread_limits")) {
@@ -654,6 +654,9 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
       }
       if (profile.policy && has(profile.policy, "chief_pm")) {
         throw new Conflict("policy.chief_pm belongs in the base policy; move it out of the profile in workers.yml");
+      }
+      if (profile.policy && has(profile.policy, "prompt_triage")) {
+        throw new Conflict("policy.prompt_triage belongs in the base policy; move it out of the profile in workers.yml");
       }
     }
     return config;

@@ -1466,7 +1466,7 @@ async function promptTriageContext(workers, thread, prompt) {
       typeof chief.environment !== "string" || !/^\S+$/.test(chief.environment)) return;
   try {
     const { advisePrompt } = await import("../../workbench-setup/scripts/prompt-triage.mjs");
-    return await advisePrompt(prompt, { home: os.homedir(), stateDirectory: policyStateDirectory() });
+    return advisePrompt(prompt, { stateDirectory: policyStateDirectory() });
   } catch {
     return "awb triage: keep (guard: advisory-error)";
   }

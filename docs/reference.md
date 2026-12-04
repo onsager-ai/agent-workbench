@@ -466,13 +466,13 @@ The [Worker dispatch and hand-back contract](../skills/orchestrate-harnesses/ref
 
 ### Claude prompt triage
 
-Prompt triage is off by default. To enable it, set `policy.prompt_triage: true` alongside `policy.chief_pm` in the base private workers override and run `awb install`. The advisory runs on top-level Claude prompts only when the native `T3CODE_THREAD_ID` exactly matches the installed Chief PM thread. It reuses the System One configuration above with `model` set to `typesafe/jev-latest`. Set `policy.prompt_triage: false` and rerun `awb install` to turn it off.
+Prompt triage is off by default. To enable it, set `policy.prompt_triage: true` alongside `policy.chief_pm` in the base private workers override and run `awb install`. The advisory runs on top-level Claude prompts only when the native `T3CODE_THREAD_ID` exactly matches the installed Chief PM thread. Set `policy.prompt_triage: false` and rerun `awb install` to turn it off.
 
-The hook uses the visible native T3 agent or tools preamble as a heuristic for advice. It requires exactly one valid final WB_MSG footer. Decision requests, blockers, review requests, alerts, and results always keep. Only a recognized routine status heading or standalone acknowledgment in an eligible message yields a fixed neutral description for System One. The request uses two options, `keep` and `drop`, and contains only that description and fixed decision text. The private benchmark used manual paraphrases, so its drop rate does not estimate the live rate for this hook.
+The hook reads the submitted prompt locally. A `drop-candidate` label requires the visible native T3 agent or tools preamble and exactly one valid final WB_MSG footer. Decision requests, blockers, review requests, alerts, and results always receive `keep`. For other kinds, the hook labels a message `drop-candidate` when its footer kind is `status` or its entire body is a standalone acknowledgment such as “Noted.” All remaining prompts receive `keep`.
 
-Claude receives one context line after the existing Manager reset. A valid score of at least 0.80 for `drop` with a resolved model yields a drop candidate for review. The hook keeps on a two-second timeout, configuration or provider failure, invalid response, or audit-write failure. The submitted prompt proceeds normally.
+Claude receives one advisory context line after the existing Manager reset, and the submitted prompt proceeds as sent. An audit-write failure yields `keep`.
 
-Run `awb triage report` for today's UTC candidate counts and the last seven UTC days ranked by the sender thread shown in the preamble. The tools form has an unknown sender. The report notes the most recent resolved model change in that window on one line. The mode-0600 UTC daily JSONL files live under `agent-workbench/prompt-triage/` in the hook's state root. Each record contains the final WB_MSG message ID when valid, the preamble sender thread when present, action, guard reason, drop probability, resolved model, latency in milliseconds, and time.
+Run `awb triage report` for today's UTC counts and a ranking of senders by drop candidates over the last seven UTC days. The tools preamble is counted under `unknown`. The mode-0600 UTC daily JSONL files live under `agent-workbench/prompt-triage/` in the hook's state root. Each record contains the final WB_MSG message ID when valid, the preamble sender thread when present, the action and any guard reason, latency in milliseconds, and time.
 
 ### Private file transfers
 
