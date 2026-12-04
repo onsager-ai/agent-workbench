@@ -7,8 +7,57 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select fixture tests
+        id: fixtures
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          share=false
+          hook=false
+          paths="$RUNNER_TEMP/preflight-paths"
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]] ||
+             ! git diff --name-only --no-renames -z "$BASE_SHA...$HEAD_SHA" -- > "$paths"; then
+            share=true
+            hook=true
+          else
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                tests/share.test.mjs)
+                  share=true ;;
+                tests/policy-hook.test.mjs|skills/orchestrate-harnesses/*)
+                  hook=true ;;
+                .github/*|bin/*|package*.json|.npmrc|tests/*|skills/workbench-setup/*)
+                  share=true
+                  hook=true ;;
+              esac
+            done < "$paths"
+          fi
+          printf 'share=%s\nhook=%s\n' "$share" "$hook" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        if: steps.fixtures.outputs.share == 'true' || steps.fixtures.outputs.hook == 'true'
+        with:
+          node-version: '24'
+      - name: Verify share fixtures
+        if: steps.fixtures.outputs.share == 'true'
+        run: node --test tests/share.test.mjs
+      - name: Verify policy hook fixtures
+        if: steps.fixtures.outputs.hook == 'true'
+        run: node --test tests/policy-hook.test.mjs
+
   validate:
+    needs: preflight
     strategy:
       fail-fast: false
       matrix:
@@ -16,7 +65,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Lint Owner decisions workflow
+      - name: Lint CI and Owner decisions workflows
         if: matrix.os == 'ubuntu-latest'
         run: |
           archive="$RUNNER_TEMP/actionlint_1.7.12_linux_amd64.tar.gz"
@@ -24,7 +73,7 @@ jobs:
             https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
           printf '%s  %s\n' '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8' "$archive" | sha256sum --check
           tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
-          "$RUNNER_TEMP/actionlint" .github/workflows/owner-decisions.yml
+          "$RUNNER_TEMP/actionlint" .github/workflows/ci.yml .github/workflows/owner-decisions.yml
       - uses: actions/setup-node@v4
         with:
           node-version: '22.20'
@@ -76,8 +125,24 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: node --test tests/share.test.mjs
 
+  expo-typecheck:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: skills/app-build-publish/assets/expo-starter
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.20'
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Typecheck starter
+        run: npm run typecheck
+
   expo-starter:
     name: Expo starter (${{ matrix.platform }})
+    needs: expo-typecheck
     strategy:
       fail-fast: false
       matrix:
@@ -97,8 +162,6 @@ jobs:
           node-version: '22.20'
       - name: Install locked dependencies
         run: npm ci
-      - name: Typecheck starter
-        run: npm run typecheck
       - name: Generate native project
         run: npx --no-install expo prebuild --no-install --platform ${{ matrix.platform }}
       - name: Export Metro bundle
