@@ -19,6 +19,7 @@
     "bin/prune.mjs",
     "skills/workbench-setup/scripts/cli.mjs",
     "skills/workbench-setup/scripts/escalate.mjs",
+    "skills/workbench-setup/scripts/decide.mjs",
     "skills/workbench-setup/scripts/prune.mjs",
     "skills/workbench-setup/scripts/ops.mjs",
     "skills/workbench-setup/scripts/pilot.mjs",

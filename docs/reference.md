@@ -434,6 +434,30 @@ Setup applies the configured Claude context settings and applies Codex context s
 
 The optional `policy.stop_classifier` workers setting enables model classification for the Stop hook's prose-question check. Set `{url, model}` to use it; while enabled, every turn's final assistant message is sent to that URL, so use the local Magpie gateway. A confident yes blocks for AskUserQuestion; a confident no passes, and uncertain or failed requests use the existing question-mark check. It is off by default.
 
+### `awb decide`
+
+`awb decide` reads one JSON object or an array of objects from stdin. Each object has string `state` and `question`, plus optional `options`, an array of distinct nonblank strings (1–255). If omitted, options are `prune`, `ignore`, `reply`, and `prioritize`. It prints a JSON array in input order. Each result contains `chosen` and `options`; each option entry contains its original option string, provider probability, and a deterministic reason showing its score and the chosen or runner-up score.
+
+Example input:
+
+```json
+[{"state":"A pull request is ready; tests pass and review is complete.","question":"What should happen next?"}]
+```
+
+Configure `~/.config/agent-workbench/decide.json` with mode `0600` (the directory should be private too). The file contains the exact System One endpoint, exact model name, and API key; do not commit it or put credentials in environment variables. For example:
+
+```json
+{
+  "endpoint": "https://gateway.example/v1/systemone",
+  "model": "jev-1.14.0",
+  "api_key": "replace-with-your-private-key"
+}
+```
+
+The configured provider must implement TypeSafe System One's documented `POST /v1/systemone` choice contract: `model`, `state`, and named `questions` on input; named choice, confidence, and per-criterion probabilities on output. See [TypeSafe System One](https://docs.typesafe.ai/api/system-one) and its linked OpenAPI schema. Criteria receive randomized identities for each item, and results are mapped back to the caller's option strings. Items are evaluated independently in separate requests because one System One request shares a single state across its questions. Malformed responses and provider failures return a generic diagnostic; response bodies and provider error text are suppressed. There is no fallback model or local guessing.
+
+Results are advisory. Callers must enforce their own hard rules, including protecting owner and user messages. Requests contain only the supplied state and question, option criteria, and protocol fields. State, questions, and options can all contain private identifiers or other private details. Callers must strip these to neutral text before passing them to Jev. This is a permanent requirement; the command does not redact content. The endpoint remains configurable, and compatibility with Magpie's native System One route, schema, and authentication is fixture-backed and pending confirmation.
+
 Workers use a [report checklist](../skills/orchestrate-harnesses/references/worker.md#report-checklist) and end their final response with `Outcome: completed|blocked|cancelled · PR <url> · head <sha> · checks <state>`. Without a PR, only the outcome appears.
 
 The [Worker dispatch and hand-back contract](../skills/orchestrate-harnesses/references/manager.md#worker-dispatch-and-hand-back-contract) keeps attempt bookkeeping out of Worker briefs and replies. Record it locally after `delegate_task` returns with `awb pilot dispatch` and `awb pilot handback`; see [Pilot telemetry commands](#pilot-telemetry-commands).
