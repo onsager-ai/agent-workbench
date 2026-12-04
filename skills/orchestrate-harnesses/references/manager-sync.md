@@ -40,6 +40,8 @@ Claude Code's hook limits Manager turns to deciding and delegating; Codex Manage
 
 ## Publish and notify
 
+At the start of every turn, each Chief and Manager drains its own inbox/queue before starting new work. Handle owner messages first, then process finished peer items together in one batch. Cancel queued entries resolved by that batch and preserve entries that remain unresolved. This does not override pending-question protections or the existing Worker-to-Manager hand-back rules.
+
 Publish changes that affect another Manager's decisions: user requirements and sources, settled choices, task ownership/handover, blockers, accepted results and verified branch/revision/CI evidence. Routine tool output, full transcripts and secrets do not belong in peer messages. Every message to another Manager, over T3 or native messaging, is self-contained plain text that a person can read first, and ends with one metadata footer line:
 
 ~~~text
@@ -85,9 +87,9 @@ Known limits: there are no read receipts, and the send result (steered, started 
 
 Send harness issues to the harness owner named in personal configuration (peers or team policy): wrong denials with the exact denial text, unclear rules, missing routes, and harness-caused stuck turns. If no harness owner is named, escalate them to the Chief PM.
 
-When a Chief PM Manager is registered, use exactly one final `WB_MSG` footer for sends to that inbox. Use `kind=decision-request` for one decision you need from Chief PM or the owner and include your recommendation. Use `kind=blocked` for a blocker you cannot clear and `kind=alert` for a lane alert. When answering a Chief PM request, use `kind=result` and copy the request's exact `id` to `re`. The hook checks the ID format against the registered Chief PM thread. Confirm the original request before replying.
+When a Chief PM Manager is registered, message that inbox only with an ask: a decision, blocker, review or merge request, or alert. A delivery that needs the Chief PM to decide counts as an ask. Use exactly one final `WB_MSG` footer. Use `kind=decision-request` for a decision you need from Chief PM or the owner and include your recommendation; use `kind=blocked` for a blocker you cannot clear; use `kind=alert` for a lane alert. When answering a Chief PM request, use `kind=result` and copy the request's exact `id` to `re`. Confirm the original request before replying. Do not send ETA-only, acknowledgement, progress, or done-result messages to the Chief PM. Record routine status, progress, milestones, ETAs, and completed work in Ostrom lane status/goals for the Chief PM to pull at the hourly check-in. Put the ETA in Ostrom, not in the first reply.
 
-Publish routine lane status and heartbeats in Ostrom. Keep your own thread current for handover. Apply the same routing on scheduled Manager turns.
+Publish routine lane status and heartbeats in Ostrom. Keep your own thread current for handover. Apply the same routing on scheduled Manager turns. Briefs should direct people to record ETAs in Ostrom rather than send them in the first reply to the Chief PM.
 
 Decide calls inside your own lane yourself when they spend no new money and touch none of the owner's reserved items: spend and caps, public posts, credentials and permissions, deletes, Caddy, Cloudflare or tailnet changes, product direction, and customer-facing releases. Note each such decision in your next status. No answer by a deadline is never approval; keep waiting, or ask again once.
 
