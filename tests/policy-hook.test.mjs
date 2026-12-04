@@ -1743,7 +1743,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     });
     const result = run(payload, {
       hook: path.join(installed, "orchestrate-harnesses/scripts/policy-hook"),
-      env: { ...process.env, AGENT_WORKBENCH_STATE_HOME: stateHome },
+      env: { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome },
     });
     const output = JSON.parse(result.stdout).hookSpecificOutput;
     assert.equal(output.permissionDecision, undefined);
@@ -1759,6 +1759,22 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.deepEqual(Object.keys(entries[0]).sort(), ["decision", "host", "origin", "rule", "scope", "time"]);
     assert.equal(JSON.stringify(entries[0]).includes(repository), false);
     assert.equal(JSON.stringify(entries[0]).includes("Review the change"), false);
+
+    const unstamped = run(JSON.stringify({
+      hook_event_name: "PreToolUse", tool_name: "mcp__t3_code_direct__delegate_task", session_id: "observer-no-stamp",
+      agent_id: "child-worker", cwd: repository,
+      tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
+    }), {
+      hook: path.join(installed, "orchestrate-harnesses/scripts/policy-hook"),
+      env: { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome },
+    });
+    assert.equal(unstamped.stdout, "");
+    const allEntries = fs.readFileSync(audit, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.equal(allEntries.length, 2);
+    assert.deepEqual(allEntries.map(({ decision, rule }) => ({ decision, rule })), [
+      { decision: "would-deny", rule: "demo-worker-dispatch" },
+      { decision: "would-deny", rule: "demo-worker-dispatch" },
+    ]);
   });
 
   test("invalid repository observation leaves the worker dispatch decision unchanged", () => {
@@ -1770,9 +1786,17 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       hook_event_name: "PreToolUse", tool_name: "mcp__t3-code__delegate_task",
       session_id: "observer-error-test", cwd: repository,
       tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
-    }), { AGENT_WORKBENCH_STATE_HOME: stateHome });
+    }), { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome });
     assert.equal(output.permissionDecision, undefined);
     assert.equal(output.updatedInput.task, "Role: Worker\nReview the change.");
+    assert.equal(fs.existsSync(path.join(stateHome, "agent-workbench", "denials")), false);
+
+    const noCwd = invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", tool_name: "mcp__t3-code__delegate_task",
+      session_id: "observer-missing-cwd",
+      tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
+    }), { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome });
+    assert.equal(noCwd.updatedInput.task, "Role: Worker\nReview the change.");
     assert.equal(fs.existsSync(path.join(stateHome, "agent-workbench", "denials")), false);
   });
 

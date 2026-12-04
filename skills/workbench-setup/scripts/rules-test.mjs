@@ -34,7 +34,7 @@ export function evaluateAction(resolvedPolicy, action) {
 /** Resolve the built-in exact-action demo layer and evaluate it for a repository. */
 export function evaluateActionAtRepository(repositoryRoot, action) {
   const resolvedPolicy = resolveRepositoryPolicy(repositoryRoot, userLayer);
-  return { resolvedPolicy, result: evaluateAction(resolvedPolicy, action) };
+  return evaluateAction(resolvedPolicy, action);
 }
 
 export function runRulesTest(args) {
@@ -57,7 +57,7 @@ export function runRulesTest(args) {
     const repositoryRoot = options.get("--repo");
     if (!repositoryRoot) throw new Error("--repo is required");
 
-    const { result } = evaluateActionAtRepository(repositoryRoot, action);
+    const result = evaluateActionAtRepository(repositoryRoot, action);
     if (!result.matched) {
       console.log(`Unmatched action: ${JSON.stringify(action)} (no rule in fixture '${options.get("--fixture")}')`);
       return 0;
