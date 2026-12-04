@@ -12,7 +12,7 @@
 - Hard-outage Manager failover and failback follow the `orchestrate-harnesses` Manager sync reference.
 - When using T3 tools, filter and limit thread-list calls with `projectId`, `statuses`, and a small `limit`; read threads only when needed with `limit` and `runLimit: 1`; never dump `ALL_TOOLS` in Codex `functions.exec`.
 - Record your own weekly goal changes with `ostrom-goal set|complete`; Chief PM no longer records them for you.
-- Publish routine lane status and heartbeats in Ostrom. Send Chief PM only decisions you need, blockers you cannot clear, alerts, or replies with `re` set to the original Chief PM request ID. Follow the `orchestrate-harnesses` Manager sync reference.
+- Record routine lane status, heartbeats, progress, results, ETAs, and acknowledgements in Ostrom. Send the Chief PM only decisions you need, blockers you cannot clear, review or merge requests, and alerts. Follow the `orchestrate-harnesses` Manager sync reference.
 - Managers never contact the owner directly. Prepare owner-level decisions, blockers, and alerts with `awb escalate --json` and deliver them to `policy.chief_pm` with MCP `t3_thread_send`.
 - Keep workflow details, per-role models, and budgets in that skill's own files.
 - Keep native context thresholds, restart behavior, and explicit manual owner compaction commands. The Infra `lane-freshness` job is the sole idle `/compact` sender. It may send once per idle period to an enrolled Manager idle for at least 30 minutes with a known, current context size above 100,000 tokens, no running turn, pending question, or queued message, and a supported native compaction command. Follow the `orchestrate-harnesses` Manager sync reference.

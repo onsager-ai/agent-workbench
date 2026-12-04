@@ -188,7 +188,7 @@ Then verify that the exact target thread and model are authorized by `policy.man
 Workers always use `mode: "queue"` for `t3_thread_send` hand-backs to a Manager. Managers choose the `t3_thread_send` mode by message type:
 
 - **`steer`** when changing or canceling work in progress, including a stop, amendment or scope change, or when relaying an owner decision that unblocks a lane waiting for it. Steering requires a running target turn.
-- **`queue`** for new tasks, FYIs, acknowledgements and results. If T3 rejects a `steer` send because there is no running turn that can be steered, resend the same message with `queue`; this starts a turn on an idle target.
+- **`queue`** for new tasks, FYIs, acknowledgements, results, and asks to the Chief PM. This includes decision requests, blockers, review or merge requests, and alerts. If T3 rejects a `steer` send because there is no running turn that can be steered, resend the same message with `queue`. A queued message starts a turn on an idle target.
 - Never use **`auto`**: its behavior depends on the target thread's state.
 - **`restart`** never for relay; it interrupts the peer's work. Use it only on the user's explicit instruction.
 
