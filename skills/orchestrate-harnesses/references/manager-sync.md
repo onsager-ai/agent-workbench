@@ -48,20 +48,20 @@ Publish changes that affect another Manager's decisions: user requirements and s
 <One plain sentence saying what you need, found or decided.>
 <Details. For a decision, name the user source.>
 
--- WB_MSG from=<environmentId>/<threadId> kind=request|result|decision|decision-request|blocked|status|alert sent=<YYYY-MM-DDTHH:MMZ> id=<last8>:<n> re=<id-or-none>
+-- WB_MSG kind=<kind> re=<id-or-none>
 ~~~
 
 Put the footer last, after a blank line, so T3 shows the readable text first.
 
 The `WB_MSG` envelope belongs only in `t3_thread_send` message bodies. Replies in your own thread stay plain and short, answer first, and contain no footer, `re=` or `id=` lines, or pasted envelopes.
 
-- In Claude Code, the workbench policy hook fills in `from`, `sent` and `id` on every `t3_thread_send` whose message has a footer line, using T3's real identity and a per-thread counter. Write the footer as `-- WB_MSG kind=<kind> re=<id-or-none>`. Without that hook, as in Codex, write the full footer, reading the `threadId` from `$T3CODE_THREAD_ID` and the `environmentId` from `$T3CODE_HOME/userdata/environment-id` (default `~/.t3`). Never type either from memory or a role name.
+- When AWB footer stamping is active, leave `from`, `sent` and `id` out of the authored footer; AWB adds them to the delivered message. Without AWB footer stamping, keep the existing full-footer behavior and obtain the sender address from the active T3 session, never from memory or a role name. Native messages without an AWB footer keep their native behavior.
 - `sent` is the UTC send time to the minute, such as `sent=2026-11-25T05:40Z`, so a reader can tell how long a queued message waited. Footers without `sent` remain valid.
 - `from` is the sender's full T3 `environmentId` and `threadId`, so the receiver can pass them straight to `t3_thread_send`. Outside T3, use the native address, such as `from=native:claude-code:<name>`.
 - `kind=request` asks the receiver to do or find something and send a `result` back. `kind=result` answers a request; set `re` to the request's `id`. `kind=decision` shares a decision, blocker or handover and needs no answer; set `re` to the decision it replaces, if any.
 - `kind=alert` carries a [lane alert](#lane-status-and-alerts) to the Chief PM and needs no answer. `kind=status` marks a status block sent to a Manager that asked for one; record routine lane status in Ostrom.
-- `id` is the last eight characters of the sender's `threadId` and that thread's own message sequence starting at 1, for example `id=89effeb3:4`. Use the last characters, because many thread IDs share a prefix such as `mcp:launch:`.
-- Copy `re` from the `id` in the footer of the message you answer, as it arrived. Never reconstruct it.
+- The `id` relevant to cross-session references and replies is the final stamped `id` on the exact delivered source message. Do not use an ID from your authored footer, outgoing tool arguments, nearby text, a newer message, or an escalation request. T3's native `messageId` can help locate the exact delivered item, but it is not a WB_MSG ID. When a sender-side record is needed, confirm the delivered item with the native send receipt and, if needed, a bounded read of the recipient thread.
+- Copy `re` from the `id` in the footer of the exact delivered message you answer, as received. Never reconstruct it. `awb escalate --json` also has an intentional payload `requestId`; use that only to identify the escalation payload, not as the reply `re`.
 
 Split unrelated topics into separate messages. Relaying a message does not create a new decision or authority. Include original user text or an accessible source when authorization matters; a missing local file on another machine is not usable evidence. When handing over, preserve the latest known decisions with their original `id`s and user sources.
 
