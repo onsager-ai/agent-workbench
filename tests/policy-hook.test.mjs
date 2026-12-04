@@ -1738,13 +1738,14 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const tool = "mcp__t3-code__delegate_task";
     const payload = JSON.stringify({
       hook_event_name: "PreToolUse", tool_name: tool, session_id: "observer-test",
-      agent_id: "legacy-test-worker", cwd: repository,
+      cwd: repository,
       tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
     });
     const result = run(payload, {
       hook: path.join(installed, "orchestrate-harnesses/scripts/policy-hook"),
       env: { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome },
     });
+    assert.notEqual(result.stdout, "");
     const output = JSON.parse(result.stdout).hookSpecificOutput;
     assert.equal(output.permissionDecision, undefined);
     assert.equal(output.updatedInput.task, "Role: Worker\nReview the change.");
