@@ -84,6 +84,7 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
   fs.mkdirSync(path.join(home, ".codex"));
   const awb = (...args) => run(process.execPath, [path.resolve(entry), ...args], { cwd: project, env });
   awb("install");
+  assert.match(awb("rules", "test", "--action", "worker.dispatch", "--fixture", "demo", "--repo", project), /Decision: ask/);
   const status = JSON.parse(awb("status", "--json"));
   assert.equal(status.hooks[".*"], "applied");
   assert.equal(status.codex_hooks["^exec_command$"], "applied");

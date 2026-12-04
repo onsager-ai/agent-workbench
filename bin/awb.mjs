@@ -9,9 +9,8 @@ import { runOps } from "../skills/workbench-setup/scripts/ops.mjs";
 import { runEscalate } from "../skills/workbench-setup/scripts/escalate.mjs";
 import { runPilot } from "../skills/workbench-setup/scripts/pilot.mjs";
 import { runShare } from "../skills/workbench-setup/scripts/share.mjs";
-import { runRulesTest } from "../skills/workbench-setup/scripts/rules-test.mjs";
 
-const commands = ["install", "update", "status", "lanes", "trust", "uninstall", "workers", "ops"];
+const commands = ["install", "update", "status", "lanes", "trust", "uninstall", "workers", "ops", "rules"];
 const usage = `Usage: awb <command> [options]
 
 Commands:
@@ -46,14 +45,7 @@ for (let i = 0; i < argv.length; i += 1) {
     process.exit(runPilot(argv.slice(i + 1), home));
   } else if (!args.length && argv[i] === "share") {
     process.exit(await runShare(argv.slice(i + 1), home));
-  } else if (!args.length && argv[i] === "rules") {
-    const rulesArgs = argv.slice(i + 1);
-    if (rulesArgs[0] !== "test") {
-      console.error("awb: rules requires the 'test' subcommand");
-      process.exit(2);
-    }
-    process.exit(runRulesTest(rulesArgs.slice(1)));
-  } else if (!args.length && argv[i] === "ops") {
+  } else if (!args.length && ["ops", "rules"].includes(argv[i])) {
     args.push(...argv.slice(i));
     break;
   } else if (argv[i] === "--home") {
@@ -120,7 +112,6 @@ if (command === "help" || command === "--help" || command === "-h") {
   if (topic === "escalate") process.exit(runEscalate(["--help"]));
   if (topic === "pilot") process.exit(runPilot(["--help"], home));
   if (topic === "share") process.exit(await runShare(["--help"], home));
-  if (topic === "rules") process.exit(runRulesTest(["--help"]));
   if ([...commands, "setup", "version"].includes(topic) && pathExists(script)) {
     process.exit(runWorkbench([topic, "--help"]));
   }

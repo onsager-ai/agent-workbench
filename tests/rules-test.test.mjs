@@ -10,14 +10,16 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cli = path.join(root, "bin", "awb.mjs");
 
 function repository(t, config) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "awb-rules-test-"));
+  const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "awb-rules-test-")));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   if (config !== undefined) fs.writeFileSync(path.join(directory, ".awb.yml"), config);
-  return directory;
+  const home = path.join(directory, "home");
+  fs.cpSync(path.join(root, "skills", "workbench-setup"), path.join(home, ".agents", "skills", "workbench-setup"), { recursive: true });
+  return { directory, home };
 }
 
-function run(repo, action = "worker.dispatch") {
-  return spawnSync(process.execPath, [cli, "rules", "test", "--action", action, "--fixture", "demo", "--repo", repo], { encoding: "utf8" });
+function run({ directory, home }, action = "worker.dispatch") {
+  return spawnSync(process.execPath, [cli, "--home", home, "rules", "test", "--action", action, "--fixture", "demo", "--repo", directory], { encoding: "utf8" });
 }
 
 test("the CLI reports a tightened decision and both origins", (t) => {
@@ -26,7 +28,7 @@ test("the CLI reports a tightened decision and both origins", (t) => {
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Decision: deny/);
   assert.match(result.stdout, /Rationale: repository policy tightens ask to deny/);
-  assert.match(result.stdout, new RegExp(`Origin: ${repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/\\.awb\\.yml:4:13`));
+  assert.ok(result.stdout.includes(`Origin: ${path.join(repo.directory, ".awb.yml")}:4:13`), result.stdout);
   assert.match(result.stdout, /Shadowed: ask from built-in demo user layer:1:1/);
   assert.match(result.stdout, /does not authorize or enforce/);
 });

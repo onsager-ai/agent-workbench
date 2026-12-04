@@ -18,16 +18,12 @@
     "bin/awb.mjs",
     "bin/prune.mjs",
     "skills/workbench-setup/scripts/cli.mjs",
-    "skills/workbench-setup/scripts/policy-resolver.mjs",
-    "skills/workbench-setup/scripts/repository-config.mjs",
     "skills/workbench-setup/scripts/escalate.mjs",
     "skills/workbench-setup/scripts/prune.mjs",
-    "skills/workbench-setup/scripts/rules-test.mjs",
     "skills/workbench-setup/scripts/ops.mjs",
     "skills/workbench-setup/scripts/pilot.mjs",
     "skills/workbench-setup/scripts/share.mjs",
-    "skills/workbench-setup/scripts/thermal",
-    "skills/workbench-setup/vendor/yaml/"
+    "skills/workbench-setup/scripts/thermal"
   ],
   "publishConfig": {
     "access": "public"
