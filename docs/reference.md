@@ -143,7 +143,7 @@ Managers never contact the owner directly. From Claude Code, Codex, or Antigravi
 | `--home <path>` | Read `.local/state/agent-workbench/workers.json` under the selected home directory when formatting an escalation. |
 | `--json` | Print `{ target, payload, message }`. Pass the target's `environmentId` and `threadId` and the generated `message` to `t3_thread_send`. |
 
-Without `--json`, the command prints the target and message as plain text. The `awb-escalation/v1` payload includes an intentional request ID, the escalation inputs, and the UTC send time. T3 message hooks may stamp the delivered footer with a separate transport ID. Use the payload's `requestId` to identify the escalation payload; for a reply, use `re` from the final stamped footer on the exact delivered source message. Never treat the outgoing request ID or a draft footer ID as the delivered WB_MSG ID.
+Without `--json`, the command prints the target and message as plain text. The `awb-escalation/v1` payload includes an intentional request ID, the escalation inputs, and the UTC send time. T3 message hooks may stamp the delivered footer with a separate transport ID. Use the payload's `requestId` to identify the escalation payload; for a reply, set `re` to the `id` from the final stamped footer on the exact delivered source message. Never treat the outgoing request ID or a draft footer ID as the delivered WB_MSG ID.
 
 ### Registered T3 schedules
 
