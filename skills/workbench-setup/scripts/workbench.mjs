@@ -18,6 +18,7 @@ import { runPilot } from "./pilot.mjs";
 import { runShare, shareHelp } from "./share.mjs";
 import { runRulesTest } from "./rules-test.mjs";
 import { CLAUDE_T3_SEND_MATCHER } from "./claude-hook-matchers.mjs";
+import { runDecide } from "./decide.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
@@ -2867,6 +2868,7 @@ const COMMANDS = {
   pilot: "Record pilot dispatch and handback telemetry",
   share: "Transfer files through a private R2 bucket",
   rules: "Evaluate repository policy rules (dry run)",
+  decide: "Evaluate a decision from JSON on stdin using the configured System One provider",
   version: "Print the installed Agent Workbench version",
 };
 const USAGE = "usage: awb [--home HOME] [--skills-cmd SKILLS_CMD] [--cwd CWD] " +
@@ -2900,8 +2902,12 @@ function parseArguments(argv) {
       fail(`unrecognized arguments: ${argv[index]}`);
     } else if (options.command === undefined) {
       options.command = flag;
-      if (["ops", "prune", "escalate", "pilot", "share", "rules"].includes(flag)) {
+      if (["ops", "prune", "escalate", "pilot", "share", "rules", "decide"].includes(flag)) {
         options.subcommandArgs = argv.slice(index + 1);
+        if (flag === "decide" && options.subcommandArgs.some((arg) => arg === "--help" || arg === "-h")) {
+          options.help = true;
+          options.helpCommand = "decide";
+        }
         break;
       }
     } else if (options.command === "help") {
@@ -2940,6 +2946,8 @@ function printHelp(command) {
     console.log(shareHelp);
   } else if (command === "rules") {
     runRulesTest(["--help"]);
+  } else if (command === "decide") {
+    console.log("usage: awb decide [--home HOME]\n\nRead one JSON item or an array from stdin and print advisory choices as JSON.");
   } else if (!command) {
     console.log(`${USAGE}\n\nCommands:`);
     for (const [name, description] of Object.entries(COMMANDS)) console.log(`  ${name.padEnd(10)} ${description}`);
@@ -2958,7 +2966,7 @@ export function cliErrorMessage(error, command) {
   return message;
 }
 
-export function main(argv = process.argv.slice(2)) {
+export async function main(argv = process.argv.slice(2)) {
   const args = parseArguments(argv);
   if (args.help) { printHelp(args.helpCommand ?? (args.command === "help" ? undefined : args.command)); return 0; }
   try {
@@ -2976,6 +2984,7 @@ export function main(argv = process.argv.slice(2)) {
       }
       return runRulesTest(testArgs);
     }
+    if (args.command === "decide") return await runDecide(args.home);
     if (args.command === "ops") {
       const home = path.resolve(args.home);
       if ([undefined, "help", "--help", "-h"].includes(args.subcommandArgs[0])) {

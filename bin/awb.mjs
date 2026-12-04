@@ -9,8 +9,9 @@ import { runOps } from "../skills/workbench-setup/scripts/ops.mjs";
 import { runEscalate } from "../skills/workbench-setup/scripts/escalate.mjs";
 import { runPilot } from "../skills/workbench-setup/scripts/pilot.mjs";
 import { runShare } from "../skills/workbench-setup/scripts/share.mjs";
+import { runDecide } from "../skills/workbench-setup/scripts/decide.mjs";
 
-const commands = ["install", "update", "status", "lanes", "trust", "uninstall", "workers", "ops", "rules"];
+const commands = ["install", "update", "status", "lanes", "trust", "uninstall", "workers", "ops", "rules", "decide"];
 const usage = `Usage: awb <command> [options]
 
 Commands:
@@ -28,6 +29,7 @@ Commands:
   pilot      Record pilot dispatch and handback telemetry
   share      Transfer files through a private R2 bucket
   rules      Evaluate repository policy rules (dry run)
+  decide     Evaluate an advisory decision from JSON on stdin
   version    Show the awb version
   help       Show this help`;
 
@@ -85,6 +87,13 @@ Print the awb version.`);
 if (command === "version" || command === "--version") {
   console.log(JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version);
   process.exit(0);
+}
+if (command === "decide") {
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log("Usage: awb decide\n\nRead one JSON item or an array from stdin and print advisory choices as JSON.");
+    process.exit(0);
+  }
+  process.exit(await runDecide(home));
 }
 
 const script = path.join(home, ".agents", "skills", "workbench-setup", "scripts", "workbench.mjs");
