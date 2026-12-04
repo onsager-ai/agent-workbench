@@ -128,10 +128,10 @@ State-of-work: open PRs <#n@sha>, ...; holds none | <item>; next action <one lin
 - Post the next full status or heartbeat by the `Report` time. Promise a check-in only through a mechanism the harness actually runs, such as a T3 scheduled task, a PR watch or a background wait; never promise one nothing will trigger.
 - Times are absolute UTC. Spend uses one `spent`/`cap`/`unit` triple per budget, such as `unit=usd` or `unit=kiro-credits`; never mix units in one triple.
 - Size milestones as PR count and agent hours, and list each wait (owner or Chief PM decision, review, CI) separately; give a wall-clock due time only when a wait is scheduled.
-- When a review, fix or decision is ready for someone else, tell that person or Manager at once in `auto` mode; a watched PR or a status update does not notify them.
+- When a review, fix or decision is ready for someone else, tell that person or Manager at once using the applicable delivery mode below; a watched PR or a status update does not notify them.
 - Number decisions per lane (`awb-D1`, `awb-D2`) and keep a decision's id when it is re-asked. A reply cites that id; drop the decision from the list once it is answered.
 - Post a full status when any field changes. While a lane is active and nothing changed for 6 hours, post a heartbeat instead: `No change since <UTC time of the last full status>. Report: next by <YYYY-MM-DDTHH:MMZ>`, with the same footer. Post a status when a lane is parked, resumed or done; parked lanes post no heartbeats.
-- Send `kind=alert` at once, in `auto` mode, when CI fails twice on the same head, a dependency the lane needs breaks, a decision has waited longer than the configured limit (12 hours until one is set), or spend crosses 50% or 80% of a cap. Name the lane, what happened and what is needed.
+- Send `kind=alert` at once using the applicable delivery mode below when CI fails twice on the same head, a dependency the lane needs breaks, a decision has waited longer than the configured limit (12 hours until one is set), or spend crosses 50% or 80% of a cap. Name the lane, what happened and what is needed.
 - Host facts come from that host's `infra` lane, not from each Manager. Its owner posts the same status form with `Lane: infra · <host>`, and adds these lines after `Spend`:
 
   ~~~text
@@ -183,14 +183,14 @@ Then verify that the exact target thread and model are authorized by `policy.man
 
 ### Choose the T3 delivery mode
 
-Workers always use `mode: "queue"` for `t3_thread_send` hand-backs to a Manager. Otherwise, choose `mode` on `t3_thread_send` per message:
+Workers always use `mode: "queue"` for `t3_thread_send` hand-backs to a Manager. Managers use this fixed rule for messages to other Managers:
 
-- **`auto` (default)** for decisions, corrections, blockers, holds, handovers and anything that may change the peer's next action. It steers a running turn, starts a turn on an idle thread and queues otherwise, including whenever the target already has queued messages; check the returned `delivery`. An idle, unsettled, unarchived registered Manager counts as active, so starting its turn is expected.
-- **`steer`** when the message must land in the current turn and should fail rather than wait or start a new turn, such as a correction that invalidates work in progress. State what the peer should adjust now.
-- **`queue`** only for non-time-sensitive information that can wait until the peer's current turn ends, which may take a long time.
+- **`steer`** when changing or canceling work in progress, including a stop, amendment or scope change, or when relaying an owner decision that unblocks a lane waiting for it. Steering requires a running target turn.
+- **`queue`** for new tasks, FYIs, acknowledgements and results. If T3 rejects a `steer` send because there is no running turn that can be steered, resend the same message with `queue`; this starts a turn on an idle target.
+- Never use **`auto`**: its behavior depends on the target thread's state.
 - **`restart`** never for relay; it interrupts the peer's work. Use it only on the user's explicit instruction.
 
-When the target thread has a pending request, send in `queue` mode whatever the content: steering or starting a turn cancels its open question. When you replace or correct a message of yours still queued there, `t3_queue edit` it, or `cancel` it and send the new one, rather than sending a second message beside it; never leave a superseded message queued. When a message of yours is urgent, was queued, and the target is running with no pending request, `t3_queue promote_to_steer` it rather than leaving it behind a long turn.
+Before steering a native Antigravity target, check whether it has an open question card; if so, use `queue` and say that the message was queued because the question is open. More generally, when the target thread has a pending request, use `queue` whatever the content: steering or starting a turn cancels its open question. When you replace or correct a message of yours still queued there, `t3_queue edit` it, or `cancel` it and send the new one, rather than sending a second message beside it; never leave a superseded message queued. When an urgent message was queued and the target is running with no pending request, use `t3_queue promote_to_steer` rather than leaving it behind a long turn.
 
 Do not send to settled or archived Managers for routine sync; they catch up on resume. Steering does not abort the peer's turn or guarantee an immediate reply.
 

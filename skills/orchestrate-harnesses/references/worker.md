@@ -31,6 +31,7 @@ Return changed paths and actual artifacts/revision, verification performed, unre
 Include these in every implementation or PR report:
 
 - A `Review-Verdict: pass` must cite independent evidence you checked on the requested head, such as a diff hunk, tool output, or a specific CI job and line. Treat Worker prose as a claim to verify. For a fresh re-review, use the diff and findings while omitting earlier PASS/FAIL verdicts.
+- The first review covers the whole PR diff and reports all findings together, including pre-existing defects in code the PR touches. A re-review covers the fix delta and anything else the fix touched. A retry changes only what is needed to address the reported failure; fail a retry that widens scope. Keep the existing two-failure stop and authorization rules.
 
 - Branch and full head SHA, whether the remote matches, and counts of unpushed commits and dirty files.
 - CI for that exact SHA. For every job on that head, mark whether it is required and give its state and, if it failed, its first failure as `file:line` plus a one-line message (say if the location is unavailable), whether it is new or a known flake, and whether you already reran or fixed it.
