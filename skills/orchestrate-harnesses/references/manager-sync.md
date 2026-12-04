@@ -44,11 +44,13 @@ At the start of every turn, each Chief and Manager drains its own inbox/queue be
 
 Publish changes that affect another Manager's decisions: user requirements and sources, settled choices, task ownership/handover, blockers, accepted results and verified branch/revision/CI evidence. Routine tool output, full transcripts and secrets do not belong in peer messages. Every message to another Manager, over T3 or native messaging, is self-contained plain text that a person can read first, and ends with one metadata footer line:
 
+### WB_MSG footer
+
 ~~~text
 <One plain sentence saying what you need, found or decided.>
 <Details. For a decision, name the user source.>
 
--- WB_MSG kind=<kind> re=<id-or-none>
+-- WB_MSG kind=<kind> re=<id-or-none> [eta=<YYYY-MM-DDTHH:MMZ>] [goal=<opaque-id>]
 ~~~
 
 Put the footer last, after a blank line, so T3 shows the readable text first.
@@ -60,8 +62,13 @@ The `WB_MSG` envelope belongs only in `t3_thread_send` message bodies. Replies i
 - `from` is the sender's full T3 `environmentId` and `threadId`, so the receiver can pass them straight to `t3_thread_send`. Outside T3, use the native address, such as `from=native:claude-code:<name>`.
 - `kind=request` asks the receiver to do or find something and send a `result` back. `kind=result` answers a request; set `re` to the request's `id`. `kind=decision` shares a decision, blocker or handover and needs no answer; set `re` to the decision it replaces, if any.
 - `kind=alert` carries a [lane alert](#lane-status-and-alerts) to the Chief PM and needs no answer. `kind=status` marks a status block sent to a Manager that asked for one; record routine lane status in Ostrom.
+- `kind=task` opens a task. Add `goal=<opaque-id>` when the task serves a weekly goal. A task without a goal counts as unplanned. Only the opening task carries `goal`.
 - AWB stamps `id` with the last eight characters of the sender’s `threadId` and that sender thread’s own sequence, for example `89effeb3:4`. Use the `id` on the exact delivered source message for cross-session references and replies. Do not use an ID from your authored footer, outgoing tool arguments, nearby text, a newer message, or an escalation request. T3's native `messageId` can help locate the exact delivered item, but it is not a WB_MSG ID. When a sender-side record is needed, confirm the delivered item with the native send receipt and, if needed, a bounded read of the recipient thread.
 - Set `re` to the `id` in the footer of the exact delivered message you answer. Never reconstruct it. `awb escalate --json` also has an intentional payload `requestId`; use that only to identify the escalation payload, not as the reply `re`.
+- `eta=YYYY-MM-DDTHH:MMZ` gives the forecast completion time in UTC. Active effort comes from runtime telemetry. For a `kind=status` or `kind=result` reply with `re`, AWB can add the ETA when the prose contains one explicit UTC timestamp such as `ETA: 2026-12-04T13:15Z`. A status can revise the forecast. The first result closes the task. Reporting joins those replies to the opening task by its exact ID.
+- If the ETA is invalid or ambiguous, AWB omits the field and returns guidance with the rewrite. The [Chief PM status rule](#what-goes-to-the-chief-pm) requires a valid ETA. Other permitted sends can omit it. Older footers keep their stamped format when they have no new fields or ETA to infer.
+
+Open a planned task with `-- WB_MSG kind=task goal=weekly-42`. Give its first forecast with `-- WB_MSG kind=status re=<exact-task-id> eta=2026-12-04T13:15Z`. Revise it with `-- WB_MSG kind=status re=<exact-task-id> eta=2026-12-04T14:00Z`. Close it with `-- WB_MSG kind=result re=<exact-task-id>`.
 
 Split unrelated topics into separate messages. Relaying a message does not create a new decision or authority. Include original user text or an accessible source when authorization matters; a missing local file on another machine is not usable evidence. When handing over, preserve the latest known decisions with their original `id`s and user sources.
 
@@ -87,7 +94,9 @@ Known limits: there are no read receipts, and the send result (steered, started 
 
 Send harness issues to the harness owner named in personal configuration (peers or team policy): wrong denials with the exact denial text, unclear rules, missing routes, and harness-caused stuck turns. If no harness owner is named, escalate them to the Chief PM.
 
-When a Chief PM Manager is registered, message that inbox only for a decision, a blocker, a review or merge request, or an alert. A delivery that needs the Chief PM to decide counts as an ask. Apply this rule to replies and meeting follow-ups as well. Use exactly one final `WB_MSG` footer. Use `kind=decision-request` for a decision you need from the Chief PM or the owner, with your recommendation. Use `kind=blocked` for a blocker you cannot clear and `kind=alert` for a lane alert. If your ask follows a Chief PM request, confirm the original request and copy its exact `id` to `re`.
+When a Chief PM Manager is registered, message that inbox only for a decision, a blocker, a review or merge request, an alert, or a task ETA reply as described below. A delivery that needs the Chief PM to decide counts as an ask. Apply this rule to replies and meeting follow-ups as well. Use exactly one final `WB_MSG` footer. Use `kind=decision-request` for a decision you need from the Chief PM or the owner, with your recommendation. Use `kind=blocked` for a blocker you cannot clear and `kind=alert` for a lane alert. If your ask follows a Chief PM request, confirm the original request and copy its exact `id` to `re`.
+
+A `kind=status` reply can give or revise a task's forecast with a valid `eta` and `re` in the Chief PM thread's ID format. ETA can come from the footer or one explicit UTC timestamp in the prose. The hook checks syntax locally. Copy the exact task ID from the delivered footer so reporting can join the reply to its task. The same ID format applies to `kind=result` replies.
 
 Record routine status, progress, milestones, ETAs, and completed work in Ostrom lane status or goals for the Chief PM to pull at the hourly check-in. Skip acknowledgement messages to the Chief PM. In briefs, direct recipients to record their ETA in Ostrom. Keep your own thread current for handover and use the same routing on scheduled Manager turns.
 

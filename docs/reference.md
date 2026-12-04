@@ -125,7 +125,9 @@ The Manager sync reference defines the opt-in gate, enrollment requirements, and
 
 ### Chief PM inbox
 
-Set `policy.chief_pm: {environment: example-env, thread: example-thread}` in the base private `workers.yml` and rerun `awb install`. A Manager's `t3_thread_send` to that exact T3 environment and thread requires a single final `WB_MSG` footer with `kind=decision-request`, `kind=blocked`, or `kind=alert`. For `kind=result`, the hook checks that `re` has the registered Chief PM thread's last eight characters, a colon, and a positive decimal ordinal. Copy the ID from the original request. The hook checks syntax without opening message history. Scheduled turns use the same rule. Send routine lane status and heartbeats to Ostrom.
+Set `policy.chief_pm: {environment: example-env, thread: example-thread}` in the base private `workers.yml` and rerun `awb install`. A Manager's `t3_thread_send` to that exact T3 environment and thread requires a single final `WB_MSG` footer with `kind=decision-request`, `kind=blocked`, `kind=alert`, or a reply that meets the following requirements. A `kind=result` reply requires `re` with the registered Chief PM thread's last eight characters, a colon, and a positive decimal ordinal. A `kind=status` reply requires the same `re` format and a valid ETA. Before applying that rule, AWB checks the authored ETA or infers it from one explicit UTC `ETA: YYYY-MM-DDTHH:MMZ` in the prose. The hook checks syntax without opening message history. Scheduled turns use the same rule. Send routine lane status and heartbeats to Ostrom.
+
+The [WB_MSG footer contract](../skills/orchestrate-harnesses/references/manager-sync.md#wb-msg-footer) supports `kind=task` with an optional `goal=<opaque-id>`. For the first ETA reply and any revision, copy the exact delivered task ID into `re` so reporting can join the reply to its task.
 
 The hook covers the matched T3 send tools, including the Codex direct alias once its new hook is trusted. It does not cover human messages, attachment sends, or changes to already queued messages.
 

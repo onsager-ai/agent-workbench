@@ -102,6 +102,7 @@ const stopReason = (codex) => `If this asks the user something, re-ask it with $
 const TRANSCRIPT_TAIL_BYTES = 256 * 1024;
 const FOOTER = /(?<![^\n])-- WB_MSG\b[^\n]*/g;
 const FOOTER_FIELD = /\s(kind|id|re)=(\S+)/g;
+const FOOTER_ETA = /\seta=(\S*)/g;
 
 const isDict = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -284,68 +285,89 @@ function nextSequence(stateDir, thread) {
 
 const footerIdPrefix = (thread) => `${thread.slice(-8)}:`;
 
-function stampFooter(args, stateDir, defaultRequest = false) {
-  let message = dict(args).message;
-  if (typeof message !== "string") return null;
-  let matches = [...message.matchAll(FOOTER)];
-  if (!matches.length && defaultRequest) {
-    message += `${message.trimEnd() ? "\n\n" : ""}-- WB_MSG kind=request re=none`;
-    matches = [...message.matchAll(FOOTER)];
-  }
-  const identity = t3Identity();
-  if (!matches.length || !identity?.[1] || stateDir === null) return null;
-  const last = matches[matches.length - 1];
-  const fields = {};
-  for (const [, key, value] of last[0].matchAll(FOOTER_FIELD)) fields[key] = value;
+function readFooter(message) {
+  if (typeof message !== "string") return undefined;
+  const matches = [...message.matchAll(FOOTER)];
+  const match = matches.at(-1);
+  if (!match) return undefined;
+  const entries = [...match[0].matchAll(FOOTER_FIELD)].map(([, key, value]) => [key, value]);
+  const fields = Object.fromEntries(entries);
+  const final = matches.length === 1 && Boolean(message.slice(0, match.index).trim()) &&
+    !message.slice(match.index + match[0].length).trim() && entries.length === Object.keys(fields).length;
+  return { match, fields, final };
+}
+
+function stampFooter(args, stateDir, identity, { parsed, eta, defaultRequest }) {
+  const { message } = dict(args);
+  if (typeof message !== "string" || !identity?.[1] || stateDir === null || (!parsed && !defaultRequest)) return null;
+  const { match, fields } = parsed ?? { fields: { kind: "request" } };
+  const goal = fields.kind === "task" && match?.[0].match(/\sgoal=(\S+)/)?.[1];
   const [environment, thread] = identity;
   const sent = new Date().toISOString().slice(0, 16) + "Z";
   const footer = `-- WB_MSG from=${environment}/${thread} kind=${fields.kind ?? "decision"} sent=${sent} ` +
-    `id=${footerIdPrefix(thread)}${nextSequence(stateDir, thread)} re=${fields.re ?? "none"}`;
-  return { ...args, message: message.slice(0, last.index) + footer + message.slice(last.index + last[0].length) };
+    `id=${footerIdPrefix(thread)}${nextSequence(stateDir, thread)} re=${fields.re ?? "none"}` +
+    `${eta ? ` eta=${eta}` : ""}${goal ? ` goal=${goal}` : ""}`;
+  const updated = match
+    ? message.slice(0, match.index) + footer + message.slice(match.index + match[0].length)
+    : message + (message.trimEnd() ? "\n\n" : "") + footer;
+  return { ...args, message: updated };
 }
 
-function finalFooter(message) {
-  if (typeof message !== "string") return undefined;
-  const [footer, extra] = [...message.matchAll(FOOTER)];
-  if (!footer || extra || !message.slice(0, footer.index).trim() ||
-      message.slice(footer.index + footer[0].length).trim()) return undefined;
-  const entries = [...footer[0].matchAll(FOOTER_FIELD)].map(([, key, value]) => [key, value]);
-  const fields = Object.fromEntries(entries);
-  if (entries.length === Object.keys(fields).length) return fields;
+function etaIsValid(value) {
+  if (!/^\d{4}-\d\d-\d\dT\d\d:\d\dZ$/.test(value ?? "")) return false;
+  const date = new Date(value);
+  return Number.isFinite(date.valueOf()) && date.toISOString().slice(0, 16) + "Z" === value;
+}
+
+function resolveEta(message, parsed, identity) {
+  if (!parsed) return {};
+  const { match, fields } = parsed;
+  const [authored, extra] = match[0].matchAll(FOOTER_ETA);
+  if (authored) {
+    if (!extra && etaIsValid(authored[1])) return { eta: authored[1] };
+    return { advisory: "WB_MSG eta was omitted. Use one valid UTC timestamp in YYYY-MM-DDTHH:MMZ format." };
+  }
+  const correlatedReply = ["status", "result"].includes(fields.kind) && fields.re && fields.re !== "none";
+  if (!correlatedReply || !identity?.[1]) return {};
+  const [candidate, another] = message.slice(0, match.index).matchAll(/\bETA[ \t]*:[ \t]*(?=(\S*))/gi);
+  if (!candidate) return {};
+  const eta = candidate[1].replace(/[.,;!?]$/, "");
+  if (!another && etaIsValid(eta)) return { eta };
+  return { advisory: "WB_MSG could not add an ETA. Use one explicit UTC timestamp such as ETA: 2026-12-04T13:15Z." };
 }
 
 function sentMessageId(message) {
-  const footer = finalFooter(message);
-  if (!footer) return undefined;
-  const trimmed = message.trimEnd();
-  const line = trimmed.slice(trimmed.lastIndexOf("\n") + 1);
-  const fields = [...line.matchAll(/\s(from|sent)=(\S+)/g)];
+  const footer = readFooter(message);
+  if (!footer?.final) return undefined;
+  const fields = [...footer.match[0].matchAll(/\s(from|sent)=(\S+)/g)];
   if (fields.length !== 2) return undefined;
   const { from, sent } = Object.fromEntries(fields.map(([, key, value]) => [key, value]));
   const identity = t3Identity();
   if (!identity?.[0] || !identity[1] || from !== `${identity[0]}/${identity[1]}` ||
       !sent || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z$/.test(sent)) return undefined;
   const prefix = footerIdPrefix(identity[1]);
-  if (typeof footer.id !== "string" || !footer.id.startsWith(prefix) ||
-      !/^[1-9]\d*$/.test(footer.id.slice(prefix.length))) return undefined;
-  return footer.id;
+  const { id } = footer.fields;
+  if (typeof id !== "string" || !id.startsWith(prefix) ||
+      !/^[1-9]\d*$/.test(id.slice(prefix.length))) return undefined;
+  return id;
 }
 
 function explicitSendEnvironment(input) {
   return typeof input.environmentId === "string" ? input.environmentId.trim() : "";
 }
 
-function chiefInboxBlocks(workers, input) {
+function chiefInboxBlocks(workers, input, identity, parsed, eta) {
   if (!workers || typeof input?.threadId !== "string") return false;
   let chief;
   try { chief = JSON.parse(fs.readFileSync(workers, "utf8")).base.policy.chief_pm; } catch { return false; }
   if (!chief || input.threadId.trim() !== chief.thread) return false;
-  const targetEnvironment = explicitSendEnvironment(input) || t3Identity()?.[0];
+  const targetEnvironment = explicitSendEnvironment(input) || identity?.[0];
   if (targetEnvironment !== chief.environment) return false;
-  const footer = finalFooter(input.message);
+  const footer = parsed?.final ? parsed.fields : undefined;
   if (["decision-request", "blocked", "alert"].includes(footer?.kind)) return false;
   const prefix = footerIdPrefix(chief.thread);
-  return !(footer?.kind === "result" && footer.re?.startsWith(prefix) && /^[1-9]\d*$/.test(footer.re.slice(prefix.length)));
+  const correlated = footer?.re?.startsWith(prefix) && /^[1-9]\d*$/.test(footer.re.slice(prefix.length));
+  return !(correlated && (footer.kind === "result" || (footer.kind === "status" && eta)));
 }
 
 function isManagerSendTarget(workers, event, input, targetThread, caller) {
@@ -2212,8 +2234,9 @@ async function main() {
       hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision, permissionDecisionReason: reason },
     });
   };
-  const emitUpdate = (input, overwrite) => emit(agy ? { decision: "allow", overwrite } : {
-    hookSpecificOutput: { hookEventName: "PreToolUse", ...(codex ? { permissionDecision: "allow" } : {}), updatedInput: input },
+  const emitUpdate = (input, overwrite, advisory) => emit(agy ? { decision: "allow", overwrite, ...(advisory ? { reason: advisory } : {}) } : {
+    hookSpecificOutput: { hookEventName: "PreToolUse", ...(codex ? { permissionDecision: "allow" } : {}), updatedInput: input,
+      ...(advisory ? { additionalContext: advisory } : {}) },
   });
   let decision = null;
   let reason = null;
@@ -2632,6 +2655,9 @@ async function main() {
     if (!decision && typeof tool === "string" && tool.endsWith("t3_thread_send")) {
       let caller;
       let target;
+      const identity = t3Identity();
+      const parsed = readFooter(args?.message);
+      const { eta, advisory } = resolveEta(args?.message, parsed, identity);
       if (/^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send$/.test(normalizedTool)) {
         caller = agyThread ?? codexThread;
         if (codex && (sessionEnrolled || !codexTopLevel)) {
@@ -2646,16 +2672,17 @@ async function main() {
             'or cancel an open question. Retry with mode: "queue".', RULE.workerSendMode);
           return;
         }
-        if (mainLoop && !workerContext && chiefInboxBlocks(workers, args)) {
+        if (mainLoop && !workerContext && chiefInboxBlocks(workers, args, identity, parsed, eta)) {
           emitPreToolUse("deny", "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, " +
-            "or kind=result with re in Chief PM's WB_MSG ID format. Record routine status and heartbeats in Ostrom or your own thread.", RULE.chiefInbox);
+            "kind=result with re in Chief PM's WB_MSG ID format, or kind=status with the same re format and a valid UTC ETA " +
+            "(YYYY-MM-DDTHH:MMZ). Record routine status and heartbeats in Ostrom or your own thread.", RULE.chiefInbox);
           return;
         }
       }
       const defaultRequest = mainLoop && !workerContext && target &&
         isManagerSendTarget(workers, event, args, target, caller);
-      const stamped = stampFooter(args, workers ? path.dirname(workers) : null, defaultRequest);
-      if (stamped) emitUpdate(stamped, { message: stamped.message });
+      const stamped = stampFooter(args, workers ? path.dirname(workers) : null, identity, { parsed, eta, defaultRequest });
+      if (stamped) emitUpdate(stamped, { message: stamped.message }, advisory);
       else if (agy) emitPreToolUse("allow");
       return;
     }
