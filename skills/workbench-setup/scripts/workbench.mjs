@@ -46,7 +46,7 @@ const LEGACY_PRETOOLUSE_MATCHERS = new Set(["Agent|Task", "Bash", "mcp__t3-code_
 const CLAUDE_HOOK_MATCHERS = {
   PreToolUse: [".*"],
   UserPromptSubmit: [undefined],
-  PostToolUse: ["Agent|Task"],
+  PostToolUse: ["Agent|Task", "mcp__t3[-_]code(?:_direct)?__t3_thread_send"],
   Stop: [undefined],
 };
 const claudeHookKey = (event, matcher) => matcher === undefined ? event : `${event}:${matcher}`;

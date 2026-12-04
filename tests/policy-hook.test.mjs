@@ -737,6 +737,25 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.notEqual(sent(second.updatedInput.message), "2000-01-01T00:00Z");
   });
 
+  test("successful Claude send reports only the final locally stamped WB_MSG ID", () => {
+    const env = t3Env();
+    const stamped = send("Sent.\n\n-- WB_MSG kind=result", env).updatedInput.message;
+    const id = stamped.match(/ id=(\S+) /)[1];
+    const post = (tool_name, message, hook_event_name = "PostToolUse") => invoke(JSON.stringify({
+      hook_event_name, tool_name, tool_input: { message },
+    }), env);
+    for (const tool of ["mcp__t3_code__t3_thread_send", "mcp__t3_code_direct__t3_thread_send"]) {
+      assert.equal(post(tool, stamped).additionalContext, id);
+    }
+    for (const message of ["Plain message", "Sent.\n-- WB_MSG kind=result id=74859825:1 re=none",
+      `${stamped}\n-- WB_MSG kind=result`, stamped.replace("from=env-1/", "from=other/"),
+      stamped.replace(`id=${id}`, "id=foreign:1")]) {
+      assert.equal(post("mcp__t3_code__t3_thread_send", message), null);
+    }
+    assert.equal(post("mcp__t3_code__t3_thread_send", stamped, "PostToolUseFailure"), null);
+    assert.equal(post("mcp__t3_code__unrelated", stamped), null);
+  });
+
   test("thread send without footer or identity is unchanged", () => {
     const env = t3Env();
     assert.equal(send("Plain task text.", env), null);
