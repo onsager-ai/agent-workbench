@@ -26,6 +26,8 @@ Write long outputs to their destination incrementally rather than at the end. Re
 
 Return changed paths and actual artifacts/revision, verification performed, unresolved findings and execution/configuration limits. CI-only tests/builds/screenshots run there; a blocked local check is not a passing result. Do not weaken checks to obtain green. Review/read-only/no-change assignments need no invented edit or commit. The Manager verifies delivery; a Worker cannot accept its own work. Use the native harness's result format with the checklist and final line below.
 
+For a `repo-change` brief with numbered acceptance checks, review the diff against each check before pushing. Run the applicable pre-push check when local policy allows; otherwise say which check was not run and why. In the hand-back, give one line per numbered check with its evidence or gap. Reviewers receive the same checks and tag each finding with the matching number or `new`.
+
 ## Report checklist
 
 Include these in every implementation or PR report:

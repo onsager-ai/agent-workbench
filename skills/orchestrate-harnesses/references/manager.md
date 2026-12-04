@@ -35,7 +35,7 @@ Copy and fill in for each dispatch:
 - Objective, including original requirements and amendments:
 - Worktree and named paths:
 - Authorized actions: edit / commit / push / PR: ___; merge is never implied.
-- Acceptance criteria:
+- Acceptance criteria: for every `repo-change` brief, provide numbered, individually testable checks, with no more than six. Keep each check specific enough to verify from the diff, command output, or CI.
 - Tier and reason:
 - Timeout in seconds, sized to the task:
 - Host resource rules: follow `host-ops` and carry applicable limits into delegations and resumes.
@@ -45,7 +45,7 @@ Copy and fill in for each dispatch:
 - PR delivery: `~/.agents/skills/orchestrate-harnesses/references/pr-ci-trigger.md`; recovery authority: ___; remaining push allowance: ___. Worker iterates until required CI is green on the exact head; Manager verifies once before merge. On failure, resume/dispatch a Worker with the run URL.
 - Log excerpts in `ci-log` and review briefs: preserve stderr and source context; for long excerpts include the head, `[clipped N chars]`, and tail, with `N` equal to the actual number of omitted characters, while retaining failure evidence.
 - Internal pilot, probe, or experiment: state its stop date and the concrete criterion it must clear to continue.
-- Review brief: require the whole PR diff and all findings together on the first review, including pre-existing defects in code the PR touches. For a re-review, require the fix delta and anything else the fix touched. Follow the evidence requirements in the [Worker report checklist](worker.md#report-checklist).
+- Review brief: include the same numbered acceptance checks as the implementation brief. Require the whole PR diff and all findings together on the first review, including pre-existing defects in code the PR touches. Ask reviewers to tag each finding with its matching check number or `new`. For a re-review, require the fix delta and anything else the fix touched. Follow the evidence requirements in the [Worker report checklist](worker.md#report-checklist).
 - Named output files authorized for creation:
 - Dispatch description/title: `<verb> … · <tier>`.
 - Dispatch telemetry: after the native dispatch returns, record its actual IDs with `awb pilot dispatch`. For a commit or PR head review, give the Worker the exact full 40-character lowercase hexadecimal SHA to review.
@@ -57,6 +57,8 @@ Delegate substantial work to native Workers by default and parallelize independe
 Pilot attempt bookkeeping is local Manager telemetry. Do not put pilot tags in T3 briefs or replies. After a T3 `delegate_task` returns, record the actual IDs with `awb pilot dispatch`; record the result with `awb pilot handback` after verifying the run. See the public AWB reference for command syntax and JSONL fields.
 
 Use the effective `workers.yml` routing key as `job_kind`, or the task kind when no routing key applies. Use the configured Worker tier name as `tier`. Generate a fresh opaque UUID for every new dispatch. The `attempt_id` is also the logical `dispatch_id`, carried in one wire field. Start `attempt_n` at the positive integer `1` for the underlying work item. Every true retry, recovery, or superseding dispatch increments `attempt_n` and rotates `attempt_id`, including across tiers.
+
+For each `repo-change` dispatch, the Manager puts numbered, individually testable acceptance checks in the brief, capped at six. A review brief carries the same checks and asks the reviewer to tag each finding with its matching number or `new`.
 
 Before accepting or settling a Worker result or advancing a PR head, verify through the native harness that the result belongs to the current run and that `(attempt_id, attempt_n)` matches the current active dispatch. Stale, superseded, cancelled, or mismatched completions cannot settle the attempt. For a review, verify the Worker's [Review-Verdict line](worker.md#report-checklist) against the exact SHA supplied in the brief. For a PR review, also recheck that the SHA matches the current PR head before accepting the review or using it to advance the PR head.
 
