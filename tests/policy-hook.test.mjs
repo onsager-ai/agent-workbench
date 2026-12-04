@@ -57,8 +57,8 @@ describe("policy hook", () => {
     fs.writeFileSync(workers, JSON.stringify(bundle));
   });
 
-  function run(payload, { env, args = ["--workers", workers] } = {}) {
-    const result = spawnSync(process.execPath, [HOOK, ...args], { input: payload, encoding: "utf8",
+  function run(payload, { env, args = ["--workers", workers], hook = HOOK } = {}) {
+    const result = spawnSync(process.execPath, [hook, ...args], { input: payload, encoding: "utf8",
       env: { ...(env ?? process.env), CLAUDE_CONFIG_DIR: env?.CLAUDE_CONFIG_DIR ?? path.join(directory, "claude") } });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stderr, "");
@@ -1722,6 +1722,58 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.equal(denied.permissionDecision, "deny");
       assert.equal(denied.updatedInput, undefined);
     }
+  });
+
+  test("worker.dispatch observes repository would-deny without changing enforcement in the installed layout", () => {
+    const repository = path.join(directory, "repository");
+    fs.mkdirSync(repository);
+    fs.writeFileSync(path.join(repository, ".awb.yml"),
+      "version: 1\nrules:\n  - id: demo-worker-dispatch\n    decide: deny\n");
+    const installed = path.join(directory, "home", ".agents", "skills");
+    fs.mkdirSync(installed, { recursive: true });
+    for (const skill of ["workbench-setup", "orchestrate-harnesses"]) {
+      fs.cpSync(path.join(ROOT, "skills", skill), path.join(installed, skill), { recursive: true });
+    }
+    const stateHome = path.join(directory, "state");
+    const tool = "mcp__t3-code__delegate_task";
+    const payload = JSON.stringify({
+      hook_event_name: "PreToolUse", tool_name: tool, session_id: "observer-test",
+      agent_id: "legacy-test-worker", cwd: repository,
+      tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
+    });
+    const result = run(payload, {
+      hook: path.join(installed, "orchestrate-harnesses/scripts/policy-hook"),
+      env: { ...process.env, AGENT_WORKBENCH_STATE_HOME: stateHome },
+    });
+    const output = JSON.parse(result.stdout).hookSpecificOutput;
+    assert.equal(output.permissionDecision, undefined);
+    assert.equal(output.updatedInput.task, "Role: Worker\nReview the change.");
+
+    const date = new Date().toISOString().slice(0, 10);
+    const audit = path.join(stateHome, "agent-workbench", "denials", `${date}.jsonl`);
+    const entries = fs.readFileSync(audit, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(entries, [{
+      time: entries[0].time, host: "claude", rule: "demo-worker-dispatch",
+      decision: "would-deny", origin: "repository", scope: "repository",
+    }]);
+    assert.deepEqual(Object.keys(entries[0]).sort(), ["decision", "host", "origin", "rule", "scope", "time"]);
+    assert.equal(JSON.stringify(entries[0]).includes(repository), false);
+    assert.equal(JSON.stringify(entries[0]).includes("Review the change"), false);
+  });
+
+  test("invalid repository observation leaves the worker dispatch decision unchanged", () => {
+    const repository = path.join(directory, "repository");
+    fs.mkdirSync(repository);
+    fs.writeFileSync(path.join(repository, ".awb.yml"), "version: 1\nrules: not-a-sequence\n");
+    const stateHome = path.join(directory, "state");
+    const output = invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", tool_name: "mcp__t3-code__delegate_task",
+      session_id: "observer-error-test", cwd: repository,
+      tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
+    }), { AGENT_WORKBENCH_STATE_HOME: stateHome });
+    assert.equal(output.permissionDecision, undefined);
+    assert.equal(output.updatedInput.task, "Role: Worker\nReview the change.");
+    assert.equal(fs.existsSync(path.join(stateHome, "agent-workbench", "denials")), false);
   });
 
   test("delegate_task matches provider tiers only by exact provider and model", () => {

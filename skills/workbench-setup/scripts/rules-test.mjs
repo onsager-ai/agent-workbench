@@ -31,6 +31,12 @@ export function evaluateAction(resolvedPolicy, action) {
   return { matched: true, action, rule: winner };
 }
 
+/** Resolve the built-in exact-action demo layer and evaluate it for a repository. */
+export function evaluateActionAtRepository(repositoryRoot, action) {
+  const resolvedPolicy = resolveRepositoryPolicy(repositoryRoot, userLayer);
+  return { resolvedPolicy, result: evaluateAction(resolvedPolicy, action) };
+}
+
 export function runRulesTest(args) {
   if (args.length === 1 && ["--help", "-h"].includes(args[0])) {
     console.log(rulesTestHelp);
@@ -51,8 +57,7 @@ export function runRulesTest(args) {
     const repositoryRoot = options.get("--repo");
     if (!repositoryRoot) throw new Error("--repo is required");
 
-    const resolved = resolveRepositoryPolicy(repositoryRoot, userLayer);
-    const result = evaluateAction(resolved, action);
+    const { result } = evaluateActionAtRepository(repositoryRoot, action);
     if (!result.matched) {
       console.log(`Unmatched action: ${JSON.stringify(action)} (no rule in fixture '${options.get("--fixture")}')`);
       return 0;

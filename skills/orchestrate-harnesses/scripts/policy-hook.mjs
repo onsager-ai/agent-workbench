@@ -82,6 +82,7 @@ const AGY_EDITS = new Set([
 const AGY_SUBAGENTS = new Set(["invoke_subagent", "define_subagent", "swarm", "run_workflow"]);
 const MANAGER_APPROVAL = "Manager work approval: <link to a Chief PM or owner message>";
 const OBSERVATION_COUNT_EXEMPT = /^mcp__t3[-_]code__(?:t3_thread_list|t3_thread_read|t3_thread_search|t3_environment_links)$/;
+const OBSERVED_DISPATCH_TOOLS = new Set(["Agent", "spawn_agent", "mcp__t3_code__delegate_task"]);
 const COUNT_EXEMPT = /^(?:mcp__t3[-_]code__)?(?:t3_thread_send|t3_thread_configure|schedule_task|list_scheduled_tasks|delete_scheduled_task|CronDelete|t3_preview_list|t3_preview_close|watch_pull_request|t3_queue|send_to_user|t3_pending_request|t3_background_wait|orchestrator_capabilities|task_status|task_cancel|t3_thread_wait|SendMessage|TaskStop|Agent|Task|spawn_agent|delegate_task|AskUserQuestion|ToolSearch|pull_request_merge|pull_request_review|pull_request_respond|link_pull_requests?|unwatch_pull_request|pull_request_create)$/;
 const MUTATING_GIT = new Set(["commit", "push", "tag", "merge", "rebase", "reset", "checkout", "switch", "stash", "add"]);
 const APPROVAL_LINE = "Get it first (through the Chief PM when one is registered), then add a line " +
@@ -1465,6 +1466,40 @@ function appendDenial(host, tool, rule, role, { cwd, rawModel, workers, event })
   }
 }
 
+function appendWouldDeny(host, rule, origin) {
+  try {
+    const time = new Date().toISOString();
+    const directory = path.join(policyStateDirectory(), "denials");
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const entry = { time, host, rule, decision: "would-deny", origin, scope: "repository" };
+    const fd = openAuditFile(path.join(directory, `${time.slice(0, 10)}.jsonl`));
+    try {
+      fs.writeFileSync(fd, JSON.stringify(entry) + "\n");
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    // Observation is best-effort and cannot affect the tool decision.
+  }
+}
+
+async function observeWorkerDispatch(host, event, tool) {
+  const canonicalTool = typeof tool === "string"
+    ? tool.replaceAll("-", "_").replace(/^mcp__t3_code_direct__/, "mcp__t3_code__")
+    : tool;
+  if (!OBSERVED_DISPATCH_TOOLS.has(canonicalTool)) return;
+  try {
+    const repositoryRoot = typeof event.cwd === "string" && event.cwd.trim() ? event.cwd : process.cwd();
+    const { evaluateActionAtRepository } = await import("../../workbench-setup/scripts/rules-test.mjs");
+    const { result } = evaluateActionAtRepository(repositoryRoot, "worker.dispatch");
+    if (!result.matched || result.rule.decide !== "deny") return;
+    const origin = result.rule.origin?.file === path.join(repositoryRoot, ".awb.yml") ? "repository" : "user";
+    appendWouldDeny(host, result.rule.id, origin);
+  } catch {
+    // Observation is best-effort and cannot affect the tool decision.
+  }
+}
+
 async function isObserverThread(workers, event, thread, sessionDriver) {
   try {
     const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
@@ -2114,12 +2149,13 @@ async function main() {
   let logModel;
   let role = "unknown";
   let enrolmentHint;
-  const emitPreToolUse = (decision, reason, rule) => {
+  const emitPreToolUse = async (decision, reason, rule) => {
     // Antigravity and Codex cannot present approval prompts for this hook.
     if ((agy || codex) && decision === "ask") {
       decision = "deny";
       if (codex) reason += " Get the user's approval, then retry.";
     }
+    await observeWorkerDispatch(agy || codex ? host : "claude", event, logTool);
     if (decision === "deny") {
       appendDenial(agy || codex ? host : "claude", logTool, rule, role, { cwd: logCwd, rawModel: logModel, workers, event });
       if (enrolmentHint) reason += ` ${enrolmentHint}`;
@@ -2128,9 +2164,12 @@ async function main() {
       hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision, permissionDecisionReason: reason },
     });
   };
-  const emitUpdate = (input, overwrite) => emit(agy ? { decision: "allow", overwrite } : {
-    hookSpecificOutput: { hookEventName: "PreToolUse", ...(codex ? { permissionDecision: "allow" } : {}), updatedInput: input },
-  });
+  const emitUpdate = async (input, overwrite) => {
+    await observeWorkerDispatch(agy || codex ? host : "claude", event, logTool);
+    emit(agy ? { decision: "allow", overwrite } : {
+      hookSpecificOutput: { hookEventName: "PreToolUse", ...(codex ? { permissionDecision: "allow" } : {}), updatedInput: input },
+    });
+  };
   let decision = null;
   let reason = null;
   let rule;
@@ -2161,12 +2200,12 @@ async function main() {
       }
       role = agyManager ? "manager" : agyThread?.relationship ? "worker" : "unknown";
       if (tool === "schedule") {
-        emitPreToolUse("deny", "Antigravity's native schedule tool keeps T3 turns running until the timer fires and bypasses the automation registry; use a registered T3 schedule_task instead.",
+        await emitPreToolUse("deny", "Antigravity's native schedule tool keeps T3 turns running until the timer fires and bypasses the automation registry; use a registered T3 schedule_task instead.",
           agyManager ? RULE.schedule : RULE.workerAutomation);
         return;
       }
       if (AGY_SUBAGENTS.has(tool)) {
-        emitPreToolUse("deny", "Antigravity's own subagent tools skip the Worker ladder; dispatch Workers with T3 delegate_task.", RULE.nativeSubagent);
+        await emitPreToolUse("deny", "Antigravity's own subagent tools skip the Worker ladder; dispatch Workers with T3 delegate_task.", RULE.nativeSubagent);
         return;
       }
       if (agyManager) {
@@ -2249,7 +2288,7 @@ async function main() {
         managerState = updateManagerState(stateFile, (current) => current.turn === agyTurn
           ? current : resetManagerTurn(current, prompt, agyTurn, false));
       } catch {
-        emitPreToolUse("deny", "Could not reset the Manager turn state.", RULE.managerTurnReset);
+        await emitPreToolUse("deny", "Could not reset the Manager turn state.", RULE.managerTurnReset);
         return;
       }
     }
@@ -2258,15 +2297,15 @@ async function main() {
     const observationTool = typeof tool === "string" ? tool.replaceAll("-", "_") : "";
     const observationDenial = threadObservationDenial(observationTool, args, workers, event);
     if (observationDenial) {
-      emitPreToolUse("deny", observationDenial, RULE.threadObservation);
+      await emitPreToolUse("deny", observationDenial, RULE.threadObservation);
       return;
     }
     if (agy && mainLoop && !workerContext && tool === "ask_question") {
       if (await t3HasActiveBackgroundWork(thread)) {
-        emitPreToolUse("deny", "Cannot call ask_question in native Antigravity while an async delegated task or watched PR is active (T3 #44729: completion notices steer and break the session). End your turn and ask after it finishes.",
+        await emitPreToolUse("deny", "Cannot call ask_question in native Antigravity while an async delegated task or watched PR is active (T3 #44729: completion notices steer and break the session). End your turn and ask after it finishes.",
           RULE.antigravityAskQuestion);
       } else {
-        emitPreToolUse("allow");
+        await emitPreToolUse("allow");
       }
       return;
     }
@@ -2286,26 +2325,26 @@ async function main() {
     let share;
     if (shellTool && mentionsShareTransfer(shellCommand, nativeWindowsShell)) {
       if (windows || nativeWindowsShell) {
-        emitPreToolUse("deny", SHARE_WINDOWS_REASON, RULE.managerSharePath);
+        await emitPreToolUse("deny", SHARE_WINDOWS_REASON, RULE.managerSharePath);
         return;
       }
       share = standaloneShare(shellCommand);
       if (!share) {
-        emitPreToolUse("deny", SHARE_COMMAND_REASON, RULE.managerSharePath);
+        await emitPreToolUse("deny", SHARE_COMMAND_REASON, RULE.managerSharePath);
         return;
       }
       if (await readOnlyWorker(workers, event, agy, agyManager, agyThread)) {
-        emitPreToolUse("deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker);
+        await emitPreToolUse("deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker);
         return;
       }
       const destination = share.operation === "get" && (share.destination ?? shareId(share.source));
       // Share resolves the destination lexically before opening its parent.
       if (destination && protectedJobPath(workers)(path.resolve(callCwd, destination), callCwd)) {
-        emitPreToolUse("deny", "Share downloads cannot change the installed one-shot job policy, registry, or claims.", RULE.oneShotState);
+        await emitPreToolUse("deny", "Share downloads cannot change the installed one-shot job policy, registry, or claims.", RULE.oneShotState);
         return;
       }
       if (!sharePathAllowed(share, callCwd)) {
-        emitPreToolUse("deny", SHARE_PATH_REASON, RULE.managerSharePath);
+        await emitPreToolUse("deny", SHARE_PATH_REASON, RULE.managerSharePath);
         return;
       }
     }
@@ -2316,14 +2355,14 @@ async function main() {
             shellInput.run_in_background !== true && shellInput.Blocking !== false) {
           const { authorizedOneShot } = await import("../../workbench-setup/scripts/run-once.mjs");
           if (await authorizedOneShot(workers, oneShot[1])) {
-            if (agy) emitPreToolUse("allow");
+            if (agy) await emitPreToolUse("allow");
             return;
           }
         }
       } catch {
         // An unavailable runner or missing caller evidence cannot authorize execution.
       }
-      emitPreToolUse("deny", "Use a standalone `agent-workbench ops run-once <job-id>` call in the foreground " +
+      await emitPreToolUse("deny", "Use a standalone `agent-workbench ops run-once <job-id>` call in the foreground " +
         "from an eligible T3 Worker for an unexpired job registered to this host and parent thread.", RULE.oneShotJob);
       return;
     }
@@ -2333,7 +2372,7 @@ async function main() {
     const codexCall = shellTool ? readCodexExecCommand(shellCommand, legacyCodex, nativeWindowsShell) : undefined;
     const shellEvent = { ...event, cwd: callCwd };
     if (codexCall?.unsafeSandbox) {
-      emitPreToolUse(...codexExecDispatch(codexCall, workers, shellEvent));
+      await emitPreToolUse(...codexExecDispatch(codexCall, workers, shellEvent));
       return;
     }
     const windowsProgram = nativeWindowsShell ? WINDOWS_STANDALONE.exec(shellCommand)?.[1].toLowerCase() : undefined;
@@ -2350,8 +2389,8 @@ async function main() {
     if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand && !managerGithubRead &&
         !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) && !managerPilotCommand && !managerShareCommand && !localRead) {
       const [shellReason, shellRule] = classifyBash(shellCommand, shellEvent, false, nativeWindowsShell);
-      if (shellReason) emitPreToolUse("deny", shellReason, shellRule);
-      else emitPreToolUse("deny", "Enrolled Codex Managers need `Manager work approval: <link>` at the start " +
+      if (shellReason) await emitPreToolUse("deny", shellReason, shellRule);
+      else await emitPreToolUse("deny", "Enrolled Codex Managers need `Manager work approval: <link>` at the start " +
         "of the turn for other shell work. Allowed standalone commands are cat, grep, head, ls, pwd, tail, wc, ostrom-goal, " +
         "awb or agent-workbench with workers, status [--json], version, lanes [--json], ops thermal now, or escalate, " +
         "awb pilot dispatch|handback and awb share put|get with literal paths inside ~/.local/share/agent-workbench/share/, " +
@@ -2375,7 +2414,7 @@ async function main() {
       : mutatingBash(shellCommand));
     if ((isEdit || agyStateWrite || isPatch || shellWrite) &&
         await readOnlyWorker(workers, event, agy, agyManager, agyThread)) {
-      emitPreToolUse("deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker);
+      await emitPreToolUse("deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker);
       return;
     }
     let jobPathMatcher;
@@ -2387,7 +2426,7 @@ async function main() {
         : shellTool && shellWritesJobPath(shellCommand, callCwd, isJobPath, nativeWindowsShell);
     if (protectedWrite && (workerContext || !mainLoop ||
         (agyThread ?? await t3Thread(process.env.T3CODE_THREAD_ID?.trim()))?.relationship === "subagent")) {
-      emitPreToolUse("deny", "Workers cannot change the installed one-shot job policy, registry, or claims.", RULE.oneShotState);
+      await emitPreToolUse("deny", "Workers cannot change the installed one-shot job policy, registry, or claims.", RULE.oneShotState);
       return;
     }
     const normalizedTool = typeof tool === "string" ? tool.replaceAll("-", "_") : tool;
@@ -2398,9 +2437,9 @@ async function main() {
     if ((isSecretRequest || isEnvironmentLink) &&
         (!mainLoop || workerContext || (!codex && (agyThread ?? await t3Thread(thread))?.relationship === "subagent"))) {
       if (isEnvironmentLink) {
-        emitPreToolUse("deny", "Workers cannot link or unlink environments. Report the needed machine to your Manager.", RULE.workerEnvironmentLink);
+        await emitPreToolUse("deny", "Workers cannot link or unlink environments. Report the needed machine to your Manager.", RULE.workerEnvironmentLink);
       } else {
-        emitPreToolUse("deny", "Only Managers can request secrets from the user. Report which secret is needed to your Manager.", RULE.workerSecret);
+        await emitPreToolUse("deny", "Only Managers can request secrets from the user. Report which secret is needed to your Manager.", RULE.workerSecret);
       }
       return;
     }
@@ -2410,7 +2449,7 @@ async function main() {
       managerState.worker || !managerState.turn || managerState.invalidBrowser || !codexTurnMatches();
     if (previewTool === "preview_status") {
       auditBrowserCall(stateFile, event, isDict(args) ? args : {}, managerState.botProfile, "status", null, browserWorker());
-      if (agy) emitPreToolUse("allow");
+      if (agy) await emitPreToolUse("allow");
       return;
     }
     const isScheduleTask = /^mcp__t3_code(?:_direct)?__schedule_task$/.test(canonicalTool);
@@ -2478,7 +2517,7 @@ async function main() {
       [decision, reason, rule] = ["deny", "Codex hook events do not expose reliable standalone Manager/Worker role metadata; ambiguous automation creation is denied here.", RULE.unknownAutomation];
     }
     if (!decision && isPrWatch && matchesPrWatchStatusRule(args)) {
-      emitPreToolUse("deny", PR_WATCH_STATUS_RULE.reason, PR_WATCH_STATUS_RULE.id);
+      await emitPreToolUse("deny", PR_WATCH_STATUS_RULE.reason, PR_WATCH_STATUS_RULE.id);
       return;
     }
     if (!decision && mainLoop && !managerState.worker && !workApproved() && typeof tool === "string" &&
@@ -2548,12 +2587,12 @@ async function main() {
         target = typeof args?.threadId === "string" ? args.threadId.trim() : "";
         if (sendingWorker && target && args.mode !== "queue" && isManagerSendTarget(workers, event, args, target, caller)) {
           role = "worker";
-          emitPreToolUse("deny", 'Worker sends to a Manager must use mode: "queue" so they never steer a Manager turn ' +
+          await emitPreToolUse("deny", 'Worker sends to a Manager must use mode: "queue" so they never steer a Manager turn ' +
             'or cancel an open question. Retry with mode: "queue".', RULE.workerSendMode);
           return;
         }
         if (mainLoop && !workerContext && chiefInboxBlocks(workers, args)) {
-          emitPreToolUse("deny", "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, " +
+          await emitPreToolUse("deny", "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, " +
             "or kind=result with re in Chief PM's WB_MSG ID format. Record routine status and heartbeats in Ostrom or your own thread.", RULE.chiefInbox);
           return;
         }
@@ -2561,8 +2600,8 @@ async function main() {
       const defaultRequest = mainLoop && !workerContext && target &&
         isManagerSendTarget(workers, event, args, target, caller);
       const stamped = stampFooter(args, workers ? path.dirname(workers) : null, defaultRequest);
-      if (stamped) emitUpdate(stamped, { message: stamped.message });
-      else if (agy) emitPreToolUse("allow");
+      if (stamped) await emitUpdate(stamped, { message: stamped.message });
+      else if (agy) await emitPreToolUse("allow");
       return;
     }
     if (!decision && shellTool && !managerGoalCommand && !cleanCodexReview) {
@@ -2573,7 +2612,7 @@ async function main() {
       const result = checkDelegation(workers, event, input, { stampRole: agy || mainLoop, requireTier: agy, codex, agy });
       if (result.decision) ({ decision, reason, rule } = result);
       else if (Object.keys(result).length) {
-        emitUpdate({ ...input, ...result }, result);
+        await emitUpdate({ ...input, ...result }, result);
         return;
       }
     } else if (!decision && tool === "spawn_agent") {
@@ -2585,7 +2624,7 @@ async function main() {
         const result = solEffort(match, reasoning_effort, "reasoning_effort", true);
         if (result.decision) ({ decision, reason, rule } = result);
         else if (result.effort) {
-          emitUpdate({ ...input, reasoning_effort: result.effort });
+          await emitUpdate({ ...input, reasoning_effort: result.effort });
           return;
         }
       }
@@ -2602,10 +2641,10 @@ async function main() {
       if (reason) decision = "deny";
     }
   } catch {
-    if (agyRoleResolved) emitPreToolUse("deny", "Could not evaluate the Antigravity tool policy.", RULE.policyError);
+    if (agyRoleResolved) await emitPreToolUse("deny", "Could not evaluate the Antigravity tool policy.", RULE.policyError);
     return;
   }
-  if (decision || agy) emitPreToolUse(decision ?? "allow", reason, rule);
+  if (decision || agy) await emitPreToolUse(decision ?? "allow", reason, rule);
 }
 
 main();
