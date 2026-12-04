@@ -812,7 +812,8 @@ function endsWithUserQuestion(text) {
     .replace(/^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?^ {0,3}\1[ `~]*$/gm, "[code]")
     .replace(/^\s*>[^\n]*/gm, "[quote]")
     .replace(/(`+)[^\n]+?\1|"[^"\n]*"|“[^”\n]*”|‘[^’\n]*’|(?<!\w)'[^\n]*?'(?!\w)/g, "[quoted text]");
-  const tail = prose.replace(/[\s*_`~]+$/, "").split(/[.!?。！？]\s+|\r?\n/).at(-1).trim();
+  const lastLine = prose.replace(/[\s*_`~]+$/, "").split(/\r?\n/).at(-1);
+  const tail = lastLine.split(/[.!?。！？]\s+/).at(-1).trim();
   const sentence = tail.replace(/^(?:(?:[-+*]|\d+\))\s+)?[*_~]*/, "");
   // A third party's request is reported speech, even with a trailing question mark.
   if (/^(?:[Tt]hey ask(?:ed)?|(?:[Tt]he [\w -]+|(?!I\b|We\b|You\b)\p{Lu}[\p{L}'’-]*(?: \p{Lu}[\p{L}'’-]*)*) (?:asks|asked)) you to\b/u.test(sentence)) return false;

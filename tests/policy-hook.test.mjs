@@ -2312,6 +2312,17 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }
   });
 
+  test("stop uses the last line of a multi-line final paragraph", () => {
+    for (const message of [
+      "Next:\n- Let me know whether to deploy",
+      "Status:\n- Do you want me to proceed",
+      "进度：\n默认规则适用吗？",
+    ]) {
+      assert.equal(invokeStop({ hook_event_name: "Stop", last_assistant_message: message }).decision, "block", message);
+    }
+    assert.equal(invokeStop({ hook_event_name: "Stop", last_assistant_message: "Status?\n- Waiting for CI." }), null);
+  });
+
   test("stop blocks a question from the transcript tail", () => {
     const transcript = path.join(tmp(), "transcript.jsonl");
     fs.writeFileSync(transcript, JSON.stringify({
