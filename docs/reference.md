@@ -436,7 +436,7 @@ The optional `policy.stop_classifier` workers setting enables model classificati
 
 ### `awb decide`
 
-`awb decide` reads one JSON object or an array of objects from stdin. Each object has string `state` and `question`, plus optional `options`, an array of distinct nonblank strings (1–255). If omitted, options are `prune`, `ignore`, `reply`, and `prioritize`. It prints a JSON array in input order. Each result contains `chosen` and `options`; each option entry contains its original option string, provider probability, and a deterministic reason showing its score and the chosen or runner-up score.
+`awb decide` reads one JSON object or an array of objects from stdin. Each object has string `state` and `question`, plus optional `options`, an array of distinct nonblank strings (1–255). If omitted, options are `prune`, `ignore`, `reply`, and `prioritize`. It prints a JSON array in input order. Each result contains `chosen`, `options`, the provider-reported `model`, and `usage` with the provider's input and output token counts. Each option entry contains its original option string, provider probability, and a deterministic reason showing its score and the chosen or runner-up score.
 
 Example input:
 
@@ -456,7 +456,9 @@ Configure `~/.config/agent-workbench/decide.json` with mode `0600` (the director
 
 The configured provider must implement TypeSafe System One's documented `POST /v1/systemone` choice contract: `model`, `state`, and named `questions` on input; named choice, confidence, and per-criterion probabilities on output. See [TypeSafe System One](https://docs.typesafe.ai/api/system-one) and its linked OpenAPI schema. Criteria receive randomized identities for each item, and results are mapped back to the caller's option strings. Items are evaluated independently in separate requests because one System One request shares a single state across its questions. Malformed responses and provider failures return a generic diagnostic; response bodies and provider error text are suppressed. There is no fallback model or local guessing.
 
-Results are advisory. Callers must enforce their own hard rules, including protecting owner and user messages. Requests contain only the supplied state and question, option criteria, and protocol fields. State, questions, and options can all contain private identifiers or other private details. Callers must strip these to neutral text before passing them to Jev. This is a permanent requirement; the command does not redact content. The endpoint remains configurable, and compatibility with Magpie's native System One route, schema, and authentication is fixture-backed and pending confirmation.
+Results are advisory. Callers must enforce their own hard rules, including protecting owner and user messages. Requests contain only the supplied state and question, option criteria, and protocol fields. State, questions, and options can all contain private identifiers or other private details. Callers must strip these to neutral text before passing them to Jev. This is a permanent requirement; the command does not redact content.
+
+Magpie v0.1.4830 supports the native System One contract at `POST /v1/systemone` with Bearer gateway authentication. The endpoint and model are configurable. Availability of the exact versioned Jev model depends on the gateway catalog and remains to be verified for the pilot. [Magpie route and authentication](https://github.com/yetone/magpie/tree/9c68fed9588e6a00f765c4b4433a99a5ead7e018/internal/gateway)
 
 Workers use a [report checklist](../skills/orchestrate-harnesses/references/worker.md#report-checklist) and end their final response with `Outcome: completed|blocked|cancelled · PR <url> · head <sha> · checks <state>`. Without a PR, only the outcome appears.
 

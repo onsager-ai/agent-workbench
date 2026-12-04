@@ -6,7 +6,7 @@ const config = { endpoint: "https://example.test/v1/systemone", model: "jev-1.14
 
 test("decide randomizes criteria identity and maps returned scores to caller options", async () => {
   let request;
-  const result = await evaluateItem({ state: "private state", question: "Choose", options: ["A", "B", "C"] }, config, {
+  const result = await evaluateItem({ state: "private state", question: "Choose", options: ["A", "B", "C"] }, { ...config, model: "typesafe/jev-latest" }, {
     draw: () => 0,
     fetchImpl: async (_url, options) => {
       request = { headers: options.headers, body: JSON.parse(options.body) };
@@ -18,9 +18,12 @@ test("decide randomizes criteria identity and maps returned scores to caller opt
     },
   });
   assert.equal(request.headers.authorization, "Bearer test-only");
+  assert.equal(request.body.model, "typesafe/jev-latest");
   assert.deepEqual(Object.values(request.body.questions.decision.criteria), ["B", "C", "A"]);
   assert.deepEqual(request.body.state, { state: "private state", question: "Choose" });
   assert.equal(result.chosen, "B");
+  assert.equal(result.model, "jev-1.14.0");
+  assert.deepEqual(result.usage, { input_tokens: 10, output_tokens: 2 });
   assert.deepEqual(result.options.map(({ option }) => option), ["A", "B", "C"]);
   assert.deepEqual(result.options.map(({ probability }) => probability), [0.05, 0.8, 0.15]);
   assert.match(result.options[1].reason, /highest score 0.800; runner-up C 0.150/);

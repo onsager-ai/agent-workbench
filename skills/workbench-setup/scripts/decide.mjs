@@ -106,6 +106,8 @@ export async function evaluateItem(item, config, { fetchImpl = fetch, draw = Mat
   const chosen = identities.find(({ id }) => id === answer.choice).option;
   const runner = ranked.find(({ option }) => option !== chosen);
   return {
+    model: body.model,
+    usage: { input_tokens: body.usage.input_tokens, output_tokens: body.usage.output_tokens },
     chosen,
     options: item.options.map((option) => {
       const row = ranked.find((entry) => entry.option === option);
