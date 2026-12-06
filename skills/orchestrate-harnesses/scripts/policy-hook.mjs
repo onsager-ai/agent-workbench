@@ -7,7 +7,6 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { denialLane, denialModel } from "./denial-metadata.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
-import { shareConfigPath, shareDownloadRoot } from "../../workbench-setup/scripts/share.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
@@ -2058,6 +2057,19 @@ function standaloneShare(command) {
   return { operation, source, destination };
 }
 
+// The hook also runs when the setup skill is absent.
+function shareDownloadRoot(home, allowMissing = false) {
+  if (!path.isAbsolute(home)) throw new Error("Expected an absolute home directory");
+  let directory = fs.realpathSync.native(home);
+  if (!fs.lstatSync(directory).isDirectory()) throw new Error("Expected a home directory");
+  for (const part of [".local", "share", "agent-workbench", "share"]) {
+    directory = path.join(directory, part);
+    const entry = fs.lstatSync(directory, { throwIfNoEntry: !allowMissing });
+    if (entry && !entry.isDirectory()) throw new Error("Expected a share directory without symlinks");
+  }
+  return directory;
+}
+
 function sharePathDenial({ operation, source, destination }, cwd, manager, workers) {
   const invalidPath = [SHARE_PATH_REASON, RULE.managerSharePath];
   if (source.startsWith("~") || destination?.startsWith("~")) return invalidPath;
@@ -2070,7 +2082,8 @@ function sharePathDenial({ operation, source, destination }, cwd, manager, worke
       const file = path.join(parent, path.basename(filename));
       const entry = fs.lstatSync(file, { throwIfNoEntry: false });
       if (!entry?.isFile()) return invalidPath;
-      const config = fs.statSync(shareConfigPath(home), { throwIfNoEntry: false });
+      const configPath = path.join(home, ".config", "agent-workbench", "share.json");
+      const config = fs.statSync(configPath, { throwIfNoEntry: false });
       if (config && entry.dev === config.dev && entry.ino === config.ino) {
         return ["Share uploads cannot include the local share credential file.", RULE.managerSharePath];
       }

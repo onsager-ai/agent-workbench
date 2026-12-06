@@ -499,7 +499,7 @@ The hook errs on the side of denial. An ordinary command such as `ls awb share p
 Put uploads up to 50,000,000 bytes and prints one JSON object with `id`, `url`, `sha256`, and `size`. Passing the URL as a command argument makes it visible in command activity. Prefer the opaque ID when both hosts are configured for the same bucket.
 The printed presigned URL is a bearer link valid for 15 minutes. Share it only with the intended recipient through T3 or agent messages and keep it out of public issues and PRs.
 
-Get verifies the SHA-256 stored in the object's R2 metadata to detect corruption and prints `id`, `path`, `sha256`, and `size`. Anyone with bucket write access controls both the object bytes and its metadata. The target is a new private file, with the ID as the filename in the current directory when `--out` is omitted. Use an existing, trusted destination directory. The bucket's lifecycle controls object retention. A 30-day expiry comes from a bucket lifecycle rule administered by the operator.
+Get verifies the SHA-256 stored in the object's R2 metadata to detect corruption and prints `id`, `path`, `sha256`, and `size`. Anyone with bucket write access controls both the object bytes and its metadata. By default, get saves a new private file at `~/.local/share/agent-workbench/share/<id>`. With `--out`, supply a path whose parent directory already exists. The bucket's lifecycle controls object retention. A 30-day expiry comes from a bucket lifecycle rule administered by the operator.
 
 ### Pilot telemetry commands
 
