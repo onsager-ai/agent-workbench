@@ -7,6 +7,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { denialLane, denialModel } from "./denial-metadata.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
+import { shareConfigPath, shareDownloadRoot } from "../../workbench-setup/scripts/share.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
@@ -2023,6 +2024,7 @@ const SHARE_COMMAND_REASON = "Use one canonical standalone `awb share put|get` c
 const READ_ONLY_WRITE_REASON = "Read-only Workers cannot edit files or run shell commands that change files or state.";
 const SHARE_PATH_REASON = "Use a literal path to an existing regular file for put, or an unoccupied destination under " +
   "~/.local/share/agent-workbench/share/ for get. Use a literal absolute path or one relative to the shell working directory.";
+const SHARE_STAGING_REASON = "Worker uploads and default downloads require ~/.local/share/agent-workbench/share/ staging.";
 const SHARE_WINDOWS_REASON = "Share requires POSIX file permissions and is unsupported on Windows.";
 const SHARE_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
@@ -2056,30 +2058,44 @@ function standaloneShare(command) {
   return { operation, source, destination };
 }
 
-function sharePathAllowed({ operation, source, destination }, cwd) {
-  if (source.startsWith("~") || destination?.startsWith("~")) return false;
+function sharePathDenial({ operation, source, destination }, cwd, manager, workers) {
+  const invalidPath = [SHARE_PATH_REASON, RULE.managerSharePath];
+  if (source.startsWith("~") || destination?.startsWith("~")) return invalidPath;
   try {
-    const expected = path.join(fs.realpathSync.native(os.homedir()), ".local", "share", "agent-workbench", "share");
-    const root = fs.realpathSync.native(expected);
-    if (root !== expected) return false;
+    const home = os.homedir();
     const workingDirectory = fs.realpathSync.native(cwd);
     if (operation === "put") {
       const filename = path.resolve(workingDirectory, source);
       const parent = fs.realpathSync.native(path.dirname(filename));
-      return fs.statSync(parent).isDirectory() &&
-        fs.lstatSync(path.join(parent, path.basename(filename)), { throwIfNoEntry: false })?.isFile() === true;
+      const file = path.join(parent, path.basename(filename));
+      const entry = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!entry?.isFile()) return invalidPath;
+      const config = fs.statSync(shareConfigPath(home), { throwIfNoEntry: false });
+      if (config && entry.dev === config.dev && entry.ino === config.ino) {
+        return ["Share uploads cannot include the local share credential file.", RULE.managerSharePath];
+      }
+      if (!manager && !containsPath(shareDownloadRoot(home), parent)) return [SHARE_STAGING_REASON, RULE.managerSharePath];
+      fs.accessSync(file, fs.constants.R_OK);
+      return [];
     }
-    const filename = destination === undefined
-      ? path.join(root, shareId(source) ?? "")
-      : path.resolve(workingDirectory, destination);
-    if (filename === root) return false;
+
+    const defaultGet = destination === undefined;
+    const id = defaultGet ? shareId(source) : undefined;
+    if (defaultGet && !id) return invalidPath;
+    const filename = defaultGet ? path.join(shareDownloadRoot(home, manager), id) : path.resolve(workingDirectory, destination);
+    if (protectedJobPath(workers)(filename, workingDirectory)) {
+      return ["Share downloads cannot change the installed one-shot job policy, registry, or claims.", RULE.oneShotState];
+    }
+    const root = defaultGet ? path.dirname(filename) : shareDownloadRoot(home);
+    if (defaultGet) {
+      if (!manager && !containsPath(root, workingDirectory)) return [SHARE_STAGING_REASON, RULE.managerSharePath];
+      return fs.lstatSync(filename, { throwIfNoEntry: false }) === undefined ? [] : invalidPath;
+    }
     const parent = fs.realpathSync.native(path.dirname(filename));
-    const relative = path.relative(root, parent);
-    if (path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep) ||
-        !fs.statSync(parent).isDirectory()) return false;
-    return fs.lstatSync(path.join(parent, path.basename(filename)), { throwIfNoEntry: false }) === undefined;
+    if (!containsPath(root, parent) || !fs.statSync(parent).isDirectory()) return invalidPath;
+    return fs.lstatSync(path.join(parent, path.basename(filename)), { throwIfNoEntry: false }) === undefined ? [] : invalidPath;
   } catch {
-    return false;
+    return invalidPath;
   }
 }
 
@@ -2421,16 +2437,11 @@ async function main() {
         emitPreToolUse("deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker);
         return;
       }
-      const destination = share.operation === "get" && (share.destination
-        ? path.resolve(callCwd, share.destination)
-        : path.join(fs.realpathSync.native(os.homedir()), ".local", "share", "agent-workbench", "share", shareId(share.source) ?? ""));
-      // Share resolves explicit destinations from cwd and defaults under its share directory.
-      if (destination && protectedJobPath(workers)(destination, callCwd)) {
-        emitPreToolUse("deny", "Share downloads cannot change the installed one-shot job policy, registry, or claims.", RULE.oneShotState);
-        return;
-      }
-      if (!sharePathAllowed(share, callCwd)) {
-        emitPreToolUse("deny", SHARE_PATH_REASON, RULE.managerSharePath);
+      const manager = mainLoop && !workerContext && event.agent_type == null &&
+        (host !== "claude" || !thread || topLevelT3Thread(await t3Thread(thread)));
+      const [denial, shareRule] = sharePathDenial(share, callCwd, manager, workers);
+      if (denial) {
+        emitPreToolUse("deny", denial, shareRule);
         return;
       }
     }

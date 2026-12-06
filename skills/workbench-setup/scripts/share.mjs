@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { link, lstat, mkdtemp, open, realpath, rm } from "node:fs/promises";
+import { constants, lstatSync, realpathSync } from "node:fs";
+import { link, lstat, mkdir, mkdtemp, open, realpath, rm } from "node:fs/promises";
 import path from "node:path";
 
 const MAX_BYTES = 50_000_000;
@@ -19,14 +19,33 @@ Requires ~/.config/agent-workbench/share.json with mode 0600 in a directory with
 
 class ShareError extends Error {}
 
+export const shareConfigPath = (home) => path.join(home, ".config", "agent-workbench", "share.json");
+
+export function shareDownloadRoot(home, allowMissing = false) {
+  try {
+    if (!path.isAbsolute(home)) throw new Error();
+    let directory = realpathSync.native(home);
+    if (!lstatSync(directory).isDirectory()) throw new Error();
+    for (const part of [".local", "share", "agent-workbench", "share"]) {
+      directory = path.join(directory, part);
+      const entry = lstatSync(directory, { throwIfNoEntry: !allowMissing });
+      if (entry && !entry.isDirectory()) throw new Error();
+    }
+    return directory;
+  } catch {
+    throw new ShareError("expected a share directory under ~/.local/share/agent-workbench/ without symlinks");
+  }
+}
+
 async function readConfig(home) {
   try {
-    const directory = path.join(home, ".config", "agent-workbench");
+    const filename = shareConfigPath(home);
+    const directory = path.dirname(filename);
     const parent = await lstat(directory);
     if (!parent.isDirectory() || (parent.mode & 0o7777) !== 0o700 || parent.uid !== process.geteuid()) {
       throw new Error();
     }
-    const file = await open(path.join(directory, "share.json"),
+    const file = await open(filename,
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const stat = await file.stat();
@@ -221,7 +240,8 @@ export async function runShare(args, home, { fetch = globalThis.fetch, now = () 
       console.log(JSON.stringify({ id, url: presign(config, pathname, timestamp(now())), sha256: sha256sum, size: body.length }));
     } else {
       const { id, url, pathname } = downloadTarget(config, source);
-      const filename = path.resolve(destination ?? path.join(home, ".local", "share", "agent-workbench", "share", id));
+      const root = destination === undefined ? shareDownloadRoot(home, true) : undefined;
+      const filename = root ? path.join(root, id) : path.resolve(destination);
       const response = await request(fetch, url ?? config.origin + pathname, {
         method: "GET",
         ...(url ? {} : { headers: signedHeaders(config, "GET", pathname, sha256(""), timestamp(now())) }),
@@ -235,6 +255,10 @@ export async function runShare(args, home, { fetch = globalThis.fetch, now = () 
       const body = await readContents(response.body);
       const sha256sum = sha256(body);
       if (sha256sum !== expected.toLowerCase()) throw new ShareError("download SHA-256 does not match R2 object metadata");
+      if (root) {
+        await mkdir(root, { recursive: true, mode: 0o700 });
+        shareDownloadRoot(home);
+      }
       await saveDownload(filename, body);
       console.log(JSON.stringify({ id, path: filename, sha256: sha256sum, size: body.length }));
     }

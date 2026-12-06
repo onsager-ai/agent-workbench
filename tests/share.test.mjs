@@ -128,7 +128,6 @@ test("attachments can move between separate homes and a default get lands in the
   const recipientConfig = path.join(recipientHome, ".config", "agent-workbench", "share.json");
   fs.mkdirSync(repository, { recursive: true });
   fs.mkdirSync(path.dirname(attachment), { recursive: true });
-  fs.mkdirSync(shareDirectory, { recursive: true });
   fs.mkdirSync(path.dirname(recipientConfig), { recursive: true, mode: 0o700 });
   fs.writeFileSync(repositoryFile, payload);
   fs.writeFileSync(recipientConfig, JSON.stringify({ endpoint, bucket, accessKeyId, secretAccessKey }), { mode: 0o600 });
@@ -151,8 +150,16 @@ test("attachments can move between separate homes and a default get lands in the
   const id = uploadedIds.at(-1);
   assert.equal(uploadedIds.length, 2);
   const destination = path.join(shareDirectory, id);
-  assert.equal(await runShare(["get", id], recipientHome, { fetch, now }), 0, sender.error());
+  const cwd = process.cwd();
+  process.chdir(repository);
+  try {
+    assert.equal(await runShare(["get", id], recipientHome, { fetch, now }), 0, sender.error());
+  } finally {
+    process.chdir(cwd);
+  }
   assert.equal(sender.result().path, destination);
+  assert.equal(fs.statSync(shareDirectory).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(destination).mode & 0o777, 0o600);
   assert.deepEqual(fs.readFileSync(destination), payload);
   assert.notEqual(sender.home, recipientHome);
 });
@@ -178,6 +185,28 @@ test("ID downloads use the configured origin, bucket and fixed SigV4 GET vector"
   } finally {
     process.chdir(cwd);
   }
+});
+
+test("default downloads refuse a symlinked share root or an occupied destination", posix, async (t) => {
+  const f = fixture(t);
+  const shareDirectory = path.join(f.home, ".local", "share", "agent-workbench", "share");
+  fs.mkdirSync(path.dirname(shareDirectory), { recursive: true });
+  fs.symlinkSync(f.home, shareDirectory);
+  assert.equal(await f.run(["get", id]), 1);
+  assert.match(f.error(), /without symlinks/);
+  fs.unlinkSync(shareDirectory);
+  fs.mkdirSync(shareDirectory, { mode: 0o700 });
+  const destination = path.join(shareDirectory, id);
+  const target = path.join(f.home, "absent");
+  fs.symlinkSync(target, destination);
+  const fetch = () => new Response(payload, { headers: { [metadata]: hash(payload) } });
+  assert.equal(await f.run(["get", id], fetch), 1);
+  assert.equal(fs.readlinkSync(destination), target);
+  assert.equal(fs.existsSync(target), false);
+  fs.unlinkSync(destination);
+  fs.writeFileSync(destination, "already here");
+  assert.equal(await f.run(["get", id], fetch), 1);
+  assert.equal(fs.readFileSync(destination, "utf8"), "already here");
 });
 
 test("rejects malformed, cross-origin, cross-bucket and noncanonical URLs before requesting", posix, async (t) => {
