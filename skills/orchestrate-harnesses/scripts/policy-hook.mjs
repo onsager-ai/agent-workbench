@@ -2005,16 +2005,6 @@ function isReadOnlyWorkbenchCommand(command, nativeWindows) {
   return escalation.test(command) && !hasEscalationSend(shlex(command, true, false, false, nativeWindows).slice(1));
 }
 
-function isManagerPilotCommand(command, nativeWindows) {
-  const parsed = (nativeWindows ? WINDOWS_STANDALONE : STANDALONE_SHELL).exec(command);
-  if (!parsed) return false;
-  try {
-    const words = shlex(command, true, false, false, nativeWindows);
-    return /^(?:awb|agent-workbench)(?:\.cmd|\.exe)?$/i.test(words[0] ?? "") &&
-      words[1] === "pilot" && ["dispatch", "handback"].includes(words[2]);
-  } catch { return false; }
-}
-
 // Reject shell-specific expansion and escaping. In this subset shlex returns
 // the same argv as the shell, including spaces and URL punctuation in quotes.
 const SHARE_LITERAL = String.raw`(?:~?[A-Za-z0-9_./+@-][A-Za-z0-9_./+=@-]*|'[^'\\\r\n\x00]*'|"[^"\\$\x60!\r\n\x00]*")`;
@@ -2532,20 +2522,19 @@ async function main() {
     const standaloneProgram = nativeWindowsShell ? windowsProgram : isShell ? STANDALONE_SHELL.exec(shellCommand)?.[1] : undefined;
     const localRead = (nativeWindowsShell ? WINDOWS_READS : LOCAL_READS).has(standaloneProgram);
     const managerGoalCommand = mainLoop && !workerContext && standaloneProgram === "ostrom-goal";
-    const managerPilotCommand = mainLoop && !workerContext && isShell && isManagerPilotCommand(shellCommand, nativeWindowsShell);
     const managerShareCommand = mainLoop && !workerContext && isShell &&
       (Boolean(share) || (!windows && !nativeWindowsShell && SHARE_HELP.test(shellCommand)));
     const managerGithubRead = mainLoop && !workerContext && isShell && isOneShotGithubRead(shellCommand);
     if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand && !managerGithubRead &&
         !managerCheckpointCommand && !managerEscalationCommand &&
-        !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) && !managerPilotCommand && !managerShareCommand && !localRead) {
+        !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) && !managerShareCommand && !localRead) {
       const [shellReason, shellRule] = classifyBash(shellCommand, shellEvent, false, nativeWindowsShell);
       if (shellReason) emitPreToolUse("deny", shellReason, shellRule);
       else emitPreToolUse("deny", "Enrolled Codex Managers need `Manager work approval: <link>` at the start " +
         "of the turn for other shell work. Allowed standalone commands are cat, grep, head, ls, pwd, tail, wc, ostrom-goal, " +
         "ostrom checkpoint add/list/show, " +
         "awb or agent-workbench with workers, status [--json], version, lanes [--json], ops thermal now, or escalate, " +
-        "awb pilot dispatch|handback and awb share put|get with literal arguments, " +
+        "awb share put|get with literal arguments, " +
         "and gh pr view/checks/list, gh issue view/list, gh run view/list, or read-only gh api. " +
         "A verified standalone codex exec -s read-only invocation can dispatch a Worker. " +
         "Use a single command without pipes or &&. Send shell work such as rg or git to an L1/L2 Worker.", RULE.codexShellApproval);
@@ -2724,7 +2713,7 @@ async function main() {
       }
     }
     if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand && !managerGithubRead &&
-        !managerCheckpointCommand && !managerEscalationCommand && !managerPilotCommand && !managerShareCommand &&
+        !managerCheckpointCommand && !managerEscalationCommand && !managerShareCommand &&
         (host !== "claude" || nativeWindowsShell || mutatingBash(shellCommand, true))) {
       decision = "deny";
       rule = RULE.managerShellWrite;

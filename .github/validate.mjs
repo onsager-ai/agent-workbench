@@ -360,7 +360,6 @@ if (check === "tests") {
         "skills/workbench-setup/scripts/escalate.mjs",
         "skills/workbench-setup/scripts/decide.mjs",
         "skills/workbench-setup/scripts/prompt-triage.mjs",
-        "skills/workbench-setup/scripts/pilot.mjs",
         "skills/workbench-setup/scripts/share.mjs",
         "skills/workbench-setup/scripts/prune.mjs",
         "skills/workbench-setup/scripts/ops.mjs",

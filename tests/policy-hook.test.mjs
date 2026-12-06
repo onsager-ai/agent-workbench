@@ -4283,29 +4283,6 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.equal(tool("manager", "PowerShell", { command: escalationJson }), null);
     });
 
-    test("unapproved Managers may run literal pilot CLI commands without gaining shell chaining or Worker privileges", () => {
-      enrol("manager");
-      const attempt = "123e4567-e89b-42d3-a456-426614174000";
-      for (const command of [
-        `awb pilot dispatch ${attempt} --attempt-n 1 --job-kind review --tier luna --model gpt-6-luna --est-min null --lane awb`,
-        `agent-workbench pilot handback ${attempt} --attempt-n 1 --outcome accepted`,
-      ]) {
-        prompt("manager");
-        assert.equal(bash("manager", command), null, command);
-      }
-      for (const command of [
-        `awb pilot dispatch ${attempt} --attempt-n 1 --job-kind review --tier luna --model gpt-6-luna --est-min null --lane awb && pwd`,
-        `awb pilot handback ${attempt} --attempt-n 1 --outcome accepted | cat`,
-        `awb pilot handback ${attempt} --attempt-n 1 --outcome accepted; pwd`,
-      ]) {
-        prompt("manager");
-        assert.match(bash("manager", command).permissionDecisionReason, /Manager work approval/, command);
-      }
-      prompt("manager");
-      const workerMutation = bash("manager", "touch pilot-worker-write", { agent_id: "read-only-worker", agent_type: "haiku-review" });
-      assert.match(workerMutation.permissionDecisionReason, /Read-only Workers cannot edit files or run shell commands that change files or state/);
-    });
-
     test("share transfers accept literal sources and keep downloads inside the share directory", { skip: windows }, () => {
       enrol("manager");
       const home = path.join(directory, "home");

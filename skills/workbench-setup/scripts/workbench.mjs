@@ -14,7 +14,6 @@ import { showLanes } from "./lanes.mjs";
 import { Conflict, homeEnvironment, NOT_INSTALLED, npmInvocation, runFixedCommand, shellSplit, whichAll, workbenchStateDir } from "./cli.mjs";
 import { runPrune } from "./prune.mjs";
 import { escalateHelp, runEscalate } from "./escalate.mjs";
-import { runPilot } from "./pilot.mjs";
 import { runShare, shareHelp } from "./share.mjs";
 import { runRulesTest } from "./rules-test.mjs";
 import { CLAUDE_T3_SEND_MATCHER } from "./claude-hook-matchers.mjs";
@@ -2872,7 +2871,6 @@ const COMMANDS = {
   prune: "Remove local worktrees and branches with merged PRs",
   ops: "Run host operations",
   escalate: "Prepare an escalation for the Chief PM",
-  pilot: "Record pilot dispatch and handback telemetry",
   share: "Transfer files through a private R2 bucket",
   rules: "Evaluate repository policy rules (dry run)",
   decide: "Evaluate a decision from JSON on stdin using the configured System One provider",
@@ -2910,7 +2908,7 @@ function parseArguments(argv) {
       fail(`unrecognized arguments: ${argv[index]}`);
     } else if (options.command === undefined) {
       options.command = flag;
-      if (["ops", "prune", "escalate", "pilot", "share", "rules", "decide", "triage"].includes(flag)) {
+      if (["ops", "prune", "escalate", "share", "rules", "decide", "triage"].includes(flag)) {
         options.subcommandArgs = argv.slice(index + 1);
         if (flag === "decide" && options.subcommandArgs.some((arg) => arg === "--help" || arg === "-h")) {
           options.help = true;
@@ -2948,8 +2946,6 @@ function printHelp(command) {
     runPrune(["--help"]);
   } else if (command === "escalate") {
     console.log(escalateHelp);
-  } else if (command === "pilot") {
-    runPilot(["--help"], os.homedir());
   } else if (command === "share") {
     console.log(shareHelp);
   } else if (command === "rules") {
@@ -2983,7 +2979,6 @@ export async function main(argv = process.argv.slice(2)) {
     if (args.command === "version") { console.log(RELEASE); return 0; }
     if (args.command === "prune") return runPrune(args.subcommandArgs);
     if (args.command === "escalate") return runEscalate(args.subcommandArgs, { home: args.home });
-    if (args.command === "pilot") return runPilot(args.subcommandArgs, args.home);
     if (args.command === "share") return runShare(args.subcommandArgs, args.home);
     if (args.command === "rules") {
       const [subcommand, ...testArgs] = args.subcommandArgs;

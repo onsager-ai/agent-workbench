@@ -7,7 +7,6 @@ import { homeEnvironment, NOT_INSTALLED, npmInvocation, shellSplit } from "../sk
 import { runPrune } from "../skills/workbench-setup/scripts/prune.mjs";
 import { runOps } from "../skills/workbench-setup/scripts/ops.mjs";
 import { runEscalate } from "../skills/workbench-setup/scripts/escalate.mjs";
-import { runPilot } from "../skills/workbench-setup/scripts/pilot.mjs";
 import { runShare } from "../skills/workbench-setup/scripts/share.mjs";
 import { runDecide } from "../skills/workbench-setup/scripts/decide.mjs";
 import { runTriageReport } from "../skills/workbench-setup/scripts/prompt-triage.mjs";
@@ -27,7 +26,6 @@ Commands:
   prune      Remove local worktrees and branches with merged PRs
   ops        Run host operations
   escalate   Prepare an escalation for the Chief PM
-  pilot      Record pilot dispatch and handback telemetry
   share      Transfer files through a private R2 bucket
   rules      Evaluate repository policy rules (dry run)
   decide     Evaluate an advisory decision from JSON on stdin
@@ -45,8 +43,6 @@ for (let i = 0; i < argv.length; i += 1) {
     process.exit(runPrune(argv.slice(i + 1)));
   } else if (!args.length && argv[i] === "escalate") {
     process.exit(runEscalate(argv.slice(i + 1), { home }));
-  } else if (!args.length && argv[i] === "pilot") {
-    process.exit(runPilot(argv.slice(i + 1), home));
   } else if (!args.length && argv[i] === "share") {
     process.exit(await runShare(argv.slice(i + 1), home));
   } else if (!args.length && argv[i] === "triage") {
@@ -123,7 +119,6 @@ if (command === "ops" || topic === "ops") {
 if (command === "help" || command === "--help" || command === "-h") {
   if (topic === "prune") process.exit(runPrune(["--help"]));
   if (topic === "escalate") process.exit(runEscalate(["--help"]));
-  if (topic === "pilot") process.exit(runPilot(["--help"], home));
   if (topic === "share") process.exit(await runShare(["--help"], home));
   if (topic === "triage") process.exit(runTriageReport(["--help"], home));
   if ([...commands, "setup", "version"].includes(topic) && pathExists(script)) {

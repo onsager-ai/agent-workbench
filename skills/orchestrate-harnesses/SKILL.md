@@ -31,7 +31,7 @@ Give each Worker a bounded brief with its role, objective and amendments, paths/
 
 Use native lifecycle and messaging controls for the owned run. A queued amendment is not proof it was read; confirm material amendments before relying on changed work. If live steering is unavailable, settle affected work before revising the brief. Retain native context when resuming within the same role, scope, and model; reconstruct when a safe resume is unavailable or the assignment changes. Follow [Manager call and context budgeting](references/manager.md#reduce-manager-calls) to delegate CI triage and reviews, batch calls.
 
-Follow the [versioned dispatch and hand-back contract](references/manager.md#worker-dispatch-and-hand-back-contract). Verify the current native result and active `(attempt_id, attempt_n)` before accepting or settling it or advancing a PR head. Reviews also require the [Worker verdict for the exact head](references/worker.md#report-checklist).
+Verify the current native result belongs to the current run before accepting or settling it or advancing a PR head. Reviews also require the [Worker verdict for the exact head](references/worker.md#report-checklist).
 
 Check Worker reports for actual artifacts, changed paths, revision, verification, unresolved findings, and limits. Before accepting, inspect only the specific diff hunks that change a contract. Verify all original requirements and amendments, required CI on the exact revision, and authorized remote branch/SHA. A Worker cannot accept its own work. Check list-shaped deliverables item by item and give the verdict in the Manager session. Missing evidence means more work or a precise blocker.
 

@@ -119,38 +119,6 @@ test("npm CLI exposes share and handles a missing configuration without installe
   assert.equal(fs.existsSync(path.join(f.home, ".agents")), false);
 });
 
-test("pilot commands append exact dispatch and handback JSONL records and reject invalid input before writing", (t) => {
-  const f = fixture();
-  t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
-  const id = "123e4567-e89b-42d3-a456-426614174000";
-  const sha = "0123456789abcdef0123456789abcdef01234567";
-  const state = path.join(f.home, ".local", "state", "agent-workbench");
-  const log = path.join(state, "pilot-events.jsonl");
-  const dispatchArgs = ["pilot", "dispatch", id, "--attempt-n", "1", "--job-kind", "review", "--tier", "luna",
-    "--model", "gpt-6-luna", "--est-min", "2.5", "--lane", "awb", "--parent-thread-id", "parent",
-    "--child-thread-id", "child", "--child-run-id", "run"];
-  const dispatch = run(f.home, dispatchArgs, f.env);
-  assert.equal(dispatch.status, 0, dispatch.stderr);
-  assert.equal(dispatch.stdout, "");
-  const handback = run(f.home, ["pilot", "handback", id, "--attempt-n", "1", "--outcome", "accepted",
-    "--verdict", "fail", "--sha", sha, "--wall-clock-ms", "1234"], f.env);
-  assert.equal(handback.status, 0, handback.stderr);
-  assert.equal(handback.stdout, "");
-  const records = fs.readFileSync(log, "utf8").trim().split("\n").map(JSON.parse);
-  assert.deepEqual(Object.keys(records[0]), ["schema", "event", "ts_utc", "host", "attempt_id", "attempt_n", "lane", "job_kind", "tier", "model", "est_min", "parent_thread_id", "child_thread_id", "child_run_id"]);
-  assert.deepEqual({ ...records[0], ts_utc: undefined, host: undefined }, { schema: "awb-pilot/v1", event: "dispatch", ts_utc: undefined, host: undefined, attempt_id: id, attempt_n: 1, lane: "awb", job_kind: "review", tier: "luna", model: "gpt-6-luna", est_min: 2.5, parent_thread_id: "parent", child_thread_id: "child", child_run_id: "run" });
-  assert.deepEqual(Object.keys(records[1]), ["schema", "event", "ts_utc", "host", "attempt_id", "attempt_n", "attempt_outcome", "failure_reason", "verdict", "head_sha", "wall_clock_ms"]);
-  assert.deepEqual([records[1].attempt_outcome, records[1].failure_reason, records[1].verdict, records[1].head_sha, records[1].wall_clock_ms], ["accepted", null, "fail", sha, 1234]);
-  assert.match(records[0].ts_utc, /^\d{4}-\d\d-\d\dT/);
-  if (!windows) assert.equal(fs.statSync(log).mode & 0o777, 0o600);
-
-  fs.rmSync(state, { recursive: true, force: true });
-  const invalid = run(f.home, ["pilot", "dispatch", id, "--attempt-n", "1", "--job-kind", "review", "--tier", "luna",
-    "--model", "gpt-6-luna", "--est-min", "1", "--lane", "awb", "--child-thread-id", "child"], f.env);
-  assert.equal(invalid.status, 2);
-  assert.equal(fs.existsSync(log), false);
-});
-
 test("prune cleans merged branches and removes worktrees only when process use can be checked", (t) => {
   const f = fixture();
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));

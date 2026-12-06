@@ -464,8 +464,6 @@ Magpie v0.1.4830 supports the native System One contract at `POST /v1/systemone`
 
 Workers use a [report checklist](../skills/orchestrate-harnesses/references/worker.md#report-checklist) and end their final response with `Outcome: completed|blocked|cancelled · PR <url> · head <sha> · checks <state>`. Without a PR, only the outcome appears.
 
-The [Worker dispatch and hand-back contract](../skills/orchestrate-harnesses/references/manager.md#worker-dispatch-and-hand-back-contract) keeps attempt bookkeeping out of Worker briefs and replies. Record it locally after `delegate_task` returns with `awb pilot dispatch` and `awb pilot handback`; see [Pilot telemetry commands](#pilot-telemetry-commands).
-
 ### Claude prompt triage
 
 Prompt triage is off by default. To enable it, set `policy.prompt_triage: true` alongside `policy.chief_pm` in the base private workers override and run `awb install`. The advisory runs on top-level Claude prompts only when the native `T3CODE_THREAD_ID` exactly matches the installed Chief PM thread. Set `policy.prompt_triage: false` and rerun `awb install` to turn it off.
@@ -500,21 +498,6 @@ Put uploads up to 50,000,000 bytes and prints one JSON object with `id`, `url`, 
 The printed presigned URL is a bearer link valid for 15 minutes. Share it only with the intended recipient through T3 or agent messages and keep it out of public issues and PRs.
 
 Get verifies the SHA-256 stored in the object's R2 metadata to detect corruption and prints `id`, `path`, `sha256`, and `size`. Anyone with bucket write access controls both the object bytes and its metadata. By default, get saves a new private file at `~/.local/share/agent-workbench/share/<id>`. With `--out`, supply a path whose parent directory already exists. The bucket's lifecycle controls object retention. A 30-day expiry comes from a bucket lifecycle rule administered by the operator.
-
-### Pilot telemetry commands
-
-`awb pilot dispatch` and `awb pilot handback` append one JSONL event to `~/.local/state/agent-workbench/pilot-events.jsonl` (or the selected `--home` state directory). The installed `awb` and `agent-workbench` launchers support both commands.
-
-```sh
-awb pilot dispatch <attempt_id> --attempt-n <n> --job-kind <kind> --tier <tier> --model <model> --est-min <minutes|null> --lane <lane> [--parent-thread-id <id>] [--child-thread-id <id> --child-run-id <id>]
-awb pilot handback <attempt_id> --attempt-n <n> --outcome <outcome> [--failure-reason <reason>] [--verdict <verdict>] [--sha <40-hex>] [--wall-clock-ms <ms>]
-```
-
-Use the attempt UUID and sequence from the underlying work item. A T3 dispatch records its parent thread and actual child thread/run IDs together; standalone `codex exec` may omit those IDs or record only the parent. Never infer child identity or elapsed time from log timestamps. Pass `--wall-clock-ms` only when a standalone run has a measured duration. Omitted hand-back values are stored as JSON `null`.
-
-Legacy dispatch and hand-back readouts remain valid during overlap. When both a legacy event and a JSONL event represent the same `(attempt_id, attempt_n)` event, JSONL takes precedence; retain legacy-only events. An early-stop event may be followed by a terminal event for the same attempt. For T3 duration, use the exact child run's started and completed times.
-
-True retries, recoveries, and superseding dispatches increment `attempt_n` and rotate `attempt_id`. The first in-context early-stop continuation keeps both and is bound to the current native run. A second early stop closes the attempt as `failed` with reason `early_stop`. An unmatched pre-launch block stays visibly unjoined.
 
 ## Setup commands and behavior
 
