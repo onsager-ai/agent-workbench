@@ -42,6 +42,7 @@ const RULE = {
   chiefInbox: "chief-inbox", workerSendMode: "worker-send-mode",
   antigravityAskQuestion: "antigravity-ask-question",
   ostromConnect: "ostrom-connect",
+  ostromCheckpoint: "ostrom-checkpoint",
   threadObservation: "thread-observation",
 };
 const THREAD_LIMIT_MAXIMA = { list_limit: 25, read_limit: 20, run_limit: 3 };
@@ -2004,6 +2005,105 @@ function isReadOnlyWorkbenchCommand(command, nativeWindows) {
   return escalation.test(command) && !hasEscalationSend(shlex(command, true, false, false, nativeWindows).slice(1));
 }
 
+function isEscalationJson(command, nativeWindows) {
+  const standalone = (nativeWindows ? WINDOWS_ESCALATION_READ : ESCALATION_READ).test(command);
+  if (!standalone) return false;
+  try {
+    const words = shlex(command, true, false, false, nativeWindows);
+    if (!/^(?:awb|agent-workbench)(?:\.cmd|\.exe)?$/i.test(words[0] ?? "")) return false;
+    let index = 1;
+    while (index < words.length && WORKBENCH_GLOBAL_VALUE_OPTIONS.has(words[index].split("=", 1)[0])) {
+      index += words[index].includes("=") ? 1 : 2;
+    }
+    if (words[index++] !== "escalate") return false;
+    return words.slice(index).some((word) => word === "--json");
+  } catch { return false; }
+}
+
+function standaloneOstromCheckpoint(command, nativeWindows) {
+  if (!(nativeWindows ? WINDOWS_STANDALONE : STANDALONE_SHELL).test(command)) return false;
+  try {
+    const words = shlex(command, true, false, false, nativeWindows);
+    const program = path.win32.basename(words[0] ?? "").toLowerCase().replace(/\.(?:cmd|exe)$/, "");
+    return program === "ostrom" && words[1] === "checkpoint" &&
+      ["add", "list", "show"].includes(words[2]);
+  } catch { return false; }
+}
+
+function shellSubstitutions(command) {
+  const found = [];
+  const balanced = (start) => {
+    let depth = 1;
+    let quote = "";
+    let escaped = false;
+    for (let index = start; index < command.length; index++) {
+      const character = command[index];
+      if (escaped) { escaped = false; continue; }
+      if (character === "\\" && quote !== "'") { escaped = true; continue; }
+      if (quote) {
+        if (character === quote) quote = "";
+        continue;
+      }
+      if (character === "'" || character === '"') { quote = character; continue; }
+      if (character === "(") depth++;
+      else if (character === ")" && --depth === 0) return [command.slice(start, index), index];
+    }
+    return ["", command.length];
+  };
+  let quote = "";
+  for (let index = 0; index < command.length; index++) {
+    const character = command[index];
+    if (character === "\\" && quote !== "'") { index++; continue; }
+    if (quote === "'") {
+      if (character === "'") quote = "";
+      continue;
+    }
+    if (quote === '"') {
+      if (character === '"') { quote = ""; continue; }
+      if (character === "$" && command[index + 1] === "(") {
+        const [body, end] = balanced(index + 2);
+        if (body) found.push(body);
+        index = end;
+      } else if (character === "`") {
+        const end = command.indexOf("`", index + 1);
+        if (end !== -1) { found.push(command.slice(index + 1, end)); index = end; }
+      }
+      continue;
+    }
+    if (character === "'" || character === '"') { quote = character; continue; }
+    if (character === "`") {
+      const end = command.indexOf("`", index + 1);
+      if (end !== -1) { found.push(command.slice(index + 1, end)); index = end; }
+    } else if (character === "$" && command[index + 1] === "(" ||
+        (character === "<" || character === ">") && command[index + 1] === "(") {
+      const start = command[index + 1] === "(" ? index + 2 : index + 2;
+      const [body, end] = balanced(start);
+      if (body) found.push(body);
+      index = end;
+    }
+  }
+  return found;
+}
+
+function containsOstromCheckpoint(command, nativeWindows) {
+  let commands;
+  try { commands = shellCommands(command, nativeWindows); }
+  catch { return false; }
+  if (commands.some((words) => {
+    const statement = commandWords(afterCdPrefix(words));
+    const program = path.win32.basename(statement[0] ?? "").toLowerCase().replace(/\.(?:cmd|exe)$/, "");
+    return program === "ostrom" && statement[1] === "checkpoint";
+  })) return true;
+  return shellSubstitutions(command).some((body) => containsOstromCheckpoint(body, nativeWindows));
+}
+
+function ostromCheckpointReason(command, nativeWindows = false) {
+  if (containsOstromCheckpoint(command, nativeWindows) && !standaloneOstromCheckpoint(command, nativeWindows)) {
+    return "Run Ostrom checkpoint commands as one standalone command without pipes, chaining, redirection, or shell substitutions.";
+  }
+  return null;
+}
+
 function isManagerPilotCommand(command, nativeWindows) {
   const parsed = (nativeWindows ? WINDOWS_STANDALONE : STANDALONE_SHELL).exec(command);
   if (!parsed) return false;
@@ -2152,7 +2252,12 @@ function ostromConnectReason(command, nativeWindows = false) {
   return null;
 }
 
-function classifyBash(command, event, manager, nativeWindows) {
+function classifyBash(command, event, manager, nativeWindows, checkpointManager = manager) {
+  const checkpoint = ostromCheckpointReason(command, nativeWindows);
+  if (checkpoint) return [checkpoint, RULE.ostromCheckpoint];
+  if (standaloneOstromCheckpoint(command, nativeWindows) && !checkpointManager) {
+    return ["Only an enrolled Manager can run standalone Ostrom checkpoint commands.", RULE.ostromCheckpoint];
+  }
   const ostrom = ostromConnectReason(command, nativeWindows);
   if (ostrom) return [ostrom, RULE.ostromConnect];
   try {
@@ -2460,16 +2565,20 @@ async function main() {
     const standaloneProgram = nativeWindowsShell ? windowsProgram : isShell ? STANDALONE_SHELL.exec(shellCommand)?.[1] : undefined;
     const localRead = (nativeWindowsShell ? WINDOWS_READS : LOCAL_READS).has(standaloneProgram);
     const managerGoalCommand = mainLoop && !workerContext && standaloneProgram === "ostrom-goal";
+    const managerCheckpointCommand = mainLoop && !workerContext && isShell &&
+      standaloneOstromCheckpoint(shellCommand, nativeWindowsShell);
     const managerPilotCommand = mainLoop && !workerContext && isShell && isManagerPilotCommand(shellCommand, nativeWindowsShell);
     const managerShareCommand = mainLoop && !workerContext && isShell &&
       (Boolean(share) || (!windows && !nativeWindowsShell && SHARE_HELP.test(shellCommand)));
     const managerGithubRead = mainLoop && !workerContext && isShell && isOneShotGithubRead(shellCommand);
-    if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand && !managerGithubRead &&
+    if (codexManager && isShell && !workerContext && !managerState.worker && !workApproved() && !managerGoalCommand &&
+        !managerCheckpointCommand && !managerGithubRead &&
         !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) && !managerPilotCommand && !managerShareCommand && !localRead) {
       const [shellReason, shellRule] = classifyBash(shellCommand, shellEvent, false, nativeWindowsShell);
       if (shellReason) emitPreToolUse("deny", shellReason, shellRule);
       else emitPreToolUse("deny", "Enrolled Codex Managers need `Manager work approval: <link>` at the start " +
         "of the turn for other shell work. Allowed standalone commands are cat, grep, head, ls, pwd, tail, wc, ostrom-goal, " +
+        "and ostrom checkpoint add/list/show, " +
         "awb or agent-workbench with workers, status [--json], version, lanes [--json], ops thermal now, or escalate, " +
         "awb pilot dispatch|handback and awb share put|get with literal paths inside ~/.local/share/agent-workbench/share/, " +
         "and gh pr view/checks/list, gh issue view/list, gh run view/list, or read-only gh api. " +
@@ -2598,11 +2707,14 @@ async function main() {
       emitPreToolUse("deny", PR_WATCH_STATUS_RULE.reason, PR_WATCH_STATUS_RULE.id);
       return;
     }
+    const workLimit = agy ? 8 : 5;
     if (!decision && mainLoop && !managerState.worker && !workApproved() && typeof tool === "string" &&
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd(), host) &&
         !isScheduleTask && !COUNT_EXEMPT.test(previewTool ?? (codex ? canonicalTool : tool)) &&
         !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite) &&
-        !await isObserverThread(workers, event, thread, agy ? undefined : codex ? "codex" : "claudeAgent")) {
+        !await isObserverThread(workers, event, thread, agy ? undefined : codex ? "codex" : "claudeAgent") &&
+        !(managerState.count >= workLimit && mainLoop && !workerContext && !managerState.worker &&
+          isEscalationJson(shellCommand, nativeWindowsShell))) {
       try {
         managerState = updateManagerState(stateFile, (current) => current.turn !== managerState.turn
           ? current : { ...current, count: current.count + 1 });
@@ -2610,7 +2722,6 @@ async function main() {
         if (!previewTool && !agy) throw error;
         [decision, reason, rule] = ["deny", "Could not update the Manager turn state.", RULE.managerTurnUpdate];
       }
-      const workLimit = agy ? 8 : 5;
       if (!decision && managerState.count > workLimit) {
         decision = "deny";
         rule = RULE.managerWorkLimit;
@@ -2722,7 +2833,8 @@ async function main() {
         model, named: usesNamed ? subagentType : undefined, brief: prompt, forceOpus: true, isolation,
       });
     } else if (!decision && shellTool && !managerGoalCommand) {
-      [reason, rule] = classifyBash(shellCommand, shellEvent, mainLoop, nativeWindowsShell);
+      [reason, rule] = classifyBash(shellCommand, shellEvent, mainLoop, nativeWindowsShell,
+        mainLoop && !workerContext && !managerState.worker);
       if (reason) decision = "deny";
     }
   } catch {
