@@ -482,18 +482,18 @@ Run `awb triage report` for today's UTC counts and a ranking of senders by drop 
 
 Each host needs an owner-controlled `~/.config/agent-workbench` directory with mode `0700` and a regular `share.json` with mode `0600`. Both must belong to the CLI user. Place the file directly in the directory and keep both free of symlinks. Set the four JSON strings `endpoint` (the account's HTTPS R2 S3 origin, without a path), `bucket` (a private R2 bucket), `accessKeyId`, and `secretAccessKey`. Use credentials scoped to the bucket and keep the file out of source control. SigV4 uses region `auto` and service `s3`.
 
-In a shell covered by the Workbench hook, Managers and Workers with write access use the fixed staging directory for both uploads and downloads. Run these setup commands in your own shell. Keep the staging directory and its subdirectories under your control.
+In a shell covered by the Workbench hook, Managers and Workers with write access can upload any readable regular file using its literal path. Downloads go to the fixed share directory by default, or to an explicit destination within that directory. Keep the share directory and its subdirectories under your control.
 
 ```sh
 mkdir -p -m 700 "$HOME/.local/share/agent-workbench/share"
 cd "$HOME/.local/share/agent-workbench/share"
 ```
 
-Run each transfer as a standalone `awb share put|get` or `agent-workbench share put|get` command, with the bare program name and with any options after the operation. Use a literal relative path from the shell working directory or spell out the absolute path. With `--out` omitted, run the download from within the staging directory.
+Run each transfer as a standalone `awb share put|get` or `agent-workbench share put|get` command, with the bare program name and with any options after the operation. Use a literal relative path from the shell working directory or spell out the absolute path for uploads. With `--out` omitted, downloads use the share directory and the share ID as the filename.
 
 ```sh
-awb share put 'report.pdf'
-awb share get '<id>' --out 'received-report.pdf'
+awb share put '/path/to/report.pdf'
+awb share get '<id>'
 ```
 
 Aliases and variables can hide the launcher from this check. The Codex read-only sandbox and Claude read-only profiles enforce their own access rules.

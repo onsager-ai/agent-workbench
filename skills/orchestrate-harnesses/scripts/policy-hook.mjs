@@ -2019,10 +2019,10 @@ function isManagerPilotCommand(command, nativeWindows) {
 const SHARE_LITERAL = String.raw`(?:~?[A-Za-z0-9_./+@-][A-Za-z0-9_./+=@-]*|'[^'\\\r\n\x00]*'|"[^"\\$\x60!\r\n\x00]*")`;
 const STANDALONE_SHARE = new RegExp(String.raw`^[ \t]*(?:awb|agent-workbench)[ \t]+share(?:[ \t]+${SHARE_LITERAL})+[ \t]*(?![\s\S])`);
 const SHARE_HELP = /^[ \t]*(?:awb|agent-workbench)[ \t]+(?:help[ \t]+share|share(?:[ \t]+(?:help|--help|-h))?)[ \t]*(?![\s\S])/;
-const SHARE_COMMAND_REASON = "Use the canonical `awb share put|get` from ~/.local/share/agent-workbench/share/.";
+const SHARE_COMMAND_REASON = "Use one canonical standalone `awb share put|get` command with literal arguments.";
 const READ_ONLY_WRITE_REASON = "Read-only Workers cannot edit files or run shell commands that change files or state.";
-const SHARE_PATH_REASON = "Use an existing ~/.local/share/agent-workbench/share/ staging directory and a file inside it. " +
-  "Use a literal absolute path (spell out the home directory) or a relative path from the shell working directory.";
+const SHARE_PATH_REASON = "Use a literal path to an existing regular file for put, or an unoccupied destination under " +
+  "~/.local/share/agent-workbench/share/ for get. Use a literal absolute path or one relative to the shell working directory.";
 const SHARE_WINDOWS_REASON = "Share requires POSIX file permissions and is unsupported on Windows.";
 const SHARE_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
@@ -2057,21 +2057,27 @@ function standaloneShare(command) {
 }
 
 function sharePathAllowed({ operation, source, destination }, cwd) {
-  const file = operation === "put" ? source : destination;
   if (source.startsWith("~") || destination?.startsWith("~")) return false;
   try {
     const expected = path.join(fs.realpathSync.native(os.homedir()), ".local", "share", "agent-workbench", "share");
     const root = fs.realpathSync.native(expected);
     if (root !== expected) return false;
     const workingDirectory = fs.realpathSync.native(cwd);
-    const filename = file === undefined ? undefined : path.resolve(workingDirectory, file);
-    const parent = filename === undefined ? workingDirectory : fs.realpathSync.native(path.dirname(filename));
+    if (operation === "put") {
+      const filename = path.resolve(workingDirectory, source);
+      const parent = fs.realpathSync.native(path.dirname(filename));
+      return fs.statSync(parent).isDirectory() &&
+        fs.lstatSync(path.join(parent, path.basename(filename)), { throwIfNoEntry: false })?.isFile() === true;
+    }
+    const filename = destination === undefined
+      ? path.join(root, shareId(source) ?? "")
+      : path.resolve(workingDirectory, destination);
+    if (filename === root) return false;
+    const parent = fs.realpathSync.native(path.dirname(filename));
     const relative = path.relative(root, parent);
     if (path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep) ||
         !fs.statSync(parent).isDirectory()) return false;
-    if (filename === undefined) return true;
-    const entry = fs.lstatSync(path.join(parent, path.basename(filename)), { throwIfNoEntry: false });
-    return operation === "put" ? entry?.isFile() === true : entry === undefined;
+    return fs.lstatSync(path.join(parent, path.basename(filename)), { throwIfNoEntry: false }) === undefined;
   } catch {
     return false;
   }
@@ -2415,9 +2421,11 @@ async function main() {
         emitPreToolUse("deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker);
         return;
       }
-      const destination = share.operation === "get" && (share.destination ?? shareId(share.source));
-      // Share resolves the destination lexically before opening its parent.
-      if (destination && protectedJobPath(workers)(path.resolve(callCwd, destination), callCwd)) {
+      const destination = share.operation === "get" && (share.destination
+        ? path.resolve(callCwd, share.destination)
+        : path.join(fs.realpathSync.native(os.homedir()), ".local", "share", "agent-workbench", "share", shareId(share.source) ?? ""));
+      // Share resolves explicit destinations from cwd and defaults under its share directory.
+      if (destination && protectedJobPath(workers)(destination, callCwd)) {
         emitPreToolUse("deny", "Share downloads cannot change the installed one-shot job policy, registry, or claims.", RULE.oneShotState);
         return;
       }
@@ -2471,7 +2479,7 @@ async function main() {
       else emitPreToolUse("deny", "Enrolled Codex Managers need `Manager work approval: <link>` at the start " +
         "of the turn for other shell work. Allowed standalone commands are cat, grep, head, ls, pwd, tail, wc, ostrom-goal, " +
         "awb or agent-workbench with workers, status [--json], version, lanes [--json], ops thermal now, or escalate, " +
-        "awb pilot dispatch|handback and awb share put|get with literal paths inside ~/.local/share/agent-workbench/share/, " +
+        "awb pilot dispatch|handback and awb share put|get with literal arguments, " +
         "and gh pr view/checks/list, gh issue view/list, gh run view/list, or read-only gh api. " +
         "A verified standalone codex exec -s read-only invocation can dispatch a Worker. " +
         "Use a single command without pipes or &&. Send shell work such as rg or git to an L1/L2 Worker.", RULE.codexShellApproval);

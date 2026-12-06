@@ -117,8 +117,50 @@ test("share roundtrips via uploaded metadata and a host-only 15-minute presign",
   assert.deepEqual(fs.readFileSync(destination), payload);
 });
 
+test("attachments can move between separate homes and a default get lands in the recipient share directory", posix, async (t) => {
+  const sender = fixture(t);
+  const recipientHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "awb-share-recipient-")));
+  t.after(() => fs.rmSync(recipientHome, { recursive: true, force: true }));
+  const repository = path.join(sender.home, "repo");
+  const repositoryFile = path.join(repository, "source.pdf");
+  const attachment = path.join(sender.home, "Attachments", "review copy.pdf");
+  const shareDirectory = path.join(recipientHome, ".local", "share", "agent-workbench", "share");
+  const recipientConfig = path.join(recipientHome, ".config", "agent-workbench", "share.json");
+  fs.mkdirSync(repository, { recursive: true });
+  fs.mkdirSync(path.dirname(attachment), { recursive: true });
+  fs.mkdirSync(shareDirectory, { recursive: true });
+  fs.mkdirSync(path.dirname(recipientConfig), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(repositoryFile, payload);
+  fs.writeFileSync(recipientConfig, JSON.stringify({ endpoint, bucket, accessKeyId, secretAccessKey }), { mode: 0o600 });
+  fs.writeFileSync(attachment, payload);
+  const objects = new Map();
+  const uploadedIds = [];
+  const fetch = async (url, options) => {
+    const pathname = new URL(url).pathname;
+    if (options.method === "PUT") {
+      const id = pathname.split("/").at(-1);
+      uploadedIds.push(id);
+      objects.set(id, { body: options.body, digest: options.headers[metadata] });
+      return new Response(null);
+    }
+    const object = objects.get(pathname.split("/").at(-1));
+    return new Response(object.body, { headers: { [metadata]: object.digest } });
+  };
+  assert.equal(await sender.run(["put", repositoryFile], fetch), 0, sender.error());
+  assert.equal(await sender.run(["put", attachment], fetch), 0, sender.error());
+  const id = uploadedIds.at(-1);
+  assert.equal(uploadedIds.length, 2);
+  const destination = path.join(shareDirectory, id);
+  assert.equal(await runShare(["get", id], recipientHome, { fetch, now }), 0, sender.error());
+  assert.equal(sender.result().path, destination);
+  assert.deepEqual(fs.readFileSync(destination), payload);
+  assert.notEqual(sender.home, recipientHome);
+});
+
 test("ID downloads use the configured origin, bucket and fixed SigV4 GET vector", posix, async (t) => {
   const f = fixture(t);
+  const shareDirectory = path.join(f.home, ".local", "share", "agent-workbench", "share");
+  fs.mkdirSync(shareDirectory, { recursive: true });
   const cwd = process.cwd();
   process.chdir(f.home);
   try {
@@ -131,8 +173,8 @@ test("ID downloads use the configured origin, bucket and fixed SigV4 GET vector"
     });
     assert.equal(status, 0, f.error());
     assert.equal(f.result().size, 0);
-    assert.equal(f.result().path, path.join(f.home, id));
-    assert.equal(fs.statSync(id).size, 0);
+    assert.equal(f.result().path, path.join(shareDirectory, id));
+    assert.equal(fs.statSync(path.join(shareDirectory, id)).size, 0);
   } finally {
     process.chdir(cwd);
   }

@@ -221,7 +221,7 @@ export async function runShare(args, home, { fetch = globalThis.fetch, now = () 
       console.log(JSON.stringify({ id, url: presign(config, pathname, timestamp(now())), sha256: sha256sum, size: body.length }));
     } else {
       const { id, url, pathname } = downloadTarget(config, source);
-      const filename = path.resolve(destination ?? id);
+      const filename = path.resolve(destination ?? path.join(home, ".local", "share", "agent-workbench", "share", id));
       const response = await request(fetch, url ?? config.origin + pathname, {
         method: "GET",
         ...(url ? {} : { headers: signedHeaders(config, "GET", pathname, sha256(""), timestamp(now())) }),

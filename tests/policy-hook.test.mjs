@@ -109,13 +109,13 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     return staging;
   }
 
-  test("Claude Managers can download only into the share staging directory", { skip: windows }, () => {
+  test("Claude Managers can download to the default share directory from any cwd", { skip: windows }, () => {
     const staging = shareStaging();
     const shell = (cwd) => invoke(JSON.stringify({
-      session_id: "share-manager", tool_name: "Bash", tool_input: { command: "awb share get id" }, cwd,
+      session_id: "share-manager", tool_name: "Bash", tool_input: { command: `awb share get ${SHARE_ID}` }, cwd,
     }), { ...process.env, HOME: directory });
     assert.equal(shell(staging), null);
-    assert.match(shell(directory).permissionDecisionReason, /~\/\.local\/share\/agent-workbench\/share\//);
+    assert.equal(shell(directory), null);
   });
 
   const invokeStopAsync = (event) => new Promise((resolve, reject) => {
@@ -2641,16 +2641,16 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.deepEqual(gh.calls(), [["pr", "view", "27", "--repo", "github.com/org/project", "--json", "state,isDraft,mergeable"]]);
     });
 
-    test("Antigravity Managers use the same share staging boundary", { skip: windows }, () => {
+    test("Antigravity Managers use the default share directory from any cwd", { skip: windows }, () => {
       const staging = shareStaging();
       const shell = (Cwd, thread = manager) => antigravity({
-        name: "run_command", args: { CommandLine: "awb share get id", Cwd },
+        name: "run_command", args: { CommandLine: `awb share get ${SHARE_ID}`, Cwd },
       }, { ...env, HOME: directory, T3CODE_THREAD_ID: thread });
       assert.equal(shell(staging).decision, "allow");
-      assert.match(shell(directory).reason, /~\/\.local\/share\/agent-workbench\/share\//);
+      assert.equal(shell(directory).decision, "allow");
       assert.match(shell(staging, child).reason, /Read-only Workers/);
       assert.equal(shell(staging, writer).decision, "allow");
-      assert.match(shell(directory, writer).reason, /~\/\.local\/share\/agent-workbench\/share\//);
+      assert.equal(shell(directory, writer).decision, "allow");
     });
 
     test("only enrolled top-level T3 threads have the Manager role", () => {
@@ -4019,7 +4019,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(workerMutation.permissionDecisionReason, /Read-only Workers cannot edit files or run shell commands that change files or state/);
     });
 
-    test("share transfers require canonical literal argv and stay within the staging directory", { skip: windows }, () => {
+    test("share transfers accept literal sources and keep downloads inside the share directory", { skip: windows }, () => {
       enrol("manager");
       const home = path.join(directory, "home");
       const staging = shareStaging(home);
@@ -4030,6 +4030,11 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const config = path.join(home, ".config", "agent-workbench", "share.json");
       const init = path.join(home, ".zshrc");
       fs.mkdirSync(path.dirname(config), { recursive: true });
+      const repository = path.join(home, "repo");
+      fs.mkdirSync(repository);
+      const repositoryFile = path.join(repository, "source.pdf");
+      fs.writeFileSync(repositoryFile, "fixture");
+      fs.mkdirSync(path.join(home, "Attachments"), { recursive: true });
       for (const file of [config, init, path.join(sibling, "file"), path.join(staging, "report (draft).txt")]) {
         fs.writeFileSync(file, "fixture");
       }
@@ -4040,7 +4045,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const runShare = (session, cmd, workdir, details) => event("PreToolUse", session, {
         tool_name: "exec_command", tool_input: { cmd, workdir }, ...details,
       }, { HOME: homeAlias });
-      const url = "https://example.invalid/bucket/id?X-Amz-Expires=900&X-Amz-Signature=fake";
+      const url = `https://example.invalid/bucket/${SHARE_ID}?X-Amz-Expires=900&X-Amz-Signature=fake`;
       const installedScript = shellQuote(path.join(ROOT, "skills/workbench-setup/scripts/workbench.mjs"));
       const absoluteLauncher = shellQuote(path.join(homeAlias, ".local/bin/awb"));
       for (const command of [
@@ -4055,14 +4060,16 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       }
       prompt("manager");
       assert.equal(runShare("manager", `awb share put ${shellQuote(path.join(alias, "report (draft).txt"))}`, directory), null);
+      for (const file of [path.join(home, "Attachments", "report (draft).txt"), repositoryFile, path.join(sibling, "file")]) {
+        if (!fs.existsSync(file)) fs.writeFileSync(file, "fixture");
+        prompt("manager");
+        assert.equal(runShare("manager", `awb share put ${shellQuote(file)}`, directory), null, file);
+      }
+      prompt("manager");
+      assert.equal(runShare("manager", `awb share get ${SHARE_ID}`, directory), null);
 
       for (const [command, cwd = staging] of [
-        [`awb share put ${shellQuote(config)}`],
         [`awb share get id --out ${shellQuote(init)}`],
-        ["awb share get id", directory],
-        ["awb share put ../share-other/file"],
-        [`awb share put ${shellQuote(path.join(sibling, "file"))}`],
-        ["awb share put outside/file"],
         ["awb share put source-link"],
         ["awb share put missing"],
         ["awb share get id --out destination-link"],
@@ -4075,7 +4082,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.equal(denied.permissionDecision, "deny", command);
         assert.match(denied.permissionDecisionReason, /~\/\.local\/share\/agent-workbench\/share\//, command);
       }
-      const canonicalHint = "Use the canonical `awb share put|get` from ~/.local/share/agent-workbench/share/.";
+      const canonicalHint = "Use one canonical standalone `awb share put|get` command with literal arguments.";
       for (const command of [
         `${installedScript} share get ${SHARE_ID}`,
         `node ${installedScript} share get ${SHARE_ID}`,
@@ -4137,8 +4144,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const url = shellQuote(`https://example.invalid/bucket/${SHARE_ID}?X-Amz-Signature=fixture`);
       assert.match(runShare(`awb share get ${SHARE_ID} --out ${shellQuote(protectedFile)}`).permissionDecisionReason,
         /cannot change the installed one-shot job policy/);
-      assert.match(runShare(`agent-workbench share get ${url}`, protectedCwd).permissionDecisionReason,
-        /cannot change the installed one-shot job policy/);
+      assert.equal(runShare(`agent-workbench share get ${url}`, protectedCwd), null);
       assert.equal(runShare(`awb share get ${SHARE_ID}`), null);
       assert.equal(runShare(`awb share get ${SHARE_ID} --out ${shellQuote(path.join(staging, "received.pdf"))}`, protectedCwd), null);
       assert.equal(fs.existsSync(protectedFile), false);
