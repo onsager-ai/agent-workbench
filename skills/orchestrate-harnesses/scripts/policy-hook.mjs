@@ -395,7 +395,7 @@ const WORDCHARS = new Set(
   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" +
   "ßàáâãäåæçèéêëìíîïðñòóôõöøùúûüýþÿÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞ" + "~-./*?=");
 
-function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirects, nativeWindows = false) {
+function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirects, nativeWindows = false, onSubstitution) {
   const punctuation = redirects ? PUNCTUATION + "<>" : PUNCTUATION;
   const wordChar = (char) => WORDCHARS.has(char) || (nativeWindows && (char === "\\" || char === ":"));
   const chars = Array.from(text);
@@ -430,6 +430,11 @@ function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirect
     }
     return expansion;
   };
+  const backtickBody = () => {
+    let body = "";
+    for (let char = read(); char && char !== "`"; char = read()) body += char;
+    return body;
+  };
   for (;;) {
     let state = " ";
     let escapedState = " ";
@@ -442,7 +447,12 @@ function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirect
     let substitutionRedirect = false;
     for (;;) {
       const next = read();
-      if (state === " ") {
+      if (onSubstitution && !nativeWindows && next === "`" && (state === " " || state === "a")) {
+        const body = backtickBody();
+        onSubstitution(body);
+        token += "`" + body + "`";
+        state = "a";
+      } else if (state === " ") {
         if (!next) { eof = true; break; }
         if (WHITESPACE.includes(next)) {
           if (token || quoted) break;
@@ -473,16 +483,18 @@ function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirect
       } else if (state === "'" || state === '"') {
         quoted = true;
         if (!next) throw new Error("No closing quotation");
-        if (redirects && state === '"' && next === "$" && chars[position] === "(" && chars[position + 1] !== "(") {
+        if ((redirects || onSubstitution) && state === '"' && next === "$" && chars[position] === "(" && chars[position + 1] !== "(") {
           const expansion = shellExpansion();
-          substitutionRedirect ||= hasOutputRedirect(shlex(expansion.slice(2, -1), true, true), false);
+          const body = expansion.slice(2, -1);
+          onSubstitution?.(body);
+          if (redirects) substitutionRedirect ||= hasOutputRedirect(shlex(body, true, true), false);
           token += expansion;
-        } else if (redirects && state === '"' && next === "`") {
+        } else if ((redirects || (onSubstitution && !nativeWindows)) && state === '"' && next === "`") {
           // Keep this form conservative if the substitution contains a redirect.
-          let inner = "";
-          for (let char = read(); char && char !== "`"; char = read()) inner += char;
-          substitutionRedirect ||= inner.includes(">");
-          token += "`" + inner + "`";
+          const body = backtickBody();
+          if (!nativeWindows) onSubstitution?.(body);
+          if (redirects) substitutionRedirect ||= body.includes(">");
+          token += "`" + body + "`";
         } else if (next === state) state = "a";
         else if (next === "\\" && state === '"' && !nativeWindows) {
           escapedState = state;
@@ -590,16 +602,26 @@ function pollsGithub(command, nativeWindows) {
   return null;
 }
 
-function shellCommands(command, nativeWindows = false) {
+function shellCommands(command, nativeWindows = false, { redirects = false, onSubstitution } = {}) {
   if (typeof command !== "string") throw new TypeError("command must be a string");
-  const tokens = shlex(command, true, false, true, nativeWindows).flatMap((word) => word.operator
-    ? word.token.match(/&&|\|\||./gs).map((token) => ({ token, operator: true }))
+  const operators = redirects ? /&&|\|\||&>>?|<<<?|<>|<&|>>?[&|]?|./gs : /&&|\|\||./gs;
+  const tokens = shlex(command, true, redirects, true, nativeWindows, onSubstitution).flatMap((word) => word.operator
+    ? word.token.match(operators).map((token) => ({ token, operator: true }))
     : [word]);
   const controlWords = new Set(["if", "then", "elif", "else", "fi", "while", "until", "do", "done", "!"]);
   const commands = [];
   let current = [];
   let cdPrefix = null;
+  let redirectTarget = false;
   for (const { token, operator, quoted, escaped } of tokens) {
+    if (redirectTarget) {
+      redirectTarget = false;
+      if (!operator) continue;
+    }
+    if (operator && redirects && /^[<>]|^&>/.test(token)) {
+      redirectTarget = true;
+      continue;
+    }
     // Reserved words only have shell meaning in command position and when unquoted.
     if (!current.length && !quoted && !escaped && controlWords.has(token)) continue;
     if (operator) {
@@ -1058,10 +1080,15 @@ function registeredScheduleAllowed(file, event, input, { thread, codex }) {
   }
 }
 
-function literalShellBody(words) {
+function literalShellBody(words, nativeWindows = false) {
   const [program, ...args] = commandWords(words);
   const name = executableName(program);
   if (name === "eval") return args.join(" ");
+  if (nativeWindows) {
+    const flag = name === "cmd" ? /^\/c$/i : ["powershell", "pwsh"].includes(name) ? /^-(?:c|command)$/i : null;
+    const index = flag ? args.findIndex((arg) => flag.test(arg)) : -1;
+    if (index !== -1) return args.slice(index + 1).join(" ");
+  }
   if (!["bash", "sh", "zsh", "dash", "ksh"].includes(name)) return undefined;
   const flag = args.findIndex((arg) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(arg));
   return flag === -1 ? undefined : args[flag + 1];
@@ -1977,7 +2004,7 @@ const WORKBENCH_GLOBAL_VALUE_OPTIONS = new Set(["--home", "--skills-cmd", "--cwd
 const WORKBENCH_GLOBAL_BOOLEAN_OPTIONS = new Set(["--json", "--antigravity", "--help", "-h"]);
 const ESCALATION_VALUE_OPTIONS = new Set(["--kind", "--summary", "--option", "--deadline", "--lane", "--source-thread", "--re", "--home"]);
 
-function hasEscalationSend(args) {
+function* escalationOptions(args) {
   let index = 0;
   while (index < args.length) {
     const word = args[index];
@@ -1986,18 +2013,22 @@ function hasEscalationSend(args) {
     else if (WORKBENCH_GLOBAL_BOOLEAN_OPTIONS.has(word)) index++;
     else break;
   }
-  if (args[index++] !== "escalate") return false;
+  if (args[index++] !== "escalate") return;
   for (; index < args.length; index++) {
     const word = args[index];
     if (word === "--") break;
-    if (word === "--send" || word.startsWith("--send=")) return true;
-    if (ESCALATION_VALUE_OPTIONS.has(word)) {
+    const [flag] = word.split("=", 1);
+    if (!ESCALATION_VALUE_OPTIONS.has(flag)) {
+      yield word;
+    } else if (word === flag) {
       if (args[index + 1] === "--") break;
       index++;
     }
   }
-  return false;
 }
+
+const legacyEscalationSend = (word) => word === "--send" || word.startsWith("--send=");
+const hasEscalationSend = (args) => [...escalationOptions(args)].some(legacyEscalationSend);
 
 function isReadOnlyWorkbenchCommand(command, nativeWindows) {
   if (/^[ \t]*(?:agent-workbench|awb)[ \t]+(?:workers|version|(?:status|lanes)(?:[ \t]+--json)?|ops[ \t]+thermal[ \t]+now)[ \t]*(?![\s\S])/.test(command)) return true;
@@ -2006,103 +2037,49 @@ function isReadOnlyWorkbenchCommand(command, nativeWindows) {
 }
 
 function isEscalationJson(command, nativeWindows) {
-  const standalone = (nativeWindows ? WINDOWS_ESCALATION_READ : ESCALATION_READ).test(command);
-  if (!standalone) return false;
-  try {
-    const words = shlex(command, true, false, false, nativeWindows);
-    if (!/^(?:awb|agent-workbench)(?:\.cmd|\.exe)?$/i.test(words[0] ?? "")) return false;
-    let index = 1;
-    while (index < words.length && WORKBENCH_GLOBAL_VALUE_OPTIONS.has(words[index].split("=", 1)[0])) {
-      index += words[index].includes("=") ? 1 : 2;
-    }
-    if (words[index++] !== "escalate") return false;
-    return words.slice(index).some((word) => word === "--json");
-  } catch { return false; }
+  if (!(nativeWindows ? WINDOWS_ESCALATION_READ : ESCALATION_READ).test(command)) return false;
+  const flags = [...escalationOptions(shlex(command, true, false, false, nativeWindows).slice(1))];
+  return flags.includes("--json") && !flags.some((word) => legacyEscalationSend(word) ||
+    word === "-h" || word === "--help" || word.startsWith("--help="));
 }
+
+const CHECKPOINT_VALUE_OPTIONS = new Set(["--lane", "--kind", "--summary", "--evidence", "--ref", "--since", "--limit"]);
 
 function standaloneOstromCheckpoint(command, nativeWindows) {
-  if (!(nativeWindows ? WINDOWS_STANDALONE : STANDALONE_SHELL).test(command)) return false;
-  try {
-    const words = shlex(command, true, false, false, nativeWindows);
-    const program = path.win32.basename(words[0] ?? "").toLowerCase().replace(/\.(?:cmd|exe)$/, "");
-    return program === "ostrom" && words[1] === "checkpoint" &&
-      ["add", "list", "show"].includes(words[2]);
-  } catch { return false; }
-}
-
-function shellSubstitutions(command) {
-  const found = [];
-  const balanced = (start) => {
-    let depth = 1;
-    let quote = "";
-    let escaped = false;
-    for (let index = start; index < command.length; index++) {
-      const character = command[index];
-      if (escaped) { escaped = false; continue; }
-      if (character === "\\" && quote !== "'") { escaped = true; continue; }
-      if (quote) {
-        if (character === quote) quote = "";
-        continue;
-      }
-      if (character === "'" || character === '"') { quote = character; continue; }
-      if (character === "(") depth++;
-      else if (character === ")" && --depth === 0) return [command.slice(start, index), index];
-    }
-    return ["", command.length];
-  };
-  let quote = "";
-  for (let index = 0; index < command.length; index++) {
-    const character = command[index];
-    if (character === "\\" && quote !== "'") { index++; continue; }
-    if (quote === "'") {
-      if (character === "'") quote = "";
-      continue;
-    }
-    if (quote === '"') {
-      if (character === '"') { quote = ""; continue; }
-      if (character === "$" && command[index + 1] === "(") {
-        const [body, end] = balanced(index + 2);
-        if (body) found.push(body);
-        index = end;
-      } else if (character === "`") {
-        const end = command.indexOf("`", index + 1);
-        if (end !== -1) { found.push(command.slice(index + 1, end)); index = end; }
-      }
-      continue;
-    }
-    if (character === "'" || character === '"') { quote = character; continue; }
-    if (character === "`") {
-      const end = command.indexOf("`", index + 1);
-      if (end !== -1) { found.push(command.slice(index + 1, end)); index = end; }
-    } else if (character === "$" && command[index + 1] === "(" ||
-        (character === "<" || character === ">") && command[index + 1] === "(") {
-      const start = command[index + 1] === "(" ? index + 2 : index + 2;
-      const [body, end] = balanced(start);
-      if (body) found.push(body);
-      index = end;
-    }
+  const match = (nativeWindows ? WINDOWS_STANDALONE : STANDALONE_SHELL).exec(command);
+  if (!match || (nativeWindows ? !/^ostrom(?:\.(?:cmd|exe))?$/i.test(match[1]) : match[1] !== "ostrom")) return false;
+  const [, group, operation, ...args] = shlex(command, true, false, false, nativeWindows);
+  if (group !== "checkpoint" || !["add", "list", "show"].includes(operation)) return false;
+  for (let index = 0; index < args.length; index++) {
+    const word = args[index];
+    if (word === "--json" || !word.startsWith("-")) continue;
+    const [flag] = word.split("=", 1);
+    if (!CHECKPOINT_VALUE_OPTIONS.has(flag)) return false;
+    if (word === flag && (args[++index] === undefined || args[index].startsWith("--"))) return false;
   }
-  return found;
+  return true;
 }
 
 function containsOstromCheckpoint(command, nativeWindows) {
-  let commands;
-  try { commands = shellCommands(command, nativeWindows); }
-  catch { return false; }
-  if (commands.some((words) => {
+  const substitutions = [];
+  let statements;
+  try {
+    statements = shellCommands(command, nativeWindows, { redirects: true, onSubstitution: (body) => substitutions.push(body) });
+  } catch {
+    return false;
+  }
+  for (const words of statements) {
     const statement = commandWords(afterCdPrefix(words));
-    const program = path.win32.basename(statement[0] ?? "").toLowerCase().replace(/\.(?:cmd|exe)$/, "");
-    return program === "ostrom" && statement[1] === "checkpoint";
-  })) return true;
-  return shellSubstitutions(command).some((body) => containsOstromCheckpoint(body, nativeWindows));
+    const index = ostromCommandIndex(statement);
+    if (index > 0 && (isCheckpointWord(statement[index]) ||
+        (statement[index]?.startsWith("-") && statement.slice(index + 1).some(isCheckpointWord)))) return true;
+    const body = literalShellBody(statement, nativeWindows);
+    if (body && containsOstromCheckpoint(body, nativeWindows)) return true;
+  }
+  return substitutions.some((body) => containsOstromCheckpoint(body, nativeWindows));
 }
 
-function ostromCheckpointReason(command, nativeWindows = false) {
-  if (containsOstromCheckpoint(command, nativeWindows) && !standaloneOstromCheckpoint(command, nativeWindows)) {
-    return "Run Ostrom checkpoint commands as one standalone command without pipes, chaining, redirection, or shell substitutions.";
-  }
-  return null;
-}
+const isCheckpointWord = (word) => /^checkpoint(?: |$)/.test(word ?? "");
 
 function isManagerPilotCommand(command, nativeWindows) {
   const parsed = (nativeWindows ? WINDOWS_STANDALONE : STANDALONE_SHELL).exec(command);
@@ -2221,6 +2198,21 @@ function mutatingBash(command, allowMemoryRedirect = false) {
 const OSTROM_GLOBAL_VALUE_FLAGS = new Set(["--db", "--socket"]);
 const OSTROM_CONNECT_DENIAL = "Direct `ostrom connect` (pairing or daemon) is disabled in the shell hook. Use the approved connection workflow.";
 
+function ostromCommandIndex(statement) {
+  const program = executableName(statement[0]).replace(/\.cmd$/, "");
+  if (program !== "ostrom") return 0;
+  let index = 1;
+  while (statement[index]?.startsWith("-")) {
+    const flag = statement[index];
+    if (flag === "--json") index++;
+    else if (OSTROM_GLOBAL_VALUE_FLAGS.has(flag)) {
+      if (!statement[index + 1] || statement[index + 1].startsWith("-")) return -1;
+      index += 2;
+    } else break;
+  }
+  return index;
+}
+
 function ostromConnectReason(command, nativeWindows = false) {
   let commands;
   try {
@@ -2232,34 +2224,15 @@ function ostromConnectReason(command, nativeWindows = false) {
   }
   for (const words of commands) {
     const statement = commandWords(afterCdPrefix(words));
-    const program = path.win32.basename(statement[0] ?? "").toLowerCase().replace(/\.(?:cmd|exe)$/, "");
-    if (program !== "ostrom") continue;
-    let index = 1;
-    while (index < statement.length && statement[index].startsWith("-")) {
-      const flag = statement[index++];
-      if (flag === "--json") continue;
-      if (OSTROM_GLOBAL_VALUE_FLAGS.has(flag)) {
-        if (!statement[index] || statement[index].startsWith("-")) return "Direct Ostrom connection commands with unparsed global options are disabled in the shell hook.";
-        index++;
-        continue;
-      }
-      if (statement.slice(index).includes("connect")) return OSTROM_CONNECT_DENIAL;
-      break;
-    }
-    if (statement[index] !== "connect") continue;
-    return OSTROM_CONNECT_DENIAL;
+    const index = ostromCommandIndex(statement);
+    if (index === -1) return "Direct Ostrom connection commands with unparsed global options are disabled in the shell hook.";
+    if (index > 0 && (statement[index] === "connect" ||
+        (statement[index]?.startsWith("-") && statement.slice(index + 1).includes("connect")))) return OSTROM_CONNECT_DENIAL;
   }
   return null;
 }
 
-function classifyBash(command, event, manager, nativeWindows, checkpointManager = manager) {
-  const checkpoint = ostromCheckpointReason(command, nativeWindows);
-  if (checkpoint) return [checkpoint, RULE.ostromCheckpoint];
-  if (standaloneOstromCheckpoint(command, nativeWindows) && !checkpointManager) {
-    return ["Only an enrolled Manager can run standalone Ostrom checkpoint commands.", RULE.ostromCheckpoint];
-  }
-  const ostrom = ostromConnectReason(command, nativeWindows);
-  if (ostrom) return [ostrom, RULE.ostromConnect];
+function classifyBash(command, event, manager, nativeWindows) {
   try {
     const branch = protectedBranchGit(command, event, nativeWindows);
     if (branch) return [branch, RULE.protectedBranch];
@@ -2503,6 +2476,28 @@ async function main() {
     const command = agy && !powerShell ? shellInput.CommandLine
       : codex && tool === "exec_command" ? shellInput.command ?? shellInput.cmd : shellInput.command;
     const shellCommand = typeof command === "string" ? command : "";
+    const ostromConnect = shellTool && ostromConnectReason(shellCommand, nativeWindowsShell);
+    if (ostromConnect) {
+      emitPreToolUse("deny", ostromConnect, RULE.ostromConnect);
+      return;
+    }
+    const checkpoint = shellTool && standaloneOstromCheckpoint(shellCommand, nativeWindowsShell);
+    const escalationJson = isShell && isEscalationJson(shellCommand, nativeWindowsShell);
+    const conflictingCommands = codex && tool === "exec_command" && shellInput.command != null &&
+      shellInput.cmd != null && shellInput.command !== shellInput.cmd;
+    const managerShellException = (checkpoint || escalationJson) && mainLoop && !workerContext &&
+      !conflictingCommands && event.agent_id == null && event.agent_type == null &&
+      typeof managerState.turn === "string" && codexTurnMatches() &&
+      (host !== "claude" || !thread || topLevelT3Thread(await t3Thread(thread)));
+    const managerCheckpointCommand = checkpoint && managerShellException;
+    if (checkpoint && !managerCheckpointCommand) {
+      emitPreToolUse("deny", "Only an enrolled Manager in the current turn can run standalone Ostrom checkpoint commands.", RULE.ostromCheckpoint);
+      return;
+    }
+    if (!checkpoint && shellTool && containsOstromCheckpoint(shellCommand, nativeWindowsShell)) {
+      emitPreToolUse("deny", "Use a standalone `ostrom checkpoint add|list|show` command with literal arguments and default runtime settings.", RULE.ostromCheckpoint);
+      return;
+    }
     const suppliedCwd = shellInput.workdir ?? shellInput.Cwd ?? event.cwd;
     const callCwd = typeof suppliedCwd === "string" ? suppliedCwd : process.cwd();
     let share;
@@ -2565,13 +2560,11 @@ async function main() {
     const standaloneProgram = nativeWindowsShell ? windowsProgram : isShell ? STANDALONE_SHELL.exec(shellCommand)?.[1] : undefined;
     const localRead = (nativeWindowsShell ? WINDOWS_READS : LOCAL_READS).has(standaloneProgram);
     const managerGoalCommand = mainLoop && !workerContext && standaloneProgram === "ostrom-goal";
-    const managerCheckpointCommand = mainLoop && !workerContext && isShell &&
-      standaloneOstromCheckpoint(shellCommand, nativeWindowsShell);
     const managerPilotCommand = mainLoop && !workerContext && isShell && isManagerPilotCommand(shellCommand, nativeWindowsShell);
     const managerShareCommand = mainLoop && !workerContext && isShell &&
       (Boolean(share) || (!windows && !nativeWindowsShell && SHARE_HELP.test(shellCommand)));
     const managerGithubRead = mainLoop && !workerContext && isShell && isOneShotGithubRead(shellCommand);
-    if (codexManager && isShell && !workerContext && !managerState.worker && !workApproved() && !managerGoalCommand &&
+    if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand &&
         !managerCheckpointCommand && !managerGithubRead &&
         !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) && !managerPilotCommand && !managerShareCommand && !localRead) {
       const [shellReason, shellRule] = classifyBash(shellCommand, shellEvent, false, nativeWindowsShell);
@@ -2712,17 +2705,19 @@ async function main() {
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd(), host) &&
         !isScheduleTask && !COUNT_EXEMPT.test(previewTool ?? (codex ? canonicalTool : tool)) &&
         !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite) &&
-        !await isObserverThread(workers, event, thread, agy ? undefined : codex ? "codex" : "claudeAgent") &&
-        !(managerState.count >= workLimit && mainLoop && !workerContext && !managerState.worker &&
-          isEscalationJson(shellCommand, nativeWindowsShell))) {
+        !await isObserverThread(workers, event, thread, agy ? undefined : codex ? "codex" : "claudeAgent")) {
+      let escalationOverLimit = false;
       try {
-        managerState = updateManagerState(stateFile, (current) => current.turn !== managerState.turn
-          ? current : { ...current, count: current.count + 1 });
+        managerState = updateManagerState(stateFile, (current) => {
+          if (current.turn !== managerState.turn) return current;
+          escalationOverLimit = escalationJson && managerShellException && !current.worker && current.count >= workLimit;
+          return escalationOverLimit ? current : { ...current, count: current.count + 1 };
+        });
       } catch (error) {
         if (!previewTool && !agy) throw error;
         [decision, reason, rule] = ["deny", "Could not update the Manager turn state.", RULE.managerTurnUpdate];
       }
-      if (!decision && managerState.count > workLimit) {
+      if (!decision && !escalationOverLimit && managerState.count > workLimit) {
         decision = "deny";
         rule = RULE.managerWorkLimit;
         reason = managerGateReason(`The ${agy ? "ninth" : "sixth"} counted work call (${tool})`, stateFile, true);
@@ -2756,7 +2751,8 @@ async function main() {
         reason = managerGateReason(agyStateWrite ? tool : `${tool} to ${filePath || "a file"}`, stateFile);
       }
     }
-    if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand && !managerGithubRead && !managerPilotCommand && !managerShareCommand &&
+    if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand && !managerCheckpointCommand &&
+        !managerGithubRead && !managerPilotCommand && !managerShareCommand &&
         (host !== "claude" || nativeWindowsShell || mutatingBash(shellCommand, true))) {
       decision = "deny";
       rule = RULE.managerShellWrite;
@@ -2833,8 +2829,7 @@ async function main() {
         model, named: usesNamed ? subagentType : undefined, brief: prompt, forceOpus: true, isolation,
       });
     } else if (!decision && shellTool && !managerGoalCommand) {
-      [reason, rule] = classifyBash(shellCommand, shellEvent, mainLoop, nativeWindowsShell,
-        mainLoop && !workerContext && !managerState.worker);
+      [reason, rule] = classifyBash(shellCommand, shellEvent, mainLoop, nativeWindowsShell);
       if (reason) decision = "deny";
     }
   } catch {
