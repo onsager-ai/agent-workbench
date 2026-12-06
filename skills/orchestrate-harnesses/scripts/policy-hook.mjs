@@ -42,6 +42,7 @@ const RULE = {
   chiefInbox: "chief-inbox", workerSendMode: "worker-send-mode",
   antigravityAskQuestion: "antigravity-ask-question",
   ostromConnect: "ostrom-connect",
+  ostromCheckpoint: "ostrom-checkpoint",
   threadObservation: "thread-observation",
 };
 const THREAD_LIMIT_MAXIMA = { list_limit: 25, read_limit: 20, run_limit: 3 };
@@ -2127,6 +2128,24 @@ const WINDOWS_STANDALONE = new RegExp(String.raw`^[ \t]*([a-z.-]+)(?:[ \t]+${WIN
 const WINDOWS_ESCALATION_READ = new RegExp(String.raw`^[ \t]*(?:awb|agent-workbench)(?:\.cmd|\.exe)?[ \t]+escalate(?:[ \t]+${WINDOWS_LITERAL_WORD})*[ \t]*(?![\s\S])`, "i");
 const WINDOWS_READS = new Set([...LOCAL_READS, "get-content", "get-childitem", "get-location"]);
 
+// Match whole raw arguments identically on POSIX and Windows. The quoted form
+// adds spaces, while shell metacharacters are excluded from both forms.
+const MANAGER_LITERAL_CHAR = String.raw`[\p{L}\p{M}\p{N}_./:+=-]`;
+const MANAGER_LITERAL_WORD = String.raw`(?:${MANAGER_LITERAL_CHAR}+|'(?:${MANAGER_LITERAL_CHAR}| )*')`;
+const CHECKPOINT_LITERAL_ARG = String.raw`(?:--json|--(?:lane|kind|summary|evidence|ref|since|limit)(?:=${MANAGER_LITERAL_CHAR}+)?|(?!'?--)${MANAGER_LITERAL_WORD})`;
+const CHECKPOINT_LITERAL = new RegExp(String.raw`^[ \t]*ostrom[ \t]+checkpoint[ \t]+(?:add|list|show)(?:[ \t]+${CHECKPOINT_LITERAL_ARG})*[ \t]*(?![\s\S])`, "u");
+const ESCALATION_JSON_LITERAL = new RegExp(String.raw`^[ \t]*awb[ \t]+escalate[ \t]+--json(?:[ \t]+${MANAGER_LITERAL_WORD})*[ \t]*(?![\s\S])`, "u");
+const ESCALATION_HELP_OR_SEND = /[ \t]'?(?:-h[^ \t']*|--(?:help|send))(?=[= \t']|$)/;
+
+// This only identifies recognizable checkpoint text for rejection. Shell
+// parsing and command substitution are never used to authorize a checkpoint.
+const OSTROM_NAME = String.raw`ostrom(?:\.(?:cmd|exe))?`;
+const OSTROM_ADDRESS = String.raw`(?:(?:[^ \t\r\n'";&|()<>\x60]*[\\/])?${OSTROM_NAME}|(['"])(?:[^\r\n'"]*[\\/])?${OSTROM_NAME}\1)`;
+const CHECKPOINT_ADDRESS = new RegExp(
+  String.raw`(?:^|[ \t\r\n;&|()<>\x60]|(?:[ \t](?:-[a-z]*c|-command|/c)|\beval)[ \t]+['"])` +
+  String.raw`${OSTROM_ADDRESS}(?:[ \t]+|[ \t]*(?:&>|\d*[<>]\|?|[ \t]-)[^;\r\n|()\x60]*?[ \t]+)` +
+  String.raw`['"]?checkpoint(?=[ \t\r\n'";&|()<>\x60]|$)`, "i");
+
 function mutatingBash(command, allowMemoryRedirect = false) {
   let commands;
   try {
@@ -2433,6 +2452,27 @@ async function main() {
     const command = agy && !powerShell ? shellInput.CommandLine
       : codex && tool === "exec_command" ? shellInput.command ?? shellInput.cmd : shellInput.command;
     const shellCommand = typeof command === "string" ? command : "";
+    const checkpoint = shellTool && CHECKPOINT_LITERAL.test(shellCommand);
+    const escalationJson = isShell && ESCALATION_JSON_LITERAL.test(shellCommand) && !ESCALATION_HELP_OR_SEND.test(shellCommand);
+    const conflictingCommands = codex && tool === "exec_command" && shellInput.command != null &&
+      shellInput.cmd != null && shellInput.command !== shellInput.cmd;
+    const managerShellException = (checkpoint || escalationJson) && mainLoop && !workerContext &&
+      !conflictingCommands && event.agent_id == null && event.agent_type == null &&
+      typeof managerState.turn === "string" && codexTurnMatches() &&
+      (host !== "claude" || !thread || topLevelT3Thread(await t3Thread(thread)));
+    const managerCheckpointCommand = checkpoint && managerShellException;
+    const managerEscalationCommand = escalationJson && managerShellException;
+    if (checkpoint && !managerCheckpointCommand) {
+      emitPreToolUse("deny", "Only an enrolled Manager in the current turn can run standalone Ostrom checkpoint commands.", RULE.ostromCheckpoint);
+      return;
+    }
+    if ((!checkpoint && !escalationJson && shellTool && CHECKPOINT_ADDRESS.test(shellCommand)) ||
+        (conflictingCommands && typeof shellInput.cmd === "string" && CHECKPOINT_ADDRESS.test(shellInput.cmd))) {
+      const connect = ostromConnectReason(shellCommand, nativeWindowsShell);
+      if (connect) emitPreToolUse("deny", connect, RULE.ostromConnect);
+      else emitPreToolUse("deny", "Use a standalone `ostrom checkpoint add|list|show` command with literal arguments and default runtime settings.", RULE.ostromCheckpoint);
+      return;
+    }
     const suppliedCwd = shellInput.workdir ?? shellInput.Cwd ?? event.cwd;
     const callCwd = typeof suppliedCwd === "string" ? suppliedCwd : process.cwd();
     let share;
@@ -2497,11 +2537,13 @@ async function main() {
       (Boolean(share) || (!windows && !nativeWindowsShell && SHARE_HELP.test(shellCommand)));
     const managerGithubRead = mainLoop && !workerContext && isShell && isOneShotGithubRead(shellCommand);
     if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand && !managerGithubRead &&
+        !managerCheckpointCommand && !managerEscalationCommand &&
         !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) && !managerPilotCommand && !managerShareCommand && !localRead) {
       const [shellReason, shellRule] = classifyBash(shellCommand, shellEvent, false, nativeWindowsShell);
       if (shellReason) emitPreToolUse("deny", shellReason, shellRule);
       else emitPreToolUse("deny", "Enrolled Codex Managers need `Manager work approval: <link>` at the start " +
         "of the turn for other shell work. Allowed standalone commands are cat, grep, head, ls, pwd, tail, wc, ostrom-goal, " +
+        "ostrom checkpoint add/list/show, " +
         "awb or agent-workbench with workers, status [--json], version, lanes [--json], ops thermal now, or escalate, " +
         "awb pilot dispatch|handback and awb share put|get with literal arguments, " +
         "and gh pr view/checks/list, gh issue view/list, gh run view/list, or read-only gh api. " +
@@ -2630,20 +2672,24 @@ async function main() {
       emitPreToolUse("deny", PR_WATCH_STATUS_RULE.reason, PR_WATCH_STATUS_RULE.id);
       return;
     }
+    const workLimit = agy ? 8 : 5;
     if (!decision && mainLoop && !managerState.worker && !workApproved() && typeof tool === "string" &&
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd(), host) &&
         !isScheduleTask && !COUNT_EXEMPT.test(previewTool ?? (codex ? canonicalTool : tool)) &&
         !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite) &&
         !await isObserverThread(workers, event, thread, agy ? undefined : codex ? "codex" : "claudeAgent")) {
+      let escalationOverLimit = false;
       try {
-        managerState = updateManagerState(stateFile, (current) => current.turn !== managerState.turn
-          ? current : { ...current, count: current.count + 1 });
+        managerState = updateManagerState(stateFile, (current) => {
+          if (current.turn !== managerState.turn) return current;
+          escalationOverLimit = managerEscalationCommand && !current.worker && current.count >= workLimit;
+          return escalationOverLimit ? current : { ...current, count: current.count + 1 };
+        });
       } catch (error) {
         if (!previewTool && !agy) throw error;
         [decision, reason, rule] = ["deny", "Could not update the Manager turn state.", RULE.managerTurnUpdate];
       }
-      const workLimit = agy ? 8 : 5;
-      if (!decision && managerState.count > workLimit) {
+      if (!decision && !escalationOverLimit && managerState.count > workLimit) {
         decision = "deny";
         rule = RULE.managerWorkLimit;
         reason = managerGateReason(`The ${agy ? "ninth" : "sixth"} counted work call (${tool})`, stateFile, true);
@@ -2677,7 +2723,8 @@ async function main() {
         reason = managerGateReason(agyStateWrite ? tool : `${tool} to ${filePath || "a file"}`, stateFile);
       }
     }
-    if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand && !managerGithubRead && !managerPilotCommand && !managerShareCommand &&
+    if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand && !managerGithubRead &&
+        !managerCheckpointCommand && !managerEscalationCommand && !managerPilotCommand && !managerShareCommand &&
         (host !== "claude" || nativeWindowsShell || mutatingBash(shellCommand, true))) {
       decision = "deny";
       rule = RULE.managerShellWrite;

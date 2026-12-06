@@ -354,6 +354,68 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   }));
   const preview = (session, tool, input, extras) => browserCall(session, `mcp__t3-code__preview_${tool}`, input, extras);
 
+  const checkpointCommands = [
+    " ostrom checkpoint add --kind status --summary 'Weekly status is ready' ",
+    "ostrom checkpoint list --lane awb",
+    "ostrom checkpoint show chk_0123456789ab --json",
+  ];
+  const rejectedCheckpointCommands = [
+    "ostrom checkpoint list && pwd",
+    "ostrom checkpoint list | cat",
+    "ostrom checkpoint show 7 >out",
+    "ostrom <in checkpoint list",
+    "3<input ostrom checkpoint list",
+    "ostrom 3<input checkpoint list",
+    "ostrom checkpoint list 3<input",
+    "2>/dev/null ostrom checkpoint list",
+    "ostrom 2>/dev/null checkpoint list",
+    "ostrom &>/dev/null checkpoint list",
+    "ostrom checkpoint list 2>&1",
+    'ostrom checkpoint add --kind status --summary "Weekly status"',
+    'ostrom checkpoint add --kind status --summary "$(date)"',
+    "ostrom checkpoint add --kind status --summary 'Use ; and | as text'",
+    "ostrom checkpoint add --kind status --summary '%USERPROFILE%'",
+    "ostrom checkpoint list @args",
+    "ostrom checkpoint add --kind status --summary 'unfinished",
+    'echo "$(ostrom checkpoint list)"',
+    'echo "$(echo "$(ostrom checkpoint list)")"',
+    "echo `ostrom checkpoint list`",
+    "cat <(ostrom checkpoint list)",
+    "bash -c 'ostrom checkpoint list'",
+    "env T3CODE_THREAD_ID=another ostrom checkpoint list",
+    "T3CODE_THREAD_ID=another ostrom checkpoint list",
+    "./ostrom checkpoint list",
+    "ostrom.exe checkpoint list",
+    "'ostrom' checkpoint list",
+    "ostrom checkpoint other",
+    "ostrom --json checkpoint list",
+    "ostrom --db other.db checkpoint list",
+    "ostrom --socket=other.sock checkpoint list",
+    "ostrom checkpoint list --db=other.db",
+    "ostrom checkpoint list --config other.toml",
+    "ostrom checkpoint list --token-file token",
+    "ostrom checkpoint add --file example.txt",
+    "ostrom checkpoint add '--stdin-json'",
+  ];
+  const escalationJson = "awb escalate --json --kind alert --summary 'Summary includes --json literally'";
+  const nonExemptEscalations = [
+    "awb escalate --kind alert --summary '--json'",
+    "awb escalate --kind alert --summary=--json",
+    "awb escalate --kind alert --summary Status -- --json",
+    "awb escalate --kind alert --summary Status --json=true",
+    "awb escalate --kind alert --summary Status --json",
+    "agent-workbench escalate --json --kind alert --summary Status",
+    "./awb escalate --json --kind alert --summary Status",
+    "awb.exe escalate --json --kind alert --summary Status",
+    'awb escalate --json --kind alert --summary "Weekly status"',
+    "awb escalate --json --kind alert --summary 'One and two; three'",
+    "awb escalate --json --help",
+    "awb escalate --json -h",
+    "awb escalate --json --send",
+    "awb escalate --json --send=true",
+    "awb escalate --json '--send'",
+  ];
+
   const githubReads = [
     "gh pr view 1 --json headRefOid,statusCheckRollup",
     "gh pr checks 1",
@@ -3053,6 +3115,40 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(antigravity(run(goalCommand), { ...env, T3CODE_THREAD_ID: child }).reason, readOnlyDenial);
     });
 
+    test("Antigravity checkpoint calls count normally and JSON escalation works at the limit", () => {
+      const run = (command, thread = manager, promptText = "Record status.") => antigravity(
+        { name: "run_command", args: { CommandLine: command } }, { ...env, T3CODE_THREAD_ID: thread },
+        { lastUserInput: promptText });
+      const [checkpoint] = checkpointCommands;
+      for (const command of checkpointCommands) {
+        assert.deepEqual(run(command), { decision: "allow" }, command);
+      }
+      for (const command of rejectedCheckpointCommands) {
+        const result = run(command);
+        assert.equal(result.decision, "deny", command);
+        assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint", command);
+      }
+      for (let index = 0; index < 8; index++) {
+        assert.deepEqual(run(checkpoint, manager, "Checkpoint budget."), { decision: "allow" });
+      }
+      const overBudget = run(checkpoint, manager, "Checkpoint budget.");
+      assert.equal(overBudget.decision, "deny");
+      assert.match(overBudget.reason, /ninth counted work call/);
+
+      const budget = "Escalation budget.";
+      assert.deepEqual(run(escalationJson, manager, budget), { decision: "allow" });
+      for (let index = 0; index < 7; index++) assert.deepEqual(run("pwd", manager, budget), { decision: "allow" });
+      assert.equal(run("pwd", manager, budget).decision, "deny");
+      assert.deepEqual(run(escalationJson, manager, budget), { decision: "allow" });
+      const legacyEscalation = "agent-workbench escalate --json --kind alert --summary Status";
+      assert.equal(run(legacyEscalation, manager, budget).decision, "deny");
+
+      for (const thread of [child, writer, "thread-unenrolled"]) {
+        assert.equal(run(checkpoint, thread).decision, "deny", thread);
+        assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint", thread);
+      }
+    });
+
     test("ACP file tools and native state changes require Manager approval and are denied to read-only Workers", () => {
       const readOnly = { ...env, T3CODE_THREAD_ID: child };
       const memory = path.join(os.homedir(), ".claude/projects/example/memory/notes.md");
@@ -3518,6 +3614,83 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const call = (command) => browserCall("goal-counted", "Bash", { command });
     for (let index = 0; index < 5; index++) assert.equal(call(goalCommand), null);
     assert.match(call(goalCommand).permissionDecisionReason, /sixth counted work call/);
+  });
+
+  test("Claude Manager shell checkpoints stay standalone and escalation JSON survives the call limit", () => {
+    const [checkpoint] = checkpointCommands;
+    const call = (session, command) => browserCall(session, "Bash", { command });
+    browserPrompt("checkpoint-literal", "Record status.");
+    for (const command of [...checkpointCommands, "echo 'ostrom checkpoint list'"]) {
+      assert.equal(call("checkpoint-literal", command), null, command);
+    }
+    browserPrompt("checkpoint-compounds", "Manager work approval: https://example.test/approval");
+    for (const command of rejectedCheckpointCommands) {
+      const denied = call("checkpoint-compounds", command);
+      assert.equal(denied.permissionDecision, "deny", command);
+      assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint", command);
+    }
+    const mixed = "ostrom checkpoint list | ostrom --db other.db connect --daemon";
+    assert.equal(call("checkpoint-connect", mixed).permissionDecision, "deny");
+    assert.equal(denialEntries().at(-1).rule, "ostrom-connect");
+    browserPrompt("checkpoint-budget", "Record status.");
+    for (let index = 0; index < 5; index++) assert.equal(call("checkpoint-budget", checkpoint), null);
+    assert.match(call("checkpoint-budget", checkpoint).permissionDecisionReason, /sixth counted work call/);
+
+    browserPrompt("escalation-budget", "Escalate if needed.");
+    assert.equal(call("escalation-budget", escalationJson), null);
+    for (let index = 0; index < 4; index++) assert.equal(call("escalation-budget", "pwd"), null);
+    assert.equal(call("escalation-budget", escalationJson), null);
+    assert.match(call("escalation-budget", "pwd").permissionDecisionReason, /sixth counted work call/);
+    assert.equal(call("escalation-budget", escalationJson), null);
+
+    browserPrompt("escalation-options", "Escalate if needed.");
+    for (let index = 0; index < 5; index++) assert.equal(call("escalation-options", "pwd"), null);
+    for (const command of [
+      "awb escalate --json && pwd",
+      "awb escalate --json | cat",
+      "awb escalate --json > out.json",
+      'awb escalate --kind alert --summary "unterminated --json',
+      "awb status --json",
+      "awb update",
+    ]) {
+      const denied = call("escalation-options", command);
+      assert.equal(denied.permissionDecision, "deny", command);
+      assert.match(denied.permissionDecisionReason, /sixth counted work call/, command);
+    }
+    for (const command of nonExemptEscalations) {
+      assert.equal(call("escalation-options", command).permissionDecision, "deny", command);
+      assert.equal(denialEntries().at(-1).rule, "manager-work-limit", command);
+    }
+    assert.equal(call("escalation-options", "awb escalate --json --kind alert --summary=--send"), null);
+    const nonShell = browserCall("escalation-options", "Read", { command: escalationJson });
+    assert.equal(nonShell.permissionDecision, "deny");
+    assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
+  });
+
+  test("Claude shell exceptions require a current Manager turn and exclude a T3 delegate without native Worker markers", () => {
+    const [checkpoint] = checkpointCommands;
+    const session = "claude-role";
+    const home = path.join(directory, "t3");
+    const manager = "top-level-claude";
+    const child = "delegated-claude";
+    mapT3Sessions(home, manager, { relationshipToParent: null }, [], "claudeAgent");
+    mapT3Sessions(home, child, { relationshipToParent: "subagent", parentThreadId: manager }, [], "claudeAgent");
+    const call = (thread, command, extras = {}) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: session, tool_name: "Bash", tool_input: { command }, ...extras,
+    }), { ...process.env, T3CODE_HOME: home, T3CODE_THREAD_ID: thread, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" });
+
+    assert.equal(call(manager, checkpoint).permissionDecision, "deny");
+    browserPrompt(session, "Record status.");
+    assert.equal(call(manager, checkpoint), null);
+    for (const markers of [{ agent_id: "child" }, { agent_type: "haiku" }]) {
+      assert.equal(call(manager, checkpoint, markers).permissionDecision, "deny");
+    }
+    assert.equal(call(child, checkpoint).permissionDecision, "deny");
+    assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint");
+    for (let index = 0; index < 4; index++) assert.equal(call(child, "pwd"), null);
+    assert.equal(call(child, escalationJson).permissionDecision, "deny");
+    assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
+    assert.equal(call(manager, escalationJson), null);
   });
 
   test("Claude Managers can redirect to /dev/null and use quoted angle brackets", () => {
@@ -4016,6 +4189,98 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(reason, /awb or agent-workbench with workers, status \[--json\], version, lanes \[--json\], ops thermal now, or escalate/);
       assert.match(reason, /gh pr view\/checks\/list, gh issue view\/list, gh run view\/list, or read-only gh api/);
       assert.match(reason, /without pipes or &&.*rg or git.*L1\/L2 Worker/);
+    });
+
+    test("Codex checkpoint commands are Manager-only, standalone, and normally counted", () => {
+      enrol("manager");
+      const [checkpoint] = checkpointCommands;
+      for (const command of checkpointCommands) {
+        prompt("manager");
+        assert.equal(bash("manager", command), null, command);
+        assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 1);
+      }
+      prompt("manager", APPROVED);
+      for (const command of ["ostrom 2>/dev/null checkpoint list", 'echo "$(echo "$(ostrom checkpoint list)")"']) {
+        const denied = bash("manager", command);
+        assert.equal(denied.permissionDecision, "deny", command);
+        assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint", command);
+      }
+      prompt("manager");
+      assert.match(bash("manager", checkpoint, { agent_id: "worker", agent_type: "haiku" })
+        .permissionDecisionReason, /Only an enrolled Manager/);
+      const unenrolled = tool("outside", "exec_command", { command: "ostrom checkpoint list" });
+      assert.match(unenrolled.permissionDecisionReason, /Only an enrolled Manager/);
+      const conflict = tool("manager", "exec_command", { cmd: checkpoint, command: "pwd" });
+      assert.equal(conflict.permissionDecision, "deny");
+      assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint");
+      assert.equal(bash("manager", checkpoint, { turn_id: "another-turn" }).permissionDecision, "deny");
+      assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint");
+      prompt("manager", "Role: Worker");
+      assert.equal(bash("manager", checkpoint).permissionDecision, "deny");
+
+      const child = "mapped-delegate";
+      mapCodexSessions(child, { relationshipToParent: "subagent", parentThreadId: "manager-t3" }, ["child-session"]);
+      writeEnrolment({ threads: [child] });
+      prompt("child-session");
+      assert.equal(tool("child-session", "exec_command", { cmd: "ostrom checkpoint list" }).permissionDecision, "deny");
+      assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint");
+    });
+
+    test("Codex PowerShell and Windows exec_command allow only literal Manager checkpoints", () => {
+      enrol("manager");
+      for (const [name, key] of [["PowerShell", "command"], ["exec_command", "cmd"]]) {
+        const shell = (command) => tool("manager", name, { [key]: command });
+        const nativeWindows = name === "PowerShell" || windows;
+        for (const command of checkpointCommands) {
+          prompt("manager");
+          assert.equal(shell(command), null, command);
+        }
+        prompt("manager", APPROVED);
+        for (const command of [
+          String.raw`& 'C:\Program Files\Ostrom\ostrom.exe' checkpoint list`,
+          'cmd.exe /c "ostrom checkpoint list"',
+          'powershell.exe -Command "ostrom checkpoint list"',
+          'ostrom checkpoint list | Out-Host',
+          'ostrom checkpoint add --kind status --summary "Weekly status"',
+          "ostrom.exe checkpoint list",
+          "ostrom checkpoint add --kind status --summary '%USERPROFILE%'",
+        ]) {
+          assert.equal(shell(command).permissionDecision, "deny", command);
+          assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint", command);
+        }
+        if (nativeWindows) {
+          prompt("manager");
+          assert.equal(shell("ostrom status").permissionDecision, "deny");
+          assert.equal(denialEntries().at(-1).rule, "codex-shell-approval");
+        }
+      }
+    });
+
+    test("Codex JSON escalation is exempt at the cap only for shell calls in the current turn", () => {
+      enrol("manager");
+      prompt("manager");
+      assert.equal(bash("manager", "awb escalate --help"), null);
+      assert.equal(bash("manager", 'agent-workbench escalate --kind alert --summary "Weekly status" --json'), null);
+      assert.equal(bash("manager", escalationJson), null);
+      for (let index = 0; index < 2; index++) assert.equal(bash("manager", "pwd"), null);
+      assert.equal(bash("manager", escalationJson), null);
+      assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 5);
+      assert.match(bash("manager", "pwd").permissionDecisionReason, /sixth counted work call/);
+
+      prompt("manager");
+      for (let index = 0; index < 5; index++) assert.equal(bash("manager", "pwd"), null);
+      assert.equal(bash("manager", escalationJson, { turn_id: "stale-turn" }).permissionDecision, "deny");
+      assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
+      assert.equal(tool("manager", "Read", { command: escalationJson }).permissionDecision, "deny");
+      assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
+      assert.equal(tool("manager", "exec_command", { cmd: "pwd", command: "awb escalate --json" })
+        .permissionDecision, "deny");
+      assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
+      for (const command of nonExemptEscalations) {
+        assert.equal(bash("manager", command).permissionDecision, "deny", command);
+      }
+      assert.equal(tool("manager", "exec_command", { cmd: escalationJson }), null);
+      assert.equal(tool("manager", "PowerShell", { command: escalationJson }), null);
     });
 
     test("unapproved Managers may run literal pilot CLI commands without gaining shell chaining or Worker privileges", () => {
