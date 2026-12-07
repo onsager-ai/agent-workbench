@@ -11,7 +11,7 @@ import { isDeepStrictEqual } from "node:util";
 import { runOps, opsHelp } from "./ops.mjs";
 import { runOnceCommand, validOneShotJob, validOneShotThermalHosts } from "./run-once.mjs";
 import { showLanes } from "./lanes.mjs";
-import { Conflict, homeEnvironment, inspect, isRelativeTo, isSymlink, LIMIT, notInstalled, npmInvocation, operatorConfigPath, present, readOperatorConfig, runFixedCommand, shellSplit, whichAll, workbenchStateDir } from "./cli.mjs";
+import { Conflict, homeEnvironment, inspect, isRelativeTo, isSymlink, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, operatorConfigPath, present, readOperatorConfig, runFixedCommand, shellSplit, whichAll, workbenchStateDir } from "./cli.mjs";
 import { runPrune } from "./prune.mjs";
 import { escalateHelp, runEscalate } from "./escalate.mjs";
 import { runShare, shareHelp } from "./share.mjs";
@@ -33,6 +33,8 @@ export const VERSION = "1";
 // Agent Workbench release; tests keep it equal to package.json.
 export const RELEASE = "0.2.72";
 const SOURCE = "onsager-ai/agent-workbench";
+const RULES_SKILL = "orchestrate-harnesses";
+const RULES_SOURCE_DIR = `skills/${RULES_SKILL}`;
 const WORKERS_SOURCE_MISSING = "regeneration needs workers.yml restored";
 const serializeWorkers = (bundle) => Buffer.from(dumps(bundle, { indent: 2 }) + "\n");
 const BEGIN = Buffer.from("<!-- BEGIN agent-workbench -->");
@@ -87,7 +89,7 @@ function compareReleases(left, right) {
 
 function latestPublishedRelease() {
   const command = whichAll("npm")[0] ?? "npm";
-  const args = ["view", "@onsager/awb", "version", "--json"];
+  const args = ["view", "@onsager/awb", "version", "--json", "--offline"];
   const [executable, parameters] = command === "npm" ? npmInvocation(command, args) : [command, args];
   const result = runFixedCommand(executable, parameters, { encoding: "utf8", timeout: 2000, windowsHide: true });
   if (result.error || result.status !== 0) return null;
@@ -137,6 +139,13 @@ function parseWorkersYaml(text) {
 
 const isDict = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const has = (object, key) => Object.hasOwn(object, key);
+
+function rulesFromPolicy(config) {
+  if (!isDict(config) || (has(config, "policy") && !isDict(config.policy))) {
+    throw new TypeError("invalid Worker policy");
+  }
+  return config.policy && has(config.policy, "rules") ? config.policy.rules : [];
+}
 
 function recentDenialSummary(now = Date.now()) {
   const day = 24 * 60 * 60 * 1000;
@@ -1181,7 +1190,7 @@ export class Setup {
     this.template = path.join(path.dirname(this.script), "../assets/AGENTS.md");
     this.target = "../.agents/AGENTS.md";
     this.agents = at(".claude/agents");
-    const orchestration = at(".agents/skills/orchestrate-harnesses");
+    const orchestration = at(".agents", "skills", RULES_SKILL);
     this.claudeSettings = at(".claude/settings.json");
     this.codexSettings = at(".codex/config.toml");
     this.codexHooks = at(".codex/hooks.json");
@@ -1292,6 +1301,65 @@ export class Setup {
     const ownedHash = state?.workers_hash;
     if (current === null) return ownedHash ? "missing" : null;
     return digest(current) === ownedHash ? null : "edited";
+  }
+
+  nativeLockPath() {
+    const xdg = this.isRealHome && process.env.XDG_STATE_HOME;
+    const file = path.resolve(xdg || this.home, xdg ? "skills/.skill-lock.json" : ".agents/.skill-lock.json");
+    inspect(file, path.resolve(xdg || this.home));
+    return file;
+  }
+
+  installedRulesCommit() {
+    try {
+      const lock = JSON.parse(utf8(read(this.nativeLockPath())));
+      const entry = lock.version === 3 && lock.skills?.[RULES_SKILL];
+      // Native Skills records the checked-out commit separately from ref and skillFolderHash.
+      if (entry?.source === SOURCE && entry.sourceType === "github" &&
+          entry.skillPath === `${RULES_SOURCE_DIR}/SKILL.md` &&
+          typeof entry.commit === "string" && /^[a-f0-9]{40}$/.test(entry.commit)) return entry.commit;
+    } catch {}
+    return null;
+  }
+
+  async readRulesReference() {
+    const commit = this.installedRulesCommit();
+    if (!commit || !present(this.models) || this.load()?.policy_rules_reference?.commit === commit) return null;
+    // Obtain the reference from the immutable source, independently of local edits.
+    try {
+      const response = await fetch(`https://raw.githubusercontent.com/${SOURCE}/${commit}/${RULES_SOURCE_DIR}/workers.yml`,
+        { signal: AbortSignal.timeout(5000), redirect: "error" });
+      if (!response.ok) return null;
+      const chunks = [];
+      let length = 0;
+      for await (const chunk of response.body) {
+        length += chunk.length;
+        if (length > LIMIT) return null;
+        chunks.push(chunk);
+      }
+      const rules = rulesFromPolicy(parseWorkersYaml(utf8(Buffer.concat(chunks))));
+      validateRules(rules);
+      return { commit, rules };
+    } catch {
+      return null;
+    }
+  }
+
+  policyRulesStatus(state, currentWorkers) {
+    const commit = this.installedRulesCommit();
+    const reference = state.policy_rules_reference;
+    if (!commit || reference?.commit !== commit) return { commit, drift: "unknown" };
+    try {
+      validateRules(reference.rules);
+      inspect(this.models, this.home);
+      const distributed = rulesFromPolicy(parseWorkersYaml(utf8(read(this.models))));
+      const { base, profiles } = JSON.parse(utf8(currentWorkers));
+      const compiled = [base, ...Object.values(profiles)].map(rulesFromPolicy);
+      const match = [distributed, ...compiled].every((rules) => isDeepStrictEqual(rules, reference.rules));
+      return { commit, drift: match ? "match" : "drift" };
+    } catch {
+      return { commit, drift: "unknown" };
+    }
   }
 
   checkPersonalBootstrap(state) {
@@ -2135,7 +2203,7 @@ export class Setup {
     });
   }
 
-  install({ skipWorkspace, fromSetup = false } = {}) {
+  install({ skipWorkspace, fromSetup = false, rulesReference } = {}) {
     this.preflight();
     let changed = false;
     let desired;
@@ -2225,6 +2293,9 @@ export class Setup {
       const bundle = this.workersBundle({ fragments });
       const workersBytes = bundle ? serializeWorkers(bundle) : null;
       const currentWorkers = present(this.workersPath) ? read(this.workersPath) : null;
+      let reference = state?.policy_rules_reference;
+      if (bundle && rulesReference && rulesReference.commit === this.installedRulesCommit() &&
+          isDeepStrictEqual(rulesFromPolicy(bundle.base), rulesReference.rules)) reference = rulesReference;
       const workersDrift = this.resolvedWorkersDrift(state, currentWorkers);
       if (workersDrift && workersBytes === null) {
         throw new Conflict(`resolved Worker configuration is ${workersDrift}: ${this.workersPath}; ${WORKERS_SOURCE_MISSING}`);
@@ -2239,6 +2310,7 @@ export class Setup {
       const launcher = this.launcherBytes();
       const record = {
         workers_hash: workersBytes ? digest(workersBytes) : null,
+        ...(reference && { policy_rules_reference: reference }),
         native: nativeRecord, hooks: hookRecord, codex_hooks: codexHookRecord, codex_trust: codexTrustRecord,
         schema: 2, version: VERSION, release: RELEASE, template_hash: digest(template),
         personal_block: personalBlock !== null ? { hash: digest(personalBlock), text: personalBlock.toString("utf8") } : null,
@@ -2417,8 +2489,7 @@ export class Setup {
     try { [codexOwned, codexHookStatus, codexLists] = this.codexHookPlans(state, new Map(), { status: true }); }
     catch (error) { codexHookStatus = { error: error.message }; }
     const latestRelease = json || internalSetup ? null : latestPublishedRelease();
-    // The native skill lock lacks the installed commit and an independent release copy.
-    const rulesDrift = "unknown";
+    const { commit: rulesCommit, drift: rulesDrift } = this.policyRulesStatus(state, currentWorkers);
     const report = {
       installed_version: state.version, available_version: VERSION,
       installed_release: state.release ?? null, available_release: RELEASE,
@@ -2427,6 +2498,7 @@ export class Setup {
       native_settings: nativeStatus, hooks: hookStatus, codex_hooks: codexHookStatus,
       codex_trust: {},
       resolved_workers: workersStatus,
+      policy_rules_commit: rulesCommit,
       policy_rules_drift: rulesDrift,
       personal_package: { present: present(this.personal), applied_files: state.personal_files,
         ...(personalError ? { error: personalError } : {}) },
@@ -2448,7 +2520,7 @@ export class Setup {
       catch (error) { report.codex_trust_error = error.message; errors.push(new Conflict(`${error.message}; resolve Codex config.toml, then run awb status --json`)); }
     } else report.codex_trust_error = codexHookStatus.error;
     if (bundle !== undefined) {
-      try { this.checkAgents(state, Object.keys(this.desiredAgents({ bundle }))); }
+      try { this.checkAgents(state, Object.keys(this.desiredAgents({ bundle, warn: false }))); }
       catch (error) { report.agents_error = error.message; errors.push(error); }
     }
     if (state.template_hash !== digest(template) || state.version !== VERSION) {
@@ -2469,7 +2541,8 @@ export class Setup {
       else if (workersStatus === "not installed") add("optional", "Resolved Worker configuration", "not installed; orchestrate-harnesses enables Worker configuration");
       else add("action needed", "Resolved Worker configuration", workersStatus,
         workersStatus.startsWith("invalid") ? "resolve the Worker configuration, then run awb install" : "run awb install");
-      add("optional", "Policy rules drift", `${rulesDrift} (installed release reference unavailable)`);
+      add(rulesDrift === "drift" ? "action needed" : "optional", "Policy rules drift",
+        rulesCommit ? `${rulesDrift} (${rulesCommit})` : "unknown (installed commit unavailable)");
       for (const [kind, settings] of Object.entries(nativeStatus)) {
         if (kind === "error") add("action needed", "Native settings", settings, "resolve the configuration, then run awb install");
         else if (typeof settings === "string") {
@@ -2644,14 +2717,7 @@ export class Setup {
     // The installed config may need the refresh before it can be validated.
     this.preflight({ config: false });
     if (!this.isRealHome && !command) throw new Conflict("alternate --home requires --skills-cmd; real-user npx was not invoked; rerun with --skills-cmd COMMAND");
-    let lockFile = path.join(this.home, ".agents/.skill-lock.json");
-    if (this.isRealHome && process.env.XDG_STATE_HOME) {
-      lockFile = path.join(process.env.XDG_STATE_HOME, "skills/.skill-lock.json");
-      // XDG_STATE_HOME may be outside home, but reject symlink traversal there too.
-      inspect(path.resolve(lockFile), path.resolve(process.env.XDG_STATE_HOME));
-    } else {
-      inspect(lockFile, this.home);
-    }
+    const lockFile = this.nativeLockPath();
     if (!present(lockFile)) throw new Conflict("native skills lock is missing; install global skills first, then rerun awb update");
     let names;
     let native;
@@ -2673,7 +2739,7 @@ export class Setup {
     // Skills removed upstream and already deleted locally would make the native update warn every run.
     const stale = names.filter((name) => name !== "workbench-setup" && name !== personalName &&
       !present(path.join(this.home, ".agents/skills", name)));
-    const args = command ? shellSplit(command) : ["npx", "--yes", "skills@1.7.4"];
+    const args = command ? shellSplit(command) : ["npx", "--yes", NATIVE_SKILLS];
     if (!args.length) throw new Conflict("empty skills command; provide an executable command with --skills-cmd");
     this.withLock(() => {
       this.preflight({ config: false });
@@ -3039,7 +3105,10 @@ export async function main(argv = process.argv.slice(2)) {
     else if (args.command === "update") return setup.update(args.skillsCmd);
     else if (args.command === "status") setup.status({ json: args.json, verbose: args.verbose });
     else if (args.command === "trust") setup.trust();
-    else if (args.command === "install") setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup });
+    else if (args.command === "install") {
+      const rulesReference = args.workspace === undefined ? await setup.readRulesReference() : null;
+      setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup, rulesReference });
+    }
     else setup[args.command]();
     if (args.workspace !== undefined) antigravityWorkspace(args.workspace, setup);
     return 0;

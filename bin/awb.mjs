@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { homeEnvironment, notInstalled, npmInvocation, readOperatorConfig, shellSplit } from "../skills/workbench-setup/scripts/cli.mjs";
+import { homeEnvironment, NATIVE_SKILLS, notInstalled, npmInvocation, readOperatorConfig, shellSplit } from "../skills/workbench-setup/scripts/cli.mjs";
 import { runPrune } from "../skills/workbench-setup/scripts/prune.mjs";
 import { runOps } from "../skills/workbench-setup/scripts/ops.mjs";
 import { runEscalate } from "../skills/workbench-setup/scripts/escalate.mjs";
@@ -131,7 +131,7 @@ if (command === "help" || command === "--help" || command === "-h") {
 if (command === "setup") {
   let skillArgs;
   try {
-    skillArgs = skillsCmd ? shellSplit(skillsCmd) : ["npx", "--yes", "skills@1.7.4"];
+    skillArgs = skillsCmd ? shellSplit(skillsCmd) : ["npx", "--yes", NATIVE_SKILLS];
   } catch (error) {
     console.error(`awb: ${error.message}`);
     process.exit(2);
