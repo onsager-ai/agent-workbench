@@ -56,7 +56,7 @@ const CODEX_DIRECT_DELEGATION_MATCHER = "^mcp__t3_code_direct__(delegate_task|t3
 const CODEX_265_COMBINED_MATCHER = "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$";
 const CODEX_HOOK_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegate_task", "mcp__t3_code__t3_thread_send", "mcp__t3_code__t3_thread_launch", "mcp__t3_code__t3_thread_configure", "mcp__t3_code__schedule_task", "mcp__t3_code__create_threads", "mcp__t3_code__watch_pull_request", "mcp__t3_code__preview_.*", "mcp__t3_code__t3_preview_.*", "mcp__t3_code_direct__(preview_|t3_preview_).*", "^apply_patch$",
   CODEX_DIRECT_DELEGATION_MATCHER,
-  "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$",
+  "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$", "^mcp__t3_code__tool_call$",
   ...(windows ? ["^(PowerShell|powershell)$"] : []), "^mcp__t3_code(?:_direct)?__t3_environment_(?:un)?link$"];
 const CODEX_HOOK_LEGACY_MATCHERS = new Set(["Read|Grep|Glob", "mcp__t3_code__t3_thread_(list|read)", CODEX_265_COMBINED_MATCHER]);
 
@@ -324,7 +324,8 @@ function validateWorkerShape(config, { profile = false } = {}) {
   }
   if (has(config, "policy")) {
     keys(config.policy, ["max_auto_rework", "thread_limits", "context", "stop_classifier", "browser", "schedules", "manager_models",
-      "manager_threads", "observer_threads", "manager_model_pairs", "one_shot_jobs", "one_shot_thermal_hosts", "chief_pm", "prompt_triage"], "policy");
+      "manager_threads", "observer_threads", "manager_model_pairs", "one_shot_jobs", "one_shot_thermal_hosts", "chief_pm",
+      "prompt_triage", "inbox_intake"], "policy");
     if (has(config.policy, "prompt_triage") && typeof config.policy.prompt_triage !== "boolean") {
       throw new Conflict("policy.prompt_triage must be a boolean in the base policy");
     }
@@ -342,6 +343,14 @@ function validateWorkerShape(config, { profile = false } = {}) {
       keys(chief, ["environment", "thread"], "policy.chief_pm");
       if (![chief.environment, chief.thread].every((id) => typeof id === "string" && /^\S+$/.test(id))) {
         throw new Conflict("policy.chief_pm requires exact nonblank environment and thread IDs");
+      }
+    }
+    if (has(config.policy, "inbox_intake") && config.policy.inbox_intake !== false) {
+      const intake = config.policy.inbox_intake;
+      keys(intake, ["coordinator"], "policy.inbox_intake");
+      keys(intake.coordinator, ["environment", "thread"], "policy.inbox_intake.coordinator");
+      if (![intake.coordinator.environment, intake.coordinator.thread].every((id) => typeof id === "string" && /^\S+$/.test(id))) {
+        throw new Conflict("policy.inbox_intake.coordinator requires exact nonblank environment and thread IDs");
       }
     }
     if (has(config.policy, "one_shot_thermal_hosts") && !validOneShotThermalHosts(config.policy.one_shot_thermal_hosts)) {
@@ -650,7 +659,7 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
     for (const [name, profile] of Object.entries(profiles)) {
       if (!name) throw new Conflict("profile name must be a nonempty string; assign a name in workers.yml");
       validateWorkerShape(profile, { profile: true });
-      for (const key of ["one_shot_jobs", "one_shot_thermal_hosts"]) {
+      for (const key of ["one_shot_jobs", "one_shot_thermal_hosts", "inbox_intake"]) {
         if (profile.policy && has(profile.policy, key)) {
           throw new Conflict(`policy.${key} belongs in the base policy; move it out of the profile in workers.yml`);
         }
@@ -670,6 +679,10 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
   if (config.version !== 2) throw new Conflict("workers version must be 2; update workers.yml");
   const base = {};
   for (const key of ["defaults", "tiers", "ladder", "policy", "routing"]) if (has(config, key)) base[key] = config[key];
+  const { chief_pm: chief, inbox_intake: intake } = base.policy ?? {};
+  if (intake && (!chief || (chief.environment === intake.coordinator.environment && chief.thread === intake.coordinator.thread))) {
+    throw new Conflict("policy.inbox_intake requires a policy.chief_pm address distinct from its Coordinator");
+  }
   const profiles = {};
   for (const [name, profile] of Object.entries(has(config, "profiles") ? config.profiles : {})) {
     profiles[name] = resolveWorkerConfig(mergeWorkers(base, profile));
@@ -2700,12 +2713,14 @@ const ANTIGRAVITY_WORKSPACE_TOOLS = "write_file|edit_file|create_file|delete_fil
   `schedule|manage_task|manage_subagents|${ANTIGRAVITY_MANAGER_TOOLS}`;
 const ANTIGRAVITY_ENVIRONMENT_TOOLS = "(?:mcp_t3-code_)?t3_environment_(?:un)?link";
 const ANTIGRAVITY_WORKSPACE_AND_T3_TOOLS = `${ANTIGRAVITY_WORKSPACE_TOOLS}|${ANTIGRAVITY_ENVIRONMENT_TOOLS}|t3_thread_send`;
-const ANTIGRAVITY_MATCHER = `^(${ANTIGRAVITY_WORKSPACE_AND_T3_TOOLS}|ask_question)$`;
+const ANTIGRAVITY_ASK_MATCHER = `^(${ANTIGRAVITY_WORKSPACE_AND_T3_TOOLS}|ask_question)$`;
+const ANTIGRAVITY_MATCHER = `^(${ANTIGRAVITY_WORKSPACE_AND_T3_TOOLS}|ask_question|mcp_t3-code_tool_call)$`;
 const OWNED_ANTIGRAVITY_MATCHERS = new Set([
   "run_command", LEGACY_ANTIGRAVITY_MATCHER, LEGACY_ANTIGRAVITY_MANAGER_MATCHER,
   `^(${ANTIGRAVITY_WORKSPACE_TOOLS})$`,
   `^(${ANTIGRAVITY_WORKSPACE_TOOLS}|${ANTIGRAVITY_ENVIRONMENT_TOOLS})$`,
   `^(${ANTIGRAVITY_WORKSPACE_AND_T3_TOOLS})$`,
+  ANTIGRAVITY_ASK_MATCHER,
   ANTIGRAVITY_MATCHER,
 ]);
 

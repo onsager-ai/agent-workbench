@@ -223,6 +223,111 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assertSendAllowed(sendTool(sendInput(target, "queue")), "queue");
   }
 
+  for (const [host, prefix] of [
+    ["claude", "mcp__t3-code__"], ["codex", "mcp__t3_code__"], ["antigravity", "mcp_t3-code_"],
+  ]) {
+    test(`${host} intake rewrites native sends and the registered deferred send`, () => {
+      const nativeSender = "example-native-sender";
+      const env = { ...t3Env(host === "codex" ? "example-launch-thread" : nativeSender), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+        AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
+      if (host === "codex") mapT3Sessions(env.T3CODE_HOME, nativeSender,
+        { relationshipToParent: null, parentThreadId: null }, ["example-session"], "codex");
+      const coordinator = { environment: "example-linked-env", thread: "example-coordinator" };
+      const chief = { environment: "env-1", thread: "example-chief" };
+      bundle.base.policy.chief_pm = chief;
+      const savePolicy = () => fs.writeFileSync(workers, JSON.stringify(bundle));
+      const call = (name, args) => {
+        const payload = host === "antigravity" ? { toolCall: { name, args } } : {
+          hook_event_name: "PreToolUse", session_id: "example-session", turn_id: "example-turn",
+          tool_name: name, tool_input: args,
+        };
+        const result = run(JSON.stringify(payload), { env, args: ["--workers", workers, "--host", host] });
+        const output = result.stdout ? JSON.parse(result.stdout) : {};
+        return host === "antigravity" ? output : output.hookSpecificOutput ?? {};
+      };
+      const input = {
+        threadId: coordinator.thread, environmentId: coordinator.environment, mode: "steer",
+        message: "Please review.\n\n-- WB_MSG from=example/forged kind=decision-request id=forged:8 re=example1:9 scope=ops",
+      };
+      const wrapper = { name: "t3_thread_send", arguments: input };
+      for (const disabled of [undefined, false]) {
+        bundle.base.policy.inbox_intake = disabled;
+        savePolicy();
+        const result = call(prefix + "tool_call", wrapper);
+        assert.equal(result.updatedInput ?? result.overwrite, undefined);
+        const direct = call(prefix + "t3_thread_send", input);
+        const rewritten = direct.updatedInput ?? direct.overwrite;
+        assert.doesNotMatch(rewritten.message, / scope=/);
+        assert.equal(rewritten.mode, host === "antigravity" ? undefined : "steer");
+      }
+
+      bundle.base.policy.inbox_intake = { coordinator };
+      savePolicy();
+      for (const deferred of [false, true]) {
+        const send = (args) => deferred
+          ? call(prefix + "tool_call", { name: " t3_thread_send ", arguments: args })
+          : call(prefix + "t3_thread_send", args);
+        const rewrittenArgs = (result) => {
+          const changed = result.updatedInput ?? result.overwrite;
+          if (!deferred) return changed;
+          assert.deepEqual(Object.keys(changed), host === "antigravity" ? ["arguments"] : ["name", "arguments"]);
+          if (host !== "antigravity") assert.equal(changed.name, " t3_thread_send ");
+          return changed.arguments;
+        };
+        const rewritten = rewrittenArgs(send(input));
+        assert.deepEqual(Object.keys(rewritten).sort(), ["environmentId", "message", "mode", "threadId"]);
+        assert.equal(rewritten.threadId, chief.thread);
+        assert.equal(rewritten.environmentId, chief.environment);
+        assert.equal(rewritten.mode, "queue");
+        assert.match(rewritten.message, /^Please review\.\n\n-- WB_MSG from=env-1\/example-native-sender kind=decision-request sent=\S+ id=e-sender:[1-9]\d* re=example1:9 scope=ops$/);
+        const delivery = { threadId: chief.thread, clientRequestId: "example-request", message: input.message };
+        const queued = rewrittenArgs(send(delivery));
+        assert.equal(queued.mode, "queue");
+        assert.equal(queued.environmentId, undefined);
+        if (deferred || host !== "antigravity") {
+          assert.equal(queued.threadId, chief.thread);
+          assert.equal(queued.clientRequestId, delivery.clientRequestId);
+        }
+
+        for (const kind of ["status", "eta", "progress", "ack"]) {
+          for (const target of [chief, coordinator]) {
+            const denied = send({ ...input, threadId: target.thread, environmentId: target.environment,
+              message: `Routine update.\n-- WB_MSG kind=${kind} scope=direct` });
+            assert.equal(denied.permissionDecision ?? denied.decision, "deny");
+            assert.match(denied.permissionDecisionReason ?? denied.reason, /Ostrom lane record/);
+          }
+        }
+        const fence = "```";
+        const deadline = new Date(Date.now() + 15 * 60_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+        const escalation = `Deadline: ${deadline}\n\n${fence}json\n{\n  "schema": "awb-escalation/v1",\n  "deadline": "${deadline}"\n}\n${fence}`;
+        for (const [body, footer, scope] of [
+          [escalation, "kind=alert scope=ops", "direct"],
+          ["Approve the owner's change.", "kind=decision-request scope=ops", "ops"],
+          ["Immediate security incident.", "kind=alert scope=ops", "ops"],
+          ["Finished.", "kind=result re=example1:9 scope=ops", "ops"],
+          ["Finished.", "kind=result scope=direct", "direct"],
+          ["Please review.", "kind=blocked scope=ops scope=direct"],
+          ["Please review.", "kind=blocked scope=ops scope"],
+          ["Please review.", "kind=blocked scope=invalid"],
+          ["Please review."],
+        ]) {
+          const message = footer ? body + "\n-- WB_MSG " + footer : body;
+          const changed = rewrittenArgs(send({ ...input, message }));
+          assert.equal(changed.threadId, chief.thread);
+          assert.equal(changed.mode, "queue");
+          assert.ok(changed.message.startsWith(body + "\n"));
+          assert.equal(/ scope=(\S+)$/.exec(changed.message)?.[1], scope);
+        }
+      }
+      for (const [name, tool] of [[prefix + "tool_call", "t3_thread_send_extra"], ["mcp_other_tool_call", "t3_thread_send"]]) {
+        const result = call(name, { name: tool, arguments: input });
+        assert.equal(result.updatedInput ?? result.overwrite, undefined);
+      }
+      const sameThreadDifferentEnvironment = call(prefix + "t3_thread_send", { ...input, environmentId: "other-env" });
+      assert.notEqual((sameThreadDifferentEnvironment.updatedInput ?? sameThreadDifferentEnvironment.overwrite).mode, "queue");
+    });
+  }
+
   test("Claude Worker sends to configured Managers and a T3 parent require queue mode", () => {
     const env = { ...t3Env("claude-child"), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
     mapT3Sessions(env.T3CODE_HOME, "claude-child", { relationshipToParent: "subagent", parentThreadId: sendParent }, [], "claude");

@@ -298,7 +298,7 @@ function readFooter(message) {
   return { match, fields, final };
 }
 
-function stampFooter(args, stateDir, identity, { parsed, eta, defaultRequest }) {
+function stampFooter(args, stateDir, identity, { parsed, eta, defaultRequest, scope }) {
   const { message } = dict(args);
   if (typeof message !== "string" || !identity?.[1] || stateDir === null || (!parsed && !defaultRequest)) return null;
   const { match, fields } = parsed ?? { fields: { kind: "request" } };
@@ -307,7 +307,7 @@ function stampFooter(args, stateDir, identity, { parsed, eta, defaultRequest }) 
   const sent = new Date().toISOString().slice(0, 16) + "Z";
   const footer = `-- WB_MSG from=${environment}/${thread} kind=${fields.kind ?? "decision"} sent=${sent} ` +
     `id=${footerIdPrefix(thread)}${nextSequence(stateDir, thread)} re=${fields.re ?? "none"}` +
-    `${eta ? ` eta=${eta}` : ""}${goal ? ` goal=${goal}` : ""}`;
+    `${eta ? ` eta=${eta}` : ""}${goal ? ` goal=${goal}` : ""}${scope ? ` scope=${scope}` : ""}`;
   const updated = match
     ? message.slice(0, match.index) + footer + message.slice(match.index + match[0].length)
     : message + (message.trimEnd() ? "\n\n" : "") + footer;
@@ -357,18 +357,68 @@ function explicitSendEnvironment(input) {
   return typeof input.environmentId === "string" ? input.environmentId.trim() : "";
 }
 
-function chiefInboxBlocks(workers, input, identity, parsed, eta) {
-  if (!workers || typeof input?.threadId !== "string") return false;
-  let chief;
-  try { chief = JSON.parse(fs.readFileSync(workers, "utf8")).base.policy.chief_pm; } catch { return false; }
-  if (!chief || input.threadId.trim() !== chief.thread) return false;
-  const targetEnvironment = explicitSendEnvironment(input) || identity?.[0];
-  if (targetEnvironment !== chief.environment) return false;
+function inboxPolicy(workers) {
+  if (!workers) return {};
+  try { return JSON.parse(fs.readFileSync(workers, "utf8")).base.policy ?? {}; } catch { return {}; }
+}
+
+function targetsInbox(input, identity, inbox) {
+  return Boolean(inbox && typeof input?.threadId === "string" && input.threadId.trim() === inbox.thread &&
+    (explicitSendEnvironment(input) || identity?.[0]) === inbox.environment);
+}
+
+function chiefInboxBlocks(chief, input, identity, parsed, eta) {
+  if (!targetsInbox(input, identity, chief)) return false;
   const footer = parsed?.final ? parsed.fields : undefined;
   if (["decision-request", "blocked", "alert"].includes(footer?.kind)) return false;
   const prefix = footerIdPrefix(chief.thread);
   const correlated = footer?.re?.startsWith(prefix) && /^[1-9]\d*$/.test(footer.re.slice(prefix.length));
   return !(correlated && (footer.kind === "result" || (footer.kind === "status" && eta)));
+}
+
+const DEFERRED_T3_CALL = /^mcp__t3[-_]code__tool_call$/;
+
+function deferredSendArgs(input) {
+  // T3's tool_call trims the name and forwards the arguments object unchanged.
+  if (typeof input?.name === "string" && input.name.trim() === "t3_thread_send" &&
+      isDict(input.arguments)) return input.arguments;
+}
+
+function intakeScope(message, parsed) {
+  if (!parsed?.final || !parsed.match[0].startsWith("-- WB_MSG ") ||
+      [...message.matchAll(/^[ \t]*-- WB_MSG\b/gm)].length !== 1) return undefined;
+  const fields = new Map();
+  for (const token of parsed.match[0].trimEnd().slice("-- WB_MSG ".length).split(/[ \t]+/)) {
+    const field = /^(from|kind|sent|id|re|eta|goal|scope)=(\S+)$/.exec(token);
+    if (!field || fields.has(field[1])) return undefined;
+    fields.set(field[1], field[2]);
+  }
+  const scope = fields.get("scope");
+  if (["ops", "direct"].includes(scope)) return scope;
+}
+
+function evaluateIntake(input, identity, policy, parsed) {
+  const chief = policy.chief_pm;
+  const coordinator = policy.inbox_intake?.coordinator;
+  if (!chief || !coordinator || typeof input.threadId !== "string" || typeof input.message !== "string") return undefined;
+  if (!identity && !explicitSendEnvironment(input) &&
+      [chief.thread, coordinator.thread].includes(input.threadId.trim())) {
+    return { deny: "Could not verify the local T3 environment for this inbox." };
+  }
+  const toChief = targetsInbox(input, identity, chief);
+  if (!toChief && !targetsInbox(input, identity, coordinator)) return undefined;
+
+  if (parsed?.final && ["status", "eta", "progress", "ack"].includes(parsed.fields.kind)) {
+    return { deny: "Record routine status, ETAs, progress, and acknowledgments in your Ostrom lane record." };
+  }
+
+  // The formatter emits the schema first inside a JSON fence. A match can only keep a message direct.
+  const escalation = /^\x60\x60\x60json\r?\n\{\r?\n[ \t]+"schema": "awb-escalation\/v1",/m.test(input.message);
+  // Neither scope nor the result/re fields establish authority, subject, or urgency.
+  // Until T3 supplies trusted evidence, queue all remaining messages directly.
+  const scope = escalation ? "direct" : intakeScope(input.message, parsed);
+  const target = toChief ? {} : { threadId: chief.thread, environmentId: chief.environment };
+  return { scope, changes: { ...target, mode: "queue" } };
 }
 
 function isManagerSendTarget(workers, event, input, targetThread, caller) {
@@ -2591,6 +2641,11 @@ async function main() {
     const normalizedTool = typeof tool === "string" ? tool.replaceAll("-", "_") : tool;
     const canonicalTool = codex && typeof normalizedTool === "string"
       ? normalizedTool.replace(/^mcp__t3_code_direct__/, "mcp__t3_code__") : normalizedTool;
+    const directSend = typeof tool === "string" && tool.endsWith("t3_thread_send");
+    const deferredCall = DEFERRED_T3_CALL.test(tool);
+    const deferredSend = deferredCall && deferredSendArgs(args);
+    const policy = directSend || deferredSend ? inboxPolicy(workers) : {};
+    const wrappedSend = deferredSend && policy.inbox_intake?.coordinator;
     const isSecretRequest = /^(?:mcp__t3_code(?:_direct)?__)?request_secret$/.test(canonicalTool);
     const isEnvironmentLink = /^(?:mcp__t3_code(?:_direct)?__)?t3_environment_(?:un)?link$/.test(canonicalTool);
     if ((isSecretRequest || isEnvironmentLink) &&
@@ -2680,9 +2735,11 @@ async function main() {
       return;
     }
     const workLimit = agy ? 8 : 5;
+    // The new Codex and Antigravity matchers must not start counting other proxy calls.
     if (!decision && mainLoop && !managerState.worker && !workApproved() && typeof tool === "string" &&
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd(), host) &&
-        !isScheduleTask && !COUNT_EXEMPT.test(previewTool ?? (codex ? canonicalTool : tool)) &&
+        !isScheduleTask && !wrappedSend && !(deferredCall && (codex || agy)) &&
+        !COUNT_EXEMPT.test(previewTool ?? (codex ? canonicalTool : tool)) &&
         !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite) &&
         !await isObserverThread(workers, event, thread, agy ? undefined : codex ? "codex" : "claudeAgent")) {
       let escalationOverLimit = false;
@@ -2738,27 +2795,50 @@ async function main() {
       reason = managerGateReason(nativeWindowsShell ? "A shell command outside the Windows read allowlist" :
         "A Bash command that changes files or state", stateFile);
     }
-    if (!decision && typeof tool === "string" && tool.endsWith("t3_thread_send")) {
+    if (!decision && (directSend || wrappedSend)) {
+      const input = wrappedSend ? deferredSend : args;
+      const rewriteSend = (updated, changed, advisory) => {
+        if (wrappedSend) emitUpdate({ ...args, arguments: updated }, { arguments: updated }, advisory);
+        else emitUpdate(updated, changed, advisory);
+      };
       let caller;
       let target;
       const identity = t3Identity();
-      const parsed = readFooter(args?.message);
-      const { eta, advisory } = resolveEta(args?.message, parsed, identity);
-      if (/^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send$/.test(normalizedTool)) {
+      const parsed = readFooter(input?.message);
+      const { eta, advisory } = resolveEta(input?.message, parsed, identity);
+      if (wrappedSend || /^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send$/.test(normalizedTool)) {
         caller = agyThread ?? codexThread;
         if (codex && (sessionEnrolled || !codexTopLevel)) {
           caller = await t3Thread(event.session_id, { sessionDriver: "codex" });
         }
         if (!agy && (!codex || !mainLoop || workerContext)) caller ??= await t3Thread(thread);
+        const intake = isDict(input) ? evaluateIntake(input, identity, policy, parsed) : undefined;
+        if (intake?.deny) {
+          emitPreToolUse("deny", intake.deny, RULE.chiefInbox);
+          return;
+        }
+        if (intake) {
+          const sender = identity && [identity[0], caller?.threadId ?? identity[1]];
+          let stamped;
+          try {
+            stamped = stampFooter({ ...input, ...intake.changes }, path.dirname(workers), sender,
+              { parsed, eta, scope: intake.scope, defaultRequest: true });
+          } catch {
+            // An enabled intake send needs an authoritative sender and message ID.
+          }
+          if (stamped) rewriteSend(stamped, { ...intake.changes, message: stamped.message }, advisory);
+          else emitPreToolUse("deny", "Could not stamp the intake message with its native T3 sender identity.", RULE.chiefInbox);
+          return;
+        }
         const sendingWorker = !mainLoop || workerContext || caller?.relationship === "subagent";
-        target = typeof args?.threadId === "string" ? args.threadId.trim() : "";
-        if (sendingWorker && target && args.mode !== "queue" && isManagerSendTarget(workers, event, args, target, caller)) {
+        target = typeof input?.threadId === "string" ? input.threadId.trim() : "";
+        if (sendingWorker && target && input.mode !== "queue" && isManagerSendTarget(workers, event, input, target, caller)) {
           role = "worker";
           emitPreToolUse("deny", 'Worker sends to a Manager must use mode: "queue" so they never steer a Manager turn ' +
             'or cancel an open question. Retry with mode: "queue".', RULE.workerSendMode);
           return;
         }
-        if (mainLoop && !workerContext && chiefInboxBlocks(workers, args, identity, parsed, eta)) {
+        if (mainLoop && !workerContext && chiefInboxBlocks(policy.chief_pm, input, identity, parsed, eta)) {
           emitPreToolUse("deny", "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, " +
             "kind=result with re in Chief PM's WB_MSG ID format, or kind=status with the same re format and a valid UTC ETA " +
             "(YYYY-MM-DDTHH:MMZ). Record routine status and heartbeats in Ostrom or your own thread.", RULE.chiefInbox);
@@ -2766,9 +2846,9 @@ async function main() {
         }
       }
       const defaultRequest = mainLoop && !workerContext && target &&
-        isManagerSendTarget(workers, event, args, target, caller);
-      const stamped = stampFooter(args, workers ? path.dirname(workers) : null, identity, { parsed, eta, defaultRequest });
-      if (stamped) emitUpdate(stamped, { message: stamped.message }, advisory);
+        isManagerSendTarget(workers, event, input, target, caller);
+      const stamped = stampFooter(input, workers ? path.dirname(workers) : null, identity, { parsed, eta, defaultRequest });
+      if (stamped) rewriteSend(stamped, { message: stamped.message }, advisory);
       else if (agy) emitPreToolUse("allow");
       return;
     }

@@ -105,12 +105,15 @@ test("the installed Claude advisory applies local rules and audits in-scope prom
     assert.equal(await f.submit(input), guard("owner/no-preamble"));
   }
   for (const end of ["", footer() + "\nextra", footer() + "\n" + footer(), footer() + " id=duplicat:1", footer() + " extra=field",
-    footer() + " ", footer().replace("11-25", "02-31"), footer().replace(MESSAGE_ID, "bogus-id:1")]) {
+    footer() + " ", footer().replace("11-25", "02-31"), footer().replace(MESSAGE_ID, "bogus-id:1"),
+    footer() + " scope=ops scope=direct", footer() + " scope=unknown"]) {
     assert.equal(await f.submit(prompt(SAME, STATUS, end)), guard("no-valid-footer"));
   }
   for (const kind of ["decision-request", "blocked", "review-request", "alert", "result"]) {
     assert.equal(await f.submit(prompt(TOOLS, "Noted.", footer(kind))), guard("protected-kind"));
   }
+  assert.equal(await f.submit(prompt(TOOLS, "Noted.", footer("alert") + " scope=ops")), guard("protected-kind"));
+  assert.equal(await f.submit(prompt(TOOLS, "Noted.", footer("status") + " scope=direct")), guard("direct-scope"));
   for (const body of [STATUS, "Status update: all clear", "Noted. Please review.", "Noted.\nPlease review."]) {
     assert.equal(await f.submit(prompt(SAME, body, footer("request"))), guard("no-local-match"));
   }
