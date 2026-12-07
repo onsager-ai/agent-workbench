@@ -1540,7 +1540,8 @@ describe("workbench setup", () => {
     f.installOrchestration();
     const setup = new Setup(f.home);
     const workers = path.join(f.state, "workers.json");
-    const base = fs.readFileSync(setup.models, "utf8").replace(/^  rules:\n(?:^    .*\n)+/m, "");
+    const base = fs.readFileSync(setup.models, "utf8").replaceAll("\r\n", "\n")
+      .replace(/^  rules:\n(?:^    .*\n)+/m, "");
     f.write(setup.models, base);
     const rule = {
       id: "schedule-worker-confirm", action: "schedule.write",
@@ -1581,7 +1582,8 @@ describe("workbench setup", () => {
       source: "onsager-ai/agent-workbench", sourceType: "github",
       skillPath: "skills/orchestrate-harnesses/SKILL.md", ref: "a".repeat(40), skillFolderHash: "c".repeat(40),
     };
-    const base = fs.readFileSync(models, "utf8").replace(/^  rules:\n(?:^    .*\n)+/m, "");
+    const base = fs.readFileSync(models, "utf8").replaceAll("\r\n", "\n")
+      .replace(/^  rules:\n(?:^    .*\n)+/m, "");
     const rule = {
       id: "schedule-worker-confirm", action: "schedule.write",
       when: { senderRole: "worker" }, decide: "ask", reason: "Confirm a Worker schedule change.",
