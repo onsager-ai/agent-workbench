@@ -81,8 +81,15 @@ export async function t3Thread(id, { sessionDriver } = {}) {
     const db = await openT3State();
     if (!db) return undefined;
     try {
+      const hasRuns = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+        .get("orchestration_v2_projection_runs");
+      const activeRun = hasRuns ? `(SELECT min(run_id) FROM orchestration_v2_projection_runs
+        WHERE thread_id = orchestration_v2_projection_threads.thread_id
+          AND status = 'running'
+        HAVING count(*) = 1)` : "NULL";
       const lookup = db.prepare(`
         SELECT thread_id AS threadId,
+               ${activeRun} AS activeRunId,
                json_type(payload_json, '$.lineage') AS lineage,
                json_type(payload_json, '$.lineage.relationshipToParent') AS relationshipType,
                json_extract(payload_json, '$.lineage.relationshipToParent') AS relationship,

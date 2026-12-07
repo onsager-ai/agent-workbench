@@ -2407,7 +2407,10 @@ async function main() {
       if (agyManager) {
         // Hash the prompt and thread separately; neither raw prompts nor paths from IDs go on disk.
         const hash = (value) => crypto.createHash("sha256").update(value).digest("hex");
-        agyTurn = hash(typeof event.lastUserInput === "string" ? event.lastUserInput : "");
+        const prompt = typeof event.lastUserInput === "string" ? event.lastUserInput : "";
+        agyTurn = typeof agyThread?.activeRunId === "string" && agyThread.activeRunId
+          ? hash(JSON.stringify([agyThread.activeRunId, prompt]))
+          : hash(prompt);
         agyStateFile = managerStatePath({ session_id: `antigravity-${hash(thread)}` });
       }
       event = {

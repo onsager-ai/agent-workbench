@@ -3089,7 +3089,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         threads: [manager, child, "thread-other-relation", "thread-no-row", "thread-no-lineage", "thread-no-relationship", "thread-null-lineage"],
       }));
       const db = new DatabaseSync(database);
-      db.exec("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL)");
+      db.exec(`CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL);
+        CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL, ordinal INTEGER NOT NULL)`);
       const insert = db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?)");
       const overlay = path.join(directory, "worker-access.yml");
       fs.writeFileSync(overlay, JSON.stringify({ tiers: {
@@ -3761,6 +3762,28 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.equal(ninth.decision, "deny");
       assert.match(ninth.reason, /The ninth counted work call \(view_file\)/);
       assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
+      assert.deepEqual(antigravity(read, env, { lastUserInput: "Review the next file." }), { decision: "allow" });
+    });
+
+    test("native Antigravity run identity starts a fresh count for repeated prompts", () => {
+      const db = new DatabaseSync(database);
+      const insert = db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?)");
+      insert.run("run-one", manager, "running", 1);
+      insert.run("queued-run", manager, "queued", 2);
+      db.close();
+
+      const read = { name: "view_file", args: { AbsolutePath: "/workspace/file.mjs" } };
+      const prompt = { lastUserInput: "Review this." };
+      for (let i = 0; i < 8; i++) assert.deepEqual(antigravity(read, env, prompt), { decision: "allow" });
+      const ninth = antigravity(read, env, prompt);
+      assert.equal(ninth.decision, "deny");
+      assert.match(ninth.reason, /The ninth counted work call/);
+
+      const update = new DatabaseSync(database);
+      update.prepare("UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = ?").run("run-one");
+      update.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?)").run("run-two", manager, "running", 3);
+      update.close();
+      assert.deepEqual(antigravity(read, env, prompt), { decision: "allow" });
       assert.deepEqual(antigravity(read, env, { lastUserInput: "Review the next file." }), { decision: "allow" });
     });
 
