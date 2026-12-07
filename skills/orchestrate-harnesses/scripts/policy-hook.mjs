@@ -2850,6 +2850,7 @@ async function main() {
         if (!queueInbox) throw error;
       }
       if (updated && needsStamp && target && mainLoop && !workerContext && event.agent_id == null &&
+          caller?.relationship !== "subagent" &&
           identity?.[1] && identity[1] === sender[1] &&
           (input.environmentId === undefined || explicitSendEnvironment(input))) {
         const footer = readFooter(updated.message);

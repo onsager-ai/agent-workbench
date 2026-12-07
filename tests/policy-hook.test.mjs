@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, verify } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import fs from "node:fs";
@@ -232,8 +232,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const env = { ...t3Env(manager), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
         AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
       configureChief(sendChief, [manager]);
-      mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, ["manager-session"], host);
-      mapT3Sessions(env.T3CODE_HOME, worker, { relationshipToParent: "subagent", parentThreadId: manager }, ["worker-session"], host);
+      const driver = host === "claude" ? "claudeAgent" : host;
+      mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, ["manager-session"], driver);
+      mapT3Sessions(env.T3CODE_HOME, worker, { relationshipToParent: "subagent", parentThreadId: manager }, ["worker-session"], driver);
       const enrolment = path.join(env.AGENT_WORKBENCH_STATE_HOME, "agent-workbench");
       fs.mkdirSync(enrolment, { recursive: true });
       fs.writeFileSync(path.join(enrolment, "antigravity-managers.json"), JSON.stringify({ threads: [manager] }));
@@ -420,6 +421,51 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.equal(escalatedMessage.split("\n").slice(0, -1).join("\n"), escalation.split("\n").slice(0, -1).join("\n"));
         assert.match(escalatedMessage, new RegExp(`\\n-- WB_MSG from=env-1/${manager} kind=blocked .* re=${referral}$`));
         assert.deepEqual(escalated, expected({ ...input, ...target, mode: "queue", message: escalatedMessage }));
+      }
+
+      if (!windows) {
+        const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+        const keyFile = path.join(directory, "shadow.pem");
+        fs.writeFileSync(keyFile, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+        fs.writeFileSync(path.join(enrolment, "wb-msg-signing.json"), JSON.stringify({
+          version: 1, enabled: true,
+          bindings: [manager, worker].map((thread) => ({ harness: host, environment: "env-1", thread, key_file: keyFile })),
+        }), { mode: 0o600 });
+        const kid = "ed25519-" + createHash("sha256").update(publicKey.export({ type: "spki", format: "der" })).digest("hex");
+        const assertSigned = ({ wrap, nested, expected }, args, mode) => {
+          const result = call(wrap(args));
+          assert.notEqual(disposition(result), "deny");
+          const update = updates(result);
+          const { message } = nested(update);
+          const signature = / sig_v=1 kid=(ed25519-[0-9a-f]{64}) sig=([\w-]{86})$/.exec(message);
+          assert.ok(signature, "the hook appends a signature to the final stamp");
+          assert.equal(signature[1], kid);
+          stamped({ message: message.slice(0, signature.index) }, manager);
+          const payload = ["awb-wb-msg/v1", args.environmentId ?? "env-1", args.threadId,
+            message.slice(0, message.lastIndexOf(" sig="))].join("\n");
+          assert.equal(verify(null, Buffer.from(payload), publicKey, Buffer.from(signature[2], "base64url")), true);
+          assert.deepEqual(update, expected({ ...args, mode, message }));
+          return message;
+        };
+        configureChief(sendChief, [manager]);
+        const signed = assertSigned(offDirectTransport, localChief, "steer");
+        if (host === "claude") {
+          const receipt = call(direct({ ...localChief, message: signed }), manager, "PostToolUse");
+          assert.equal(receipt.additionalContext, / id=(\S+)/.exec(signed)[1]);
+        }
+        for (const transport of transports) assertSigned(transport, toCoordinator, "steer");
+
+        configureChief(sendChief, [manager], { coordinator });
+        for (const transport of allTransports) {
+          assertSigned(transport, toCoordinator, "queue");
+          const denied = call(transport.wrap({ ...input, message: routineStatus }));
+          assert.equal(disposition(denied), "deny");
+          assert.match(reason(denied), /in your Ostrom lane record/);
+        }
+        const fromWorker = { ...toCoordinator, mode: "queue" };
+        const workerUpdate = updates(call(dispatch(fromWorker), worker, "PreToolUse", host !== "claude"));
+        const workerMessage = stamped(workerUpdate.arguments, worker);
+        assert.deepEqual(workerUpdate, transports[0].expected({ ...fromWorker, message: workerMessage }));
       }
 
       configureChief(sendChief, [manager, coordinator.thread], { coordinator });
@@ -1082,27 +1128,36 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.notEqual(sent(second.updatedInput.message), "2000-01-01T00:00Z");
   });
 
-  test("an enrolled Claude shadow send with an unavailable key keeps legacy stamping", { skip: windows }, () => {
-    const env = { ...t3Env(), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+  test("an unavailable signing key or unknown harness keeps legacy stamping", { skip: windows }, () => {
+    const env = { ...t3Env(), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+      AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
     const thread = env.T3CODE_THREAD_ID;
     const session = "shadow-claude-session";
     mapT3Sessions(env.T3CODE_HOME, thread, { relationshipToParent: null }, [session], "claudeAgent");
-    const state = path.join(directory, "state", "agent-workbench");
+    const state = path.join(env.AGENT_WORKBENCH_STATE_HOME, "agent-workbench");
     fs.mkdirSync(state, { recursive: true });
-    fs.writeFileSync(path.join(state, "wb-msg-signing.json"), JSON.stringify({
-      enabled: true, bindings: [{ harness: "claude", environment: "env-1", thread, key_file: path.join(directory, "missing.pem") }],
-    }), { mode: 0o600 });
+    const keyFile = path.join(directory, "shadow.pem");
+    const { privateKey } = generateKeyPairSync("ed25519");
+    fs.writeFileSync(keyFile, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
     const toolInput = { threadId: "peer", environmentId: "env-2", mode: "auto",
       message: "Done.\n\n-- WB_MSG kind=result re=previous:1 sig_v=1 kid=claimed sig=claimed\n" };
-    const result = invoke(JSON.stringify({
+    const payload = JSON.stringify({
       hook_event_name: "PreToolUse", session_id: session, tool_name: "mcp__t3_code__t3_thread_send", tool_input: toolInput,
-    }), env);
-    const sent = result.updatedInput.message.match(/ sent=(\S+) /)?.[1];
-    assert.ok(Number.isFinite(Date.parse(sent)));
-    assert.deepEqual(result.updatedInput, {
-      ...toolInput, message: `Done.\n\n-- WB_MSG from=env-1/${thread} kind=result sent=${sent} id=${thread.slice(-8)}:1 re=previous:1\n`,
     });
-    assert.equal(result.permissionDecision, undefined);
+    for (const [index, [harness, key_file]] of [["claude", path.join(directory, "missing.pem")], ["unknown", keyFile]].entries()) {
+      fs.writeFileSync(path.join(state, "wb-msg-signing.json"), JSON.stringify({
+        version: 1, enabled: true, bindings: [{ harness, environment: "env-1", thread, key_file }],
+      }), { mode: 0o600 });
+      const { stdout } = run(payload, { env, args: ["--workers", workers, "--host", harness] });
+      const result = JSON.parse(stdout).hookSpecificOutput;
+      const sent = result.updatedInput.message.match(/ sent=(\S+) /)?.[1];
+      assert.ok(Number.isFinite(Date.parse(sent)));
+      assert.deepEqual(result.updatedInput, {
+        ...toolInput,
+        message: `Done.\n\n-- WB_MSG from=env-1/${thread} kind=result sent=${sent} id=${thread.slice(-8)}:${index + 1} re=previous:1\n`,
+      });
+      assert.equal(result.permissionDecision, undefined);
+    }
   });
 
   test("successful Claude send reports only the final locally stamped WB_MSG ID", () => {

@@ -12,7 +12,8 @@ const stamped = " \tRésumé\r\n  second line\r\n\r\n-- WB_MSG from=source-env/s
   "sent=2026-12-07T13:00Z id=e-thread:2 re=previous:1 eta=2026-12-07T14:00Z goal=example\n\n";
 const binding = { harness: "claude", environment: sender[0], thread: sender[1] };
 const manager = { threadId: sender[1], lineage: "object", relationshipType: "null" };
-const posix = typeof process.geteuid === "function" && fs.constants.O_NOFOLLOW !== undefined;
+const posix = typeof process.geteuid === "function" &&
+  fs.constants.O_NOFOLLOW !== undefined && fs.constants.O_NONBLOCK !== undefined;
 
 function settings(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "awb-wb-msg-"));
@@ -21,9 +22,10 @@ function settings(t) {
   const config = path.join(directory, "wb-msg-signing.json");
   const localBinding = { ...binding, key_file: keyFile };
   return {
+    config,
     keyFile,
-    write: (enabled = true, bindings = [localBinding]) =>
-      fs.writeFileSync(config, JSON.stringify({ enabled, bindings }), { mode: 0o600 }),
+    write: (overrides = {}) => fs.writeFileSync(config,
+      JSON.stringify({ version: 1, enabled: true, bindings: [localBinding], ...overrides }), { mode: 0o600 }),
     options: {
       stateDirectory: directory, harness: binding.harness, sender, recipient,
       footerEnd: stamped.trimEnd().length, observeCaller: () => manager,
@@ -35,8 +37,8 @@ test("WB_MSG v1 signs the delivered UTF-8 text, all stamped fields, and the dest
   const { write, options, keyFile } = settings(t);
   write();
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-  const readKey = (file) => file === keyFile ? privateKey : undefined;
-  const signed = await shadowSignWbMsg(stamped, { ...options, readKey });
+  fs.writeFileSync(keyFile, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+  const signed = await shadowSignWbMsg(stamped, options);
   const spki = publicKey.export({ type: "spki", format: "der" });
   const kid = "ed25519-" + createHash("sha256").update(spki).digest("hex");
   const signature = signed.match(/ sig=([\w-]{86})\n\n$/)?.[1];
@@ -56,20 +58,26 @@ test("WB_MSG v1 signs the delivered UTF-8 text, all stamped fields, and the dest
     assert.equal(verifies(payload.replace(original, changed)), false, original);
   }
   const oversized = "a".repeat(120_000 - stamped.trim().length) + stamped.trim();
-  assert.equal(await shadowSignWbMsg(oversized, { ...options, footerEnd: oversized.length, readKey }), oversized);
+  assert.equal(await shadowSignWbMsg(oversized, { ...options, footerEnd: oversized.length }), oversized);
 });
 
 test("WB_MSG shadow failures preserve the stamp byte for byte", { skip: !posix }, async (t) => {
   const { write, options, keyFile } = settings(t);
-  const assertUnsigned = async (overrides = {}) => {
-    let reads = 0;
-    const readKey = () => { reads += 1; };
-    assert.equal(await shadowSignWbMsg(stamped, { ...options, readKey, ...overrides }), stamped);
-    assert.equal(reads, 0);
-  };
+  const { privateKey } = generateKeyPairSync("ed25519");
+  fs.writeFileSync(keyFile, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+  const assertUnsigned = async (overrides = {}) =>
+    assert.equal(await shadowSignWbMsg(stamped, { ...options, ...overrides }), stamped);
+  const localBinding = { ...binding, key_file: keyFile };
   await assertUnsigned();
-  write(false);
-  await assertUnsigned();
+  for (const config of [
+    { enabled: false }, { version: undefined }, { version: 2 }, { version: "1" },
+    { bindings: [localBinding, localBinding] }, { bindings: [{ ...localBinding, key_file: "relative.pem" }] },
+  ]) {
+    write(config);
+    await assertUnsigned();
+  }
+  write({ bindings: [{ ...localBinding, harness: "unknown" }] });
+  await assertUnsigned({ harness: "unknown" });
   write();
   await assertUnsigned({ harness: "codex" });
   await assertUnsigned({ sender: ["another-env", sender[1]] });
@@ -77,11 +85,52 @@ test("WB_MSG shadow failures preserve the stamp byte for byte", { skip: !posix }
   await assertUnsigned({ observeCaller: () => { throw new Error("observation unavailable"); } });
   await assertUnsigned({ observeCaller: () => ({ ...manager, threadId: "other" }) });
   await assertUnsigned({ observeCaller: () => ({ ...manager, relationshipType: "text" }) });
-  const localBinding = { ...binding, key_file: keyFile };
-  write(true, [localBinding, localBinding]);
-  await assertUnsigned();
+});
+
+test("WB_MSG rejects unsafe or invalid files with an exact stamp fallback", { skip: !posix }, async (t) => {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const pem = privateKey.export({ type: "pkcs8", format: "pem" });
+  const ec = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" });
+  for (const [kind, limit] of [["config", 64 * 1024], ["keyFile", 16 * 1024]]) {
+    for (const shape of ["missing", "empty", "malformed", "oversized", "directory", "symlink", "wrong mode",
+      ...(kind === "keyFile" ? ["public key", "wrong algorithm"] : [])]) {
+      await t.test(`${kind}: ${shape}`, async (t) => {
+        const fixture = settings(t);
+        fixture.write();
+        fs.writeFileSync(fixture.keyFile, pem, { mode: 0o600 });
+        const file = fixture[kind];
+        if (shape === "missing") fs.unlinkSync(file);
+        if (shape === "empty") fs.truncateSync(file, 0);
+        if (shape === "malformed") fs.writeFileSync(file, "invalid");
+        if (shape === "oversized") {
+          // Keep otherwise valid input that the parsers accept with trailing spaces.
+          fs.appendFileSync(file, " ".repeat(limit));
+        }
+        if (shape === "directory" || shape === "symlink") {
+          fs.renameSync(file, file + ".original");
+          if (shape === "directory") fs.mkdirSync(file, { mode: 0o700 });
+          else fs.symlinkSync(file + ".original", file);
+        }
+        if (shape === "wrong mode") fs.chmodSync(file, 0o640);
+        if (shape === "public key") fs.writeFileSync(file, publicKey.export({ type: "spki", format: "pem" }));
+        if (shape === "wrong algorithm") fs.writeFileSync(file, ec);
+        assert.equal(await shadowSignWbMsg(stamped, fixture.options), stamped);
+      });
+    }
+  }
+});
+
+test("WB_MSG config reads stay bounded after a file grows past the stat size", { skip: !posix }, async (t) => {
+  const { config, keyFile, write, options } = settings(t);
   write();
+  const { privateKey } = generateKeyPairSync("ed25519");
+  fs.writeFileSync(keyFile, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+  const statFile = fs.fstatSync;
+  const stat = t.mock.method(fs, "fstatSync", (fd) => {
+    const result = statFile(fd);
+    fs.appendFileSync(config, " ".repeat(64 * 1024));
+    return result;
+  }, { times: 1 });
   assert.equal(await shadowSignWbMsg(stamped, options), stamped);
-  fs.writeFileSync(keyFile, "invalid PEM", { mode: 0o600 });
-  assert.equal(await shadowSignWbMsg(stamped, options), stamped);
+  assert.equal(stat.mock.callCount(), 1);
 });
