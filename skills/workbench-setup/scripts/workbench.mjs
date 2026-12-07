@@ -31,7 +31,7 @@ const { parse: parseToml } = await import("../vendor/smol-toml/index.js");
 
 export const VERSION = "1";
 // Agent Workbench release; tests keep it equal to package.json.
-export const RELEASE = "0.2.72";
+export const RELEASE = "0.2.73";
 const SOURCE = "onsager-ai/agent-workbench";
 const RULES_SKILL = "orchestrate-harnesses";
 const RULES_SOURCE_DIR = `skills/${RULES_SKILL}`;
