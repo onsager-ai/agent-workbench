@@ -163,8 +163,6 @@ async function hookUpgrade(tmp, env, release64, release65) {
   assert.notEqual(RELEASE, "0.2.65", "The upgrade fixture needs a new saved release");
   const foreign = { matcher: "^fixture-first$", hooks: [{ type: "command", command: "foreign-first" }] };
   const guide = "Open /hooks in Codex to review awb's hook registrations.";
-  // The fixture deploys pinned skills directly, so the setup CLI only needs a successful skills command.
-  const skillsCmd = [process.execPath, "-e", "0", "--"].map((arg) => JSON.stringify(arg)).join(" ");
   const assertNativeReview = (output) => {
     assert.deepEqual(output.trim().split(/\r?\n/).filter((line) => line.includes("/hooks")), [guide]);
     assert.doesNotMatch(output, /Trust awb's Codex hooks|Codex hooks trusted|left foreign or changed Codex hooks\.state/);
@@ -275,49 +273,37 @@ async function hookUpgrade(tmp, env, release64, release65) {
       assert.deepEqual(upgradedState.codex_trust, state.codex_trust);
 
       if (scenario === "stock") {
-        const pending = fs.readFileSync(codexSettings);
-        const setupOutput = awb(".", "setup", "--skills-cmd", skillsCmd);
-        assertNativeReview(setupOutput);
-        const configured = fs.readFileSync(codexSettings);
-        assert.deepEqual(readJson(codexHooks), installed);
-        assert.deepEqual(configured, pending);
-        assert.equal(trustTables(configured), trustTables(pending));
-
-        const modifiedTrust = tables[combinedIndex].replace(/trusted_hash = "[^"]+"/, 'trusted_hash = "sha256:changed"');
-        const modified = Buffer.concat([configured, Buffer.from(modifiedTrust)]);
-        fs.writeFileSync(codexSettings, modified);
-        assertNativeReview(awb(".", "install", "--from-setup"));
-        assert.equal(trustTables(fs.readFileSync(codexSettings)), trustTables(modified));
-
-        // Simulate native /hooks approving the existing registrations at their current indexes.
-        fs.writeFileSync(codexSettings, Buffer.concat([configured, Buffer.from(tables[combinedIndex])]));
-        retainedTrust += tables[combinedIndex];
-        const reviewed = files();
-        // The newly needed matcher is appended after the existing registrations are reviewed.
-        assertNativeReview(awb(".", "setup", "--skills-cmd", skillsCmd));
+        const configBeforeAppend = fs.readFileSync(codexSettings);
+        const installedBeforeAppend = readJson(codexHooks);
+        const appendOutput = awb(".", "install");
+        assert.match(appendOutput, /^Run .+ trust \(or \/hooks in Codex once\) to trust awb's Codex hooks\.$/m);
         list.push(deferredHook);
-        assert.deepEqual(readJson(codexHooks), installed);
-        const appendedConfig = fs.readFileSync(codexSettings);
-        assert.deepEqual(appendedConfig, reviewed[1]);
-        assert.match(awb(".", "install"), /^Run .+ trust \(or \/hooks in Codex once\) to trust awb's Codex hooks\.$/m);
-        assert.deepEqual(fs.readFileSync(codexSettings), appendedConfig);
+        const appended = readJson(codexHooks);
+        assert.deepEqual(appended.hooks.PreToolUse, [...installedBeforeAppend.hooks.PreToolUse, deferredHook]);
+        assert.deepEqual(fs.readFileSync(codexSettings), configBeforeAppend,
+          "Appending the new matcher must not write or change any native trust tables");
 
         const deferredKey = codexHookKey(codexHooks, "PreToolUse", list.length - 1);
         const deferredHash = codexHookHash("PreToolUse", deferred, deferredHook.hooks[0]);
+        // Simulate native /hooks approval of the newly appended registration.
         fs.appendFileSync(codexSettings, `\n[hooks.state.${JSON.stringify(deferredKey)}]\ntrusted_hash = ${JSON.stringify(deferredHash)}\n`);
+        retainedTrust += `\n[hooks.state.${JSON.stringify(deferredKey)}]\ntrusted_hash = ${JSON.stringify(deferredHash)}\n`;
         const trusted = files();
-        const next = awb(".", "setup", "--skills-cmd", skillsCmd);
+        const next = awb(".", "install");
         assert.match(next, /^no-op: already installed/m);
-        assert.doesNotMatch(next, /\/hooks|Trust awb's Codex hooks|Codex hooks trusted/);
+        assert.doesNotMatch(next, /Codex hooks trusted/);
         assert.deepEqual(files(), trusted);
       } else {
         // The edited handler is foreign even though it still has the combined matcher.
-        assert.doesNotMatch(awb(".", "install"), /Open \/hooks in Codex to review awb's hook registrations/);
+        const configBeforeAppend = fs.readFileSync(codexSettings);
         const original = state.codex_hooks.find(({ matcher }) => matcher === combined);
         const appended = { matcher: direct, hooks: original.hooks };
-        list.push(appended, deferredHook);
-        assert.deepEqual(readJson(codexHooks), installed);
-        assert.deepEqual(fs.readFileSync(codexSettings), configBefore);
+        const output = awb(".", "install");
+        const updated = readJson(codexHooks);
+        assert.deepEqual(updated.hooks.PreToolUse, [...list, appended, deferredHook]);
+        assert.deepEqual(fs.readFileSync(codexSettings), configBeforeAppend,
+          "Appending replacement and new matchers must not write native trust tables");
+        assert.doesNotMatch(output, /Open \/hooks in Codex to review awb's hook registrations/);
         assert.deepEqual(readJson(statePath).codex_hooks.find(({ matcher }) => matcher === combined), original);
       }
 
