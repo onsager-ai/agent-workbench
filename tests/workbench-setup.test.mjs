@@ -1552,9 +1552,10 @@ describe("workbench setup", () => {
     f.run("install");
     assert.equal(f.json(workers).base.policy.rules, undefined);
     setRules([rule]);
-    f.run("install");
+    f.run("install", ["--antigravity", "--workspace", f.temporary]);
     assert.deepEqual(f.json(workers).base.policy.rules, [rule]);
     assert.deepEqual(f.json(workers).profiles.codex.policy.rules, [rule]);
+    assert.deepEqual(JSON.parse(f.run("workers").stdout).policy.rules, [rule]);
     assert.equal(status().policy_rules_drift, "unknown");
 
     f.write(f.overridePath, JSON.stringify({ policy: { max_auto_rework: 0 } }));
@@ -1623,14 +1624,23 @@ process.exitCode = ${exit};
     assert.equal(f.stateJson().policy_rules_reference, undefined);
     assert.ok(!fs.existsSync(calls));
 
+    const missingCommit = "d".repeat(40);
+    skill.commit = missingCommit;
+    f.write(lockFile, JSON.stringify(lock));
+    run("install");
+    assert.deepEqual(status(), [missingCommit, "unknown"]);
+    assert.equal(f.stateJson().policy_rules_reference, undefined);
+
     skill.commit = firstCommit;
     f.write(lockFile, JSON.stringify(lock));
     assert.deepEqual(status(), [firstCommit, "unknown"]);
     f.write(models, remote[nextCommit]);
     run("install");
     assert.deepEqual(status(), [firstCommit, "unknown"]);
-    f.write(models, remote[firstCommit]);
-    run("install");
+    const skillsCmd = setSource(firstCommit, remote[firstCommit]);
+    const setup = spawnSync(process.execPath, [path.join(ROOT, "bin/awb.mjs"), "--home", f.home,
+      "setup", "--skills-cmd", skillsCmd], { encoding: "utf8", env: { ...process.env, XDG_CONFIG_HOME: "", ...env } });
+    assert.equal(setup.status, 0, setup.stdout + setup.stderr);
     assert.deepEqual(status(), [firstCommit, "match"]);
     assert.deepEqual(f.stateJson().policy_rules_reference, { commit: firstCommit, rules: [rule] });
 
@@ -1646,13 +1656,21 @@ process.exitCode = ${exit};
     assert.deepEqual(status(), [firstCommit, "drift"]);
     run("install");
     assert.deepEqual(status(), [firstCommit, "drift"]);
-    assert.equal(fs.readFileSync(calls, "utf8"), `${urls(firstCommit)}\n${urls(firstCommit)}\n`);
+    const installCalls = [missingCommit, firstCommit, firstCommit].map(urls);
+    assert.deepEqual(fs.readFileSync(calls, "utf8").trimEnd().split("\n"), installCalls);
 
     const savedReference = f.stateJson().policy_rules_reference;
     const failed = setSource(nextCommit, remote[nextCommit], 7);
     assert.match(run("update", ["--skills-cmd", failed], false).stderr, /native skills update failed/);
     assert.deepEqual(f.stateJson().policy_rules_reference, savedReference);
     assert.deepEqual(status(), [nextCommit, "unknown"]);
+    assert.deepEqual(fs.readFileSync(calls, "utf8").trimEnd().split("\n"), installCalls);
+
+    const installed = f.json(workers);
+    const invalidUpdate = setSource(nextCommit, rulesYaml({ ...nextRule, when: {} }));
+    assert.match(run("update", ["--skills-cmd", invalidUpdate], false).stderr, /policy\.rules.*nonempty mapping/);
+    assert.deepEqual(f.stateJson().policy_rules_reference, savedReference);
+    assert.deepEqual(f.json(workers), installed);
 
     const updated = setSource(nextCommit, remote[nextCommit]);
     run("update", ["--skills-cmd", updated]);

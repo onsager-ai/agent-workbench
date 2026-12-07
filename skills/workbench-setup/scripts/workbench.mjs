@@ -318,7 +318,7 @@ function keys(value, allowed, where) {
 const positive = (value) => typeof value === "number" && Number.isFinite(value) && value > 0;
 const nonEmptyString = (value) => typeof value === "string" && value !== "";
 
-function validateWorkerShape(config, { profile = false, distributedBase = false } = {}) {
+function validateWorkerShape(config, { profile = false, allowRules = false } = {}) {
   keys(config, profile ? ["defaults", "tiers", "ladder", "policy", "routing"] :
     ["version", "defaults", "tiers", "ladder", "policy", "routing", "profiles", "profile", "select"], "workers");
   if (has(config, "defaults")) keys(config.defaults, ["effort", "timeout_s", "budget_usd"], "defaults");
@@ -337,7 +337,7 @@ function validateWorkerShape(config, { profile = false, distributedBase = false 
       "manager_threads", "observer_threads", "manager_model_pairs", "one_shot_jobs", "one_shot_thermal_hosts", "chief_pm",
       "prompt_triage", "inbox_intake", "rules"], "policy");
     if (has(config.policy, "rules")) {
-      if (!distributedBase) throw new Conflict("policy.rules belongs in the distributed base workers.yml");
+      if (!allowRules) throw new Conflict("policy.rules belongs in the distributed base workers.yml");
       try { validateRules(config.policy.rules); }
       catch (error) { throw new Conflict(`policy.rules: ${error.message}; correct the distributed workers.yml`); }
     }
@@ -502,8 +502,8 @@ function validateWorkerShape(config, { profile = false, distributedBase = false 
   }
 }
 
-export function resolveWorkerConfig(config) {
-  validateWorkerShape(config, { profile: true });
+export function resolveWorkerConfig(config, { allowRules = false } = {}) {
+  validateWorkerShape(config, { profile: true, allowRules });
   const defaults = config.defaults ?? {};
   if (!nonEmptyString(defaults.effort)) throw new Conflict("defaults.effort must be a nonempty string; set it in workers.yml");
   if (!isInt(defaults.timeout_s) || defaults.timeout_s <= 0) throw new Conflict("defaults.timeout_s must be a positive integer; set it in workers.yml");
@@ -667,7 +667,7 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
         if (!(error instanceof Conflict)) throw error;
         throw new Conflict(`${file}: ${error.message}`);
       }
-    } else validateWorkerShape(config, { distributedBase });
+    } else validateWorkerShape(config, { allowRules: distributedBase });
     if (has(config, "version") && config.version !== 2) throw new Conflict(`${file}: version must be 2; correct the file and rerun the command`);
     const profiles = has(config, "profiles") ? config.profiles : {};
     keys(profiles, profiles, "profiles");
@@ -699,8 +699,9 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
     throw new Conflict("policy.inbox_intake requires a policy.chief_pm address distinct from its Coordinator");
   }
   const profiles = {};
+  // Each input was validated before merging, so any inherited rules came from the distributed base.
   for (const [name, profile] of Object.entries(has(config, "profiles") ? config.profiles : {})) {
-    profiles[name] = resolveWorkerConfig(mergeWorkers(base, profile));
+    profiles[name] = resolveWorkerConfig(mergeWorkers(base, profile), { allowRules: true });
   }
   const selected = config.profile ?? null;
   if (selected !== null && (typeof selected !== "string" || !has(profiles, selected))) {
@@ -721,7 +722,7 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
     }
     resolvedRules.push({ path: resolvePath(rulePath), profile: rule.profile });
   }
-  return { base: resolveWorkerConfig(base), profiles, profile: selected, select: resolvedRules };
+  return { base: resolveWorkerConfig(base, { allowRules: true }), profiles, profile: selected, select: resolvedRules };
 }
 
 export function effectiveWorkers(bundle, cwd) {
