@@ -14,13 +14,13 @@ export function readOperatorConfig(home) {
   const file = operatorConfigPath(home);
   let config;
   try {
-    const info = fs.lstatSync(file);
+    const info = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!info) return {};
     if (!info.isFile() || (process.getuid && info.uid !== process.getuid())) {
       throw new Conflict("operator.json must be a regular file owned by the current user");
     }
     config = JSON.parse(fs.readFileSync(file, "utf8"));
   } catch (error) {
-    if (error.code === "ENOENT") return {};
     if (error instanceof Conflict) throw error;
     throw new Conflict("cannot read operator.json as JSON");
   }
@@ -32,7 +32,7 @@ export function readOperatorConfig(home) {
     throw new Conflict("operator.json personalSkill must be a lowercase skill name");
   }
   if (config.thermalHosts !== undefined && (!Array.isArray(config.thermalHosts) ||
-      config.thermalHosts.some((host) => typeof host !== "string" || !/^[a-z0-9][a-z0-9-]*$/.test(host)))) {
+      config.thermalHosts.some((host) => typeof host !== "string" || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(host)))) {
     throw new Conflict("operator.json thermalHosts must be a list of short hostnames");
   }
   return config;

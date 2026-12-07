@@ -15,11 +15,6 @@ const absolutePath = (value) => validArgument(value) && path.isAbsolute(value);
 const exactText = (value, pattern) => typeof value === "string" && value === value.trim() && pattern.test(value);
 const modulePath = fileURLToPath(import.meta.url);
 const thermal = fileURLToPath(new URL("./thermal", import.meta.url));
-function thermalGateRequired(home, host) {
-  const { thermalHosts } = readOperatorConfig(home);
-  if (!thermalHosts) throw new Error("set thermalHosts in operator.json before running one-shot jobs");
-  return thermalHosts.includes(host);
-}
 
 export function validOneShotJob(job) {
   if (!job || !exactText(job.id, JOB_ID) || !exactText(job.host, SHORT_HOST) ||
@@ -53,14 +48,14 @@ export async function authorizedOneShot(file, id, { host = shortHost(), now = Da
   }
 }
 
-export function runOnceArguments(job, home) {
+export function runOnceArguments(job, home, thermalRequired = false) {
   const encoded = Buffer.from(JSON.stringify(job)).toString("base64url");
   return ["--user", "--wait", "--pipe", "--collect", "--expand-environment=no",
     `--unit=${unitName(job.id)}`, "--service-type=oneshot",
     `--property=CPUQuota=${job.cpu_quota_percent}%`, "--property=Nice=19",
     `--property=TimeoutStartSec=${job.timeout_s}s`, "--property=TimeoutStartFailureMode=kill",
     "--property=TimeoutStopSec=2s", "--property=KillMode=control-group", "--property=Restart=no",
-    "--", process.execPath, modulePath, encoded, home];
+    "--", process.execPath, modulePath, ...(thermalRequired ? ["--thermal"] : []), encoded, home];
 }
 
 export function runOnceCommand(args, home) {
@@ -73,6 +68,18 @@ export function runOnceCommand(args, home) {
   return 64;
 }
 
+const claimPath = (home, id) => path.join(workbenchStateDir(home), "one-shot-claims", id);
+
+function claimJob(home, id) {
+  const claim = claimPath(home, id);
+  try {
+    fs.mkdirSync(path.dirname(claim), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(claim, { mode: 0o700 });
+  } catch (error) {
+    throw new Error(error.code === "EEXIST" ? "job already claimed" : "could not claim job");
+  }
+}
+
 export async function runOnce(id, home, { launch = spawnSync, host = shortHost() } = {}) {
   const state = workbenchStateDir(home);
   const job = await authorizedOneShot(path.join(state, "workers.json"), id, { host });
@@ -80,22 +87,20 @@ export async function runOnce(id, home, { launch = spawnSync, host = shortHost()
     console.error("awb ops run-once: no active job for this host and T3 Worker");
     return 1;
   }
+  let thermalRequired;
   try {
-    thermalGateRequired(home, job.host);
+    thermalRequired = readOperatorConfig(home).thermalHosts?.includes(job.host) ?? false;
+    // Gated jobs claim inside the unit after admission. Keep the same atomic
+    // claim there, and avoid starting another unit for an already-used ID.
+    if (thermalRequired && fs.existsSync(claimPath(home, job.id))) throw new Error("job already claimed");
+    if (!thermalRequired) claimJob(home, job.id);
   } catch (error) {
     console.error(`awb ops run-once: ${error.message}`);
     return 1;
   }
-  const claims = path.join(state, "one-shot-claims");
-  try {
-    fs.mkdirSync(claims, { recursive: true, mode: 0o700 });
-    fs.mkdirSync(path.join(claims, job.id), { mode: 0o700 });
-  } catch (error) {
-    console.error(error.code === "EEXIST" ? "awb ops run-once: job already claimed"
-      : "awb ops run-once: could not claim job");
-    return 1;
-  }
-  const result = launch("/usr/bin/systemd-run", runOnceArguments(job, home), { stdio: ["ignore", "inherit", "inherit"] });
+  const result = launch("/usr/bin/systemd-run", runOnceArguments(job, home, thermalRequired), {
+    stdio: ["ignore", "inherit", "inherit"],
+  });
   if (result.error || result.status === null) {
     console.error("awb ops run-once: systemd job failed to start or the foreground waiter was interrupted");
     return 1;
@@ -110,7 +115,7 @@ export function quotaEnforced(cpuMax, percent) {
   return positiveInteger(quota) && positiveInteger(period) && (100 * quota) / period <= percent;
 }
 
-function runInCgroup(encoded, home, afterThermal = false) {
+function runInCgroup(encoded, home, thermalPhase) {
   const job = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
   if (!validOneShotJob(job) || job.host !== shortHost() || Date.parse(job.expires_at) <= Date.now()) {
     throw new Error("registered job is invalid, expired, or for a different host");
@@ -125,7 +130,8 @@ function runInCgroup(encoded, home, afterThermal = false) {
   delete env.THERMAL_SYSFS;
   delete env.THERMAL_SETTLE_SECONDS;
   // Repeat the expiry and cgroup checks after the thermal gate's admission wait.
-  const argv = thermalGateRequired(home, job.host) && !afterThermal
+  if (thermalPhase === "--after-thermal") claimJob(home, job.id);
+  const argv = thermalPhase === "--thermal"
     ? ["/bin/sh", thermal, "gate", "--max-seconds", String(job.timeout_s), "--",
       process.execPath, modulePath, "--after-thermal", encoded, home]
     : job.argv;
@@ -136,7 +142,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === modulePath) {
   try {
     const [first, second, third] = process.argv.slice(2);
     if (isRunOnceHelp(first)) process.exitCode = runOnceCommand([first]);
-    else if (first === "--after-thermal") runInCgroup(second, third, true);
+    else if (first === "--thermal" || first === "--after-thermal") runInCgroup(second, third, first);
     else runInCgroup(first, second);
   } catch (error) {
     console.error(`awb ops run-once: ${error.message}`);

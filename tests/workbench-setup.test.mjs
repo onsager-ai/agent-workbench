@@ -1081,7 +1081,7 @@ describe("workbench setup", () => {
         (repaired ? `fs.writeFileSync(${JSON.stringify(personal)}, "defaults: {timeout_s: 800}\\n");\n` : ""));
       const before = read(path.join(f.state, "workers.json"));
       const result = f.run("update", ["--skills-cmd", command], repaired);
-      assert.deepEqual(f.json(log), ["update", "host-ops", "example-workbench", "workbench-setup", "-g", "-y"]);
+      assert.deepEqual(f.json(log), ["update", "example-workbench", "host-ops", "workbench-setup", "-g", "-y"]);
       if (repaired) {
         assert.equal(f.json(path.join(f.state, "workers.json")).base.defaults.timeout_s, 800);
       } else {
@@ -1458,8 +1458,8 @@ describe("workbench setup", () => {
   test("personal worker fragments reject forbidden keys and invalid list entries", () => {
     const f = new Fixture();
     f.installOrchestration();
-    const setup = new Setup(f.home);
     const fragment = f.personalFile("workers.d/example.yml");
+    const setup = new Setup(f.home);
     for (const [config, expected] of [
       [{ profiles: {}, policy: {} }, /unknown keys.*profiles/],
       [{ tiers: {}, policy: {} }, /unknown keys.*tiers/],
@@ -1485,10 +1485,10 @@ describe("workbench setup", () => {
   test("personal worker fragments reject duplicate identities and identify both files", () => {
     const f = new Fixture();
     f.installOrchestration();
-    const setup = new Setup(f.home);
     const personal = f.personalFile("workers.yml");
     const first = f.personalFile("workers.d/a.yml");
     const last = f.personalFile("workers.d/z.yml");
+    const setup = new Setup(f.home);
     const thread = "example-thread";
     const pair = { thread, model: "example/model" };
     const schedule = { thread, name: "Daily check", task_id: "example-task", schedule: { type: "fixed_time", timeOfDay: "09:00" } };
@@ -1517,9 +1517,9 @@ describe("workbench setup", () => {
   test("personal worker fragments refuse symlinks that escape the personal skill", (t) => {
     const f = new Fixture();
     f.installOrchestration();
-    const setup = new Setup(f.home);
     const outside = path.join(f.temporary, "outside.yml");
     const fragment = f.personalFile("workers.d/linked.yml");
+    const setup = new Setup(f.home);
     f.write(outside, "policy: {}\n");
     fs.mkdirSync(path.dirname(fragment), { recursive: true });
     try {

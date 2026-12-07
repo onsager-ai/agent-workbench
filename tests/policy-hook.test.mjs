@@ -3075,6 +3075,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         });
         assert.match(JSON.parse(result.stdout).hookSpecificOutput.permissionDecisionReason, expected);
       }
+      fs.mkdirSync(personal, { recursive: true });
+      const legacyBundle = { ...bundle };
+      delete legacyBundle.personalPolicyPaths;
+      fs.writeFileSync(workers, JSON.stringify(legacyBundle));
+      assert.match(shell(`cd ${shellQuote(personal)} && printf x > workers.yml`).reason, expected);
+      assert.match(shell(`cd ${shellQuote(personal)} && rm automations.d/*.yml`).reason, expected);
     });
 
     test("Worker policy writes resolve a directory link before POSIX parent traversal", (t) => {

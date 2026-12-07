@@ -19,7 +19,6 @@ function fixture(t) {
   fs.mkdirSync(state, { recursive: true });
   const operatorConfig = path.join(home, ".config/agent-workbench/operator.json");
   fs.mkdirSync(path.dirname(operatorConfig), { recursive: true });
-  fs.writeFileSync(operatorConfig, JSON.stringify({ thermalHosts: [] }));
   const t3 = path.join(home, "t3", "userdata");
   fs.mkdirSync(t3, { recursive: true });
   const db = new DatabaseSync(path.join(t3, "statev2.sqlite"));
@@ -76,8 +75,9 @@ test("run-once reports its Linux requirement on other platforms", { skip: proces
   }
 });
 
-test("a one-shot claim wins once, even with concurrent calls and a failed start", linuxOnly, async (t) => {
-  const { home, state, job } = fixture(t);
+test("without an operator file a public job claims once, even with concurrent calls and a failed start", linuxOnly, async (t) => {
+  const { home, state, job, operatorConfig } = fixture(t);
+  assert.equal(fs.existsSync(operatorConfig), false);
   let starts = 0;
   const launch = (program, args, options) => {
     starts++;
@@ -99,11 +99,31 @@ test("a one-shot claim wins once, even with concurrent calls and a failed start"
   assert.equal(starts, 1);
 });
 
-test("missing thermal policy refuses the registered job before consuming its claim", linuxOnly, async (t) => {
+test("a configured thermal refusal leaves the claim available for another attempt", linuxOnly, async (t) => {
   const { home, state, job, operatorConfig } = fixture(t);
-  fs.unlinkSync(operatorConfig);
-  const launch = () => assert.fail("job without configured thermal policy reached systemd");
-  assert.equal(await runOnce(job.id, home, { launch }), 1);
+  fs.writeFileSync(operatorConfig, JSON.stringify({ thermalHosts: [job.host] }));
+  let starts = 0;
+  const launch = (program, args) => {
+    starts++;
+    assert.equal(program, "/usr/bin/systemd-run");
+    assert.deepEqual(args.slice(-6, -2), ["--", process.execPath, runner, "--thermal"]);
+    assert.deepEqual(JSON.parse(Buffer.from(args.at(-2), "base64url")), job);
+    assert.equal(fs.existsSync(path.join(state, "one-shot-claims")), false);
+    return { status: 75 };
+  };
+  assert.equal(await runOnce(job.id, home, { launch }), 75);
+  assert.equal(await runOnce(job.id, home, { launch }), 75);
+  assert.equal(starts, 2);
+  assert.equal(fs.existsSync(path.join(state, "one-shot-claims")), false);
+});
+
+test("malformed thermal policy prevents claim and startup", linuxOnly, async (t) => {
+  const { home, state, job, operatorConfig } = fixture(t);
+  const launch = () => assert.fail("invalid operator configuration reached systemd");
+  for (const contents of ["{", JSON.stringify({ thermalHosts: job.host }), '{"thermalHosts":["invalid.host"]}']) {
+    fs.writeFileSync(operatorConfig, contents);
+    assert.equal(await runOnce(job.id, home, { launch }), 1);
+  }
   assert.equal(fs.existsSync(path.join(state, "one-shot-claims")), false);
 });
 
@@ -134,6 +154,12 @@ test("the executor refuses unbounded quotas and will not run the approved argv o
   assert.equal(child.status, 1);
   assert.match(child.stderr, /requires an enforced systemd cgroup v2 quota/);
   assert.equal(fs.existsSync(marker), false);
+  for (const phase of ["--thermal", "--after-thermal"]) {
+    const gatedChild = spawnSync(process.execPath, [runner, phase, ...args.slice(-2)], { encoding: "utf8" });
+    assert.equal(gatedChild.status, 1, gatedChild.stderr);
+    assert.match(gatedChild.stderr, /requires an enforced systemd cgroup v2 quota/);
+    assert.equal(fs.existsSync(path.join(home, ".local/state/agent-workbench/one-shot-claims")), false);
+  }
 
   const expired = { ...job, argv: ["/usr/bin/touch", marker], expires_at: "2000-01-01T00:00:00Z" };
   const encoded = Buffer.from(JSON.stringify(expired)).toString("base64url");
