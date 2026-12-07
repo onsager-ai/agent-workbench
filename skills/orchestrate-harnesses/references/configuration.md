@@ -81,3 +81,34 @@ At the cap, the harness compacts in place in the same thread. The Manager takes 
 When applied by workbench-setup, PreToolUse hooks use the active profile's Worker ladder. Explicit models outside the ladder and approval tiers require the approval line, as does `model: opus` for Agent/Task. The hook denies Worker calls when it cannot determine an explicit model or load the resolved policy. Built-in Agent/Task and Codex `spawn_agent` require a model value, named Claude tiers require a matching installed definition, T3 `delegate_task` requires `target.model`, and recognized `codex exec` commands require `-m` or `--model`. A Stop hook blocks turns ending in a prose question so the Manager can ask through AskUserQuestion. Supply Worker effort in `target.options` for T3 delegation.
 
 A workbench-setup PostToolUse check compares the resolved Agent/Task route with the configured tier at async launch. For completed runs it also checks transcript models. It compares an alias against its `ANTHROPIC_DEFAULT_*_MODEL` target when the hook environment supplies one. With an unknown alias target, it reports the observed model without a mismatch warning.
+
+## WB_MSG shadow attribution
+
+On POSIX hosts, the existing T3 send hook can add an Ed25519 signature to the stamped `WB_MSG` footer. Signing is off by default and provides attribution for observation only. The hook reads `wb-msg-signing.json` in AWB's state directory on each candidate send. The file must be regular, owned by the hook user, and mode `0600`.
+
+```json
+{
+  "enabled": true,
+  "bindings": [
+    {
+      "harness": "claude",
+      "environment": "example-environment",
+      "thread": "example-thread",
+      "key_file": "/absolute/path/to/manager-ed25519.pem"
+    }
+  ]
+}
+```
+
+Each entry opts in one local Manager with an exact `harness` (`claude`, `codex`, or `antigravity`), T3 `environment`, and T3 `thread`. The hook requires a matching native top-level thread. Claude and Codex also require a unique local mapping from the hook event's native session to that thread. Codex and Antigravity require their existing Manager enrolment. Store the private Ed25519 PEM in a separate regular mode-`0600` file owned by the hook user, outside repositories and backup sources. Use a path in `key_file` and keep private key material out of settings, environment variables, receipts, and logs. Set `enabled` to `false` or remove the settings file to immediately resume stamp-only sends. The signing hook works offline and leaves a send stamped when the settings, key, or native observation are unavailable.
+
+### Signature v1
+
+The hook appends `sig_v=1 kid=ed25519-<sha256> sig=<signature>` to the final stamped footer. The key ID uses the full lowercase SHA-256 digest of the public key's DER SPKI encoding. `sig` is the unpadded base64url Ed25519 signature. Verify the UTF-8 encoding of these four parts joined with one LF each, with no additional final LF:
+
+1. `awb-wb-msg/v1`
+2. Destination T3 environment ID. A send with no explicit destination environment uses the local environment.
+3. Destination T3 thread ID.
+4. The exact delivered message with only the final ` sig=<signature>` token removed. This includes the full body, all stamped footer fields including `re`, `sig_v`, and `kid`. T3 trims outer prompt whitespace at delivery. Preserve all interior bytes, including CRLF and Unicode, during verification.
+
+Use the native delivery receipt and recipient record to establish sender, destination, and final text. Use existing T3 and telemetry records to count delivered stamped sends for enabled Manager bindings by harness, including unsigned sends when signing was unavailable. The signed count is the subset carrying signature fields. A verified count additionally requires checking the signature with the registered public key and comparing the binding with native sender metadata. An edit changes signed bytes and requires a fresh signature to verify. This format applies to the stamped T3 message text. It has a distinct purpose from signatures on write intents.

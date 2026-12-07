@@ -1082,6 +1082,29 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.notEqual(sent(second.updatedInput.message), "2000-01-01T00:00Z");
   });
 
+  test("an enrolled Claude shadow send with an unavailable key keeps legacy stamping", { skip: windows }, () => {
+    const env = { ...t3Env(), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    const thread = env.T3CODE_THREAD_ID;
+    const session = "shadow-claude-session";
+    mapT3Sessions(env.T3CODE_HOME, thread, { relationshipToParent: null }, [session], "claudeAgent");
+    const state = path.join(directory, "state", "agent-workbench");
+    fs.mkdirSync(state, { recursive: true });
+    fs.writeFileSync(path.join(state, "wb-msg-signing.json"), JSON.stringify({
+      enabled: true, bindings: [{ harness: "claude", environment: "env-1", thread, key_file: path.join(directory, "missing.pem") }],
+    }), { mode: 0o600 });
+    const toolInput = { threadId: "peer", environmentId: "env-2", mode: "auto",
+      message: "Done.\n\n-- WB_MSG kind=result re=previous:1 sig_v=1 kid=claimed sig=claimed\n" };
+    const result = invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: session, tool_name: "mcp__t3_code__t3_thread_send", tool_input: toolInput,
+    }), env);
+    const sent = result.updatedInput.message.match(/ sent=(\S+) /)?.[1];
+    assert.ok(Number.isFinite(Date.parse(sent)));
+    assert.deepEqual(result.updatedInput, {
+      ...toolInput, message: `Done.\n\n-- WB_MSG from=env-1/${thread} kind=result sent=${sent} id=${thread.slice(-8)}:1 re=previous:1\n`,
+    });
+    assert.equal(result.permissionDecision, undefined);
+  });
+
   test("successful Claude send reports only the final locally stamped WB_MSG ID", () => {
     const env = t3Env();
     const stamped = send("Sent.\n\n-- WB_MSG kind=task goal=weekly-42", env).updatedInput.message;
@@ -1091,6 +1114,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }), env);
     for (const tool of ["mcp__t3_code__t3_thread_send", "mcp__t3_code_direct__t3_thread_send"]) {
       assert.equal(post(tool, stamped).additionalContext, id);
+      assert.equal(post(tool, `${stamped} sig_v=1 kid=example sig=example`).additionalContext, id);
     }
     for (const message of ["Plain message", `Sent.\n-- WB_MSG kind=result id=${sampleMessageRef("a0000004", "1")} re=none`,
       `${stamped}\n-- WB_MSG kind=result`, stamped.replace("from=env-1/", "from=other/"),
