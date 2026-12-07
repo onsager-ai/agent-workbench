@@ -9,9 +9,9 @@ import { fileURLToPath } from "node:url";
 import tty from "node:tty";
 import { isDeepStrictEqual } from "node:util";
 import { runOps, opsHelp } from "./ops.mjs";
-import { runOnceCommand, validOneShotJob } from "./run-once.mjs";
+import { runOnceCommand, validOneShotJob, validOneShotThermalHosts } from "./run-once.mjs";
 import { showLanes } from "./lanes.mjs";
-import { Conflict, homeEnvironment, NOT_INSTALLED, npmInvocation, operatorConfigPath, readOperatorConfig, runFixedCommand, shellSplit, whichAll, workbenchStateDir } from "./cli.mjs";
+import { Conflict, homeEnvironment, inspect, isRelativeTo, isSymlink, LIMIT, notInstalled, npmInvocation, operatorConfigPath, present, readOperatorConfig, runFixedCommand, shellSplit, whichAll, workbenchStateDir } from "./cli.mjs";
 import { runPrune } from "./prune.mjs";
 import { escalateHelp, runEscalate } from "./escalate.mjs";
 import { runShare, shareHelp } from "./share.mjs";
@@ -41,7 +41,6 @@ const PERSONAL_END = Buffer.from("<!-- END agent-workbench personal -->");
 const MARKERS = [BEGIN, END, PERSONAL_BEGIN, PERSONAL_END];
 const IMPORT = Buffer.from("@~/.agents/AGENTS.md");
 const AGY_IMPORT = Buffer.from("@[Work instructions](~/.agents/AGENTS.md)");
-const LIMIT = 10 * 1024 * 1024;
 const ROLE = /^[a-z][a-z0-9-]*$/;
 const THREAD_LIMIT_KEYS = ["list_limit", "read_limit", "run_limit"];
 const LEGACY_PRETOOLUSE_MATCHERS = new Set(["Agent|Task", "Bash", "mcp__t3-code__delegate_task", "mcp__t3-code__t3_thread_send"]);
@@ -325,7 +324,7 @@ function validateWorkerShape(config, { profile = false } = {}) {
   }
   if (has(config, "policy")) {
     keys(config.policy, ["max_auto_rework", "thread_limits", "context", "stop_classifier", "browser", "schedules", "manager_models",
-      "manager_threads", "observer_threads", "manager_model_pairs", "one_shot_jobs", "chief_pm", "prompt_triage"], "policy");
+      "manager_threads", "observer_threads", "manager_model_pairs", "one_shot_jobs", "one_shot_thermal_hosts", "chief_pm", "prompt_triage"], "policy");
     if (has(config.policy, "prompt_triage") && typeof config.policy.prompt_triage !== "boolean") {
       throw new Conflict("policy.prompt_triage must be a boolean in the base policy");
     }
@@ -344,6 +343,9 @@ function validateWorkerShape(config, { profile = false } = {}) {
       if (![chief.environment, chief.thread].every((id) => typeof id === "string" && /^\S+$/.test(id))) {
         throw new Conflict("policy.chief_pm requires exact nonblank environment and thread IDs");
       }
+    }
+    if (has(config.policy, "one_shot_thermal_hosts") && !validOneShotThermalHosts(config.policy.one_shot_thermal_hosts)) {
+      throw new Conflict("policy.one_shot_thermal_hosts must be a list of short hostnames; correct it in workers.yml");
     }
     if (has(config.policy, "one_shot_jobs")) {
       const { one_shot_jobs } = config.policy;
@@ -648,8 +650,10 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
     for (const [name, profile] of Object.entries(profiles)) {
       if (!name) throw new Conflict("profile name must be a nonempty string; assign a name in workers.yml");
       validateWorkerShape(profile, { profile: true });
-      if (profile.policy && has(profile.policy, "one_shot_jobs")) {
-        throw new Conflict("policy.one_shot_jobs belongs in the base policy; move it out of the profile in workers.yml");
+      for (const key of ["one_shot_jobs", "one_shot_thermal_hosts"]) {
+        if (profile.policy && has(profile.policy, key)) {
+          throw new Conflict(`policy.${key} belongs in the base policy; move it out of the profile in workers.yml`);
+        }
       }
       if (profile.policy && has(profile.policy, "chief_pm")) {
         throw new Conflict("policy.chief_pm belongs in the base policy; move it out of the profile in workers.yml");
@@ -724,21 +728,6 @@ export function codexHookHash(event, matcher, handler) {
 
 export const codexHookKey = (file, event, group, handler = 0) => `${file}:${CODEX_EVENT_LABELS[event]}:${group}:${handler}`;
 
-const present = (target) => {
-  try {
-    fs.lstatSync(target);
-    return true;
-  } catch {
-    return false;
-  }
-};
-const isSymlink = (target) => {
-  try {
-    return fs.lstatSync(target).isSymbolicLink();
-  } catch {
-    return false;
-  }
-};
 const isFile = (target) => {
   try {
     return fs.statSync(target).isFile();
@@ -747,11 +736,6 @@ const isFile = (target) => {
   }
 };
 const read = (target) => (present(target) ? fs.readFileSync(target) : Buffer.alloc(0));
-
-function isRelativeTo(child, parent) {
-  const relative = path.relative(parent, child);
-  return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep);
-}
 
 // Like Python Path.resolve(): follow symlinks for the part that exists.
 function resolvePath(target) {
@@ -865,40 +849,6 @@ function isOwnAwbBin(commandPath) {
   } catch {
     return false;
   }
-}
-
-// Never traverse symlink parents or read a foreign-owned entry.
-function inspect(target, home, { link = false, directory = false } = {}) {
-  if (!isRelativeTo(target, home)) throw new Conflict(`path escapes selected home: ${target}; choose a path within the selected home`);
-  let homeInfo = null;
-  try {
-    homeInfo = fs.lstatSync(home);
-  } catch {}
-  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
-  if (!homeInfo || homeInfo.isSymbolicLink() || !homeInfo.isDirectory() || (uid !== undefined && homeInfo.uid !== uid)) {
-    throw new Conflict(`home must be an owned directory: ${home}; select an existing directory owned by the current user`);
-  }
-  const root = path.parse(home).root;
-  for (let parent = path.dirname(home); ; parent = path.dirname(parent)) {
-    if (isSymlink(parent)) throw new Conflict(`selected home has a symlink ancestor: ${home}; choose a path without symlinked parents`);
-    if (parent === root) break;
-  }
-  let current = home;
-  const parts = path.relative(home, target).split(path.sep);
-  for (const part of parts.slice(0, -1)) {
-    current = path.join(current, part);
-    if (present(current)) {
-      const info = fs.lstatSync(current);
-      if (info.isSymbolicLink() || !info.isDirectory() || (uid !== undefined && info.uid !== uid)) throw new Conflict(`unsafe parent directory: ${current}; replace it with a directory owned by the current user`);
-    }
-  }
-  if (!present(target)) return;
-  const info = fs.lstatSync(target);
-  if (uid !== undefined && info.uid !== uid) throw new Conflict(`entry owned by another user: ${target}; have its owner resolve it or choose another home`);
-  let allowed = directory ? info.isDirectory() : info.isFile();
-  if (link && info.isSymbolicLink()) allowed = true;
-  if (!allowed) throw new Conflict(`unexpected file type or symlink: ${target}; replace it with a regular ${directory ? "directory" : "file"} and retry`);
-  if (!directory && info.isFile() && info.size > LIMIT) throw new Conflict(`file too large for bounded inspection: ${target}; reduce its size below 10 MiB and retry`);
 }
 
 const count = (data, needle) => {
@@ -1217,8 +1167,6 @@ export class Setup {
     this.codexSettings = at(".codex/config.toml");
     this.codexHooks = at(".codex/hooks.json");
     this.models = path.join(orchestration, "workers.yml");
-    const operatorFile = operatorConfigPath(this.home);
-    if (present(operatorFile)) inspect(operatorFile, this.home);
     this.personalName = readOperatorConfig(this.home).personalSkill;
     if (this.personalName) {
       this.personal = at(".agents", "skills", this.personalName);
@@ -1327,7 +1275,39 @@ export class Setup {
     return digest(current) === ownedHash ? null : "edited";
   }
 
+  checkPersonalBootstrap(state) {
+    if (this.personal || !state) return;
+    const missing = () => new Conflict(
+      `set personalSkill in operator.json at ${operatorConfigPath(this.home)} to preserve the installed personal configuration`);
+    if (state.personal_files.length) throw missing();
+
+    inspect(this.workersPath, this.home);
+    let policyPaths;
+    if (present(this.workersPath)) {
+      const current = read(this.workersPath);
+      if (!this.resolvedWorkersDrift(state, current)) {
+        policyPaths = JSON.parse(utf8(current)).personalPolicyPaths;
+      }
+    }
+    if (Array.isArray(policyPaths)) {
+      if (policyPaths.length) throw missing();
+      return;
+    }
+
+    // Older bundles protected automation policy in installed skills without
+    // recording its paths or listing it among the applied personal files.
+    const skills = path.join(this.home, ".agents", "skills");
+    inspect(skills, this.home, { directory: true });
+    if (!present(skills)) return;
+    for (const entry of fs.readdirSync(skills, { withFileTypes: true })) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      const root = path.join(skills, entry.name);
+      if (["automations.yml", "automations.d"].some((name) => present(path.join(root, name)))) throw missing();
+    }
+  }
+
   workers(cwd) {
+    this.checkPersonalBootstrap(this.load());
     const bundle = this.workersBundle();
     if (bundle === null) throw new Conflict("missing workers.yml; distribute orchestrate-harnesses first, then rerun awb workers");
     console.log(dumps(effectiveWorkers(bundle, cwd), { indent: 2 }));
@@ -2057,6 +2037,7 @@ export class Setup {
       }
     }
     if (!uninstall) {
+      if (!status) this.checkPersonalBootstrap(state);
       this.desiredAgents({ warn: false, config });
       inspect(this.script, this.home);
       inspect(this.template, this.home);
@@ -2066,9 +2047,6 @@ export class Setup {
       const template = read(this.template);
       utf8(template);
       if (MARKERS.some((marker) => template.includes(marker))) throw new Conflict("template must not contain managed markers; remove those markers from the distributed template");
-      if (!this.personal && state?.personal_files.length && !status) {
-        throw new Conflict("set personalSkill in operator.json before refreshing the installed personal configuration");
-      }
       if (this.personal) {
         inspect(this.personal, this.home, { directory: true });
         inspect(this.personalInstructions, this.home);
@@ -2120,7 +2098,7 @@ export class Setup {
     let trusted = false;
     this.withLock(() => {
       const [state] = this.preflight({ status: true });
-      if (!state) throw new Conflict(NOT_INSTALLED);
+      if (!state) throw new Conflict(notInstalled(this.home));
       const [owned, , lists] = this.codexHookPlans(state, new Map(), { status: true });
       const items = this.codexTrustItems(owned, lists);
       const plans = new Map();
@@ -2385,15 +2363,18 @@ export class Setup {
 
   status({ json = false, verbose = false, internalSetup = false } = {}) {
     const [state, , private_] = this.preflight({ status: true, config: false });
-    if (!state) throw new Conflict(NOT_INSTALLED);
+    if (!state) throw new Conflict(notInstalled(this.home));
     const template = read(this.template);
     const errors = [];
     const currentWorkers = present(this.workersPath) ? read(this.workersPath) : null;
     const workersDrift = this.resolvedWorkersDrift(state, currentWorkers);
     const workersRecovery = present(this.models) ? "install will regenerate" : WORKERS_SOURCE_MISSING;
     let workersStatus = workersDrift ? `${workersDrift} (${workersRecovery})` : state.workers_hash ? "applied" : "not installed";
+    let personalError;
+    try { this.checkPersonalBootstrap(state); } catch (error) { personalError = error.message; }
     let bundle;
     try {
+      if (personalError) throw new Conflict(personalError);
       bundle = this.workersBundle();
       if (!workersDrift && bundle && (!currentWorkers || !serializeWorkers(bundle).equals(currentWorkers))) {
         workersStatus = "outdated (run awb install to regenerate)";
@@ -2425,7 +2406,8 @@ export class Setup {
       native_settings: nativeStatus, hooks: hookStatus, codex_hooks: codexHookStatus,
       codex_trust: {},
       resolved_workers: workersStatus,
-      personal_package: { present: present(this.personal), applied_files: state.personal_files },
+      personal_package: { present: present(this.personal), applied_files: state.personal_files,
+        ...(personalError ? { error: personalError } : {}) },
       private_bytes: private_.length, shared: this.shared,
       codex: this.codex, claude: this.claude,
       launcher: this.launcher,
@@ -2500,8 +2482,9 @@ export class Setup {
         if (modified) add("action needed", "Codex hook trust", `${modified} foreign or changed trust entr${modified === 1 ? "y was" : "ies were"} left unchanged`,
           internalSetup ? "" : "review the intended hooks with /hooks in Codex");
       }
-      add(report.personal_package.present ? "ok" : "optional", "Personal package",
-        report.personal_package.present ? "installed" : "not installed; adds private instructions and personal Worker overrides");
+      if (personalError) add("action needed", "Personal package", personalError);
+      else add(report.personal_package.present ? "ok" : "optional", "Personal package",
+        report.personal_package.present ? `installed at ${this.personal}` : `not installed in ${this.home}`);
       add(templateCurrent ? "ok" : "action needed", "Instruction template", templateCurrent ? "current" : "update available",
         templateCurrent ? "" : "run awb install");
       add("ok", "Private instructions", `${private_.length} bytes`);
@@ -2553,7 +2536,7 @@ export class Setup {
   uninstall() {
     const [first] = this.preflight({ uninstall: true });
     if (!first) {
-      console.log(`no-op: ${NOT_INSTALLED}`);
+      console.log(`no-op: ${notInstalled(this.home)}`);
       return;
     }
     this.withLock(() => {
@@ -2628,7 +2611,8 @@ export class Setup {
       });
       if (retainCodex) console.log(`Retained edited Codex instructions at ${this.codex}`);
     });
-    console.log("uninstalled; current private instructions and private backups retained");
+    console.log(`uninstalled from ${this.home}; current private instructions and private backups retained`);
+    if (!this.isRealHome) return;
     const removeNpm = whichAll("awb").some(isOwnAwbBin) ? "; remove the npm CLI with npm uninstall -g @onsager/awb" : "";
     console.log(`Optional: remove the skills with npx skills remove -g host-ops manage-lane orchestrate-harnesses prompt-for-decisions review-storybook workbench-setup${removeNpm}`);
   }
@@ -3024,7 +3008,7 @@ export async function main(argv = process.argv.slice(2)) {
     const setup = new Setup(args.home, { antigravity: args.antigravity });
     if (args.command === "setup") {
       const state = setup.load();
-      if (!state) throw new Conflict(NOT_INSTALLED);
+      if (!state) throw new Conflict(notInstalled(setup.home));
       const command = setup.awbCollision(setup.awbLauncherKind(state)) ? setup.launcherHint("agent-workbench").command : "awb";
       console.log(`Setup is already installed. Run ${command} update or npx @onsager/awb setup to refresh it.`);
     } else if (args.command === "workers") setup.workers(args.cwd);

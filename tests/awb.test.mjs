@@ -335,7 +335,8 @@ test("setup skips personal refresh when the skill is absent, then applies and re
   assert.match(localSetup.stdout, /Run awb update or npx @onsager\/awb setup/);
   const uninstall = run(f.home, ["uninstall"], f.env);
   assert.equal(uninstall.status, 0, uninstall.stderr);
-  assert.match(uninstall.stdout, /^Optional: remove the skills with npx skills remove -g /m);
+  assert.ok(uninstall.stdout.includes(`uninstalled from ${f.home}`));
+  assert.doesNotMatch(uninstall.stdout, /npx skills remove -g/);
   assert.doesNotMatch(uninstall.stdout, /npm uninstall -g/);
   for (const command of ["awb", "agent-workbench"]) assert.equal(fs.existsSync(localBin(f.home, command)), false);
 });
@@ -662,13 +663,28 @@ test("status forwards to the installed workbench command", (t) => {
   assert.match(status.stdout, /^\d+ ok$/m);
 });
 
+test("setup rejects a linked operator config parent before invoking the skills CLI", (t) => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+  const source = path.join(f.dir, "operator-config");
+  fs.mkdirSync(source);
+  fs.writeFileSync(path.join(source, "operator.json"), JSON.stringify({ personalSkill: "example-workbench" }));
+  const parent = path.join(f.home, ".config");
+  fs.mkdirSync(parent);
+  fs.symlinkSync(source, path.join(parent, "agent-workbench"), windows ? "junction" : "dir");
+  const result = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], f.env);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /unsafe parent directory/);
+  assert.equal(fs.existsSync(path.join(f.home, ".agents", "skills", "skills-calls")), false);
+});
+
 test("uninstalled commands explain how to bootstrap", (t) => {
   const f = fixture();
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
   for (const args of [["status"], ["status", "--help"]]) {
     const result = run(f.home, args);
     assert.equal(result.status, 1);
-    assert.equal(result.stderr, "awb: not installed; run awb setup (or npx @onsager/awb setup)\n");
+    assert.equal(result.stderr, `awb: not installed in ${f.home}; run awb setup (or npx @onsager/awb setup) with the selected home\n`);
   }
 });
 

@@ -42,9 +42,9 @@ function fixture(t) {
     argv: ["/usr/bin/true", "literal $HOME argument"], cpu_quota_percent: 25, timeout_s: 60,
     expires_at: "2999-12-01T00:00:00Z",
   };
-  const install = (entry = job) => fs.writeFileSync(path.join(state, "workers.json"), JSON.stringify({
+  const install = (entry = job, enrollment = { one_shot_thermal_hosts: [] }) => fs.writeFileSync(path.join(state, "workers.json"), JSON.stringify({
     profile: null, profiles: {}, select: [], base: {
-      policy: { one_shot_jobs: [entry] }, tiers: {
+      policy: { one_shot_jobs: [entry], ...enrollment }, tiers: {
         writer: { model: "writer-model" }, reader: { model: "reader-model", access: "read-only" },
       },
     },
@@ -100,30 +100,48 @@ test("without an operator file a public job claims once, even with concurrent ca
 });
 
 test("a configured thermal refusal leaves the claim available for another attempt", linuxOnly, async (t) => {
-  const { home, state, job, operatorConfig } = fixture(t);
-  fs.writeFileSync(operatorConfig, JSON.stringify({ thermalHosts: [job.host] }));
+  const { home, state, job, install } = fixture(t);
+  install(job, { one_shot_thermal_hosts: [job.host] });
   let starts = 0;
   const launch = (program, args) => {
     starts++;
     assert.equal(program, "/usr/bin/systemd-run");
     assert.deepEqual(args.slice(-6, -2), ["--", process.execPath, runner, "--thermal"]);
+    assert.equal(args.at(-1), home);
     assert.deepEqual(JSON.parse(Buffer.from(args.at(-2), "base64url")), job);
     assert.equal(fs.existsSync(path.join(state, "one-shot-claims")), false);
     return { status: 75 };
   };
-  assert.equal(await runOnce(job.id, home, { launch }), 75);
+  assert.equal(await runOnce(job.id, path.relative(process.cwd(), home), { launch }), 75);
   assert.equal(await runOnce(job.id, home, { launch }), 75);
   assert.equal(starts, 2);
   assert.equal(fs.existsSync(path.join(state, "one-shot-claims")), false);
 });
 
-test("malformed thermal policy prevents claim and startup", linuxOnly, async (t) => {
+test("legacy and invalid Worker bundles require a refresh before startup", linuxOnly, async (t) => {
+  const { home, state, job, install } = fixture(t);
+  const launch = () => assert.fail("invalid Worker bundle reached systemd");
+  const diagnostics = t.mock.method(console, "error", () => {});
+  for (const enrollment of [{}, { one_shot_thermal_hosts: job.host }, { one_shot_thermal_hosts: ["invalid.host"] }]) {
+    install(job, enrollment);
+    assert.equal(await runOnce(job.id, home, { launch }), 1);
+    assert.match(diagnostics.mock.calls.at(-1).arguments[0], /one_shot_thermal_hosts.*run awb install/);
+  }
+  assert.equal(fs.existsSync(path.join(state, "one-shot-claims")), false);
+});
+
+test("unsafe operator config paths prevent claim and startup", linuxOnly, async (t) => {
   const { home, state, job, operatorConfig } = fixture(t);
   const launch = () => assert.fail("invalid operator configuration reached systemd");
-  for (const contents of ["{", JSON.stringify({ thermalHosts: job.host }), '{"thermalHosts":["invalid.host"]}']) {
-    fs.writeFileSync(operatorConfig, contents);
-    assert.equal(await runOnce(job.id, home, { launch }), 1);
-  }
+  const diagnostics = t.mock.method(console, "error", () => {});
+  fs.writeFileSync(operatorConfig, JSON.stringify({ thermalHosts: [job.host] }));
+  assert.equal(await runOnce(job.id, home, { launch }), 1);
+  assert.match(diagnostics.mock.calls.at(-1).arguments[0], /move thermalHosts.*policy.one_shot_thermal_hosts/);
+  const linked = path.join(home, "linked-config");
+  fs.renameSync(path.dirname(operatorConfig), linked);
+  fs.symlinkSync(linked, path.dirname(operatorConfig));
+  assert.equal(await runOnce(job.id, home, { launch }), 1);
+  assert.match(diagnostics.mock.calls.at(-1).arguments[0], /unsafe parent directory/);
   assert.equal(fs.existsSync(path.join(state, "one-shot-claims")), false);
 });
 

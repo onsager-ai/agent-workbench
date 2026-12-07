@@ -3083,6 +3083,27 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(shell(`cd ${shellQuote(personal)} && rm automations.d/*.yml`).reason, expected);
     });
 
+    test("a hook configured for another home protects that home's bootstrap, policies, and claims", () => {
+      const selected = path.join(directory, "selected");
+      const state = path.join(selected, ".local/state/agent-workbench");
+      const selectedWorkers = path.join(state, "workers.json");
+      fs.mkdirSync(state, { recursive: true });
+      fs.writeFileSync(selectedWorkers, JSON.stringify(bundle));
+      const hookEnv = { ...process.env, ...env, T3CODE_THREAD_ID: writer,
+        HOME: path.join(directory, "login-home"), USERPROFILE: path.join(directory, "login-home"),
+        XDG_CONFIG_HOME: path.join(directory, "xdg-config"),
+      };
+      for (const target of [selectedWorkers, path.join(state, "one-shot-claims/example"),
+        path.join(selected, ".config/agent-workbench/operator.json"),
+        path.join(selected, ".config/agent-workbench/workers.yml"),
+        path.join(selected, ".agents/skills/orchestrate-harnesses/workers.yml")]) {
+        const result = run(JSON.stringify({ toolCall: edit("write_to_file", target) }), {
+          env: hookEnv, args: ["--workers", selectedWorkers, "--host", "antigravity"],
+        });
+        assert.match(JSON.parse(result.stdout).reason, /cannot change the installed one-shot job policy/, target);
+      }
+    });
+
     test("Worker policy writes resolve a directory link before POSIX parent traversal", (t) => {
       const home = path.join(directory, "home");
       const nested = path.join(home, ".agents/skills/example-workbench/workers.d/nested");

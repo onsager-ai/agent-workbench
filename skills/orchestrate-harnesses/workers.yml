@@ -28,6 +28,8 @@ ladder:
   - {level: L2, tiers: [sonnet, sonnet-review], start_for: [spike, research, architecture]}
   - {level: L3, tiers: [opus], approval: required}
 policy:
+  # Short hostnames whose registered one-shot jobs require thermal admission.
+  one_shot_thermal_hosts: []
   # Maximum automatic rework attempts before returning to the Manager.
   max_auto_rework: 2
   # Maximum T3 observation arguments accepted by the policy hook.

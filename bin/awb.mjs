@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { homeEnvironment, NOT_INSTALLED, npmInvocation, readOperatorConfig, shellSplit } from "../skills/workbench-setup/scripts/cli.mjs";
+import { homeEnvironment, notInstalled, npmInvocation, readOperatorConfig, shellSplit } from "../skills/workbench-setup/scripts/cli.mjs";
 import { runPrune } from "../skills/workbench-setup/scripts/prune.mjs";
 import { runOps } from "../skills/workbench-setup/scripts/ops.mjs";
 import { runEscalate } from "../skills/workbench-setup/scripts/escalate.mjs";
@@ -171,7 +171,7 @@ if (!commands.includes(command)) {
   process.exit(2);
 }
 if (!pathExists(script)) {
-  console.error(`awb: ${NOT_INSTALLED}`);
+  console.error(`awb: ${notInstalled(home)}`);
   process.exit(1);
 }
 process.exit(runWorkbench(args));

@@ -1827,9 +1827,14 @@ function resolveJobPath(file, cwd = process.cwd()) {
 }
 
 function protectedJobPath(workers) {
-  const home = os.homedir();
-  const config = process.env.XDG_CONFIG_HOME;
-  const installed = path.join(home, ".local/state/agent-workbench");
+  const realHome = path.resolve(os.homedir());
+  const statePath = path.join(".local", "state", "agent-workbench");
+  const installedWorkers = workers && path.resolve(workers);
+  const selectedHome = installedWorkers && path.resolve(path.dirname(installedWorkers), "../../..");
+  const home = selectedHome && path.relative(path.join(selectedHome, statePath, "workers.json"), installedWorkers) === ""
+    ? selectedHome : realHome;
+  const config = path.relative(home, realHome) === "" && process.env.XDG_CONFIG_HOME;
+  const installed = path.join(home, statePath);
   const skills = path.join(home, ".agents/skills");
   let personalPaths;
   try {
@@ -1847,7 +1852,8 @@ function protectedJobPath(workers) {
   const paths = [workers, path.join(installed, "workers.json"), path.join(installed, "one-shot-claims"),
     path.join(skills, "orchestrate-harnesses/workers.yml"), ...personalPaths,
     path.join(home, ".config/agent-workbench/operator.json"),
-    path.join(config && path.isAbsolute(config) ? config : path.join(home, ".config"), "agent-workbench/workers.yml"),
+    path.join(home, ".config/agent-workbench/workers.yml"),
+    config && path.isAbsolute(config) ? path.join(config, "agent-workbench/workers.yml") : null,
   ].filter(Boolean).flatMap((file) => [path.resolve(file), resolveJobPath(file)]).filter(Boolean);
   return (file, cwd, includeAncestor = false) => {
     if (typeof file !== "string" || !file || file.includes("\0")) return false;

@@ -351,6 +351,7 @@ Record the owner's approval and the job ID, host, owning parent thread, exact co
 
 ```yaml
 policy:
+  one_shot_thermal_hosts: [example-host]
   one_shot_jobs:
     - id: example-once
       host: example-host
@@ -363,6 +364,8 @@ policy:
 ```
 
 An eligible, write-capable T3 Worker child of the registered parent can call `agent-workbench ops run-once <job-id>` as a single foreground shell command. Use a unique ID and an absolute executable and working directory. The registered working directory selects the Worker profile. The runner supplies the registered arguments and accepts only the ID from the Worker. Keep credentials out of the registered arguments because systemd exposes service command lines. Direct shell calls to `systemd-run` remain outside this route.
+
+Set `policy.one_shot_thermal_hosts` in the base Worker policy to the short hostnames that require thermal admission. The distributed list is empty. Before enabling jobs on managed hosts, confirm the expected list in `awb workers` and regenerate `workers.json` with `awb install`. If an older installed bundle lacks the field, the runner refuses to claim a job until the bundle is refreshed.
 
 The installed launcher requires Linux with a systemd user manager that supports transient `oneshot` services and an enforced cgroup v2 CPU quota. Quota is a whole percentage of one CPU, up to 100%. The service waits in the foreground with `Nice=19`, a `TimeoutStartSec` covering the entire service start, and control-group cleanup. Thermal-gated hosts also run through the thermal gate and refuse execution when the sensor is unavailable. The runner creates no timer or persistent restart. A disconnected foreground caller cannot extend the service deadline.
 
@@ -388,16 +391,15 @@ npx skills add <you>/<repo> -g -a codex -a claude-code -y
 awb install
 ```
 
-Before the first `awb install`, create `~/.config/agent-workbench/operator.json` in the selected home with the installed skill name. Keep the file private and provision it before upgrading an existing personal installation. This path is fixed so setup and the systemd job runner read the same file.
+Before the first `awb install`, create `~/.config/agent-workbench/operator.json` in the selected home with the installed skill name. Keep the file private and provision it before upgrading an existing personal installation. The path is relative to the selected home and independent of `XDG_CONFIG_HOME`. Public installations can leave the file absent.
 
 ```json
 {
-  "personalSkill": "example-workbench",
-  "thermalHosts": ["example-build-host"]
+  "personalSkill": "example-workbench"
 }
 ```
 
-Public installations can use eligible one-shot jobs without an operator file. For hosts that require the thermal gate, provision `thermalHosts` with their short hostnames before enabling one-shot jobs. Omit `personalSkill` for an installation without a personal skill.
+If a prerelease operator file has a `thermalHosts` list, move it into `policy.one_shot_thermal_hosts` in the base Worker policy before refreshing the installation.
 
 Private repos work through `gh` authentication or SSH. To change shared personal settings, edit the package, push, and run `awb update` on each machine. Worker configuration layers distributed defaults, `~/.agents/skills/example-workbench/workers.yml`, then `~/.config/agent-workbench/workers.yml` (or the absolute `$XDG_CONFIG_HOME` equivalent); the last file remains for machine-specific settings and overrides the package.
 

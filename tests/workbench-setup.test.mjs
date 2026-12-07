@@ -580,7 +580,7 @@ describe("workbench setup", () => {
     const invalid = spawnSync(process.execPath, [f.script, "unknown"], { encoding: "utf8" });
     assert.equal(invalid.status, 2);
     assert.match(invalid.stderr, /^usage: awb [^\n]+\nawb: error: /);
-    assert.equal(f.run("status", [], false).stderr, "awb: not installed; run awb setup (or npx @onsager/awb setup)\n");
+    assert.equal(f.run("status", [], false).stderr, `awb: not installed in ${f.home}; run awb setup (or npx @onsager/awb setup) with the selected home\n`);
     assert.match(spawnSync(process.execPath, [f.script, "status", "--help"], { encoding: "utf8" }).stdout, /--json/);
     f.run("install");
     assert.equal(f.private().length, 0);
@@ -728,10 +728,40 @@ describe("workbench setup", () => {
       .map((name) => path.join(personal, name)));
     fs.unlinkSync(f.operatorConfig);
     const before = f.snapshot();
-    for (const command of ["install", "update"]) {
+    for (const command of ["workers", "install", "update", "status"]) {
+      const result = f.run(command, [], false);
+      assert.match(result.stderr, /set personalSkill in operator.json/);
+      assert.ok(result.stderr.includes(f.operatorConfig));
+      if (command === "status") {
+        assert.match(JSON.parse(result.stdout).personal_package.error, /set personalSkill/);
+      }
+    }
+    assert.deepEqual(f.snapshot(), before);
+  });
+
+  test("refresh requires a selector on legacy installations with only automation policy", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const personal = path.join(f.home, ".agents/skills/example-workbench");
+    f.write(path.join(personal, "automations.d/example.yml"), "jobs: []\n");
+    const workers = path.join(f.state, "workers.json");
+    const legacy = f.json(workers);
+    delete legacy.personalPolicyPaths;
+    const bytes = JSON.stringify(legacy);
+    f.write(workers, bytes);
+    const state = f.stateJson();
+    assert.deepEqual(state.personal_files, []);
+    f.write(path.join(f.state, "state.json"), JSON.stringify({ ...state, workers_hash: hex(bytes) }));
+
+    const before = f.snapshot();
+    for (const command of ["workers", "install", "update", "status"]) {
       assert.match(f.run(command, [], false).stderr, /set personalSkill in operator.json/);
     }
     assert.deepEqual(f.snapshot(), before);
+    f.write(f.operatorConfig, JSON.stringify({ personalSkill: "example-workbench" }));
+    f.run("install");
+    assert.ok(f.json(workers).personalPolicyPaths.includes(path.join(personal, "automations.d")));
   });
 
   test("personal block removed with file or package", () => {
@@ -1991,6 +2021,17 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("install");
     const installed = f.json(path.join(f.state, "workers.json"));
     assert.deepEqual(installed.base.policy.one_shot_jobs, [job]);
+    assert.deepEqual(installed.base.policy.one_shot_thermal_hosts, []);
+    configure({ policy: { one_shot_jobs: [job], one_shot_thermal_hosts: [job.host] } });
+    f.run("install");
+    assert.deepEqual(f.json(path.join(f.state, "workers.json")).base.policy.one_shot_thermal_hosts, [job.host]);
+    for (const config of [
+      { profiles: { codex: { policy: { one_shot_thermal_hosts: [job.host] } } } },
+      ...[null, job.host, ["example.host"]].map((one_shot_thermal_hosts) => ({ policy: { one_shot_thermal_hosts } })),
+    ]) {
+      configure(config);
+      assert.match(f.run("install", [], false).stderr, /policy\.one_shot_thermal_hosts/);
+    }
     for (const config of [
       { profiles: { codex: { policy: { one_shot_jobs: [job] } } } },
       ...[[job, job], [{ ...job, argv: ["relative"] }], [{ ...job, cwd: "relative" }],
