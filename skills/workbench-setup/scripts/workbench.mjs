@@ -2617,7 +2617,7 @@ export class Setup {
     };
     if (state.personal) {
       try {
-        report.personal.local_match = Boolean(this.personal && present(this.personal) && isDeepStrictEqual(personalManifestFor(this.personal), {
+        report.personal.local_match = Boolean(this.personal && present(this.personal) && isDeepStrictEqual(personalManifestFor(this.personal, this.home), {
           files: state.personal.files, manifest_sha256: state.personal.manifest_sha256,
         }));
       } catch {

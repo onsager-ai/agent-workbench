@@ -743,8 +743,12 @@ describe("workbench setup", () => {
     assert.equal(record.commit, commit);
     assert.equal(record.manifest_sha256, hex(Buffer.from(manifest)));
     assert.match(record.installed_at, /^\d{4}-\d\d-\d\dT.*Z$/);
+    const initialStatus = spawnSync(process.execPath, [path.join(ROOT, "bin", "awb.mjs"), "--home", f.home, "status", "--json"], {
+      encoding: "utf8", env: { ...process.env, XDG_CONFIG_HOME: "" },
+    });
+    assert.equal(initialStatus.status, 0, initialStatus.stderr);
+    assert.deepEqual(JSON.parse(initialStatus.stdout).personal, { commit, manifest_sha256: record.manifest_sha256, local_match: true });
     const status = () => JSON.parse(f.run("status").stdout);
-    assert.deepEqual(status().personal, { commit, manifest_sha256: record.manifest_sha256, local_match: true });
 
     fs.unlinkSync(f.personalFile("workers.d/team.yml"));
     assert.equal(status().personal.local_match, false);
