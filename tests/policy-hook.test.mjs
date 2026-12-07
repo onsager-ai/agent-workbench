@@ -3089,8 +3089,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         threads: [manager, child, "thread-other-relation", "thread-no-row", "thread-no-lineage", "thread-no-relationship", "thread-null-lineage"],
       }));
       const db = new DatabaseSync(database);
-      db.exec(`CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL);
-        CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL, ordinal INTEGER NOT NULL)`);
+      db.exec("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL)");
       const insert = db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?)");
       const overlay = path.join(directory, "worker-access.yml");
       fs.writeFileSync(overlay, JSON.stringify({ tiers: {
@@ -3767,6 +3766,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
 
     test("native Antigravity run identity starts a fresh count for repeated prompts", () => {
       const db = new DatabaseSync(database);
+      db.exec(`CREATE TABLE orchestration_v2_projection_runs (
+        run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL, ordinal INTEGER NOT NULL
+      )`);
       const insert = db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?)");
       insert.run("run-one", manager, "running", 1);
       insert.run("queued-run", manager, "queued", 2);
