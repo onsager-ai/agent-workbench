@@ -345,7 +345,11 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           }
         }
       }
-      for (const transport of allTransports) assertWorkerQueueContract(transport);
+      const offDirectTransport = {
+        ...directTransport,
+        expected: (args) => host === "antigravity" ? { message: args.message } : args,
+      };
+      for (const transport of [offDirectTransport, ...transports]) assertWorkerQueueContract(transport);
 
       configureChief(sendChief, [manager], { coordinator });
       const cliHome = path.join(directory, "escalate-home");
