@@ -114,6 +114,13 @@ class Fixture {
     fs.mkdirSync(path.join(this.home, ".agents/skills/host-ops"), { recursive: true });
   }
 
+  personalCommit(commit = "0123456789abcdef0123456789abcdef01234567") {
+    const lockPath = path.join(this.home, ".agents/.skill-lock.json");
+    const lock = exists(lockPath) ? this.json(lockPath) : { version: 3, skills: {} };
+    lock.skills["workbench-personal"] = { sourceType: "github", commit };
+    this.write(lockPath, JSON.stringify(lock));
+  }
+
   fakeCommand(body) {
     const file = path.join(this.home, "fake-skills.mjs");
     this.write(file, body);
@@ -687,6 +694,82 @@ describe("workbench setup", () => {
     f.run("uninstall");
     assert.deepEqual(read(f.shared), cat("private before\nprivate after", Buffer.from([0x80])));
     assert.deepEqual(read(f.codex), read(f.shared));
+  });
+
+  test("personal provenance records deterministic whole-tree baseline and detects offline drift", () => {
+    const f = new Fixture();
+    const commit = "0123456789abcdef0123456789abcdef01234567";
+    f.write(f.personalFile(), "rules\n");
+    f.write(f.personalFile("workers.d/team.yml"), "team\n");
+    f.personalCommit(commit);
+    f.run("install");
+    const record = f.stateJson().personal;
+    const expectedFiles = {
+      "AGENTS.md": hex(Buffer.from("rules\n")),
+      "workers.d/team.yml": hex(Buffer.from("team\n")),
+    };
+    const serialized = `AGENTS.md\t${expectedFiles["AGENTS.md"]}\nworkers.d/team.yml\t${expectedFiles["workers.d/team.yml"]}\n`;
+    assert.deepEqual(record.files, expectedFiles);
+    assert.equal(record.manifest_sha256, hex(Buffer.from(serialized)));
+    assert.equal(record.commit, commit);
+    assert.match(record.installed_at, /^\d{4}-\d\d-\d\dT.*Z$/);
+    const status = () => JSON.parse(f.run("status").stdout);
+    assert.deepEqual(status().personal, { commit, manifest_sha256: record.manifest_sha256, local_match: true });
+
+    fs.unlinkSync(f.personalFile("workers.d/team.yml"));
+    assert.equal(status().personal.local_match, false);
+    f.write(f.personalFile("workers.d/team.yml"), "team\n");
+    f.write(f.personalFile("extra.txt"), "extra\n");
+    assert.equal(status().personal.local_match, false);
+    fs.unlinkSync(f.personalFile("extra.txt"));
+    assert.equal(status().personal.local_match, true);
+
+    f.write(f.personalFile(), "locally edited\n");
+    f.run("install");
+    assert.deepEqual(f.stateJson().personal, record, "same-commit install must keep the original baseline");
+    assert.equal(status().personal.local_match, false);
+
+    f.personalCommit("abcdef0123456789abcdef0123456789abcdef01");
+    f.run("install");
+    assert.equal(f.stateJson().personal.commit, "abcdef0123456789abcdef0123456789abcdef01");
+    assert.equal(status().personal.local_match, true);
+  });
+
+  test("personal provenance stays unavailable without a resolved lock commit", () => {
+    const f = new Fixture();
+    f.write(f.personalFile(), "rules\n");
+    f.personalCommit(null);
+    f.run("install");
+    assert.equal(Object.hasOwn(f.stateJson(), "personal"), false);
+    assert.deepEqual(JSON.parse(f.run("status").stdout).personal, { commit: null, manifest_sha256: null, local_match: null });
+  });
+
+  test("personal provenance hashes a native top-level symlink target", () => {
+    const f = new Fixture();
+    const linked = path.join(f.temporary, "native-personal-target");
+    fs.mkdirSync(linked);
+    fs.rmSync(path.join(f.home, ".agents/skills/workbench-personal"), { recursive: true, force: true });
+    fs.symlinkSync(linked, path.join(f.home, ".agents/skills/workbench-personal"), "dir");
+    fs.writeFileSync(path.join(linked, "AGENTS.md"), "linked rules\n");
+    f.personalCommit();
+    f.run("install");
+    assert.equal(JSON.parse(f.run("status").stdout).personal.local_match, true);
+  });
+
+  test("failed install preserves an existing personal baseline", (t) => {
+    const f = new Fixture();
+    f.write(f.personalFile(), "rules\n");
+    f.personalCommit();
+    f.run("install");
+    const baseline = f.stateJson().personal;
+    f.write(f.personalFile(), "changed\n");
+    const rename = fs.renameSync;
+    t.mock.method(fs, "renameSync", (source, target) => {
+      if (target === f.claude) throw new Error("fixture: cannot publish Claude instructions");
+      return rename(source, target);
+    });
+    assert.throws(() => new Setup(f.home).install(), /cannot publish Claude instructions/);
+    assert.deepEqual(f.stateJson().personal, baseline);
   });
 
   test("personal block removed with file or package", () => {

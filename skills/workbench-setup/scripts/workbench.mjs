@@ -573,6 +573,39 @@ export function effectiveWorkers(bundle, cwd) {
 }
 
 const digest = (data) => crypto.createHash("sha256").update(data).digest("hex");
+const sha256File = (file) => {
+  const hash = crypto.createHash("sha256");
+  const descriptor = fs.openSync(file, "r");
+  const chunk = Buffer.alloc(64 * 1024);
+  try {
+    for (let count; (count = fs.readSync(descriptor, chunk, 0, chunk.length, null)) > 0;) hash.update(chunk.subarray(0, count));
+  } finally {
+    fs.closeSync(descriptor);
+  }
+  return hash.digest("hex");
+};
+const personalManifestFor = (directory) => {
+  const root = fs.realpathSync(directory);
+  if (!isRelativeTo(root, path.dirname(directory))) {
+    throw new Conflict("personal skill resolves outside its installed location; resolve the native skill link before running awb install");
+  }
+  const files = Object.create(null);
+  const walk = (current, relative = "") => {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      if (/[\\\t\r\n]/.test(entry.name)) throw new Conflict("personal skill contains a path that cannot be represented in its manifest");
+      const rel = relative ? `${relative}/${entry.name}` : entry.name;
+      const full = path.join(current, entry.name);
+      const info = fs.lstatSync(full);
+      if (info.isDirectory()) walk(full, rel);
+      else if (info.isFile()) files[rel] = sha256File(full);
+      else throw new Conflict("personal skill contains an unsupported file type; resolve it before running awb install");
+    }
+  };
+  walk(root);
+  const sorted = Object.keys(files).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+  const manifest = Buffer.from(sorted.map((name) => `${name}\t${files[name]}\n`).join(""), "utf8");
+  return { files: Object.fromEntries(sorted.map((name) => [name, files[name]])), manifest_sha256: digest(manifest) };
+};
 // Codex 0.170.0 trust identity (codex-rs hooks/src/engine/discovery.rs hook_hash and
 // config/src/fingerprint.rs version_for_toml): sha256 of the compact JSON of the sorted-key
 // {event_name, hooks: [normalized handler], matcher}, with the command timeout defaulting to 600.
@@ -1085,7 +1118,8 @@ export class Setup {
     this.codexSettings = at(".codex/config.toml");
     this.codexHooks = at(".codex/hooks.json");
     this.models = path.join(orchestration, "workers.yml");
-    this.personal = at(".agents/skills/workbench-personal");
+    this.personalLink = at(".agents/skills/workbench-personal");
+    this.personal = isSymlink(this.personalLink) ? fs.realpathSync(this.personalLink) : this.personalLink;
     this.personalWorkers = path.join(this.personal, "workers.yml");
     this.personalWorkersDir = path.join(this.personal, "workers.d");
     this.personalInstructions = path.join(this.personal, "AGENTS.md");
@@ -1159,18 +1193,40 @@ export class Setup {
   }
 
   personalWorkerFragments() {
-    inspect(this.personalWorkersDir, this.home, { directory: true });
+    inspect(this.personalWorkersDir, present(this.personal) ? this.personal : this.home, { directory: true });
     if (!present(this.personalWorkersDir)) return [];
     const files = fs.readdirSync(this.personalWorkersDir, { withFileTypes: true })
       .filter((entry) => entry.name.endsWith(".yml") && !entry.isDirectory())
       .map((entry) => path.join(this.personalWorkersDir, entry.name)).sort();
-    for (const file of files) inspect(file, this.home);
+    for (const file of files) inspect(file, this.personal);
     return files;
+  }
+
+  personalCommit() {
+    let lockFile = path.join(this.home, ".agents/.skill-lock.json");
+    if (this.isRealHome && process.env.XDG_STATE_HOME) {
+      lockFile = path.join(process.env.XDG_STATE_HOME, "skills/.skill-lock.json");
+      inspect(path.resolve(lockFile), path.resolve(process.env.XDG_STATE_HOME));
+    } else inspect(lockFile, this.home);
+    if (!present(lockFile)) return null;
+    try {
+      const lock = JSON.parse(utf8(read(lockFile)));
+      const entry = lock.version === 3 && isDict(lock.skills) ? lock.skills["workbench-personal"] : null;
+      return isDict(entry) && ["github", "git"].includes(entry.sourceType) && /^[a-f0-9]{40}$/i.test(entry.commit ?? "")
+        ? entry.commit.toLowerCase() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  personalLinkMatches() {
+    if (!present(this.personalLink)) return this.personal === this.personalLink && !present(this.personal);
+    return isSymlink(this.personalLink) ? fs.realpathSync(this.personalLink) === this.personal : this.personal === this.personalLink;
   }
 
   workersBundle({ config = true, fragments } = {}) {
     inspect(this.models, this.home);
-    inspect(this.personalWorkers, this.home);
+    inspect(this.personalWorkers, present(this.personal) ? this.personal : this.home);
     if (present(this.override)) {
       inspect(this.override, isRelativeTo(this.override, this.home) ? this.home : path.dirname(this.override));
     }
@@ -1719,6 +1775,19 @@ export class Setup {
             (!["workers.yml", "AGENTS.md"].includes(name) && !/^workers\.d\/[^/]*\.yml$/.test(name)))) {
         throw invalid("invalid personal file metadata");
       }
+      if (has(state, "personal")) {
+        const personal = state.personal;
+        if (!isDict(personal) || personal.schema !== 1 || !/^[a-f0-9]{40}$/.test(personal.commit ?? "")
+            || typeof personal.installed_at !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(personal.installed_at)
+            || !/^[a-f0-9]{64}$/.test(personal.manifest_sha256 ?? "") || !isDict(personal.files)
+            || Object.entries(personal.files).some(([name, hash]) => !name || name.startsWith("/") || name.includes("\\") || /[\t\r\n]/.test(name)
+              || name.split("/").some((part) => !part || part === "." || part === "..") || !/^[a-f0-9]{64}$/.test(hash ?? ""))) {
+          throw invalid("invalid personal skill provenance metadata");
+        }
+        const names = Object.keys(personal.files).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+        const manifest = Buffer.from(names.map((name) => `${name}\t${personal.files[name]}\n`).join(""), "utf8");
+        if (digest(manifest) !== personal.manifest_sha256) throw invalid("invalid personal skill manifest digest");
+      }
       const imported = need(state, "claude_import");
       if (!isDict(imported) || typeof imported.owned !== "boolean" || typeof imported.line !== "string") {
         throw invalid("invalid Claude import ownership metadata");
@@ -1909,8 +1978,11 @@ export class Setup {
       const template = read(this.template);
       utf8(template);
       if (MARKERS.some((marker) => template.includes(marker))) throw new Conflict("template must not contain managed markers; remove those markers from the distributed template");
-      inspect(this.personal, this.home, { directory: true });
-      inspect(this.personalInstructions, this.home);
+      inspect(this.personalLink, this.home, { directory: true, link: true });
+      if (present(this.personalLink)) {
+        inspect(this.personal, this.personal, { directory: true });
+        inspect(this.personalInstructions, this.personal);
+      } else inspect(this.personalInstructions, this.home);
       const personal = read(this.personalInstructions);
       utf8(personal);
       if (MARKERS.some((marker) => personal.includes(marker))) throw new Conflict("personal instructions must not contain managed markers; remove those markers from the personal instructions file");
@@ -2090,6 +2162,14 @@ export class Setup {
         agents: Object.fromEntries(Object.entries(desired).map(([name, data]) =>
           [name, { path: path.relative(this.home, this.agentPath(name)), hash: digest(data) }])),
       };
+      const personalCommit = present(this.personal) ? this.personalCommit() : null;
+      let personalManifest = null;
+      if (personalCommit) {
+        personalManifest = personalManifestFor(this.personal);
+        record.personal = state?.personal?.commit === personalCommit ? state.personal : {
+          schema: 1, commit: personalCommit, installed_at: new Date().toISOString(), ...personalManifest,
+        };
+      } else if (state?.personal) record.personal = state.personal;
       let shared = read(this.shared);
       shared = splitBlock(shared, PERSONAL_BEGIN, PERSONAL_END)[1];
       const replacement = Buffer.concat([block, personalBlock ?? Buffer.alloc(0)]);
@@ -2188,6 +2268,10 @@ export class Setup {
             }
           });
         }
+        if (personalCommit && (!this.personalLinkMatches() || this.personalCommit() !== personalCommit ||
+            !isDeepStrictEqual(personalManifestFor(this.personal), personalManifest))) {
+          throw new Conflict("personal skill or native commit changed during install; rerun awb install to record a consistent baseline");
+        }
         statePlan[1] = Buffer.from(dumps(record, { indent: 2, sortKeys: true }) + "\n");
         changed = atomic(this.statePath, statePlan[1]) || changed;
       });
@@ -2251,11 +2335,21 @@ export class Setup {
       codex_trust: {},
       resolved_workers: workersStatus,
       personal_package: { present: present(this.personal), applied_files: state.personal_files },
+      personal: { commit: state.personal?.commit ?? null, manifest_sha256: state.personal?.manifest_sha256 ?? null, local_match: null },
       private_bytes: private_.length, shared: this.shared,
       codex: this.codex, claude: this.claude,
       launcher: this.launcher,
       agents: Object.fromEntries(Object.keys(state.agents).sort().map((name) => [name, this.agentPath(name)])),
     };
+    if (state.personal) {
+      try {
+        report.personal.local_match = this.personalLinkMatches() && present(this.personal) && isDeepStrictEqual(personalManifestFor(this.personal), {
+          files: state.personal.files, manifest_sha256: state.personal.manifest_sha256,
+        });
+      } catch {
+        report.personal.local_match = false;
+      }
+    }
     if (windows) {
       const drift = this.codexCopyDrift(state);
       report.codex_instructions = drift ?? "applied";
