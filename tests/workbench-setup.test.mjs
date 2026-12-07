@@ -118,7 +118,8 @@ class Fixture {
     const lockPath = path.join(this.home, ".agents/.skill-lock.json");
     const lock = exists(lockPath) ? this.json(lockPath) : { version: 3, skills: {} };
     const config = exists(this.operatorConfig) ? this.json(this.operatorConfig) : {};
-    lock.skills[config.personalSkill ?? "example-workbench"] = { sourceType, commit };
+    lock.skills[config.personalSkill ?? "example-workbench"] = { source: "example/personal-skills", sourceType, commit,
+      skillPath: `${config.personalSkill ?? "example-workbench"}/SKILL.md` };
     this.write(lockPath, JSON.stringify(lock));
   }
 
@@ -793,6 +794,37 @@ describe("workbench setup", () => {
     }
   });
 
+  test("personal provenance follows selected package and native lock identity", () => {
+    const f = new Fixture();
+    f.write(f.personalFile(), "first\n");
+    f.personalCommit();
+    f.run("install");
+    const original = f.stateJson().personal;
+    f.write(f.operatorConfig, JSON.stringify({ personalSkill: "second-profile" }));
+    f.write(path.join(f.home, ".agents/skills/second-profile/AGENTS.md"), "second\n");
+    f.personalCommit();
+    f.run("install");
+    assert.notEqual(f.stateJson().personal.manifest_sha256, original.manifest_sha256);
+    assert.equal(f.stateJson().personal_identity.name, "second-profile");
+
+    const changed = f.stateJson().personal;
+    const lockPath = path.join(f.home, ".agents/.skill-lock.json");
+    const lock = f.json(lockPath);
+    lock.skills["second-profile"].skillPath = "alternate/SKILL.md";
+    f.write(lockPath, JSON.stringify(lock));
+    f.write(path.join(f.home, ".agents/skills/second-profile/AGENTS.md"), "third\n");
+    f.run("install");
+    assert.notEqual(f.stateJson().personal.manifest_sha256, changed.manifest_sha256);
+
+    const pathBaseline = f.stateJson().personal;
+    const updatedLock = f.json(lockPath);
+    updatedLock.skills["second-profile"].source = "another/personal-skills";
+    f.write(lockPath, JSON.stringify(updatedLock));
+    f.write(path.join(f.home, ".agents/skills/second-profile/AGENTS.md"), "fourth\n");
+    f.run("install");
+    assert.notEqual(f.stateJson().personal.manifest_sha256, pathBaseline.manifest_sha256);
+  });
+
   test("disabled personal skill stays unavailable and unsupported tree entries do not block install", (t) => {
     const f = new Fixture();
     f.write(f.personalFile(), "rules\n");
@@ -823,21 +855,35 @@ describe("workbench setup", () => {
     assert.equal(JSON.parse(linked.run("status").stdout).personal.local_match, null);
   });
 
+  test("removing the selected package clears previously applied provenance", () => {
+    const f = new Fixture();
+    f.write(f.personalFile(), "rules\n");
+    f.personalCommit();
+    f.run("install");
+    assert.ok(f.stateJson().personal);
+    fs.rmSync(path.join(f.home, ".agents/skills/example-workbench"), { recursive: true });
+    f.run("install");
+    assert.equal(Object.hasOwn(f.stateJson(), "personal"), false);
+    assert.equal(Object.hasOwn(f.stateJson(), "personal_identity"), false);
+  });
+
   test("failed new-commit install preserves the previous personal baseline", (t) => {
     const f = new Fixture();
     f.write(f.personalFile(), "rules\n");
     f.personalCommit();
     f.run("install");
     const baseline = f.stateJson().personal;
+    const shared = read(f.shared);
     f.write(f.personalFile(), "new package bytes\n");
     f.personalCommit("abcdef0123456789abcdef0123456789abcdef01");
     const rename = fs.renameSync;
     t.mock.method(fs, "renameSync", (source, target) => {
-      if (target === f.claude) throw new Error("fixture: cannot publish Claude instructions");
+      if (target === path.join(f.state, "state.json")) throw new Error("fixture: cannot publish state");
       return rename(source, target);
     });
-    assert.throws(() => new Setup(f.home).install(), /cannot publish Claude instructions/);
+    assert.throws(() => new Setup(f.home).install(), /cannot publish state/);
     assert.deepEqual(f.stateJson().personal, baseline);
+    assert.deepEqual(read(f.shared), shared);
   });
 
   test("the selected home configures personal policy and losing it preserves the installed policy", () => {

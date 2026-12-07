@@ -738,6 +738,8 @@ export function effectiveWorkers(bundle, cwd) {
 }
 
 const digest = (data) => crypto.createHash("sha256").update(data).digest("hex");
+const personalIdentityMatches = (saved, current) => isDict(saved) && isDict(current) && saved.name === current.name &&
+  ["source", "sourceType", "skillPath"].every((key) => typeof current[key] !== "string" || saved[key] === current[key]);
 const sha256File = (file) => {
   const hash = crypto.createHash("sha256");
   const descriptor = fs.openSync(file, "r");
@@ -749,9 +751,10 @@ const sha256File = (file) => {
   }
   return hash.digest("hex");
 };
-const personalManifestFor = (directory) => {
+const personalManifestFor = (directory, home) => {
   const root = path.resolve(directory);
-  if (!fs.lstatSync(root).isDirectory() || fs.realpathSync(root) !== root) {
+  inspect(root, home, { directory: true });
+  if (!fs.lstatSync(root).isDirectory()) {
     throw new Conflict("personal skill is not in its native canonical directory; resolve its path before running awb install");
   }
   const files = Object.create(null);
@@ -1354,6 +1357,18 @@ export class Setup {
     } catch {
       return null;
     }
+  }
+
+  personalIdentity() {
+    if (!this.personalName || !this.personal) return null;
+    const identity = { name: this.personalName };
+    try {
+      const lock = JSON.parse(utf8(read(this.nativeLockPath())));
+      const entry = lock.version === 3 && isDict(lock.skills) ? lock.skills[this.personalName] : null;
+      if (isDict(entry)) Object.assign(identity, Object.fromEntries(["source", "sourceType", "skillPath"]
+        .filter((key) => typeof entry[key] === "string").map((key) => [key, entry[key]])));
+    } catch {}
+    return identity;
   }
 
   installedRulesCommit() {
@@ -2000,6 +2015,11 @@ export class Setup {
         const manifest = Buffer.from(names.map((name) => `${name}\t${personal.files[name]}\n`).join(""), "utf8");
         if (digest(manifest) !== personal.manifest_sha256) throw invalid("invalid personal skill manifest digest");
       }
+      if (has(state, "personal_identity") && (!isDict(state.personal_identity)
+          || typeof state.personal_identity.name !== "string"
+          || ["source", "sourceType", "skillPath"].some((key) => has(state.personal_identity, key) && typeof state.personal_identity[key] !== "string"))) {
+        throw invalid("invalid personal skill identity metadata");
+      }
       const imported = need(state, "claude_import");
       if (!isDict(imported) || typeof imported.owned !== "boolean" || typeof imported.line !== "string") {
         throw invalid("invalid Claude import ownership metadata");
@@ -2391,20 +2411,27 @@ export class Setup {
       };
       let personalCommit = null;
       let personalManifest = null;
+      let personalIdentity = null;
       if (this.personalName && present(this.personal)) {
         try {
           personalCommit = this.personalCommit();
-          if (personalCommit) personalManifest = personalManifestFor(this.personal);
+          personalIdentity = this.personalIdentity();
+          if (personalCommit) personalManifest = personalManifestFor(this.personal, this.home);
         } catch {
           personalCommit = null;
           personalManifest = null;
         }
       }
       if (personalCommit && personalManifest) {
-        record.personal = state?.personal?.commit === personalCommit ? state.personal : {
+        const sameIdentity = state?.personal?.commit === personalCommit && personalIdentityMatches(state.personal_identity, personalIdentity);
+        record.personal_identity = sameIdentity ? state.personal_identity : personalIdentity;
+        record.personal = sameIdentity ? state.personal : {
           schema: 1, commit: personalCommit, installed_at: new Date().toISOString(), ...personalManifest,
         };
-      } else if (state?.personal) record.personal = state.personal;
+      } else if (state?.personal && personalIdentity && personalIdentityMatches(state.personal_identity, personalIdentity)) {
+        record.personal = state.personal;
+        record.personal_identity = state.personal_identity;
+      }
       let shared = read(this.shared);
       shared = splitBlock(shared, PERSONAL_BEGIN, PERSONAL_END)[1];
       const replacement = Buffer.concat([block, personalBlock ?? Buffer.alloc(0)]);
@@ -2504,7 +2531,8 @@ export class Setup {
           });
         }
         if (personalCommit && personalManifest && (this.personalCommit() !== personalCommit ||
-            !isDeepStrictEqual(personalManifestFor(this.personal), personalManifest))) {
+            !personalIdentityMatches(personalIdentity, this.personalIdentity()) ||
+            !isDeepStrictEqual(personalManifestFor(this.personal, this.home), personalManifest))) {
           throw new Conflict("personal skill or native commit changed during install; rerun awb install to record a consistent baseline");
         }
         statePlan[1] = Buffer.from(dumps(record, { indent: 2, sortKeys: true }) + "\n");
