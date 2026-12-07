@@ -404,6 +404,27 @@ function targetsInbox(inbox, thread, environment) {
   return Boolean(inbox && thread === inbox.thread && environment === inbox.environment);
 }
 
+async function routineIntakeDenial(rules, intakeEnabled, kind) {
+  if (!intakeEnabled) return;
+  const rule = Array.isArray(rules) && rules.find((row) =>
+    row?.id === RULE.chiefInbox && row.action === "inbox.send" && row.decide === "deny");
+  if (rule) {
+    try {
+      const { evaluateRules, normalizeMessageKind } = await import("../../workbench-setup/scripts/typed-rules.mjs");
+      const result = evaluateRules([rule], "inbox.send", { intakeEnabled, messageKind: normalizeMessageKind(kind) });
+      return result.matches?.[0];
+    } catch {
+      // A partial skill install or invalid compiled row still uses the legacy guard.
+    }
+  }
+  if (["status", "eta", "progress", "ack"].includes(kind)) {
+    return {
+      id: RULE.chiefInbox,
+      reason: "Record routine status, ETAs, progress, and acknowledgments in your Ostrom lane record.",
+    };
+  }
+}
+
 function chiefInboxAdmits(chief, parsed, eta, allowCorrelatedStatus) {
   const footer = parsed?.final ? parsed.fields : undefined;
   if (["decision-request", "blocked", "alert"].includes(footer?.kind)) return true;
@@ -2794,6 +2815,7 @@ async function main() {
       let caller;
       let target;
       let queueInbox = false;
+      let intakeRules;
       let chief;
       let toChief = false;
       const identity = t3Identity();
@@ -2807,6 +2829,7 @@ async function main() {
         const sendingWorker = !mainLoop || workerContext || caller?.relationship === "subagent";
         target = typeof input?.threadId === "string" ? input.threadId.trim() : "";
         const policy = readInboxPolicy(workers);
+        intakeRules = policy.rules;
         chief = policy.chief_pm;
         const environment = explicitSendEnvironment(input) || identity?.[0];
         toChief = targetsInbox(chief, target, environment);
@@ -2822,8 +2845,9 @@ async function main() {
       }
       const sender = queueInbox && identity ? [identity[0], caller?.threadId ?? identity[1]] : identity;
       const { eta, advisory } = resolveEta(input?.message, parsed, sender);
-      if (queueInbox && ["status", "eta", "progress", "ack"].includes(parsed?.fields.kind)) {
-        emitPreToolUse("deny", "Record routine status, ETAs, progress, and acknowledgments in your Ostrom lane record.", RULE.chiefInbox);
+      const routineDenial = await routineIntakeDenial(intakeRules, queueInbox, parsed?.fields.kind);
+      if (routineDenial) {
+        emitPreToolUse("deny", routineDenial.reason, routineDenial.id);
         return;
       }
       if (mainLoop && !workerContext && toChief && !chiefInboxAdmits(chief, parsed, eta, !queueInbox)) {

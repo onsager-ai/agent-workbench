@@ -28,6 +28,14 @@ ladder:
   - {level: L2, tiers: [sonnet, sonnet-review], start_for: [spike, research, architecture]}
   - {level: L3, tiers: [opus], approval: required}
 policy:
+  rules:
+    - id: chief-inbox
+      action: inbox.send
+      when:
+        intakeEnabled: true
+        messageKind: [status, eta, progress, ack]
+      decide: deny
+      reason: Record routine status, ETAs, progress, and acknowledgments in your Ostrom lane record.
   # Short hostnames whose registered one-shot jobs require thermal admission.
   one_shot_thermal_hosts: []
   # Maximum automatic rework attempts before returning to the Manager.

@@ -17,6 +17,10 @@ const actionFacts = new Map([
 ]);
 const strictness = new Map([["allow", 0], ["ask", 1], ["deny", 2]]);
 
+export function normalizeMessageKind(kind) {
+  return factValues.get("messageKind").has(kind) ? kind : "other";
+}
+
 function isRecord(value) {
   return value !== null && typeof value === "object" &&
     [Object.prototype, null].includes(Object.getPrototypeOf(value));

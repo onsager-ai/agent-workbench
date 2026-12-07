@@ -240,13 +240,14 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       fs.writeFileSync(path.join(enrolment, "antigravity-managers.json"), JSON.stringify({ threads: [manager] }));
       fs.writeFileSync(path.join(enrolment, "codex-managers.json"), JSON.stringify({ sessions: ["manager-session"] }));
 
-      const call = ([name, args], thread = manager, hook_event_name = "PreToolUse", nativeWorker = thread === worker) => {
+      const call = ([name, args], thread = manager, hook_event_name = "PreToolUse", nativeWorker = thread === worker,
+        config = workers) => {
         const payload = host === "antigravity" ? { toolCall: { name, args }, lastUserInput: "Review the result." } : {
           hook_event_name, session_id: thread === manager ? "manager-session" : "worker-session", turn_id: "example-turn",
           tool_name: name, tool_input: args, ...(nativeWorker && { agent_id: "native-worker" }),
         };
         const result = run(JSON.stringify(payload), {
-          env: { ...env, T3CODE_THREAD_ID: thread }, args: ["--workers", workers, "--host", host],
+          env: { ...env, T3CODE_THREAD_ID: thread }, args: ["--workers", config, "--host", host],
         });
         const output = result.stdout ? JSON.parse(result.stdout) : {};
         return host === "antigravity" ? output : output.hookSpecificOutput ?? {};
@@ -316,15 +317,78 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       };
       const allTransports = [directTransport, ...transports];
 
+      const legacyConfig = path.join(directory, "legacy-workers.json");
+      const witnessConfig = path.join(directory, "witness-workers.json");
+      const witnessReason = "Typed intake fixture reached the send guard.";
+      const routineReason = "Record routine status, ETAs, progress, and acknowledgments in your Ostrom lane record.";
+      const workerModeReason = 'Worker sends to a Manager must use mode: "queue" so they never steer a Manager turn ' +
+        'or cancel an open question. Retry with mode: "queue".';
+      const admissionReason = "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, or kind=result with re in Chief PM's WB_MSG ID format. Record routine status and heartbeats in Ostrom or your own thread.";
+      const snapshot = (result) => JSON.parse(JSON.stringify({ ...result,
+        rule: disposition(result) === "deny" ? denialEntries(env.AGENT_WORKBENCH_STATE_HOME).at(-1)?.rule : undefined,
+      }, (key, value) => key === "message" ? value.replace(/ sent=\S+ id=\S+/g, " sent=<time> id=<stamp>") : value));
+
+      configureChief(sendChief, [manager], { coordinator });
+      const witness = structuredClone(bundle);
+      const candidateRule = witness.base.policy.rules?.find((row) => row.id === "chief-inbox");
+      assert.ok(candidateRule, `${host} parity setup: distributed intake row did not compile`);
+      candidateRule.reason = witnessReason;
+      fs.writeFileSync(witnessConfig, JSON.stringify(witness));
+      const witnessInput = direct({ ...toCoordinator, mode: "queue", message: routineStatus });
+      assert.equal(reason(call(witnessInput, manager, "PreToolUse", false, witnessConfig)), witnessReason,
+        `${host} parity setup: the hook did not use the compiled rule and shared evaluator`);
+
+      for (const setting of [{ coordinator }, false, undefined]) {
+        configureChief(sendChief, [manager], setting);
+        const legacy = structuredClone(bundle);
+        for (const config of [legacy.base, ...Object.values(legacy.profiles)]) delete config.policy.rules;
+        fs.writeFileSync(legacyConfig, JSON.stringify(legacy));
+        const cases = setting ? [
+          ...[input, toCoordinator].flatMap((target) => ["status", "eta", "progress", "ack"].map((kind) => ({
+            args: { ...target, mode: "queue", message: `Lane update.\n\n-- WB_MSG kind=${kind}` },
+            expectedReason: routineReason, rule: "chief-inbox",
+          }))),
+          { args: { ...input, mode: "queue", message: `${routineStatus}\nFurther details.` },
+            expectedReason: routineReason, rule: "chief-inbox" },
+          { args: { ...input, message: routineStatus }, actor: worker, nativeWorker: host !== "claude",
+            expectedReason: workerModeReason, rule: "worker-send-mode" },
+          { args: { ...input, mode: "queue", message: routineStatus },
+            actor: host === "claude" ? worker : manager, nativeWorker: false, expectedReason: routineReason, rule: "chief-inbox" },
+          { args: { ...input, mode: "queue", message: prose },
+            actor: host === "claude" ? worker : manager, nativeWorker: false, expectedReason: admissionReason, rule: "chief-inbox" },
+          ...[input, toCoordinator].map((target) => ({ args: { ...target, environmentId: "other-env", message: routineStatus },
+            mode: "steer" })),
+          { args: input, mode: "queue" },
+          { args: { ...toCoordinator, message: request }, mode: "queue" },
+        ] : [{ args: forecast, mode: "steer" }, { args: { ...toCoordinator, message: routineStatus }, mode: "steer" }];
+        for (const transport of allTransports) {
+          for (const { args, actor, nativeWorker, expectedReason, rule, mode } of cases) {
+            const envelope = transport.wrap(args);
+            const label = JSON.stringify({ host, envelope, actor, nativeWorker, intake: setting ?? "absent" });
+            const baseline = snapshot(call(envelope, actor, "PreToolUse", nativeWorker, legacyConfig));
+            const candidate = snapshot(call(envelope, actor, "PreToolUse", nativeWorker));
+            assert.deepEqual(candidate, baseline, `intake parity mismatch ${label}`);
+            if (expectedReason) {
+              assert.equal(disposition(candidate), "deny", label);
+              assert.equal(reason(candidate), expectedReason, label);
+              assert.equal(candidate.rule, rule, label);
+              assert.equal(updates(candidate), undefined, label);
+            } else {
+              assert.notEqual(disposition(candidate), "deny", label);
+              const update = updates(candidate);
+              const expected = { ...args, mode, message: transport.nested(update).message };
+              assert.deepEqual(update, transport === directTransport && host === "antigravity" && mode === args.mode
+                ? { message: expected.message } : transport.expected(expected), label);
+            }
+          }
+        }
+      }
+
       if (host === "claude") {
         configureChief(sendChief, [manager], { coordinator });
         const routine = "Routine status.\n\n-- WB_MSG kind=status";
         const withoutAdmission = "Important result without an admitted footer.";
         const claudeChild = (transport, args) => call(transport.wrap(args), worker, "PreToolUse", false);
-        const admissionReason = "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, or kind=result with re in Chief PM's WB_MSG ID format. Record routine status and heartbeats in Ostrom or your own thread.";
-        const routineReason = "Record routine status, ETAs, progress, and acknowledgments in your Ostrom lane record.";
-        const workerModeReason = 'Worker sends to a Manager must use mode: "queue" so they never steer a Manager turn ' +
-          'or cancel an open question. Retry with mode: "queue".';
         for (const transport of allTransports) {
           const unadmitted = claudeChild(transport, { ...input, mode: "queue", message: withoutAdmission });
           assert.equal(disposition(unadmitted), "deny");

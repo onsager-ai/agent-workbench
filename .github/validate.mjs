@@ -85,6 +85,11 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
   }
   fs.cpSync("skills", path.join(home, ".agents", "skills"), { recursive: true });
   fs.mkdirSync(path.join(home, ".codex"));
+  const chief = { environment: "example-env", thread: "example-chief" };
+  const coordinator = { environment: "example-env", thread: "example-coordinator" };
+  const override = path.join(home, ".config", "agent-workbench", "workers.yml");
+  fs.mkdirSync(path.dirname(override), { recursive: true });
+  fs.writeFileSync(override, JSON.stringify({ policy: { chief_pm: chief, inbox_intake: { coordinator } } }));
   const awb = (...args) => run(process.execPath, [path.resolve(entry), ...args], { cwd: project, env });
   awb("install");
   assert.match(awb("rules", "test", "--action", "worker.dispatch", "--fixture", "demo", "--repo", project), /Decision: ask/);
@@ -148,6 +153,32 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
     assert.equal(decision.permissionDecision, "deny");
     assert.match(decision.permissionDecisionReason, /Direct `ostrom connect` \(pairing or daemon\)/);
     assert.equal(fs.existsSync(marker), false, "The harmless Ostrom shim must never execute");
+  }
+
+  const state = path.join(home, ".local", "state", "agent-workbench");
+  const workers = path.join(state, "workers.json");
+  const compiled = JSON.parse(fs.readFileSync(workers, "utf8"));
+  const rule = compiled.base.policy.rules.find(({ id }) => id === "chief-inbox");
+  const legacyReason = "Record routine status, ETAs, progress, and acknowledgments in your Ostrom lane record.";
+  assert.equal(rule.reason, legacyReason);
+  rule.reason = "Installed evaluator reached the intake guard.";
+  fs.writeFileSync(workers, JSON.stringify(compiled));
+
+  const toolName = "mcp__t3_code_direct__t3_thread_send";
+  const send = (hooks, matcher, threadId) => call(hooks.PreToolUse.find((entry) => entry.matcher === matcher).hooks[0], {
+    hook_event_name: "PreToolUse", tool_name: toolName,
+    tool_input: { threadId, environmentId: coordinator.environment, mode: "queue", message: "Update.\n\n-- WB_MSG kind=status" },
+  });
+  const installedSends = [[claude, ".*"], [codex, `^${toolName}$`]];
+  for (const [hooks, matcher] of installedSends) {
+    assert.equal(JSON.parse(send(hooks, matcher, coordinator.thread)).hookSpecificOutput.permissionDecisionReason, rule.reason);
+  }
+
+  const evaluator = path.join(home, ".agents", "skills", "workbench-setup", "scripts", "typed-rules.mjs");
+  fs.renameSync(evaluator, evaluator + ".missing");
+  for (const [hooks, matcher] of installedSends) {
+    assert.equal(JSON.parse(send(hooks, matcher, coordinator.thread)).hookSpecificOutput.permissionDecisionReason, legacyReason);
+    assert.equal(send(hooks, matcher, "unrelated-thread").trim(), "");
   }
 }
 
