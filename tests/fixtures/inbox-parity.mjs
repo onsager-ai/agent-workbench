@@ -1,30 +1,28 @@
-import { evaluateDenyRules } from "./deny-rules.mjs";
+import { evaluateRules } from "../../skills/workbench-setup/scripts/typed-rules.mjs";
 
 const action = "inbox.send";
 const chiefKinds = ["decision-request", "blocked", "alert", "result"];
 const routineKinds = ["status", "eta", "progress", "ack"];
 const kinds = [...chiefKinds, ...routineKinds];
 const modesRequiringQueue = ["auto", "steer", "restart"];
-const eq = (fact, value) => ({ fact, op: "eq", value });
-const oneOf = (fact, value) => ({ fact, op: "in", value });
-const deny = (id, reason, ...conditions) => ({ id, action, reason, conditions });
+const deny = (id, reason, when) => ({ id, action, reason, when, decide: "deny" });
 
-const workerMode = [eq("senderRole", "worker"), oneOf("sendMode", modesRequiringQueue)];
-const managerToChief = [eq("senderRole", "manager"), eq("toChief", true)];
-const legacyChiefStatus = [...managerToChief, eq("intakeEnabled", false), eq("messageKind", "status")];
+const workerMode = { senderRole: "worker", sendMode: modesRequiringQueue };
+const managerToChief = { senderRole: "manager", toChief: true };
+const legacyChiefStatus = { ...managerToChief, intakeEnabled: false, messageKind: "status" };
 const rules = [
-  deny("worker-chief-mode", "Workers must explicitly queue sends to the Chief.", eq("toChief", true), ...workerMode),
-  deny("worker-intake-mode", "Workers must explicitly queue sends to intake.", eq("intakeEnabled", true), ...workerMode),
-  deny("routine-intake", "Record routine updates in the lane record.", eq("intakeEnabled", true), oneOf("messageKind", routineKinds)),
-  deny("chief-footer", "The Chief requires a final footer.", ...managerToChief, eq("hasFinalFooter", false)),
-  deny("chief-result-reference", "A result must reference a Chief message.", ...managerToChief,
-    eq("messageKind", "result"), eq("hasChiefReference", false)),
-  deny("legacy-chief-kind", "The Chief does not accept this message kind.", ...managerToChief,
-    eq("intakeEnabled", false), oneOf("messageKind", ["eta", "progress", "ack", "other"])),
-  deny("queue-chief-kind", "The Chief does not accept this message kind.", ...managerToChief,
-    eq("intakeEnabled", true), eq("messageKind", "other")),
-  deny("legacy-status-reference", "A status must reference a Chief message.", ...legacyChiefStatus, eq("hasChiefReference", false)),
-  deny("legacy-status-eta", "A status must include a valid UTC ETA.", ...legacyChiefStatus, eq("hasValidEta", false)),
+  deny("worker-chief-mode", "Workers must explicitly queue sends to the Chief.", { toChief: true, ...workerMode }),
+  deny("worker-intake-mode", "Workers must explicitly queue sends to intake.", { intakeEnabled: true, ...workerMode }),
+  deny("routine-intake", "Record routine updates in the lane record.", { intakeEnabled: true, messageKind: routineKinds }),
+  deny("chief-footer", "The Chief requires a final footer.", { ...managerToChief, hasFinalFooter: false }),
+  deny("chief-result-reference", "A result must reference a Chief message.",
+    { ...managerToChief, messageKind: "result", hasChiefReference: false }),
+  deny("legacy-chief-kind", "The Chief does not accept this message kind.",
+    { ...managerToChief, intakeEnabled: false, messageKind: ["eta", "progress", "ack", "other"] }),
+  deny("queue-chief-kind", "The Chief does not accept this message kind.",
+    { ...managerToChief, intakeEnabled: true, messageKind: "other" }),
+  deny("legacy-status-reference", "A status must reference a Chief message.", { ...legacyChiefStatus, hasChiefReference: false }),
+  deny("legacy-status-eta", "A status must include a valid UTC ETA.", { ...legacyChiefStatus, hasValidEta: false }),
 ];
 
 export function evaluateInboxFixture({ input, chief, intake, localEnvironment, role, messageFacts }) {
@@ -33,7 +31,7 @@ export function evaluateInboxFixture({ input, chief, intake, localEnvironment, r
   const toChief = matches(chief);
   // This fact describes the addressed call. An enabled setting does not put peers in intake.
   const intakeEnabled = Boolean(intake?.coordinator && (toChief || matches(intake.coordinator)));
-  return evaluateDenyRules(rules, action, {
+  return evaluateRules(rules, action, {
     toChief,
     intakeEnabled,
     senderRole: role,

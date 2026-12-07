@@ -1195,7 +1195,7 @@ describe("workbench setup", () => {
     assert.deepEqual(Object.keys(JSON.parse(machine.stdout)).sort(), [
       "agents", "available_release", "available_template_hash", "available_version", "claude", "codex",
       "codex_hooks", "codex_trust", "hooks", "installed_release", "installed_template_hash", "installed_version",
-      "launcher", "native_settings", "personal_package", "private_bytes", "resolved_workers", "shared",
+      "launcher", "native_settings", "personal_package", "policy_rules_drift", "private_bytes", "resolved_workers", "shared",
       ...(windows ? ["codex_instructions"] : []),
     ].sort());
     assert.ok(!fs.existsSync(marker), "JSON status does not make a network lookup");
@@ -1533,6 +1533,54 @@ describe("workbench setup", () => {
     assert.throws(() => load({ policy: { inbox_intake: true } }), /inbox_intake.*mapping/);
     assert.throws(() => load({ policy: { inbox_intake: { coordinator: { ...intake.coordinator, thread: "two words" } } } }), /exact nonblank/);
     assert.throws(() => load({ profiles: { example: { policy: { inbox_intake: false } } } }), /belongs in the base policy/);
+  });
+
+  test("install compiles the distributed base rules and reports unavailable release provenance", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const setup = new Setup(f.home);
+    const workers = path.join(f.state, "workers.json");
+    const base = fs.readFileSync(setup.models, "utf8");
+    const rule = {
+      id: "schedule-worker-confirm", action: "schedule.write",
+      when: { senderRole: "worker", scheduleOperation: ["create", "update"] },
+      decide: "ask", reason: "Confirm a Worker schedule change.",
+    };
+    const setRules = (rules) => f.write(setup.models, base.replace(/^policy:$/m, `policy:\n  rules: ${JSON.stringify(rules)}`));
+    const status = () => JSON.parse(f.run("status").stdout);
+
+    f.run("install");
+    assert.equal(f.json(workers).base.policy.rules, undefined);
+    setRules([rule]);
+    f.run("install");
+    assert.deepEqual(f.json(workers).base.policy.rules, [rule]);
+    assert.deepEqual(f.json(workers).profiles.codex.policy.rules, [rule]);
+    assert.equal(status().policy_rules_drift, "unknown");
+
+    f.write(f.overridePath, JSON.stringify({ policy: { max_auto_rework: 0 } }));
+    assert.equal(status().policy_rules_drift, "unknown");
+    assert.match(status().resolved_workers, /^outdated/);
+    f.run("install");
+    const installed = f.json(workers);
+    setRules([{ ...rule, when: {} }]);
+    assert.match(f.run("install", [], false).stderr, /policy\.rules.*nonempty mapping/);
+    assert.deepEqual(f.json(workers), installed);
+  });
+
+  test("policy rules cannot be supplied by Worker overlays, fragments, or profiles", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const personal = f.personalFile("workers.yml");
+    const setup = new Setup(f.home);
+    const config = JSON.stringify({ policy: { rules: [] } });
+    for (const file of [f.overridePath, personal, f.personalFile("workers.d/rules.yml")]) {
+      f.write(file, config);
+      assert.throws(() => setup.workersBundle(), /policy\.rules belongs in the distributed base|unknown keys in fragment policy: rules/);
+      fs.unlinkSync(file);
+    }
+    const base = fs.readFileSync(setup.models, "utf8");
+    f.write(setup.models, base.replace(/^profiles:$/m, "profiles:\n  example: {policy: {rules: []}}"));
+    assert.throws(() => setup.workersBundle(), /policy\.rules belongs in the distributed base/);
   });
 
   test("personal worker fragments reject duplicate identities and identify both files", () => {

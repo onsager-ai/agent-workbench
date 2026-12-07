@@ -19,6 +19,7 @@ import { runRulesTest } from "./rules-test.mjs";
 import { CLAUDE_T3_SEND_MATCHER } from "./claude-hook-matchers.mjs";
 import { runDecide } from "./decide.mjs";
 import { runTriageReport, triageHelp } from "./prompt-triage.mjs";
+import { validateRules } from "./typed-rules.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
@@ -308,7 +309,7 @@ function keys(value, allowed, where) {
 const positive = (value) => typeof value === "number" && Number.isFinite(value) && value > 0;
 const nonEmptyString = (value) => typeof value === "string" && value !== "";
 
-function validateWorkerShape(config, { profile = false } = {}) {
+function validateWorkerShape(config, { profile = false, distributedBase = false } = {}) {
   keys(config, profile ? ["defaults", "tiers", "ladder", "policy", "routing"] :
     ["version", "defaults", "tiers", "ladder", "policy", "routing", "profiles", "profile", "select"], "workers");
   if (has(config, "defaults")) keys(config.defaults, ["effort", "timeout_s", "budget_usd"], "defaults");
@@ -325,7 +326,12 @@ function validateWorkerShape(config, { profile = false } = {}) {
   if (has(config, "policy")) {
     keys(config.policy, ["max_auto_rework", "thread_limits", "context", "stop_classifier", "browser", "schedules", "manager_models",
       "manager_threads", "observer_threads", "manager_model_pairs", "one_shot_jobs", "one_shot_thermal_hosts", "chief_pm",
-      "prompt_triage", "inbox_intake"], "policy");
+      "prompt_triage", "inbox_intake", "rules"], "policy");
+    if (has(config.policy, "rules")) {
+      if (!distributedBase) throw new Conflict("policy.rules belongs in the distributed base workers.yml");
+      try { validateRules(config.policy.rules); }
+      catch (error) { throw new Conflict(`policy.rules: ${error.message}; correct the distributed workers.yml`); }
+    }
     if (has(config.policy, "prompt_triage") && typeof config.policy.prompt_triage !== "boolean") {
       throw new Conflict("policy.prompt_triage must be a boolean in the base policy");
     }
@@ -602,7 +608,7 @@ const FRAGMENT_POLICY_KEYS = ["schedules", "manager_threads", "manager_model_pai
 function personalWorkerConfig(personal, fragments, load) {
   const config = present(personal) ? load(personal) : {};
   if (!fragments.length) return config;
-  const sources = [[personal, config.policy ?? {}], ...fragments.map((file) => [file, load(file, true).policy])];
+  const sources = [[personal, config.policy ?? {}], ...fragments.map((file) => [file, load(file, { fragment: true }).policy])];
   config.policy ??= {};
   for (const key of FRAGMENT_POLICY_KEYS) {
     const seen = new Map();
@@ -636,7 +642,7 @@ function personalWorkerConfig(personal, fragments, load) {
 }
 
 export function workerBundle(distributed, overlays = [], home = null, { personal, fragments = [] } = {}) {
-  const load = (file, fragment = false) => {
+  const load = (file, { fragment = false, distributedBase = false } = {}) => {
     let config;
     try {
       config = parseWorkersYaml(read(file).toString("utf8"));
@@ -652,7 +658,7 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
         if (!(error instanceof Conflict)) throw error;
         throw new Conflict(`${file}: ${error.message}`);
       }
-    } else validateWorkerShape(config);
+    } else validateWorkerShape(config, { distributedBase });
     if (has(config, "version") && config.version !== 2) throw new Conflict(`${file}: version must be 2; correct the file and rerun the command`);
     const profiles = has(config, "profiles") ? config.profiles : {};
     keys(profiles, profiles, "profiles");
@@ -673,7 +679,7 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
     }
     return config;
   };
-  let config = load(distributed);
+  let config = load(distributed, { distributedBase: true });
   if (personal) config = mergeWorkers(config, personalWorkerConfig(personal, fragments, load));
   for (const overlay of overlays) if (present(overlay)) config = mergeWorkers(config, load(overlay));
   if (config.version !== 2) throw new Conflict("workers version must be 2; update workers.yml");
@@ -2411,6 +2417,8 @@ export class Setup {
     try { [codexOwned, codexHookStatus, codexLists] = this.codexHookPlans(state, new Map(), { status: true }); }
     catch (error) { codexHookStatus = { error: error.message }; }
     const latestRelease = json || internalSetup ? null : latestPublishedRelease();
+    // The native skill lock lacks the installed commit and an independent release copy.
+    const rulesDrift = "unknown";
     const report = {
       installed_version: state.version, available_version: VERSION,
       installed_release: state.release ?? null, available_release: RELEASE,
@@ -2419,6 +2427,7 @@ export class Setup {
       native_settings: nativeStatus, hooks: hookStatus, codex_hooks: codexHookStatus,
       codex_trust: {},
       resolved_workers: workersStatus,
+      policy_rules_drift: rulesDrift,
       personal_package: { present: present(this.personal), applied_files: state.personal_files,
         ...(personalError ? { error: personalError } : {}) },
       private_bytes: private_.length, shared: this.shared,
@@ -2460,6 +2469,7 @@ export class Setup {
       else if (workersStatus === "not installed") add("optional", "Resolved Worker configuration", "not installed; orchestrate-harnesses enables Worker configuration");
       else add("action needed", "Resolved Worker configuration", workersStatus,
         workersStatus.startsWith("invalid") ? "resolve the Worker configuration, then run awb install" : "run awb install");
+      add("optional", "Policy rules drift", `${rulesDrift} (installed release reference unavailable)`);
       for (const [kind, settings] of Object.entries(nativeStatus)) {
         if (kind === "error") add("action needed", "Native settings", settings, "resolve the configuration, then run awb install");
         else if (typeof settings === "string") {
