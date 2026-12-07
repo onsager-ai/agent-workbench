@@ -324,7 +324,8 @@ function validateWorkerShape(config, { profile = false } = {}) {
   }
   if (has(config, "policy")) {
     keys(config.policy, ["max_auto_rework", "thread_limits", "context", "stop_classifier", "browser", "schedules", "manager_models",
-      "manager_threads", "observer_threads", "manager_model_pairs", "one_shot_jobs", "one_shot_thermal_hosts", "chief_pm", "prompt_triage"], "policy");
+      "manager_threads", "observer_threads", "manager_model_pairs", "one_shot_jobs", "one_shot_thermal_hosts", "chief_pm",
+      "prompt_triage", "inbox_intake"], "policy");
     if (has(config.policy, "prompt_triage") && typeof config.policy.prompt_triage !== "boolean") {
       throw new Conflict("policy.prompt_triage must be a boolean in the base policy");
     }
@@ -342,6 +343,14 @@ function validateWorkerShape(config, { profile = false } = {}) {
       keys(chief, ["environment", "thread"], "policy.chief_pm");
       if (![chief.environment, chief.thread].every((id) => typeof id === "string" && /^\S+$/.test(id))) {
         throw new Conflict("policy.chief_pm requires exact nonblank environment and thread IDs");
+      }
+    }
+    if (has(config.policy, "inbox_intake") && config.policy.inbox_intake !== false) {
+      const intake = config.policy.inbox_intake;
+      keys(intake, ["coordinator"], "policy.inbox_intake");
+      keys(intake.coordinator, ["environment", "thread"], "policy.inbox_intake.coordinator");
+      if (![intake.coordinator.environment, intake.coordinator.thread].every((id) => typeof id === "string" && /^\S+$/.test(id))) {
+        throw new Conflict("policy.inbox_intake.coordinator requires exact nonblank environment and thread IDs");
       }
     }
     if (has(config.policy, "one_shot_thermal_hosts") && !validOneShotThermalHosts(config.policy.one_shot_thermal_hosts)) {
@@ -650,7 +659,7 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
     for (const [name, profile] of Object.entries(profiles)) {
       if (!name) throw new Conflict("profile name must be a nonempty string; assign a name in workers.yml");
       validateWorkerShape(profile, { profile: true });
-      for (const key of ["one_shot_jobs", "one_shot_thermal_hosts"]) {
+      for (const key of ["one_shot_jobs", "one_shot_thermal_hosts", "inbox_intake"]) {
         if (profile.policy && has(profile.policy, key)) {
           throw new Conflict(`policy.${key} belongs in the base policy; move it out of the profile in workers.yml`);
         }
@@ -670,6 +679,10 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
   if (config.version !== 2) throw new Conflict("workers version must be 2; update workers.yml");
   const base = {};
   for (const key of ["defaults", "tiers", "ladder", "policy", "routing"]) if (has(config, key)) base[key] = config[key];
+  const { chief_pm: chief, inbox_intake: intake } = base.policy ?? {};
+  if (intake && (!chief || (chief.environment === intake.coordinator.environment && chief.thread === intake.coordinator.thread))) {
+    throw new Conflict("policy.inbox_intake requires a policy.chief_pm address distinct from its Coordinator");
+  }
   const profiles = {};
   for (const [name, profile] of Object.entries(has(config, "profiles") ? config.profiles : {})) {
     profiles[name] = resolveWorkerConfig(mergeWorkers(base, profile));

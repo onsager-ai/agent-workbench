@@ -1498,6 +1498,7 @@ describe("workbench setup", () => {
       [{ routing: {}, policy: {} }, /unknown keys.*routing/],
       [{ policy: { manager_models: [] } }, /unknown keys.*manager_models/],
       [{ policy: { chief_pm: {} } }, /unknown keys.*chief_pm/],
+      [{ policy: { inbox_intake: false } }, /unknown keys.*inbox_intake/],
       [{ policy: { max_auto_rework: 1 } }, /unknown keys.*max_auto_rework/],
       [{ policy: { manager_threads: "example-thread" } }, /manager_threads must be a list/],
       [{ policy: { manager_model_pairs: [{}] } }, /must contain nonblank thread and model IDs/],
@@ -1512,6 +1513,26 @@ describe("workbench setup", () => {
         return true;
       });
     }
+  });
+
+  test("inbox intake uses distinct addresses from the base worker policy", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const setup = new Setup(f.home);
+    const chief = { environment: "example-env", thread: "example-chief" };
+    const intake = { coordinator: { environment: "example-env", thread: "example-coordinator" } };
+    const load = (config) => {
+      f.write(f.overridePath, JSON.stringify(config));
+      return setup.workersBundle();
+    };
+    assert.equal(load({}).base.policy.inbox_intake, undefined);
+    assert.equal(load({ policy: { inbox_intake: false } }).base.policy.inbox_intake, false);
+    assert.deepEqual(load({ policy: { chief_pm: chief, inbox_intake: intake } }).base.policy.inbox_intake, intake);
+    assert.throws(() => load({ policy: { inbox_intake: intake } }), /requires a policy.chief_pm address/);
+    assert.throws(() => load({ policy: { chief_pm: chief, inbox_intake: { coordinator: chief } } }), /distinct/);
+    assert.throws(() => load({ policy: { inbox_intake: true } }), /inbox_intake.*mapping/);
+    assert.throws(() => load({ policy: { inbox_intake: { coordinator: { ...intake.coordinator, thread: "two words" } } } }), /exact nonblank/);
+    assert.throws(() => load({ profiles: { example: { policy: { inbox_intake: false } } } }), /belongs in the base policy/);
   });
 
   test("personal worker fragments reject duplicate identities and identify both files", () => {

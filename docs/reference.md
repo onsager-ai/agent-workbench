@@ -131,6 +131,10 @@ The [WB_MSG footer contract](../skills/orchestrate-harnesses/references/manager-
 
 The hook covers the matched T3 send tools, including the Codex direct alias once its new hook is trusted. It does not cover human messages, attachment sends, or changes to already queued messages.
 
+Base `policy.inbox_intake` is off when absent or `false`. Set `policy.inbox_intake: {coordinator: {environment: example-env, thread: example-coordinator}}` in the base private `workers.yml` to enable it alongside a distinct `policy.chief_pm` address. The setting belongs in the base policy.
+
+At either configured address, the hook directs routine `status`, `eta`, `progress`, and `ack` messages to the sender's Ostrom lane record. The Chief PM's correlated `status` reply with a valid ETA still qualifies for delivery. Accepted native MCP sends to either inbox use `mode: queue` through the direct tool and the deferred forms supported by Claude Code, Codex, and Antigravity. The sender chooses the destination, including the Chief PM for escalations.
+
 Managers never contact the owner directly. From Claude Code, Codex, or Antigravity, use `awb escalate --json` to prepare owner-level decisions, blockers, and alerts and MCP `t3_thread_send` to deliver them to `policy.chief_pm`.
 
 | Flag | Contract |
