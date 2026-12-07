@@ -3,9 +3,11 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { npmInvocation } from "../skills/workbench-setup/scripts/cli.mjs";
+import { pathToFileURL } from "node:url";
+import { NATIVE_SKILLS, npmInvocation } from "../skills/workbench-setup/scripts/cli.mjs";
+import { launcherName, runLauncher } from "../tests/fixtures/executables.mjs";
 
-const skills = ["host-ops", "manage-lane", "orchestrate-harnesses", "prompt-for-decisions", "review-storybook", "workbench-setup"];
+const skills = ["app-build-publish", "host-ops", "manage-lane", "orchestrate-harnesses", "prompt-for-decisions", "review-storybook", "workbench-setup"];
 
 function run(command, args, options) {
   const result = spawnSync(command, args, { encoding: "utf8", ...options });
@@ -46,14 +48,52 @@ function copiedSkills(directory, found = new Set()) {
   return found;
 }
 
-function hookSmoke(home, env) {
+function discoverSkills(env) {
+  const output = npm("npx", ["--yes", NATIVE_SKILLS, "add", process.cwd(), "--list"], { env });
+  process.stdout.write(output);
+  for (const skill of skills) assert.ok(output.includes(skill), `skills CLI did not discover ${skill}`);
+}
+
+function installedCli(tmp, tarball, env) {
+  const project = path.join(tmp, "project");
+  const home = path.join(tmp, "hook smoke's % home");
+  fs.mkdirSync(project);
+  fs.mkdirSync(home);
+  fs.writeFileSync(path.join(project, "package.json"), JSON.stringify({ private: true }));
+  npm("npm", ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", path.resolve(tarball)],
+    { cwd: project, env });
+  const pkg = path.join(project, "node_modules", "@onsager", "awb");
+  const manifest = JSON.parse(fs.readFileSync(path.join(pkg, "package.json"), "utf8"));
+  const entry = path.join(pkg, manifest.bin.awb);
+  const options = { cwd: project, env };
+  const version = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+  const launcher = path.join(project, "node_modules", ".bin", launcherName("awb"));
+  const result = runLauncher(launcher, ["--version"], { ...options, encoding: "utf8" });
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, [launcher, result.stdout, result.stderr].join("\n"));
+  assert.equal(result.stdout.trim(), version);
+  assert.match(run(process.execPath, [entry, "--home", home, "help", "share"], options), /Usage: awb share put/);
+  assert.match(run(process.execPath, [entry, "--home", home, "triage", "report"], {
+    ...options, env: { ...env, AGENT_WORKBENCH_STATE_HOME: path.join(home, ".local", "state") },
+  }), /No drop candidates/);
+  return { entry, home, project };
+}
+
+function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
   for (const key of ["AGENT_WORKBENCH_STATE_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "T3CODE_HOME", "T3CODE_THREAD_ID"]) {
     delete env[key];
   }
   fs.cpSync("skills", path.join(home, ".agents", "skills"), { recursive: true });
   fs.mkdirSync(path.join(home, ".codex"));
-  run(process.execPath, ["bin/awb.mjs", "install"], { env });
-  const status = JSON.parse(run(process.execPath, ["bin/awb.mjs", "status", "--json"], { env }));
+  const chief = { environment: "example-env", thread: "example-chief" };
+  const coordinator = { environment: "example-env", thread: "example-coordinator" };
+  const override = path.join(home, ".config", "agent-workbench", "workers.yml");
+  fs.mkdirSync(path.dirname(override), { recursive: true });
+  fs.writeFileSync(override, JSON.stringify({ policy: { chief_pm: chief, inbox_intake: { coordinator } } }));
+  const awb = (...args) => run(process.execPath, [path.resolve(entry), ...args], { cwd: project, env });
+  awb("install");
+  assert.match(awb("rules", "test", "--action", "worker.dispatch", "--fixture", "demo", "--repo", project), /Decision: ask/);
+  const status = JSON.parse(awb("status", "--json"));
   assert.equal(status.hooks[".*"], "applied");
   assert.equal(status.codex_hooks["^exec_command$"], "applied");
 
@@ -65,12 +105,12 @@ function hookSmoke(home, env) {
   const codexTool = windows ? "PowerShell" : "exec_command";
   const read = windows ? "Get-Location" : "pwd";
   const write = windows ? "Set-Content smoke.txt value" : "touch smoke.txt";
-  const session = { cwd: home, session_id: "hook-smoke", turn_id: "smoke-turn" };
+  const session = { cwd: project, session_id: "hook-smoke", turn_id: "smoke-turn" };
   fs.writeFileSync(path.join(home, ".local", "state", "agent-workbench", "codex-managers.json"),
     JSON.stringify({ sessions: [session.session_id] }));
 
   function call(handler, payload, powershell = false) {
-    const options = { cwd: home, env, input: JSON.stringify({ ...session, ...payload }), timeout: 30_000 };
+    const options = { cwd: project, env, input: JSON.stringify({ ...session, ...payload }), timeout: 30_000 };
     const { command, args } = handler;
     if (args) return run(command, args, options); // Claude Code exec form.
     if (!windows) return run("/bin/sh", ["-c", command], options);
@@ -114,6 +154,209 @@ function hookSmoke(home, env) {
     assert.match(decision.permissionDecisionReason, /Direct `ostrom connect` \(pairing or daemon\)/);
     assert.equal(fs.existsSync(marker), false, "The harmless Ostrom shim must never execute");
   }
+
+  const state = path.join(home, ".local", "state", "agent-workbench");
+  const workers = path.join(state, "workers.json");
+  const compiled = JSON.parse(fs.readFileSync(workers, "utf8"));
+  const rule = compiled.base.policy.rules.find(({ id }) => id === "chief-inbox");
+  const legacyReason = "Record routine status, ETAs, progress, and acknowledgments in your Ostrom lane record.";
+  assert.equal(rule.reason, legacyReason);
+  rule.reason = "Installed evaluator reached the intake guard.";
+  fs.writeFileSync(workers, JSON.stringify(compiled));
+
+  const toolName = "mcp__t3_code_direct__t3_thread_send";
+  const send = (hooks, matcher, threadId) => call(hooks.PreToolUse.find((entry) => entry.matcher === matcher).hooks[0], {
+    hook_event_name: "PreToolUse", tool_name: toolName,
+    tool_input: { threadId, environmentId: coordinator.environment, mode: "queue", message: "Update.\n\n-- WB_MSG kind=status" },
+  });
+  const installedSends = [[claude, ".*"], [codex, `^${toolName}$`]];
+  for (const [hooks, matcher] of installedSends) {
+    assert.equal(JSON.parse(send(hooks, matcher, coordinator.thread)).hookSpecificOutput.permissionDecisionReason, rule.reason);
+  }
+
+  const evaluator = path.join(home, ".agents", "skills", "workbench-setup", "scripts", "typed-rules.mjs");
+  fs.renameSync(evaluator, evaluator + ".missing");
+  for (const [hooks, matcher] of installedSends) {
+    assert.equal(JSON.parse(send(hooks, matcher, coordinator.thread)).hookSpecificOutput.permissionDecisionReason, legacyReason);
+    assert.equal(send(hooks, matcher, "unrelated-thread").trim(), "");
+  }
+}
+
+async function hookUpgrade(tmp, env, release64, release65) {
+  const combined = "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$";
+  const direct = "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$";
+  const deferred = "^mcp__t3_code__tool_call$";
+  for (const key of ["AGENT_WORKBENCH_STATE_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "T3CODE_HOME", "T3CODE_THREAD_ID"]) {
+    delete env[key];
+  }
+  const installer = "skills/workbench-setup/scripts/workbench.mjs";
+  const { Setup, RELEASE, codexHookHash, codexHookKey } = await import(pathToFileURL(path.resolve(installer)).href);
+  assert.notEqual(RELEASE, "0.2.65", "The upgrade fixture needs a new saved release");
+  const foreign = { matcher: "^fixture-first$", hooks: [{ type: "command", command: "foreign-first" }] };
+  const guide = "Open /hooks in Codex to review awb's hook registrations.";
+  const skillsCmd = [process.execPath, "-e", "0", "--"].map((arg) => JSON.stringify(arg)).join(" ");
+  const assertNativeReview = (output) => {
+    assert.deepEqual(output.trim().split(/\r?\n/).filter((line) => line.includes("/hooks")), [guide]);
+    assert.doesNotMatch(output, /Trust awb's Codex hooks|Codex hooks trusted|left foreign or changed Codex hooks\.state/);
+  };
+  // In these fixtures, the raw hook trust tables occupy the end of config.toml.
+  const trustTables = (config) => config.toString("latin1").match(/^\[hooks\.state\.[\s\S]*/m)?.[0];
+  for (const [scenario, release, version] of [
+    ["append-only", release64, "0.2.64"],
+    ["stock", release65, "0.2.65"],
+    ["edited-combined", release65, "0.2.65"],
+  ]) {
+    const home = path.join(tmp, scenario);
+    fs.mkdirSync(home);
+    const skills = path.join(home, ".agents", "skills");
+    const { codexHooks, codexSettings, statePath, workersPath, shared } = new Setup(home);
+    const awb = (release, ...args) => run(process.execPath, [path.join(release, "bin/awb.mjs"), "--home", home, ...args],
+      { env: { ...env, HOME: home, USERPROFILE: home } });
+    const deploy = (release) => fs.cpSync(path.join(release, "skills"), skills, { recursive: true });
+    const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+    const writeJson = (file, value) => fs.writeFileSync(file, JSON.stringify(value) + "\n");
+    const files = () => [codexHooks, codexSettings, statePath, shared].map((file) => fs.readFileSync(file));
+
+    fs.mkdirSync(path.dirname(codexHooks), { recursive: true });
+    writeJson(codexHooks, { hooks: { PreToolUse: [foreign] } });
+    deploy(release);
+    assert.equal(awb(release, "--version").trim(), version);
+    awb(release, "install");
+    const state = readJson(statePath);
+    assert.equal(state.release, version);
+    const installed = readJson(codexHooks);
+    const list = installed.hooks.PreToolUse;
+    assert.deepEqual(list[0], foreign);
+    const deferredHook = { matcher: deferred, hooks: list[1].hooks };
+    let toAppend;
+    if (scenario === "append-only") {
+      // A locally absent registration must be appended after both existing and foreign entries.
+      [toAppend] = list.splice(1, 1);
+      assert.equal(toAppend.matcher, "Agent|spawn_agent");
+    } else {
+      assert.ok(list.some(({ matcher }) => matcher === combined));
+      assert.ok(list.some(({ matcher }) => matcher === "mcp__t3_code__t3_thread_(list|read)"));
+    }
+    const tables = Object.entries(installed.hooks).flatMap(([event, entries]) =>
+      entries.map(({ matcher, hooks: [handler] }, index) => {
+        const key = codexHookKey(codexHooks, event, index);
+        const hash = codexHookHash(event, matcher, handler);
+        return `\n[hooks.state.${JSON.stringify(key)}]\ntrusted_hash = ${JSON.stringify(hash)}\n`;
+      }));
+    const combinedIndex = list.findIndex(({ matcher }) => matcher === combined);
+    let retainedTrust = scenario === "append-only" ? tables.join("") : tables[0];
+    if (scenario === "stock") {
+      // Fleet has native trust tables, with no AWB-written record for the pending combined hook.
+      assert.equal(state.codex_trust?.length ?? 0, 0);
+      retainedTrust = tables.filter((_, index) => index !== combinedIndex).join("");
+    }
+    fs.appendFileSync(codexSettings, retainedTrust);
+    let edited;
+    if (scenario === "edited-combined") {
+      const registration = list.find(({ matcher }) => matcher === combined);
+      const ownership = state.codex_hooks.find(({ matcher }) => matcher === combined);
+      assert.deepEqual(registration, ownership);
+      edited = { ...registration, hooks: [{ ...registration.hooks[0], command: "edited-combined" }] };
+      list[list.indexOf(registration)] = edited;
+    }
+    writeJson(codexHooks, installed);
+
+    deploy(".");
+    if (scenario !== "append-only") {
+      fs.appendFileSync(path.join(skills, "workbench-setup/assets/AGENTS.md"), "\nUpdated setup fixture.\n");
+    }
+    if (scenario === "append-only") {
+      const configBefore = fs.readFileSync(codexSettings);
+      assert.doesNotMatch(awb(".", "install"), /Open \/hooks in Codex to review awb's hook registrations/);
+      list.push(toAppend, deferredHook);
+      assert.deepEqual(readJson(codexHooks), installed);
+      assert.deepEqual(fs.readFileSync(codexSettings), configBefore);
+
+      fs.unlinkSync(workersPath);
+      assert.equal(awb(".", "install").split(/\r?\n/, 1)[0], "installed");
+      assert.equal(fs.existsSync(workersPath), true);
+      assert.deepEqual(readJson(codexHooks), installed);
+      assert.deepEqual(fs.readFileSync(codexSettings), configBefore);
+    } else {
+      if (scenario === "stock") {
+        const editedWorkers = "local Worker configuration\n";
+        fs.writeFileSync(workersPath, editedWorkers);
+        const before = files();
+        assert.throws(() => awb(".", "uninstall"), /resolved Worker configuration is edited or foreign/);
+        assert.equal(fs.readFileSync(workersPath, "utf8"), editedWorkers);
+        assert.deepEqual(files(), before);
+      }
+      fs.unlinkSync(workersPath);
+      const [hooksBefore, configBefore, , sharedBefore] = files();
+      const upgradeOutput = awb(".", "install", "--from-setup");
+      assertNativeReview(upgradeOutput);
+      if (scenario === "stock") {
+        assert.equal(upgradeOutput.split(/\r?\n/).filter((line) => /^\d+ ok$/.test(line)).length, 1,
+          "Stock first-upgrade install must print exactly one status summary");
+      }
+      assert.deepEqual(fs.readFileSync(codexHooks), hooksBefore);
+      assert.deepEqual(fs.readFileSync(codexSettings), configBefore);
+      if (scenario === "stock") assert.equal(trustTables(fs.readFileSync(codexSettings)), trustTables(configBefore));
+      assert.notDeepEqual(fs.readFileSync(shared), sharedBefore);
+      assert.equal(fs.existsSync(workersPath), true);
+      const upgradedState = readJson(statePath);
+      assert.equal(upgradedState.release, RELEASE);
+      assert.deepEqual(upgradedState.codex_hooks, state.codex_hooks);
+      assert.deepEqual(upgradedState.codex_trust, state.codex_trust);
+
+      if (scenario === "stock") {
+        const priorTrust = fs.readFileSync(codexSettings);
+        assertNativeReview(awb(".", "setup", "--skills-cmd", skillsCmd));
+        list.push(deferredHook);
+        assert.deepEqual(readJson(codexHooks), installed);
+        assert.deepEqual(fs.readFileSync(codexSettings), priorTrust,
+          "Appending the new matcher must not write or change any native trust tables");
+
+        const modifiedTrust = tables[combinedIndex].replace(/trusted_hash = "[^"]+"/, 'trusted_hash = "sha256:changed"');
+        const modified = Buffer.concat([priorTrust, Buffer.from(modifiedTrust)]);
+        fs.writeFileSync(codexSettings, modified);
+        assertNativeReview(awb(".", "install", "--from-setup"));
+        assert.deepEqual(fs.readFileSync(codexSettings), modified);
+        assert.deepEqual(readJson(codexHooks), installed);
+
+        const deferredKey = codexHookKey(codexHooks, "PreToolUse", list.length - 1);
+        const deferredHash = codexHookHash("PreToolUse", deferred, deferredHook.hooks[0]);
+        const deferredTrust = `\n[hooks.state.${JSON.stringify(deferredKey)}]\ntrusted_hash = ${JSON.stringify(deferredHash)}\n`;
+        // Simulate native /hooks approval of both pending registrations.
+        const approved = tables[combinedIndex] + deferredTrust;
+        fs.writeFileSync(codexSettings, Buffer.concat([priorTrust, Buffer.from(approved)]));
+        retainedTrust += approved;
+        const trusted = files();
+        const next = awb(".", "setup", "--skills-cmd", skillsCmd);
+        assert.match(next, /^no-op: already installed/m);
+        assert.doesNotMatch(next, /\/hooks|Trust awb's Codex hooks|Codex hooks trusted/);
+        assert.deepEqual(files(), trusted);
+      } else {
+        // The edited handler is foreign even though it still has the combined matcher.
+        const configBeforeAppend = fs.readFileSync(codexSettings);
+        const original = state.codex_hooks.find(({ matcher }) => matcher === combined);
+        const appended = { matcher: direct, hooks: original.hooks };
+        const output = awb(".", "install");
+        const updated = readJson(codexHooks);
+        assert.deepEqual(updated.hooks.PreToolUse, [...list, appended, deferredHook]);
+        assert.deepEqual(fs.readFileSync(codexSettings), configBeforeAppend,
+          "Appending replacement and new matchers must not write native trust tables");
+        assert.doesNotMatch(output, /Open \/hooks in Codex to review awb's hook registrations/);
+        assert.deepEqual(readJson(statePath).codex_hooks.find(({ matcher }) => matcher === combined), original);
+      }
+
+      // A missing generated configuration must not block explicit uninstall.
+      fs.unlinkSync(workersPath);
+    }
+
+    awb(".", "uninstall");
+    assert.deepEqual(readJson(codexHooks).hooks, { PreToolUse: edited ? [foreign, edited] : [foreign], Stop: [], UserPromptSubmit: [] });
+    const remainingConfig = fs.readFileSync(codexSettings, "utf8");
+    assert.ok(remainingConfig.includes(retainedTrust));
+    assert.equal(fs.existsSync(statePath), false);
+    assert.equal(fs.existsSync(workersPath), false);
+    console.log(`Verified Codex hook install and uninstall (${scenario})`);
+  }
 }
 
 const check = process.argv[2];
@@ -127,30 +370,47 @@ if (check === "tests") {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "awb-ci-")));
   try {
     const env = { ...process.env, npm_config_cache: path.join(tmp, "npm-cache") };
-    if (check === "package") {
-      const output = npm("npm", ["pack", "--dry-run", "--json"], { env });
-      const files = JSON.parse(output)[0].files.map((item) => item.path).sort();
+    if (check === "hook-upgrade") {
+      await hookUpgrade(tmp, env, ...process.argv.slice(3));
+    } else if (check === "pack") {
+      const destination = path.resolve(process.argv[3]);
+      const directory = path.dirname(destination);
+      fs.mkdirSync(directory, { recursive: true });
+      const output = npm("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", directory], { env });
+      const [tarball] = JSON.parse(output);
+      const files = tarball.files.map((item) => item.path).sort();
       const expected = [
         "LICENSE", "README.md", "README.zh-CN.md", "bin/awb.mjs", "bin/prune.mjs", "package.json",
         "skills/workbench-setup/scripts/cli.mjs",
         "skills/workbench-setup/scripts/escalate.mjs",
+        "skills/workbench-setup/scripts/decide.mjs",
+        "skills/workbench-setup/scripts/prompt-triage.mjs",
+        "skills/workbench-setup/scripts/share.mjs",
         "skills/workbench-setup/scripts/prune.mjs",
         "skills/workbench-setup/scripts/ops.mjs",
         "skills/workbench-setup/scripts/thermal",
       ];
       assert.deepEqual(files, expected.sort());
+      fs.renameSync(path.join(directory, tarball.filename), destination);
+    } else if (check === "packed-cli" || check === "packed-smoke") {
+      const { entry, home, project } = installedCli(tmp, process.argv[3], env);
+      if (check === "packed-smoke") {
+        env.HOME = home;
+        env.USERPROFILE = home;
+        // Skills ship separately from the npm bootstrap. Use the same checkout as the pack job.
+        discoverSkills(env);
+        hookSmoke(home, env, entry, project);
+      }
     } else {
       const home = path.join(tmp, check === "hook-smoke" ? "hook smoke's % home" : "home");
       fs.mkdirSync(home);
       env.HOME = home;
       env.USERPROFILE = home;
-      const args = ["--yes", "skills@1.7.4", "add", process.env.GITHUB_WORKSPACE];
+      const args = ["--yes", NATIVE_SKILLS, "add", process.env.GITHUB_WORKSPACE];
       if (check === "hook-smoke") {
         hookSmoke(home, env);
       } else if (check === "discovery") {
-        const output = npm("npx", [...args, "--list"], { env });
-        process.stdout.write(output);
-        for (const skill of skills) assert.ok(output.includes(skill), `skills CLI did not discover ${skill}`);
+        discoverSkills(env);
       } else if (check === "copy") {
         const project = path.join(tmp, "project");
         fs.mkdirSync(project);
@@ -159,6 +419,12 @@ if (check === "tests") {
           { cwd: project, env, stdio: "inherit" });
         const installed = copiedSkills(project);
         for (const skill of skills) assert.ok(installed.has(skill), `project install did not copy ${skill}/SKILL.md`);
+        for (const agent of [".agents", ".claude"]) {
+          const starter = path.join(project, agent, "skills", "app-build-publish", "assets", "expo-starter");
+          for (const asset of ["package.json", "package-lock.json", "app.json", "eas.json", "src/App.tsx"]) {
+            assert.ok(fs.existsSync(path.join(starter, asset)), `project install did not copy the starter's ${asset} for ${agent}`);
+          }
+        }
         assert.deepEqual(globalSnapshot(home), before);
       } else {
         assert.fail(`Unknown validation step: ${check}`);

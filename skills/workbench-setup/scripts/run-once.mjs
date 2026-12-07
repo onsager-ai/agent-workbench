@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { workbenchStateDir } from "./cli.mjs";
+import { inspect, readOperatorConfig, workbenchStateDir } from "./cli.mjs";
 import { isRunOnceHelp, runOnceHelp } from "./ops.mjs";
 
 const JOB_ID = /^[a-z][a-z0-9-]{0,63}$/;
@@ -15,7 +15,10 @@ const absolutePath = (value) => validArgument(value) && path.isAbsolute(value);
 const exactText = (value, pattern) => typeof value === "string" && value === value.trim() && pattern.test(value);
 const modulePath = fileURLToPath(import.meta.url);
 const thermal = fileURLToPath(new URL("./thermal", import.meta.url));
-const thermalHosts = new Set(["hp-code-1", "hp-code-2"]);
+
+export function validOneShotThermalHosts(hosts) {
+  return Array.isArray(hosts) && hosts.every((host) => exactText(host, SHORT_HOST));
+}
 
 export function validOneShotJob(job) {
   if (!job || !exactText(job.id, JOB_ID) || !exactText(job.host, SHORT_HOST) ||
@@ -34,7 +37,8 @@ const unitName = (id) => `awb-once-${id}.service`;
 export async function authorizedOneShot(file, id, { host = shortHost(), now = Date.now() } = {}) {
   if (process.platform !== "linux" || !exactText(id, JOB_ID) || !file) return undefined;
   try {
-    const registry = JSON.parse(fs.readFileSync(file, "utf8")).base.policy.one_shot_jobs;
+    const policy = JSON.parse(fs.readFileSync(file, "utf8")).base.policy;
+    const registry = policy.one_shot_jobs;
     const entries = registry?.filter((job) => job.id === id);
     if (entries?.length !== 1) return undefined;
     const [job] = entries;
@@ -43,20 +47,20 @@ export async function authorizedOneShot(file, id, { host = shortHost(), now = Da
     const row = await t3Thread(process.env.T3CODE_THREAD_ID?.trim());
     if (row?.relationship !== "subagent" || row.parentThreadId !== job.parent_thread) return undefined;
     const tier = t3WorkerTier(file, { cwd: job.cwd }, row);
-    return tier && tier.access !== "read-only" ? job : undefined;
+    return tier && tier.access !== "read-only" ? { job, thermalHosts: policy.one_shot_thermal_hosts } : undefined;
   } catch {
     return undefined;
   }
 }
 
-export function runOnceArguments(job, home) {
+export function runOnceArguments(job, home, thermalRequired = false) {
   const encoded = Buffer.from(JSON.stringify(job)).toString("base64url");
   return ["--user", "--wait", "--pipe", "--collect", "--expand-environment=no",
     `--unit=${unitName(job.id)}`, "--service-type=oneshot",
     `--property=CPUQuota=${job.cpu_quota_percent}%`, "--property=Nice=19",
     `--property=TimeoutStartSec=${job.timeout_s}s`, "--property=TimeoutStartFailureMode=kill",
     "--property=TimeoutStopSec=2s", "--property=KillMode=control-group", "--property=Restart=no",
-    "--", process.execPath, modulePath, encoded, home];
+    "--", process.execPath, modulePath, ...(thermalRequired ? ["--thermal"] : []), encoded, path.resolve(home)];
 }
 
 export function runOnceCommand(args, home) {
@@ -69,23 +73,44 @@ export function runOnceCommand(args, home) {
   return 64;
 }
 
-export async function runOnce(id, home, { launch = spawnSync, host = shortHost() } = {}) {
-  const state = workbenchStateDir(home);
-  const job = await authorizedOneShot(path.join(state, "workers.json"), id, { host });
-  if (!job) {
-    console.error("awb ops run-once: no active job for this host and T3 Worker");
-    return 1;
-  }
-  const claims = path.join(state, "one-shot-claims");
+const claimPath = (home, id) => path.join(workbenchStateDir(home), "one-shot-claims", id);
+
+function claimJob(home, id) {
+  const claim = claimPath(home, id);
   try {
-    fs.mkdirSync(claims, { recursive: true, mode: 0o700 });
-    fs.mkdirSync(path.join(claims, job.id), { mode: 0o700 });
+    fs.mkdirSync(path.dirname(claim), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(claim, { mode: 0o700 });
   } catch (error) {
-    console.error(error.code === "EEXIST" ? "awb ops run-once: job already claimed"
-      : "awb ops run-once: could not claim job");
+    throw new Error(error.code === "EEXIST" ? "job already claimed" : "could not claim job");
+  }
+}
+
+export async function runOnce(id, home, { launch = spawnSync, host = shortHost() } = {}) {
+  home = path.resolve(home);
+  let job;
+  let thermalRequired;
+  try {
+    readOperatorConfig(home);
+    const workers = path.join(workbenchStateDir(home), "workers.json");
+    inspect(workers, home);
+    const authorized = await authorizedOneShot(workers, id, { host });
+    if (!authorized) throw new Error("no active job for this host and T3 Worker");
+    ({ job } = authorized);
+    if (!validOneShotThermalHosts(authorized.thermalHosts)) {
+      throw new Error("missing or invalid policy.one_shot_thermal_hosts in workers.json; confirm host enrollment in workers.yml and run awb install before retrying");
+    }
+    thermalRequired = authorized.thermalHosts.includes(job.host);
+    // Gated jobs claim inside the unit after admission. Keep the same atomic
+    // claim there, and avoid starting another unit for an already-used ID.
+    if (thermalRequired && fs.existsSync(claimPath(home, job.id))) throw new Error("job already claimed");
+    if (!thermalRequired) claimJob(home, job.id);
+  } catch (error) {
+    console.error(`awb ops run-once: ${error.message}`);
     return 1;
   }
-  const result = launch("/usr/bin/systemd-run", runOnceArguments(job, home), { stdio: ["ignore", "inherit", "inherit"] });
+  const result = launch("/usr/bin/systemd-run", runOnceArguments(job, home, thermalRequired), {
+    stdio: ["ignore", "inherit", "inherit"],
+  });
   if (result.error || result.status === null) {
     console.error("awb ops run-once: systemd job failed to start or the foreground waiter was interrupted");
     return 1;
@@ -100,7 +125,7 @@ export function quotaEnforced(cpuMax, percent) {
   return positiveInteger(quota) && positiveInteger(period) && (100 * quota) / period <= percent;
 }
 
-function runInCgroup(encoded, home, afterThermal = false) {
+function runInCgroup(encoded, home, thermalPhase) {
   const job = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
   if (!validOneShotJob(job) || job.host !== shortHost() || Date.parse(job.expires_at) <= Date.now()) {
     throw new Error("registered job is invalid, expired, or for a different host");
@@ -115,7 +140,11 @@ function runInCgroup(encoded, home, afterThermal = false) {
   delete env.THERMAL_SYSFS;
   delete env.THERMAL_SETTLE_SECONDS;
   // Repeat the expiry and cgroup checks after the thermal gate's admission wait.
-  const argv = thermalHosts.has(job.host) && !afterThermal
+  if (thermalPhase === "--after-thermal") {
+    readOperatorConfig(home);
+    claimJob(home, job.id);
+  }
+  const argv = thermalPhase === "--thermal"
     ? ["/bin/sh", thermal, "gate", "--max-seconds", String(job.timeout_s), "--",
       process.execPath, modulePath, "--after-thermal", encoded, home]
     : job.argv;
@@ -126,7 +155,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === modulePath) {
   try {
     const [first, second, third] = process.argv.slice(2);
     if (isRunOnceHelp(first)) process.exitCode = runOnceCommand([first]);
-    else if (first === "--after-thermal") runInCgroup(second, third, true);
+    else if (first === "--thermal" || first === "--after-thermal") runInCgroup(second, third, first);
     else runInCgroup(first, second);
   } catch (error) {
     console.error(`awb ops run-once: ${error.message}`);

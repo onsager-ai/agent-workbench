@@ -29,7 +29,7 @@ const args = process.argv.slice(2);
 fs.appendFileSync(path.join(skills, 'skills-calls'), JSON.stringify(args) + '\\n');
 if (args[0] === 'update') {
   if (process.env.XDG_STATE_HOME) process.exit(2);
-  fs.writeFileSync(path.join(skills, 'workbench-personal', 'workers.yml'), 'defaults: {timeout_s: 800}\\n');
+  fs.writeFileSync(path.join(skills, 'example-workbench', 'workers.yml'), 'defaults: {timeout_s: 800}\\n');
 } else {
   fs.cpSync(process.env.AWB_TEST_SOURCE, path.join(skills, 'workbench-setup'), { recursive: true });
 }
@@ -38,8 +38,11 @@ if (args[0] === 'update') {
 }
 
 function writePersonalWorkers(home) {
+  const config = path.join(home, ".config/agent-workbench");
+  fs.mkdirSync(config, { recursive: true });
+  fs.writeFileSync(path.join(config, "operator.json"), JSON.stringify({ personalSkill: "example-workbench" }));
   const skills = path.join(home, ".agents", "skills");
-  const personal = path.join(skills, "workbench-personal");
+  const personal = path.join(skills, "example-workbench");
   fs.mkdirSync(personal, { recursive: true });
   fs.writeFileSync(path.join(personal, "workers.yml"), "defaults: {unknown: true}\n");
   fs.cpSync(path.join(root, "skills", "orchestrate-harnesses"), path.join(skills, "orchestrate-harnesses"), { recursive: true });
@@ -51,6 +54,12 @@ function skillsCalls(home) {
 
 function run(home, args, env = process.env) {
   return spawnSync(process.execPath, [cli, "--home", home, ...args], { encoding: "utf8", env });
+}
+
+function assertCodexReviewHint(output) {
+  assert.deepEqual(output.split(/\r?\n/).filter((line) => line.includes("/hooks")), [
+    "Open /hooks in Codex to review awb's hook registrations.",
+  ]);
 }
 
 function localBin(home, command) {
@@ -96,6 +105,21 @@ test("setup and version help exit without running setup or printing the version"
   assert.match(version.stdout, /Usage: awb version/);
   const packageVersion = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
   assert.doesNotMatch(version.stdout, new RegExp(packageVersion.replaceAll(".", "\\.")));
+});
+
+test("npm CLI exposes share and handles a missing configuration without installed skills", (t) => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+  for (const args of [["help", "share"], ["share", "--help"]]) {
+    const result = run(f.home, args, f.env);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Usage: awb share put/);
+  }
+  const result = run(f.home, ["share", "put", "file"], f.env);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /awb share: .*share\.json|awb share: share requires POSIX/);
+  assert.equal(fs.existsSync(path.join(f.home, ".agents")), false);
 });
 
 test("prune cleans merged branches and removes worktrees only when process use can be checked", (t) => {
@@ -298,7 +322,7 @@ test("setup skips personal refresh when the skill is absent, then applies and re
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(f.home, ".agents"));
   fs.writeFileSync(path.join(f.home, ".agents", ".skill-lock.json"), JSON.stringify({
-    version: 3, skills: { "workbench-personal": { source: "private/personal", sourceType: "git" } },
+    version: 3, skills: { "example-workbench": { source: "private/personal", sourceType: "git" } },
   }));
   const result = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], f.env);
   assert.equal(result.status, 0, result.stderr);
@@ -311,7 +335,8 @@ test("setup skips personal refresh when the skill is absent, then applies and re
   assert.match(localSetup.stdout, /Run awb update or npx @onsager\/awb setup/);
   const uninstall = run(f.home, ["uninstall"], f.env);
   assert.equal(uninstall.status, 0, uninstall.stderr);
-  assert.match(uninstall.stdout, /^Optional: remove the skills with npx skills remove -g /m);
+  assert.ok(uninstall.stdout.includes(`uninstalled from ${f.home}`));
+  assert.doesNotMatch(uninstall.stdout, /npx skills remove -g/);
   assert.doesNotMatch(uninstall.stdout, /npm uninstall -g/);
   for (const command of ["awb", "agent-workbench"]) assert.equal(fs.existsSync(localBin(f.home, command)), false);
 });
@@ -376,7 +401,7 @@ test("setup finds a later foreign awb and points to the compatibility launcher",
   assert.equal(fs.existsSync(localBin(f.home, "awb")), false);
   fs.accessSync(localBin(f.home, "agent-workbench"), fs.constants.X_OK);
   assert.match(setup.stdout, /Add agent-workbench to PATH/);
-  assert.match(setup.stdout, /Run \/hooks in Codex once to trust awb's Codex hooks\./);
+  assertCodexReviewHint(setup.stdout);
   const status = run(f.home, ["status"], env);
   assert.equal(status.status, 0, status.stderr);
   assert.match(status.stdout, /untrusted; run .*agent-workbench.* trust or review with \/hooks in Codex/);
@@ -532,58 +557,58 @@ test("setup prints one PATH hint when needed and gives non-terminal Codex trust 
       assert.match(setup.stdout, hint);
       assert.equal(setup.stdout.match(/Add awb to PATH/g)?.length, 1);
       if (!windows) assert.match(setup.stdout, /Alternatively, run npm install -g @onsager\/awb/);
-      assert.match(setup.stdout, /Run \/hooks in Codex once to trust awb's Codex hooks\.\n$/);
     } else {
       assert.doesNotMatch(setup.stdout, /Add awb to PATH/);
-      assert.match(setup.stdout, /Run \/hooks in Codex once to trust awb's Codex hooks\.\n$/);
     }
+    assertCodexReviewHint(setup.stdout);
+    const config = fs.readFileSync(path.join(f.home, ".codex", "config.toml"), "utf8");
+    assert.match(config, /^model_auto_compact_token_limit = 300000$/m);
+    assert.doesNotMatch(config, /^\[hooks\.state\./m);
   }
 });
 
-test("setup entrypoint preserves TTY for explicit Codex trust and leaves foreign trust alone", { skip: windows || spawnSync("python3", ["--version"]).status !== 0 && "Python PTY unavailable" }, (t) => {
-  for (const answer of ["n", "y"]) {
-    const f = fixture();
-    t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
-    fs.mkdirSync(path.join(f.home, ".agents", "skills"), { recursive: true });
-    fs.cpSync(path.join(root, "skills", "orchestrate-harnesses"), path.join(f.home, ".agents", "skills", "orchestrate-harnesses"), { recursive: true });
-    const config = path.join(f.home, ".codex", "config.toml");
-    const foreignKey = `${path.join(f.home, ".codex", "hooks.json")}:pre_tool_use:0:0`;
-    fs.mkdirSync(path.dirname(config), { recursive: true });
-    fs.writeFileSync(config, `[hooks.state.${JSON.stringify(foreignKey)}]\ntrusted_hash = "sha256:foreign"\n`);
-    const command = [process.execPath, cli, "--home", f.home, "--skills-cmd", f.skillsCmd, "setup"];
-    const runner = [
-      "import os, pty, re, select, sys",
-      "pid, fd = pty.fork()",
-      "if pid == 0: os.execvpe(sys.argv[2], sys.argv[2:], os.environ)",
-      "output, answered, status = bytearray(), False, None",
-      "prompt = re.compile(rb\"Trust awb's Codex hooks now\\? \\[y/N\\]\")",
-      "while True:",
-      "    ready, _, _ = select.select([fd], [], [], 0.1)",
-      "    if ready:",
-      "        try: chunk = os.read(fd, 4096)",
-      "        except OSError: break",
-      "        if not chunk: break",
-      "        output.extend(chunk)",
-      "        if not answered and prompt.search(output): os.write(fd, (sys.argv[1] + '\\n').encode()); answered = True",
-      "    if not ready:",
-      "        finished, child_status = os.waitpid(pid, os.WNOHANG)",
-      "        if finished: status = child_status; break",
-      "sys.stdout.buffer.write(output)",
-      "if status is None: _, status = os.waitpid(pid, 0)",
-      "sys.exit(os.waitstatus_to_exitcode(status))",
-    ].join("\n");
-    const result = spawnSync("python3", ["-c", runner, answer, ...command], { encoding: "utf8", timeout: 15_000, env: f.env });
-    const stdout = result.stdout ?? "";
-    assert.equal(result.status, 0, stdout + (result.stderr ?? ""));
-    assert.match(stdout, /Trust awb's Codex hooks now\? \[y\/N\]/);
-    assert.ok(fs.readFileSync(config, "utf8").includes(`[hooks.state.${JSON.stringify(foreignKey)}]\ntrusted_hash = "sha256:foreign"\n`));
-    const state = JSON.parse(fs.readFileSync(path.join(f.home, ".local", "state", "agent-workbench", "state.json"), "utf8"));
-    assert.equal(state.codex_trust.length > 0, answer === "y");
-    assert.ok(state.codex_trust.every(({ key }) => key !== foreignKey));
-    assert.match(stdout, /left foreign or changed Codex hooks\.state entry unchanged:/);
-    assert.doesNotMatch(stdout, /Codex hooks trusted/);
-    if (answer === "n") assert.match(stdout, /Run \/hooks in Codex once to trust awb's Codex hooks\./);
-  }
+test("setup applies Codex context settings and preserves hook trust bytes even with a TTY", { skip: windows || spawnSync("python3", ["--version"]).status !== 0 && "Python PTY unavailable" }, (t) => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(f.home, ".agents", "skills"), { recursive: true });
+  fs.cpSync(path.join(root, "skills", "orchestrate-harnesses"), path.join(f.home, ".agents", "skills", "orchestrate-harnesses"), { recursive: true });
+  const config = path.join(f.home, ".codex", "config.toml");
+  const foreignKey = `${path.join(f.home, ".codex", "hooks.json")}:pre_tool_use:0:0`;
+  fs.mkdirSync(path.dirname(config), { recursive: true });
+  const before = Buffer.from(`[hooks.state.${JSON.stringify(foreignKey)}]\ntrusted_hash = "sha256:foreign"\n`);
+  fs.writeFileSync(config, before);
+  const command = [process.execPath, cli, "--home", f.home, "--skills-cmd", f.skillsCmd, "setup"];
+  const runner = [
+    "import os, pty, re, select, sys",
+    "pid, fd = pty.fork()",
+    "if pid == 0: os.execvpe(sys.argv[1], sys.argv[1:], os.environ)",
+    "output, answered, status = bytearray(), False, None",
+    "prompt = re.compile(rb\"Trust awb's Codex hooks now\\? \\[y/N\\]\")",
+    "while True:",
+    "    ready, _, _ = select.select([fd], [], [], 0.1)",
+    "    if ready:",
+    "        try: chunk = os.read(fd, 4096)",
+    "        except OSError: break",
+    "        if not chunk: break",
+    "        output.extend(chunk)",
+    "        if not answered and prompt.search(output): os.write(fd, b'y\\n'); answered = True",
+    "    if not ready:",
+    "        finished, child_status = os.waitpid(pid, os.WNOHANG)",
+    "        if finished: status = child_status; break",
+    "sys.stdout.buffer.write(output)",
+    "if status is None: _, status = os.waitpid(pid, 0)",
+    "sys.exit(os.waitstatus_to_exitcode(status))",
+  ].join("\n");
+  const result = spawnSync("python3", ["-c", runner, ...command], { encoding: "utf8", timeout: 15_000, env: f.env });
+  const stdout = result.stdout ?? "";
+  assert.equal(result.status, 0, stdout + (result.stderr ?? ""));
+  assertCodexReviewHint(stdout);
+  assert.doesNotMatch(stdout, /Trust awb's Codex hooks now|Codex hooks trusted/);
+  const after = fs.readFileSync(config, "latin1");
+  assert.match(after, /^model_auto_compact_token_limit = 300000$/m);
+  assert.equal(after.match(/^\[hooks\.state\.[\s\S]*/m)?.[0], before.toString("latin1"));
+  const state = JSON.parse(fs.readFileSync(path.join(f.home, ".local", "state", "agent-workbench", "state.json"), "utf8"));
+  assert.deepEqual(state.codex_trust, []);
 });
 
 test("setup refreshes a locked personal skill before validating its workers", (t) => {
@@ -591,14 +616,14 @@ test("setup refreshes a locked personal skill before validating its workers", (t
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
   writePersonalWorkers(f.home);
   fs.writeFileSync(path.join(f.home, ".agents", ".skill-lock.json"), JSON.stringify({
-    version: 3, skills: { "workbench-personal": { source: "private/personal", sourceType: "git" } },
+    version: 3, skills: { "example-workbench": { source: "private/personal", sourceType: "git" } },
   }));
 
   const setup = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], { ...f.env, XDG_STATE_HOME: path.join(f.dir, "other-state") });
   assert.equal(setup.status, 0, setup.stderr);
   const calls = skillsCalls(f.home);
   assert.deepEqual(calls.map(([command]) => command), ["add", "update"]);
-  assert.deepEqual(calls[1], ["update", "workbench-personal", "-g", "-y"]);
+  assert.deepEqual(calls[1], ["update", "example-workbench", "-g", "-y"]);
   const workers = run(f.home, ["workers"], f.env);
   assert.equal(workers.status, 0, workers.stderr);
   assert.equal(JSON.parse(workers.stdout).defaults.timeout_s, 800);
@@ -638,13 +663,28 @@ test("status forwards to the installed workbench command", (t) => {
   assert.match(status.stdout, /^\d+ ok$/m);
 });
 
+test("setup rejects a linked operator config parent before invoking the skills CLI", (t) => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+  const source = path.join(f.dir, "operator-config");
+  fs.mkdirSync(source);
+  fs.writeFileSync(path.join(source, "operator.json"), JSON.stringify({ personalSkill: "example-workbench" }));
+  const parent = path.join(f.home, ".config");
+  fs.mkdirSync(parent);
+  fs.symlinkSync(source, path.join(parent, "agent-workbench"), windows ? "junction" : "dir");
+  const result = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], f.env);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /unsafe parent directory/);
+  assert.equal(fs.existsSync(path.join(f.home, ".agents", "skills", "skills-calls")), false);
+});
+
 test("uninstalled commands explain how to bootstrap", (t) => {
   const f = fixture();
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
   for (const args of [["status"], ["status", "--help"]]) {
     const result = run(f.home, args);
     assert.equal(result.status, 1);
-    assert.equal(result.stderr, "awb: not installed; run awb setup (or npx @onsager/awb setup)\n");
+    assert.equal(result.stderr, `awb: not installed in ${f.home}; run awb setup (or npx @onsager/awb setup) with the selected home\n`);
   }
 });
 

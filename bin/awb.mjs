@@ -3,12 +3,15 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { homeEnvironment, NOT_INSTALLED, npmInvocation, shellSplit } from "../skills/workbench-setup/scripts/cli.mjs";
+import { homeEnvironment, NATIVE_SKILLS, notInstalled, npmInvocation, readOperatorConfig, shellSplit } from "../skills/workbench-setup/scripts/cli.mjs";
 import { runPrune } from "../skills/workbench-setup/scripts/prune.mjs";
 import { runOps } from "../skills/workbench-setup/scripts/ops.mjs";
 import { runEscalate } from "../skills/workbench-setup/scripts/escalate.mjs";
+import { runShare } from "../skills/workbench-setup/scripts/share.mjs";
+import { runDecide } from "../skills/workbench-setup/scripts/decide.mjs";
+import { runTriageReport } from "../skills/workbench-setup/scripts/prompt-triage.mjs";
 
-const commands = ["install", "update", "status", "lanes", "trust", "uninstall", "workers", "ops"];
+const commands = ["install", "update", "status", "lanes", "trust", "uninstall", "workers", "ops", "rules", "decide"];
 const usage = `Usage: awb <command> [options]
 
 Commands:
@@ -23,6 +26,10 @@ Commands:
   prune      Remove local worktrees and branches with merged PRs
   ops        Run host operations
   escalate   Prepare an escalation for the Chief PM
+  share      Transfer files through a private R2 bucket
+  rules      Evaluate repository policy rules (dry run)
+  decide     Evaluate an advisory decision from JSON on stdin
+  triage     Report local Claude prompt triage
   version    Show the awb version
   help       Show this help`;
 
@@ -36,7 +43,11 @@ for (let i = 0; i < argv.length; i += 1) {
     process.exit(runPrune(argv.slice(i + 1)));
   } else if (!args.length && argv[i] === "escalate") {
     process.exit(runEscalate(argv.slice(i + 1), { home }));
-  } else if (!args.length && argv[i] === "ops") {
+  } else if (!args.length && argv[i] === "share") {
+    process.exit(await runShare(argv.slice(i + 1), home));
+  } else if (!args.length && argv[i] === "triage") {
+    process.exit(runTriageReport(argv.slice(i + 1), home));
+  } else if (!args.length && ["ops", "rules"].includes(argv[i])) {
     args.push(...argv.slice(i));
     break;
   } else if (argv[i] === "--home") {
@@ -77,6 +88,13 @@ if (command === "version" || command === "--version") {
   console.log(JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version);
   process.exit(0);
 }
+if (command === "decide") {
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log("Usage: awb decide\n\nRead one JSON item or an array from stdin and print advisory choices as JSON.");
+    process.exit(0);
+  }
+  process.exit(await runDecide(home));
+}
 
 const script = path.join(home, ".agents", "skills", "workbench-setup", "scripts", "workbench.mjs");
 const run = (executable, parameters, options = {}) => {
@@ -101,6 +119,8 @@ if (command === "ops" || topic === "ops") {
 if (command === "help" || command === "--help" || command === "-h") {
   if (topic === "prune") process.exit(runPrune(["--help"]));
   if (topic === "escalate") process.exit(runEscalate(["--help"]));
+  if (topic === "share") process.exit(await runShare(["--help"], home));
+  if (topic === "triage") process.exit(runTriageReport(["--help"], home));
   if ([...commands, "setup", "version"].includes(topic) && pathExists(script)) {
     process.exit(runWorkbench([topic, "--help"]));
   }
@@ -111,7 +131,7 @@ if (command === "help" || command === "--help" || command === "-h") {
 if (command === "setup") {
   let skillArgs;
   try {
-    skillArgs = skillsCmd ? shellSplit(skillsCmd) : ["npx", "--yes", "skills@1.7.4"];
+    skillArgs = skillsCmd ? shellSplit(skillsCmd) : ["npx", "--yes", NATIVE_SKILLS];
   } catch (error) {
     console.error(`awb: ${error.message}`);
     process.exit(2);
@@ -119,6 +139,13 @@ if (command === "setup") {
   if (!skillArgs.length) {
     console.error("awb: --skills-cmd must name a command");
     process.exit(2);
+  }
+  let personal;
+  try {
+    ({ personalSkill: personal } = readOperatorConfig(home));
+  } catch (error) {
+    console.error(`awb: ${error.message}`);
+    process.exit(1);
   }
   const [skills, ...prefix] = skillArgs;
   const env = homeEnvironment(home);
@@ -129,11 +156,10 @@ if (command === "setup") {
     "-a", "claude-code", "--skill", "*", "-y",
   ]);
   if (result !== 0) process.exit(result);
-  const personal = "workbench-personal";
   const lock = env.XDG_STATE_HOME
     ? path.join(env.XDG_STATE_HOME, "skills", ".skill-lock.json")
     : path.join(home, ".agents", ".skill-lock.json");
-  if (pathExists(path.join(home, ".agents", "skills", personal)) && hasLockedPersonalSkill(lock, personal)) {
+  if (personal && pathExists(path.join(home, ".agents", "skills", personal)) && hasLockedPersonalSkill(lock, personal)) {
     const updateResult = runSkills(["update", personal, "-g", "-y"]);
     if (updateResult !== 0) process.exit(updateResult);
   }
@@ -145,7 +171,7 @@ if (!commands.includes(command)) {
   process.exit(2);
 }
 if (!pathExists(script)) {
-  console.error(`awb: ${NOT_INSTALLED}`);
+  console.error(`awb: ${notInstalled(home)}`);
   process.exit(1);
 }
 process.exit(runWorkbench(args));

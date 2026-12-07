@@ -45,6 +45,8 @@ Agent Workbench 为 Codex 和 Claude Code 提供一组可移植的 skill，帮�
 
 ## 快速开始
 
+你需要 Linux、macOS 或 Windows、Node.js 22.20 或更高版本、Git，以及已安装并登录的 Claude Code 或 Codex CLI。
+
 1. 设置 Agent Workbench：
 
    ```sh
@@ -56,7 +58,7 @@ Agent Workbench 为 Codex 和 Claude Code 提供一组可移植的 skill，帮�
 
    <img src="docs/media/demo.svg" alt="终端演示：setup 安装 skill、Worker subagent 和策略 hook。在智能体会话中，hook 会阻止在 main 上提交和轮询 CI，在启动 Opus Worker 前询问，并让它改用提问工具，而不是在正文里提问。" width="720">
 
-2. 如果你使用 Codex，先检查并信任它的 hook：
+2. 如果你使用 Codex，请在 Codex 里用 `/hooks` 检查并批准这些 hook，也可以手动运行以下命令。
 
    ```sh
    awb trust
@@ -78,7 +80,9 @@ Agent Workbench 为 Codex 和 Claude Code 提供一组可移植的 skill，帮�
 | --- | --- |
 | `~/.agents/skills`、`~/.claude/skills` | 下方列出的 skill |
 | `~/.agents/AGENTS.md` | [共享说明](skills/workbench-setup/assets/AGENTS.md)，从 `~/.claude/CLAUDE.md` 导入，并以标记区块添加到 `~/.codex/AGENTS.md`。这些文件中你自己的文本会保留。 |
-| `~/.claude/settings.json`、`~/.codex/hooks.json` | 策略 hook（见下文）和 300,000 token 的自动压缩上下文窗口 |
+| `~/.claude/settings.json` | 策略 hook（见下文）和 300,000 token 的自动压缩目标 |
+| `~/.codex/hooks.json` | 策略 hook。设置时不会写入 hook 信任记录。 |
+| `~/.codex/config.toml` | Codex 配置目录存在时，设置会应用自动压缩目标和可选的上下文窗口。从 v0.2.65 首次升级时，如果已有 Workbench 管理的 Codex hook，则保留原配置。 |
 | `~/.claude/agents` | `haiku`、`sonnet` 和 `opus` Worker subagent |
 | `~/.local/bin` | `awb` 启动器和兼容命令 `agent-workbench` |
 
@@ -101,7 +105,7 @@ awb uninstall                       # 恢复说明、设置和 hook；保留你�
 npx skills remove -g --all          # 移除已安装的所有全局 skill
 ```
 
-若只想移除这些 skill，请明确列出名称：`npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup review-storybook`。
+若只想移除这些 skill，请明确列出名称：`npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup review-storybook app-build-publish`。
 
 如果全局安装了 npm 包，可用 `npm uninstall -g @onsager/awb` 移除。
 
@@ -113,6 +117,7 @@ npx skills remove -g --all          # 移除已安装的所有全局 skill
 - **host-ops** — 在受支持的机器上限制高 CPU 负载，并检查或释放本地磁盘空间。
 - **workbench-setup** — 应用共享全局说明，同时保留个人文本。
 - **review-storybook** 为可选项。
+- **app-build-publish** 提供 Expo 项目模板，以及原生应用构建、登录和分发指南。
 
 ## 许可证
 

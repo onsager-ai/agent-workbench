@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const EXPECTED_SKILLS = [
+  "app-build-publish",
   "host-ops",
   "manage-lane",
   "orchestrate-harnesses",
@@ -13,6 +17,12 @@ const EXPECTED_SKILLS = [
   "review-storybook",
   "workbench-setup",
 ];
+// AWS's public SigV4 query-string example uses these documentation credentials:
+// https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html
+const AWS_SIGV4_EXAMPLE_CREDENTIALS = new Set([
+  "AKIAIOSFODNN7EXAMPLE",
+  "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+]);
 
 // Every entry under ROOT outside .git, without following symlinked directories.
 function walk(directory = ROOT, found = []) {
@@ -27,11 +37,44 @@ function walk(directory = ROOT, found = []) {
 
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+function findPublicFileViolations(content) {
+  const userHomePath = /(?:^|[\s"'(])(?:\/(?:home|Users)\/[^/\s"'()]+|[A-Z]:\\Users\\[^\\\s"'()]+)(?:[/\\]|(?=$|[\s"'()]))/i;
+  const credentialPatterns = [
+    /(?:ghp_|gho_|ghu_|ghs_|github_pat_)[A-Za-z0-9_]{24,}/i,
+    /(AKIA[A-Z0-9]{16})/,
+    /sk-[A-Za-z0-9]{24,}/,
+    /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+    /\b(?:api[_-]?key|access[_-]?token|client[_-]?secret|password)\s*[:=]\s*['"][^'"]{12,}['"]/i,
+  ];
+  const violations = [];
+  if (userHomePath.test(content)) violations.push("absolute user-home path");
+  for (const pattern of credentialPatterns) {
+    const matcher = new RegExp(pattern.source, `${pattern.flags}g`);
+    for (const match of content.matchAll(matcher)) {
+      const value = match[1] ?? match[0];
+      if (pattern.source.startsWith("(AKIA") && AWS_SIGV4_EXAMPLE_CREDENTIALS.has(value)) continue;
+      violations.push("credential-like value");
+    }
+  }
+  return violations;
+}
+
 describe("public layout", () => {
   test("top level contains only the public package paths", () => {
     const expected = [".github", ".gitignore", "LICENSE", "README.md", "README.zh-CN.md", "bin", "docs", "package.json", "skills", "tests"];
     const actual = fs.readdirSync(ROOT).filter((name) => name !== ".git").sort();
     assert.deepEqual(actual, expected.sort());
+  });
+
+  test("installed scripts retain executable Git modes", { skip: !fs.existsSync(path.join(ROOT, ".git")) }, () => {
+    for (const script of [
+      "skills/orchestrate-harnesses/scripts/policy-hook",
+      "skills/orchestrate-harnesses/scripts/policy-hook.mjs",
+      "skills/workbench-setup/scripts/workbench.mjs",
+    ]) {
+      const entry = execFileSync("git", ["ls-files", "--stage", "--", script], { cwd: ROOT, encoding: "utf8" });
+      assert.match(entry, /^100755 [a-f0-9]+ 0\t/, script);
+    }
   });
 
   test("exact skill directories have matching frontmatter", () => {
@@ -110,23 +153,26 @@ describe("public layout", () => {
   });
 
   test("public files have no absolute user home paths or obvious secrets", () => {
-    const userHomePath = /(?:^|[\s"'(])(?:\/(?:home|Users)\/[^/\s"'()]+|[A-Z]:\\Users\\[^\\\s"'()]+)(?:[/\\]|(?=$|[\s"'()]))/i;
-    const credentialPatterns = [
-      /(?:ghp_|gho_|ghu_|ghs_|github_pat_)[A-Za-z0-9_]{24,}/i,
-      /AKIA[A-Z0-9]{16}/,
-      /sk-[A-Za-z0-9]{24,}/,
-      /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
-      /\b(?:api[_-]?key|access[_-]?token|client[_-]?secret|password)\s*[:=]\s*['"][^'"]{12,}['"]/i,
-    ];
     const sensitiveNames = new Set([".env", ".env.local", "credentials.json", "secrets.json", "auth.json"]);
     for (const { file, entry } of walk()) {
       const relative = path.relative(ROOT, file);
       assert.ok(!sensitiveNames.has(entry.name.toLowerCase()), `private configuration file in ${relative}`);
       if (!fs.statSync(file).isFile()) continue;
       const content = fs.readFileSync(file).toString("utf8");
-      assert.equal(userHomePath.test(content), false, `absolute user-home path in ${relative}`);
-      for (const pattern of credentialPatterns) assert.equal(pattern.test(content), false, `credential-like value in ${relative}`);
+      assert.deepEqual(findPublicFileViolations(content), [], `public file contains a disallowed value: ${relative}`);
     }
+  });
+
+  test("public-file scanner rejects a non-example credential after the AWS example", (t) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "awb-public-layout-"));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const file = path.join(directory, "public-example.txt");
+    const syntheticCredential = `AKIA${randomBytes(8).toString("hex").toUpperCase()}`;
+    fs.writeFileSync(file, `${[...AWS_SIGV4_EXAMPLE_CREDENTIALS][0]} ${syntheticCredential}`);
+
+    const violations = findPublicFileViolations(fs.readFileSync(file, "utf8"));
+    assert.equal(violations.length, 1, "one disallowed value should be rejected");
+    assert.equal(violations[0], "credential-like value");
   });
 
   test("license and install instructions are present", () => {

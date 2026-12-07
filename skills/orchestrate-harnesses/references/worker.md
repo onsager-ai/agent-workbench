@@ -18,15 +18,22 @@ Implementation authority does not imply commit, push, merge, deployment or publi
 
 When a brief asks for a design or contract, tie each mechanism to a requirement or threat the brief names, say what the design leaves out, and report any further mechanism you think is needed to Manager as a proposal rather than building it in. A reviewer who keeps finding the same kind of defect should say whether the design itself looks like the cause.
 
+Before pushing a change that removes or renames UI text, selectors, API fields, or types, grep tests and fixtures for the old names. Update stale assertions and fixtures in the same commit, while preserving coverage that intentionally checks old formats. CI remains the execution gate.
+
 An output file or report named in the brief, such as FINDINGS.md, is an authorized output even when generic harness guidance discourages creating documentation files.
 
 Write long outputs to their destination incrementally rather than at the end. Read large files through bounded ranges or searches, not whole. Keep working until every assigned item is done or a concrete blocker stops you: missing authority, an unavailable capability, a false premise or a decision only the Manager can make. Do not end your turn with a progress report while you can still make progress. A large scope or CI-only verification is not a blocker; implement the work and leave verification to CI as the brief directs. Report completion against the assigned item list and name every item not finished, with the blocker for each; a header or partial file is not completion.
 
 Return changed paths and actual artifacts/revision, verification performed, unresolved findings and execution/configuration limits. CI-only tests/builds/screenshots run there; a blocked local check is not a passing result. Do not weaken checks to obtain green. Review/read-only/no-change assignments need no invented edit or commit. The Manager verifies delivery; a Worker cannot accept its own work. Use the native harness's result format with the checklist and final line below.
 
+For a `repo-change` brief with numbered acceptance checks, review the diff against each check before pushing. Run the applicable pre-push check when local policy allows; otherwise say which check was not run and why. In the hand-back, give one line per numbered check with its evidence or gap. Reviewers receive the same checks and tag each finding with the matching number or `new`.
+
 ## Report checklist
 
 Include these in every implementation or PR report:
+
+- A `Review-Verdict: pass` must cite independent evidence you checked on the requested head, such as a diff hunk, tool output, or a specific CI job and line. Treat Worker prose as a claim to verify. For a fresh re-review, use the diff and findings while omitting earlier PASS/FAIL verdicts.
+- The first review covers the whole PR diff and reports all findings together, including pre-existing defects in code the PR touches. A re-review covers the fix delta and anything else the fix touched. A retry changes only what is needed to address the reported failure; fail a retry that widens scope. Keep the existing two-failure stop and authorization rules.
 
 - Branch and full head SHA, whether the remote matches, and counts of unpushed commits and dirty files.
 - CI for that exact SHA. For every job on that head, mark whether it is required and give its state and, if it failed, its first failure as `file:line` plus a one-line message (say if the location is unavailable), whether it is new or a known flake, and whether you already reran or fixed it.

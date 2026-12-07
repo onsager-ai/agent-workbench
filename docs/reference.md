@@ -84,6 +84,8 @@ Antigravity CLI can use a workspace `PreToolUse` hook with the installed `policy
 
 A corrupt WB_MSG send-counter file causes Antigravity to deny a `t3_thread_send` that needs a stamp rather than send it unstamped.
 
+The common T3 observation policy bounds `t3_thread_list` (`limit` at most 25) and `t3_thread_read` (`limit` at most 20, explicit `runLimit` at most 3), with lower-only `policy.thread_limits` overrides. Lists need a useful settled/status filter and extra project/title scope for broad listing; subagent inclusion requires `projectId`. The shared policy hook checks these calls for Managers and Workers before role-specific allow paths. Hook coverage depends on harness registration: Claude Code matches all PreToolUse tools, Codex requires the installed and trusted hook, and Antigravity requires its opt-in workspace hook and a matching tool name. Without those events, shared instructions provide guidance only. The exact override shape and CI fixture coverage are documented in [configuration](../skills/orchestrate-harnesses/references/configuration.md#worker-configuration-and-native-controls).
+
 Run `awb install --antigravity` to enable shared instructions account-wide. To also register the policy hook for a workspace, add `--workspace PATH` and select the hook in Antigravity before activation. Both plain install and update refresh tracked, unchanged workspace registrations, including the earlier Manager matcher that lacks ACP file tool names. If the registration is missing `--workers` or its `workers.json` cannot be read, T3 delegation is denied. Rerun the workspace install command to repair the registration. Remove the workspace registration with `awb uninstall --antigravity --workspace PATH`.
 
 
@@ -93,7 +95,7 @@ Claude reviewers use the generated `haiku-review` and `sonnet-review` agents wit
 
 For Codex Luna review or research, use `codex exec -m gpt-6-luna -s read-only --disable apps --disable plugins --disable skill_mcp_dependency_install 'Review the supplied refs.'`. For Sol, select `gpt-6.2-sol` and use `-c model_reasoning_effort=medium` with the shipped ladder. The Linux kernel sandbox restricts Worker shell processes to read-only mounts and disables their network access. The feature flags disable apps, plugins, and automatic skill MCP installation while preserving user provider settings.
 
-User-configured MCP servers can run outside the shell sandbox. Disable each enabled server with `-c mcp_servers.<name>.enabled=false` or in `~/.codex/config.toml`. Bare `codex` and `timeout` resolve through the Manager's `PATH`. The exemption excludes custom and relative executable paths. Pass pre-fetched refs or a PR diff using a single-quoted positional brief or a literal `<<'EOF'` heredoc with `-`. Each invocation counts toward the Manager's five-call limit. [Codex Workers through the CLI](../skills/orchestrate-harnesses/references/codex-workers.md)
+User-configured MCP servers can run outside the shell sandbox. Disable each enabled server with `-c mcp_servers.<name>.enabled=false` or in `~/.codex/config.toml`. Bare `codex` and `timeout` resolve through the Manager's `PATH`. The exemption excludes custom and relative executable paths. Pass pre-fetched refs or a PR diff using a single-quoted positional brief or a literal `<<'EOF'` heredoc with `-`. Each invocation counts toward the per-turn limit of eight calls for Antigravity Managers and five for Claude and Codex Managers. [Codex Workers through the CLI](../skills/orchestrate-harnesses/references/codex-workers.md)
 
 The Manager exemption requires zero flags before `exec`, explicit `-s read-only` and all three `--disable` flags after it, and only allowlisted config overrides. Ordinary `codex exec` relies on Codex's `-s` flag and its own policy for sandbox configuration. The hook denies `--dangerously-bypass-approvals-and-sandbox`, `--full-auto`, and sandbox flag values outside `read-only` and `workspace-write`.
 
@@ -123,9 +125,15 @@ The Manager sync reference defines the opt-in gate, enrollment requirements, and
 
 ### Chief PM inbox
 
-Set `policy.chief_pm: {environment: example-env, thread: example-thread}` in the base private `workers.yml` and rerun `awb install`. A Manager's `t3_thread_send` to that exact T3 environment and thread requires a single final `WB_MSG` footer with `kind=decision-request`, `kind=blocked`, or `kind=alert`. For `kind=result`, the hook checks that `re` has the registered Chief PM thread's last eight characters, a colon, and a positive decimal ordinal. Copy the ID from the original request. The hook checks syntax without opening message history. Scheduled turns use the same rule. Send routine lane status and heartbeats to Ostrom.
+Set `policy.chief_pm: {environment: example-env, thread: example-thread}` in the base private `workers.yml` and rerun `awb install`. A Manager's `t3_thread_send` to that exact T3 environment and thread requires a single final `WB_MSG` footer with `kind=decision-request`, `kind=blocked`, `kind=alert`, or a reply that meets the following requirements. A `kind=result` reply requires `re` with the registered Chief PM thread's last eight characters, a colon, and a positive decimal ordinal. When `policy.inbox_intake` is off, a `kind=status` reply with the same `re` format and a valid ETA also qualifies. AWB checks the authored ETA or infers it from one explicit UTC `ETA: YYYY-MM-DDTHH:MMZ` in the prose. The hook checks syntax without opening message history. Scheduled turns use the same rule. Send routine lane status and heartbeats to Ostrom.
+
+The [WB_MSG footer contract](../skills/orchestrate-harnesses/references/manager-sync.md#wb-msg-footer) supports `kind=task` with an optional `goal=<opaque-id>`. For the first ETA reply and any revision, copy the exact delivered task ID into `re` so reporting can join the reply to its task.
 
 The hook covers the matched T3 send tools, including the Codex direct alias once its new hook is trusted. It does not cover human messages, attachment sends, or changes to already queued messages.
+
+Base `policy.inbox_intake` is off when absent or `false`. Set `policy.inbox_intake: {coordinator: {environment: example-env, thread: example-coordinator}}` in the base private `workers.yml` to enable it alongside a distinct `policy.chief_pm` address. The setting belongs in the base policy.
+
+When intake is enabled, the hook denies `WB_MSG` kinds `status`, `eta`, `progress`, and `ack` at both configured addresses and directs the sender to their Ostrom lane record. This also applies to correlated `status` replies with a valid ETA. The hook uses the same parsed kind it would stamp. Accepted native MCP sends to either inbox use `mode: queue` through the direct tool and the deferred forms supported by Claude Code, Codex, and Antigravity. Workers must explicitly use `mode: queue` at either inbox and at existing Manager targets. A Worker queue send that already qualified for delivery without a footer keeps its original message. The sender chooses the destination, including the Chief PM for escalations.
 
 Managers never contact the owner directly. From Claude Code, Codex, or Antigravity, use `awb escalate --json` to prepare owner-level decisions, blockers, and alerts and MCP `t3_thread_send` to deliver them to `policy.chief_pm`.
 
@@ -141,7 +149,7 @@ Managers never contact the owner directly. From Claude Code, Codex, or Antigravi
 | `--home <path>` | Read `.local/state/agent-workbench/workers.json` under the selected home directory when formatting an escalation. |
 | `--json` | Print `{ target, payload, message }`. Pass the target's `environmentId` and `threadId` and the generated `message` to `t3_thread_send`. |
 
-Without `--json`, the command prints the target and message as plain text. The `awb-escalation/v1` payload includes a request ID, the escalation inputs, and the UTC send time. T3 message hooks may stamp the footer with their own transport ID. Use the payload's `requestId` to identify the escalation and the received footer's `id` when replying with `re`.
+Without `--json`, the command prints the target and message as plain text. The `awb-escalation/v1` payload includes an intentional request ID, the escalation inputs, and the UTC send time. T3 message hooks may stamp the delivered footer with a separate transport ID. Use the payload's `requestId` to identify the escalation payload; for a reply, set `re` to the `id` from the final stamped footer on the exact delivered source message. Never treat the outgoing request ID or a draft footer ID as the delivered WB_MSG ID.
 
 ### Registered T3 schedules
 
@@ -175,7 +183,7 @@ Each tool denial appends one JSON object to `<state root>/agent-workbench/denial
 | `model` | Allowlisted model ID or `null` |
 | `lane` | Normalized workspace slug or `null` |
 
-Managers can use one-shot shell reads for GitHub status and CI logs within the five-call limit. Use `watch_pull_request` for waits. Claude Managers can redirect shell output to `/dev/null` and to literal absolute or `~/` paths in the Claude project memory directory.
+Managers can use one-shot shell reads for GitHub status and CI logs within the per-turn limit of eight calls for Antigravity Managers and five for Claude and Codex Managers. Use `watch_pull_request` for waits. Claude Managers can redirect shell output to `/dev/null` and to literal absolute or `~/` paths in the Claude project memory directory.
 
 The file contains only these fields. Command text, tool arguments, full paths, and message content are excluded. A write error leaves the decision intact. A denial on an unenrolled top-level Codex session or Antigravity thread logs `unknown` and tells the session which ID to enrol.
 
@@ -220,7 +228,7 @@ The hook reads the trimmed `T3CODE_THREAD_ID` and checks its lineage in `${T3COD
 
 **Troubleshooting:** A missing or invalid enrolment file, absent thread ID or row, database error, or unavailable SQLite support gives the session Worker rules. The same applies when the database cannot be opened or queried read-only, for example if a database in WAL mode needs its `-shm` file and the hook process cannot access it. Node's built-in SQLite is available without a feature flag in Node 22.13+; Workbench's hook launcher requires Node 22.20+. Remove the ID to return the thread to Worker policy on the next hook call.
 
-The first matched tool call with changed `lastUserInput` resets the Manager's count and approval. Antigravity has no `UserPromptSubmit` event, and `PreInvocation` runs before a model invocation, not necessarily once per user prompt. The hook stores a digest rather than the prompt text. Identical consecutive prompts are treated as one turn; change the wording to start a distinct turn. Put `Manager work approval: <link>` on its own line in the user prompt for direct work. Without it, the hook blocks native writes and state changes listed under [Read-only Worker hooks](#read-only-worker-hooks), mutating `run_command` calls, and the sixth counted work call. The Claude memory-path exception applies to `write_to_file`, `replace_file_content`, and `multi_replace_file_content`. Only matched tools count, including the native read tools covered by the installer. Managers can make counted, one-shot GitHub status and CI log reads. Use `watch_pull_request` for waits and a Worker for artifact downloads.
+The first matched tool call with changed `lastUserInput` resets the Manager's count and approval. Antigravity has no `UserPromptSubmit` event, and `PreInvocation` runs before a model invocation, not necessarily once per user prompt. The hook stores a digest rather than the prompt text. Identical consecutive prompts are treated as one turn; change the wording to start a distinct turn. Put `Manager work approval: <link>` on its own line in the user prompt for direct work. Without it, the hook blocks native writes and state changes listed under [Read-only Worker hooks](#read-only-worker-hooks), mutating `run_command` calls, and the ninth counted work call. The Claude memory-path exception applies to `write_to_file`, `replace_file_content`, and `multi_replace_file_content`. Only matched tools count, including the native read tools covered by the installer. Managers can make counted, one-shot GitHub status and CI log reads. Use `watch_pull_request` for waits and a Worker for artifact downloads.
 
 The workspace hook enforces shared T3 thread, watch, scheduling, and [browser rules](#t3-bot-browser-profiles) on the tools it matches under `mcp_t3-code_`. Workers cannot launch, configure, or create T3 threads. The hook does not map Claude's native wakeup tools, `PostToolUse` Worker-model observation, or `Stop` question check. Native Antigravity browser calls, other MCP server names, and any tools outside the workspace matcher are not covered.
 
@@ -252,7 +260,7 @@ Limits: This gate is a cooperative guardrail for agents that follow these rules,
 
 ### Neutral profile for provider switching
 
-For a gateway or CC Switch setup, copy this profile into `~/.agents/skills/workbench-personal/workers.yml` or `~/.config/agent-workbench/workers.yml`. If the file already has a `profiles` mapping, add `neutral` under it.
+For a gateway or CC Switch setup, copy this profile into `~/.agents/skills/example-workbench/workers.yml` or `~/.config/agent-workbench/workers.yml`. If the file already has a `profiles` mapping, add `neutral` under it.
 
 ```yaml
 profiles:
@@ -347,6 +355,7 @@ Record the owner's approval and the job ID, host, owning parent thread, exact co
 
 ```yaml
 policy:
+  one_shot_thermal_hosts: [example-host]
   one_shot_jobs:
     - id: example-once
       host: example-host
@@ -360,19 +369,21 @@ policy:
 
 An eligible, write-capable T3 Worker child of the registered parent can call `agent-workbench ops run-once <job-id>` as a single foreground shell command. Use a unique ID and an absolute executable and working directory. The registered working directory selects the Worker profile. The runner supplies the registered arguments and accepts only the ID from the Worker. Keep credentials out of the registered arguments because systemd exposes service command lines. Direct shell calls to `systemd-run` remain outside this route.
 
+Set `policy.one_shot_thermal_hosts` in the base Worker policy to the short hostnames that require thermal admission. The distributed list is empty. Before enabling jobs on managed hosts, confirm the expected list in `awb workers` and regenerate `workers.json` with `awb install`. If an older installed bundle lacks the field, the runner refuses to claim a job until the bundle is refreshed.
+
 The installed launcher requires Linux with a systemd user manager that supports transient `oneshot` services and an enforced cgroup v2 CPU quota. Quota is a whole percentage of one CPU, up to 100%. The service waits in the foreground with `Nice=19`, a `TimeoutStartSec` covering the entire service start, and control-group cleanup. Thermal-gated hosts also run through the thermal gate and refuse execution when the sensor is unavailable. The runner creates no timer or persistent restart. A disconnected foreground caller cannot extend the service deadline.
 
-Expiry applies before the job is accepted and before the registered executable starts, including after a thermal admission wait. An accepted job is claimed once on that host before systemd starts. A failed start or timeout consumes the claim. Check the command output and systemd journal, then register a new approved ID if a retry is needed. Keep the original claim under `~/.local/state/agent-workbench/one-shot-claims/`.
+Expiry applies before the job is accepted and before the registered executable starts, including after a thermal admission wait. The host claims an eligible job once. Jobs on configured thermal hosts claim inside the systemd unit after thermal admission, so a refusal leaves the ID available. Other jobs claim before systemd starts. If the job already has a claim, check the command output and systemd journal and register a new approved ID for any retry. Keep the original claim under `~/.local/state/agent-workbench/one-shot-claims/`.
 
-The hook blocks ordinary Worker edits to the installed policy sources, bundle, and one-shot claims. This is a Workbench workflow control for normal hooked calls. A process with the same OS account can modify the user's installed files, state, or environment.
+The hook blocks ordinary Worker edits to the operator configuration, installed policy sources, bundle, and one-shot claims. This is a Workbench workflow control for normal hooked calls. A process with the same OS account can modify the user's installed files, state, or environment.
 
 ## Personal configuration across machines
 
-Create your own repo with `skills/workbench-personal/SKILL.md` and optional `workers.yml` and `AGENTS.md` in that directory. The skill needs name and description frontmatter:
+Create your own repo with `skills/example-workbench/SKILL.md` and optional `workers.yml` and `AGENTS.md` in that directory. The skill needs name and description frontmatter:
 
 ```yaml
 ---
-name: workbench-personal
+name: example-workbench
 description: Personal Worker overrides and instructions.
 ---
 ```
@@ -384,7 +395,17 @@ npx skills add <you>/<repo> -g -a codex -a claude-code -y
 awb install
 ```
 
-Private repos work through `gh` authentication or SSH. To change shared personal settings, edit the package, push, and run `awb update` on each machine. Worker configuration layers distributed defaults, `~/.agents/skills/workbench-personal/workers.yml`, then `~/.config/agent-workbench/workers.yml` (or the absolute `$XDG_CONFIG_HOME` equivalent); the last file remains for machine-specific settings and overrides the package.
+Before the first `awb install`, create `~/.config/agent-workbench/operator.json` in the selected home with the installed skill name. Keep the file private and provision it before upgrading an existing personal installation. The path is relative to the selected home and independent of `XDG_CONFIG_HOME`. Public installations can leave the file absent.
+
+```json
+{
+  "personalSkill": "example-workbench"
+}
+```
+
+If a prerelease operator file has a `thermalHosts` list, move it into `policy.one_shot_thermal_hosts` in the base Worker policy before refreshing the installation.
+
+Private repos work through `gh` authentication or SSH. To change shared personal settings, edit the package, push, and run `awb update` on each machine. Worker configuration layers distributed defaults, `~/.agents/skills/example-workbench/workers.yml`, then `~/.config/agent-workbench/workers.yml` (or the absolute `$XDG_CONFIG_HOME` equivalent); the last file remains for machine-specific settings and overrides the package.
 
 Use an optional `workers.d/` directory in the personal skill to keep entries in separate `.yml` files. Each fragment accepts only `policy.schedules`, `policy.manager_threads`, and `policy.manager_model_pairs`, plus an optional `version: 2`. Setup appends entries to the personal lists in filename order before applying machine-specific overrides. Duplicate thread IDs, exact thread and model pairs, and schedules with the same task ID or thread and name fail validation. Run `awb install` after a local edit or `awb update` to fetch and apply edits from the personal package.
 
@@ -414,7 +435,8 @@ On Windows, use `& "$env:USERPROFILE\.local\bin\awb.cmd" status` from PowerShell
 | `~/.claude/settings.json` → `autoCompactWindow`, `modelSettings.<model>.autoCompactWindow`, and optional `env.CLAUDE_CODE_MAX_CONTEXT_TOKENS` | Shared and per-model compaction windows and optional gateway context size |
 | `~/.codex/config.toml` → `model_auto_compact_token_limit` and optional `model_context_window` | Shared Codex compaction limit and optional context size |
 | `~/.claude/settings.json` → `hooks.PreToolUse` | Owned hooks for L3 approval (Opus by default), GitHub polling and sleep-loop policy, Manager work limits, and protection of local `main`/`master` branches when `orchestrate-harnesses` is installed |
-| `~/.codex/hooks.json` and `[hooks.state]` in `~/.codex/config.toml` | Owned Codex policy hooks and, after you confirm, their trust entries when `orchestrate-harnesses` is installed and `~/.codex` exists |
+| `~/.codex/hooks.json` | Owned Codex policy hooks when `orchestrate-harnesses` is installed and `~/.codex` exists |
+| `[hooks.state]` in `~/.codex/config.toml` | Hook trust entries recorded after approval through `awb trust` or `/hooks` in Codex |
 | `~/.local/state/agent-workbench/` | Ownership, hashes, exclusive lock, private backups |
 
 ## Managed files and ownership
@@ -427,26 +449,79 @@ The exact public markers are `<!-- BEGIN agent-workbench -->` and `<!-- END agen
 
 Generated agents let a Claude Manager dispatch a tier by `subagent_type`. A tier with no `provider` is generated if it has `harness: claude` or a non-null `claude_route`. Setup generates the union across profiles. The shipped configuration generates `haiku`, `haiku-review`, `sonnet`, `sonnet-review`, and `opus`. A Claude Manager uses `codex exec` for Codex tiers whose routes are null. Gateway prefixes are installation-specific. Set `profiles.codex.tiers.luna.claude_route: <your-gateway>/gpt-6-luna` and `policy.context.gateway_window` in your partial override to generate that route. Rerun `awb install` after editing the override. Setup tracks generated files by hash and refuses to overwrite a foreign or edited file. `uninstall` removes only unmodified owned files.
 
-Setup applies the configured compaction target to owned Claude and Codex config keys when their config directories exist, preserving existing provider routing. Compaction is advisory, not a hard request-token cap; restart running sessions to pick up changes. Setup preserves personal text outside its managed block.
+Setup applies the configured Claude context settings and applies Codex context settings when the Codex config directory exists. The first upgrade from v0.2.65 with owned Codex hooks preserves the existing Codex config. Setup never writes Codex hook trust. Provider routing and personal text outside the managed block stay as configured. Restart running sessions to pick up changes. The compaction target is advisory.
 
 The optional `policy.stop_classifier` workers setting enables model classification for the Stop hook's prose-question check. Set `{url, model}` to use it; while enabled, every turn's final assistant message is sent to that URL, so use the local Magpie gateway. A confident yes blocks for AskUserQuestion; a confident no passes, and uncertain or failed requests use the existing question-mark check. It is off by default.
 
+### `awb decide`
+
+`awb decide` reads one JSON object or an array of objects from stdin. Each object has string `state` and `question`, plus optional `options`, an array of distinct nonblank strings (1–255). If omitted, options are `prune`, `ignore`, `reply`, and `prioritize`. It prints a JSON array in input order. Each result contains `chosen`, `options`, the provider-reported `model`, and `usage` with the provider's input and output token counts. Each option entry contains its original option string, provider probability, and a deterministic reason showing its score and the chosen or runner-up score.
+
+Example input:
+
+```json
+[{"state":"A pull request is ready; tests pass and review is complete.","question":"What should happen next?"}]
+```
+
+Configure `~/.config/agent-workbench/decide.json` with mode `0600` (the directory should be private too). The file contains the exact System One endpoint, exact model name, and API key; do not commit it or put credentials in environment variables. For example:
+
+```json
+{
+  "endpoint": "https://gateway.example/v1/systemone",
+  "model": "jev-1.14.0",
+  "api_key": "replace-with-your-private-key"
+}
+```
+
+The configured provider must implement TypeSafe System One's documented `POST /v1/systemone` choice contract: `model`, `state`, and named `questions` on input; named choice, confidence, and per-criterion probabilities on output. See [TypeSafe System One](https://docs.typesafe.ai/api/system-one) and its linked OpenAPI schema. Criteria receive randomized identities for each item, and results are mapped back to the caller's option strings. Items are evaluated independently in separate requests because one System One request shares a single state across its questions. Malformed responses and provider failures return a generic diagnostic; response bodies and provider error text are suppressed. There is no fallback model or local guessing.
+
+Results are advisory. Callers must enforce their own hard rules, including protecting owner and user messages. Requests contain only the supplied state and question, option criteria, and protocol fields. State, questions, and options can all contain private identifiers or other private details. Callers must strip these to neutral text before passing them to Jev. This is a permanent requirement; the command does not redact content.
+
+Magpie v0.1.4830 supports the native System One contract at `POST /v1/systemone` with Bearer gateway authentication. The endpoint and model are configurable. Availability of the exact versioned Jev model depends on the gateway catalog and remains to be verified for the pilot. [Magpie route and authentication](https://github.com/yetone/magpie/tree/9c68fed9588e6a00f765c4b4433a99a5ead7e018/internal/gateway)
+
 Workers use a [report checklist](../skills/orchestrate-harnesses/references/worker.md#report-checklist) and end their final response with `Outcome: completed|blocked|cancelled · PR <url> · head <sha> · checks <state>`. Without a PR, only the outcome appears.
 
-The [Worker dispatch and hand-back contract](../skills/orchestrate-harnesses/references/manager.md#worker-dispatch-and-hand-back-contract) uses single unquoted, unfenced lines with literal ` · ` separators.
+### Claude prompt triage
 
-- The Manager includes `Pilot-Dispatch` (`schema=awb-dispatch/v1`) in the actual child brief. It identifies the attempt by UUID and sequence number and records the effective job kind and configured tier.
-- For every commit or PR head review, the Worker writes `Review-Verdict` with `pass`, `fail`, or `blocked` and the exact full 40-character lowercase hexadecimal SHA from the brief. This goes directly above the unchanged `Outcome:` trailer, which stays last.
-- The Manager writes `Pilot-Handback` (`schema=awb-handback/v1`) after checking the native result against the active `(attempt_id, attempt_n)` and, for a PR review, confirming the reviewed SHA is still the current PR head. The record carries the dispatch fields, the attempt outcome and failure reason, and the verified review verdict and SHA. Whenever verified review evidence is absent, use literal `null` for both review fields, including on non-review attempts and on review attempts that stop, fail, or block before emitting a verified `Review-Verdict` (for example, `attempt_outcome=failed · failure_reason=early_stop`). A successful review can return `attempt_outcome=accepted` with `verdict=fail` because the verdict assesses the commit and the attempt outcome assesses the assigned job. If the Manager reply has an `Outcome:` trailer, the hand-back goes directly above it and the trailer stays unchanged and last.
+Prompt triage is off by default. To enable it, set `policy.prompt_triage: true` alongside `policy.chief_pm` in the base private workers override and run `awb install`. The advisory runs on top-level Claude prompts only when the native `T3CODE_THREAD_ID` exactly matches the installed Chief PM thread. Set `policy.prompt_triage: false` and rerun `awb install` to turn it off.
 
-True retries, recoveries, and superseding dispatches increment `attempt_n` and rotate `attempt_id`. The first in-context early-stop continuation keeps both and is bound to the current native run. A second early stop closes the attempt as `failed` with reason `early_stop`. An unmatched pre-launch block stays visibly unjoined.
+The hook reads the submitted prompt locally. A `drop-candidate` label requires the visible native T3 agent or tools preamble and exactly one valid final WB_MSG footer. Decision requests, blockers, review requests, alerts, and results always receive `keep`. For other kinds, the hook labels a message `drop-candidate` when its footer kind is `status` or its entire body is a standalone acknowledgment such as “Noted.” All remaining prompts receive `keep`.
+
+Claude receives one advisory context line after the existing Manager reset, and the submitted prompt proceeds as sent. An audit-write failure yields `keep`.
+
+Run `awb triage report` for today's UTC counts and a ranking of senders by drop candidates over the last seven UTC days. The tools preamble is counted under `unknown`. The mode-0600 UTC daily JSONL files live under `agent-workbench/prompt-triage/` in the hook's state root. Each record contains the final WB_MSG message ID when valid, the preamble sender thread when present, the action and any guard reason, latency in milliseconds, and time.
+
+### Private file transfers
+
+`awb share` transfers files on Linux and macOS using Node.js. Use the standalone `awb` or `agent-workbench` command from the `@onsager/awb` npm package, or either launcher installed by Workbench setup. The npm command also works without installed Workbench skills. Run `awb help share` for usage.
+
+Each host needs an owner-controlled `~/.config/agent-workbench` directory with mode `0700` and a regular `share.json` with mode `0600`. Both must belong to the CLI user. Place the file directly in the directory and keep both free of symlinks. Set the four JSON strings `endpoint` (the account's HTTPS R2 S3 origin, without a path), `bucket` (a private R2 bucket), `accessKeyId`, and `secretAccessKey`. Use credentials scoped to the bucket and keep the file out of source control. SigV4 uses region `auto` and service `s3`.
+
+In a shell covered by the Workbench hook, Managers can upload a readable regular file directly from its original location. The hook blocks uploads of the local share credential file. A Manager's first default download creates the share directory with mode `0700` if needed and saves the file as `~/.local/share/agent-workbench/share/<id>` from any working directory. Keep the share directory and its subdirectories under your control and free of symlinks.
+
+Workers with write access use the existing share directory to stage uploads and run default downloads from within it. For either role, `--out` requires an unoccupied path within that directory and an existing parent.
+
+Run each transfer as a standalone `awb share put|get` or `agent-workbench share put|get` command, with the bare program name and with any options after the operation. Spell out absolute paths or use literal paths relative to the shell working directory.
+
+```sh
+awb share put '/path/to/report.pdf'
+awb share get '<id>'
+```
+
+Aliases and variables can hide the launcher from this check. The Codex read-only sandbox and Claude read-only profiles enforce their own access rules.
+The hook errs on the side of denial. An ordinary command such as `ls awb share put` can be denied when its arguments look like a transfer.
+
+Put uploads up to 50,000,000 bytes and prints one JSON object with `id`, `url`, `sha256`, and `size`. Passing the URL as a command argument makes it visible in command activity. Prefer the opaque ID when both hosts are configured for the same bucket.
+The printed presigned URL is a bearer link valid for 15 minutes. Share it only with the intended recipient through T3 or agent messages and keep it out of public issues and PRs.
+
+Get verifies the SHA-256 stored in the object's R2 metadata to detect corruption and prints `id`, `path`, `sha256`, and `size`. Anyone with bucket write access controls both the object bytes and its metadata. By default, get saves a new private file at `~/.local/share/agent-workbench/share/<id>`. With `--out`, supply a path whose parent directory already exists. The bucket's lifecycle controls object retention. A 30-day expiry comes from a bucket lifecycle rule administered by the operator.
 
 ## Setup commands and behavior
 
 ```sh
 # Reapply already distributed public assets (idempotent).
 awb install
-# Update this repository's installed skills and workbench-personal, then apply setup.
+# Update this repository's installed skills and example-workbench, then apply setup.
 awb update
 # Inspect hashes, versions, native paths, managed edits and masking overrides.
 awb status [--json]
@@ -469,13 +544,13 @@ awb prune --apply
 
 `lanes` makes one `gh pr list` call for up to 100 of your open PRs. It shows the check rollup for each head without required-check metadata. The displayed age is the time since the PR was last updated. Worktrees match same-repository PRs by branch name and count commits ahead of the matching `origin` branch, or `origin/HEAD` when there is no remote branch. Worktrees still appear if GitHub is unavailable. Semon ASI will supply Worker state and session stats.
 
-`update` reads native version-3 skills lock ownership (`~/.agents/.skill-lock.json`, or `$XDG_STATE_HOME/skills/.skill-lock.json` when configured) and delegates to `skills@1.7.4 update` with this repository's installed skill names plus `workbench-personal` when present in the lock, regardless of its source. Owned lock entries whose skill directory under `~/.agents/skills` is gone (skills removed upstream and deleted locally) are dropped from the lock first, so the native update stops warning about them. A failed native update leaves global instruction files unchanged. Updates honor the installed native skill source/ref metadata. `npx skills update -g -y` remains available for ordinary updates across all skills; use `awb install` afterward to apply any newly distributed instruction template.
+`update` reads native version-3 skills lock ownership (`~/.agents/.skill-lock.json`, or `$XDG_STATE_HOME/skills/.skill-lock.json` when configured) and delegates to `skills@1.10.1 update` with this repository's installed skill names plus the configured personal skill when present in the lock, regardless of its source. Owned lock entries whose skill directory under `~/.agents/skills` is gone (skills removed upstream and deleted locally) are dropped from the lock first, so the native update stops warning about them. A failed native update leaves global instruction files unchanged. Updates honor the installed native skill source/ref metadata. `npx skills update -g -y` remains available for ordinary updates across all skills; use `awb install` afterward to apply any newly distributed instruction template.
 
 `awb update` and `awb setup` refresh the installed personal skill before validating Worker configuration. This lets you recover from a bad installed `workers.yml` by pushing a corrected personal package and rerunning either command. Like its `skills add` step, `awb setup` refreshes the personal skill without the symlink and ownership checks that `awb update` runs before fetching, so rerun `awb setup` if the refresh fails.
 
-`awb install` records `personal` provenance in the setup state when the version-3 native Skills lock contains a 40-character resolved Git commit for `workbench-personal`. AWB does not derive a commit from a ref, folder hash, or branch. The record contains `schema: 1`, the exact commit, the UTC time AWB first saved that baseline, each relative file path and its SHA-256, and `manifest_sha256`. The manifest is UTF-8 bytes formed from every file in the resolved skill directory, sorted by path using JavaScript code-unit ordering, with one `path<TAB>lowercase-sha256<LF>` line per file (including a final LF when nonempty). Paths use `/`; unsupported special files or path names containing tabs/newlines prevent saving a new baseline. A native top-level skill directory symlink is resolved once and only that target tree is traversed; links found inside that tree are not followed.
+`awb install` records `personal` provenance when the version-3 native Skills lock has a 40-character resolved Git commit for the skill selected by `personalSkill` in `operator.json`. AWB does not derive a commit from a ref, folder hash, or branch. The record contains `schema: 1`, the exact commit, the UTC time AWB first saved that baseline, each relative file path and its SHA-256, and `manifest_sha256`. The manifest is UTF-8 bytes formed from every file in the selected skill's canonical directory under `.agents/skills`, sorted by path using JavaScript code-unit ordering, with one `path<TAB>lowercase-sha256<LF>` line per file (including a final LF when nonempty). Paths use `/`; unsupported special files or path names containing tabs/newlines leave provenance unavailable and do not block an otherwise valid install. AWB does not follow symlinks inside the skill tree; existing path checks also reject symlinked or out-of-tree skill roots.
 
-`awb status --json` adds `personal.commit`, `personal.manifest_sha256`, and `personal.local_match`. A valid saved baseline reports a boolean match after comparing the complete current file set and bytes, including additions and deletions. When the state predates this feature or the lock has no valid resolved commit, these three values are `null` when no baseline was saved; this means unavailable evidence, not a match or mismatch. A prior baseline is retained if commit evidence later becomes unavailable. Reinstalling the same commit keeps its original baseline and timestamp, so AWB does not bless edits on the same pin. A different resolved commit creates a new baseline after hashing the current tree. The native Skills update and AWB install are separate operations; AWB checks that the lock commit and tree remain stable immediately before publishing its state, but cannot make the external Skills updater share AWB's transaction or prevent a later edit. This is an offline operational drift signal, not a security control.
+`awb status --json` adds `personal.commit`, `personal.manifest_sha256`, and `personal.local_match`. A valid saved baseline reports a boolean match after comparing the complete current file set and bytes, including additions and deletions. Without a saved baseline, all three values are `null`; this means unavailable evidence, not a match or mismatch. A prior baseline is retained if commit evidence later becomes unavailable. Reinstalling the same commit keeps its original baseline and timestamp, so AWB does not bless edits on the same pin. A different resolved commit creates a new baseline after hashing the current tree. The native Skills update and AWB install are separate operations; AWB checks that the lock commit and tree remain stable immediately before publishing its state, but cannot make the external Skills updater share AWB's transaction or prevent a later edit. This is an offline operational drift signal, not a security control.
 
 Setup refuses foreign links or same-name commands, masking Codex overrides, duplicate or broken markers, and edits inside either managed instruction block. Resolve the reported conflict before retrying. On Linux and macOS, setup uses POSIX modes `0700` for state and backup directories and `0600` for their files. Windows relies on the selected home's NTFS access control lists instead of POSIX mode bits. On Windows, keep the selected home inside a private user profile directory with restricted ACLs.
 

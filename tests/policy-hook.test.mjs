@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, verify } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import fs from "node:fs";
@@ -11,13 +11,17 @@ import { after, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 
-import { windows } from "./fixtures/executables.mjs";
+import { windows, writeNodeTool } from "./fixtures/executables.mjs";
 import { workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
+
+const sampleMessageRef = (threadSuffix, ordinal) => [threadSuffix, ordinal].join(":");
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOOK = path.join(ROOT, "skills/orchestrate-harnesses/scripts/policy-hook");
 const WORKERS = path.join(ROOT, "skills/orchestrate-harnesses/workers.yml");
 const NEUTRAL_OVERRIDE = path.join(ROOT, "tests/fixtures/neutral-workers.yml");
+const SHARE_ID = "12345678-1234-4234-8234-123456789abc";
+const PR_WATCH_DENIAL = "Watch only PRs waiting on checks or reviews; mark ready / rebase first.";
 const temporaries = [];
 
 const tmp = () => {
@@ -55,8 +59,8 @@ describe("policy hook", () => {
     fs.writeFileSync(workers, JSON.stringify(bundle));
   });
 
-  function run(payload, { env, args = ["--workers", workers] } = {}) {
-    const result = spawnSync(process.execPath, [HOOK, ...args], { input: payload, encoding: "utf8",
+  function run(payload, { env, args = ["--workers", workers], hook = HOOK } = {}) {
+    const result = spawnSync(process.execPath, [hook, ...args], { input: payload, encoding: "utf8",
       env: { ...(env ?? process.env), CLAUDE_CONFIG_DIR: env?.CLAUDE_CONFIG_DIR ?? path.join(directory, "claude") } });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stderr, "");
@@ -79,10 +83,58 @@ describe("policy hook", () => {
     return result.stdout ? JSON.parse(result.stdout).hookSpecificOutput : null;
   };
 
+  function mockPrStatus() {
+    const log = path.join(directory, "gh-calls.jsonl");
+    writeNodeTool(directory, "gh", `
+import fs from "node:fs";
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+if (process.env.AWB_TEST_PR_STATUS === "outage") process.exit(1);
+process.stdout.write(process.env.AWB_TEST_PR_STATUS);
+`);
+    return {
+      env: (status) => ({
+        PATH: directory + path.delimiter + process.env.PATH,
+        AWB_TEST_PR_STATUS: typeof status === "string" ? status : JSON.stringify(status),
+      }),
+      calls: () => fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [],
+    };
+  }
+
   const invokeStop = (event) => {
     const result = run(JSON.stringify(event), { args: [] });
     return result.stdout ? JSON.parse(result.stdout) : null;
   };
+
+  function shareStaging(home = directory) {
+    const staging = path.join(home, ".local", "share", "agent-workbench", "share");
+    fs.mkdirSync(staging, { recursive: true });
+    return staging;
+  }
+
+  test("Claude share exceptions require a top-level Manager", { skip: windows }, () => {
+    const staging = shareStaging();
+    const stagedFile = path.join(staging, "staged.txt");
+    const source = path.join(directory, "original.txt");
+    fs.writeFileSync(source, "fixture");
+    fs.writeFileSync(stagedFile, "fixture");
+    const manager = { ...t3Env("share-manager"), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    mapT3Sessions(manager.T3CODE_HOME, "share-manager", { relationshipToParent: null, parentThreadId: null }, [], "claude");
+    mapT3Sessions(manager.T3CODE_HOME, "share-worker",
+      { relationshipToParent: "subagent", parentThreadId: "share-manager" }, [], "claude");
+    const shell = (command, cwd, thread = "share-manager") => invoke(JSON.stringify({
+      session_id: "share-session", tool_name: "Bash", tool_input: { command }, cwd,
+    }), { ...manager, HOME: directory, T3CODE_THREAD_ID: thread });
+    const get = `awb share get ${SHARE_ID}`;
+    const put = `awb share put ${shellQuote(source)}`;
+    assert.equal(shell(get, directory), null);
+    assert.equal(shell(put, directory), null);
+    assert.equal(shell(put, directory, ""), null);
+    for (const command of [get, put]) {
+      assert.match(shell(command, directory, "share-worker").permissionDecisionReason, /require .*staging/);
+    }
+    assert.equal(shell(get, staging, "share-worker"), null);
+    assert.equal(shell("awb share put staged.txt", staging, "share-worker"), null);
+  });
 
   const invokeStopAsync = (event) => new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [HOOK, "--workers", workers]);
@@ -98,7 +150,7 @@ describe("policy hook", () => {
     child.stdin.end(JSON.stringify(event));
   });
 
-  function t3Env(thread = "mcp:launch:5f9a6b10-be25-429c-abb6-1ebd74859825") {
+  function t3Env(thread = "mcp:launch:5f9a6b10-be25-429c-abb6-1ebda0000004") {
     const home = path.join(directory, "t3");
     fs.mkdirSync(path.join(home, "userdata"), { recursive: true });
     fs.writeFileSync(path.join(home, "userdata/environment-id"), "env-1\n");
@@ -114,9 +166,9 @@ describe("policy hook", () => {
     return path.join(directory, "wbmsg", createHash("sha256").update(thread).digest("hex") + ".seq");
   }
 
-  function configureChief(chief, manager_threads) {
+  function configureChief(chief, manager_threads, inbox_intake) {
     const overlay = path.join(directory, "chief-workers.yml");
-    fs.writeFileSync(overlay, JSON.stringify({ policy: { chief_pm: chief, manager_threads } }));
+    fs.writeFileSync(overlay, JSON.stringify({ policy: { chief_pm: chief, manager_threads, inbox_intake } }));
     bundle = workerBundle(WORKERS, [overlay]);
     fs.writeFileSync(workers, JSON.stringify(bundle));
   }
@@ -171,6 +223,387 @@ describe("policy hook", () => {
     assertSendAllowed(sendTool(sendInput(target, "queue")), "queue");
   }
 
+  for (const [host, prefix, limit] of [
+    ["claude", "mcp__t3-code__", 5], ["codex", "mcp__t3_code__", 5], ["antigravity", "mcp_t3-code_", 8],
+  ]) {
+    test(`${host} deferred T3 sends share direct send stamping, admission and counting`, () => {
+      const manager = "example-manager";
+      const worker = "example-worker";
+      const env = { ...t3Env(manager), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+        AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
+      configureChief(sendChief, [manager]);
+      const driver = host === "claude" ? "claudeAgent" : host;
+      mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, ["manager-session"], driver);
+      mapT3Sessions(env.T3CODE_HOME, worker, { relationshipToParent: "subagent", parentThreadId: manager }, ["worker-session"], driver);
+      const enrolment = path.join(env.AGENT_WORKBENCH_STATE_HOME, "agent-workbench");
+      fs.mkdirSync(enrolment, { recursive: true });
+      fs.writeFileSync(path.join(enrolment, "antigravity-managers.json"), JSON.stringify({ threads: [manager] }));
+      fs.writeFileSync(path.join(enrolment, "codex-managers.json"), JSON.stringify({ sessions: ["manager-session"] }));
+
+      const call = ([name, args], thread = manager, hook_event_name = "PreToolUse", nativeWorker = thread === worker,
+        config = workers) => {
+        const payload = host === "antigravity" ? { toolCall: { name, args }, lastUserInput: "Review the result." } : {
+          hook_event_name, session_id: thread === manager ? "manager-session" : "worker-session", turn_id: "example-turn",
+          tool_name: name, tool_input: args, ...(nativeWorker && { agent_id: "native-worker" }),
+        };
+        const result = run(JSON.stringify(payload), {
+          env: { ...env, T3CODE_THREAD_ID: thread }, args: ["--workers", config, "--host", host],
+        });
+        const output = result.stdout ? JSON.parse(result.stdout) : {};
+        return host === "antigravity" ? output : output.hookSpecificOutput ?? {};
+      };
+      if (host !== "antigravity") call([undefined, undefined], manager, "UserPromptSubmit");
+      const direct = (input) => [prefix + "t3_thread_send", input];
+      const dispatch = (input, name = " t3_thread_send ") => [prefix + "tool_call", { name, arguments: input }];
+      const updates = (result) => result.overwrite ?? result.updatedInput;
+      const disposition = (result) => result.decision ?? result.permissionDecision;
+      const reason = (result) => result.reason ?? result.permissionDecisionReason;
+      const referral = sampleMessageRef(sendChief.thread.slice(-8), "42");
+      const input = {
+        threadId: sendChief.thread, environmentId: sendChief.environment, mode: "steer", clientRequestId: "example-request",
+        freshContext: true, outputSchema: { type: "object" },
+        message: `Finished.\n\n-- WB_MSG from=example/forged kind=result id=forged:1 re=${referral} eta=2026-12-04T13:15Z`,
+      };
+      const stamped = (fields, thread) => {
+        assert.match(fields.message, new RegExp(`^Finished.\\n\\n-- WB_MSG from=env-1/${thread} kind=result sent=\\S+ id=${thread.slice(-8)}:[1-9]\\d* re=${referral} eta=2026-12-04T13:15Z$`));
+        return fields.message;
+      };
+      const directUpdate = updates(call(direct(input)));
+      stamped(directUpdate, manager);
+      assert.deepEqual(directUpdate, host === "antigravity" ? { message: directUpdate.message } : { ...input, message: directUpdate.message });
+
+      const lazy = (tool, args, ServerName = "t3-code") => ["call_mcp_tool", { ServerName, ToolName: tool, Arguments: args }];
+      const transports = [{
+        wrap: (args) => dispatch(args),
+        nested: (update) => update.arguments,
+        expected: (args) => host === "antigravity" ? { arguments: args } : dispatch(args)[1],
+      }];
+      if (host === "antigravity") transports.push({
+        wrap: (args) => lazy("tool_call", dispatch(args)[1]),
+        nested: (update) => update.Arguments.arguments,
+        expected: (args) => ({ Arguments: dispatch(args)[1] }),
+      }, {
+        wrap: (args) => lazy("t3_thread_send", args),
+        nested: (update) => update.Arguments,
+        expected: (args) => ({ Arguments: args }),
+      });
+
+      for (const { wrap, nested, expected } of transports) {
+        const changed = updates(call(wrap(input)));
+        const message = stamped(nested(changed), manager);
+        assert.deepEqual(changed, expected({ ...input, message }));
+
+        const routine = call(wrap({ ...input, message: "Routine update.\n\n-- WB_MSG kind=status" }));
+        assert.equal(disposition(routine), "deny");
+        assert.match(reason(routine), /Chief PM requires/);
+        const workerSteer = call(wrap({ ...input, threadId: manager }), worker);
+        assert.equal(disposition(workerSteer), "deny");
+        assert.match(reason(workerSteer), /Retry with mode: "queue"/);
+        const workerQueue = updates(call(wrap({ ...input, threadId: manager, mode: "queue" }), worker));
+        const workerMessage = stamped(nested(workerQueue), worker);
+        assert.deepEqual(workerQueue, expected({ ...input, threadId: manager, mode: "queue", message: workerMessage }));
+      }
+
+      const coordinator = { environment: "coordinator-env", thread: "coordinator-thread" };
+      const toCoordinator = { ...input, threadId: coordinator.thread, environmentId: coordinator.environment };
+      const routineStatus = "Lane update.\n\n-- WB_MSG kind=status";
+      const { environmentId: omitted, ...localChief } = input;
+      const forecast = { ...localChief, message: `Forecast. ETA: 2026-12-04T13:15Z\n\n-- WB_MSG kind=status re=${referral}` };
+      const prose = "Status and ETA are available in Ostrom.";
+      const request = "Please check the delivery window.\n\n-- WB_MSG kind=request";
+      const directTransport = {
+        wrap: direct, nested: (update) => update,
+        expected: (args) => host === "antigravity" ? { message: args.message, mode: args.mode } : args,
+      };
+      const allTransports = [directTransport, ...transports];
+
+      const legacyConfig = path.join(directory, "legacy-workers.json");
+      const witnessConfig = path.join(directory, "witness-workers.json");
+      const witnessReason = "Typed intake fixture reached the send guard.";
+      const routineReason = "Record routine status, ETAs, progress, and acknowledgments in your Ostrom lane record.";
+      const workerModeReason = 'Worker sends to a Manager must use mode: "queue" so they never steer a Manager turn ' +
+        'or cancel an open question. Retry with mode: "queue".';
+      const admissionReason = "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, or kind=result with re in Chief PM's WB_MSG ID format. Record routine status and heartbeats in Ostrom or your own thread.";
+      const snapshot = (result) => JSON.parse(JSON.stringify({ ...result,
+        rule: disposition(result) === "deny" ? denialEntries(env.AGENT_WORKBENCH_STATE_HOME).at(-1)?.rule : undefined,
+      }, (key, value) => key === "message" ? value.replace(/ sent=\S+ id=\S+/g, " sent=<time> id=<stamp>") : value));
+
+      configureChief(sendChief, [manager], { coordinator });
+      const witness = structuredClone(bundle);
+      const candidateRule = witness.base.policy.rules?.find((row) => row.id === "chief-inbox");
+      assert.ok(candidateRule, `${host} parity setup: distributed intake row did not compile`);
+      candidateRule.reason = witnessReason;
+      fs.writeFileSync(witnessConfig, JSON.stringify(witness));
+      const witnessInput = direct({ ...toCoordinator, mode: "queue", message: routineStatus });
+      assert.equal(reason(call(witnessInput, manager, "PreToolUse", false, witnessConfig)), witnessReason,
+        `${host} parity setup: the hook did not use the compiled rule and shared evaluator`);
+
+      for (const setting of [{ coordinator }, false, undefined]) {
+        configureChief(sendChief, [manager], setting);
+        const legacy = structuredClone(bundle);
+        for (const config of [legacy.base, ...Object.values(legacy.profiles)]) delete config.policy.rules;
+        fs.writeFileSync(legacyConfig, JSON.stringify(legacy));
+        const cases = setting ? [
+          ...[input, toCoordinator].flatMap((target) => ["status", "eta", "progress", "ack"].map((kind) => ({
+            args: { ...target, mode: "queue", message: `Lane update.\n\n-- WB_MSG kind=${kind}` },
+            expectedReason: routineReason, rule: "chief-inbox",
+          }))),
+          { args: { ...input, mode: "queue", message: `${routineStatus}\nFurther details.` },
+            expectedReason: routineReason, rule: "chief-inbox" },
+          { args: { ...input, message: routineStatus }, actor: worker, nativeWorker: host !== "claude",
+            expectedReason: workerModeReason, rule: "worker-send-mode" },
+          { args: { ...input, mode: "queue", message: routineStatus },
+            actor: host === "claude" ? worker : manager, nativeWorker: false, expectedReason: routineReason, rule: "chief-inbox" },
+          { args: { ...input, mode: "queue", message: prose },
+            actor: host === "claude" ? worker : manager, nativeWorker: false, expectedReason: admissionReason, rule: "chief-inbox" },
+          ...[input, toCoordinator].map((target) => ({ args: { ...target, environmentId: "other-env", message: routineStatus },
+            mode: "steer" })),
+          { args: input, mode: "queue" },
+          { args: { ...toCoordinator, message: request }, mode: "queue" },
+        ] : [{ args: forecast, mode: "steer" }, { args: { ...toCoordinator, message: routineStatus }, mode: "steer" }];
+        for (const transport of allTransports) {
+          for (const { args, actor, nativeWorker, expectedReason, rule, mode } of cases) {
+            const envelope = transport.wrap(args);
+            const label = JSON.stringify({ host, envelope, actor, nativeWorker, intake: setting ?? "absent" });
+            const baseline = snapshot(call(envelope, actor, "PreToolUse", nativeWorker, legacyConfig));
+            const candidate = snapshot(call(envelope, actor, "PreToolUse", nativeWorker));
+            assert.deepEqual(candidate, baseline, `intake parity mismatch ${label}`);
+            if (expectedReason) {
+              assert.equal(disposition(candidate), "deny", label);
+              assert.equal(reason(candidate), expectedReason, label);
+              assert.equal(candidate.rule, rule, label);
+              assert.equal(updates(candidate), undefined, label);
+            } else {
+              assert.notEqual(disposition(candidate), "deny", label);
+              const update = updates(candidate);
+              const expected = { ...args, mode, message: transport.nested(update).message };
+              assert.deepEqual(update, transport === directTransport && host === "antigravity" && mode === args.mode
+                ? { message: expected.message } : transport.expected(expected), label);
+            }
+          }
+        }
+      }
+
+      if (host === "claude") {
+        configureChief(sendChief, [manager], { coordinator });
+        const routine = "Routine status.\n\n-- WB_MSG kind=status";
+        const withoutAdmission = "Important result without an admitted footer.";
+        const claudeChild = (transport, args) => call(transport.wrap(args), worker, "PreToolUse", false);
+        for (const transport of allTransports) {
+          const unadmitted = claudeChild(transport, { ...input, mode: "queue", message: withoutAdmission });
+          assert.equal(disposition(unadmitted), "deny");
+          assert.equal(reason(unadmitted), admissionReason);
+
+          const steeringRoutine = claudeChild(transport, { ...input, mode: "steer", message: routine });
+          assert.equal(disposition(steeringRoutine), "deny");
+          assert.equal(reason(steeringRoutine), workerModeReason);
+
+          const queuedRoutine = claudeChild(transport, { ...input, mode: "queue", message: routine });
+          assert.equal(disposition(queuedRoutine), "deny");
+          assert.equal(reason(queuedRoutine), routineReason);
+        }
+      }
+
+      for (const setting of [undefined, false]) {
+        configureChief(sendChief, [manager], setting);
+        const off = updates(call(dispatch({ ...toCoordinator, message: routineStatus })));
+        assert.equal(off.arguments.mode, "steer");
+        assert.match(off.arguments.message, /kind=status/);
+        const forecastUpdate = updates(call(dispatch(forecast)));
+        assert.equal(forecastUpdate.arguments.mode, "steer");
+        assert.ok(forecastUpdate.arguments.message.endsWith(` re=${referral} eta=2026-12-04T13:15Z`));
+      }
+
+      function assertWorkerQueueContract({ wrap, nested, expected }) {
+        for (const args of [input, toCoordinator]) {
+          const unfooted = call(wrap({ ...args, mode: "queue", message: prose }), worker);
+          assert.notEqual(disposition(unfooted), "deny");
+          assert.equal(updates(unfooted), undefined);
+
+          const queuedRequest = { ...args, mode: "queue", message: request };
+          const update = updates(call(wrap(queuedRequest), worker));
+          const message = nested(update).message;
+          assert.match(message, new RegExp(`\\n-- WB_MSG from=env-1/${worker} kind=request .* re=none$`));
+          assert.deepEqual(update, expected({ ...queuedRequest, message }));
+        }
+        if (host === "claude") {
+          // Without native agent fields a T3 child still hits the legacy Chief admission check.
+          for (const message of [prose, request]) {
+            const result = call(wrap({ ...input, mode: "queue", message }), worker, "PreToolUse", false);
+            assert.equal(disposition(result), "deny");
+            assert.match(reason(result), /Chief PM requires/);
+          }
+        }
+      }
+      const offDirectTransport = {
+        ...directTransport,
+        expected: (args) => host === "antigravity" ? { message: args.message } : args,
+      };
+      for (const transport of [offDirectTransport, ...transports]) assertWorkerQueueContract(transport);
+
+      configureChief(sendChief, [manager], { coordinator });
+      const cliHome = path.join(directory, "escalate-home");
+      const cliState = path.join(cliHome, ".local", "state", "agent-workbench");
+      fs.mkdirSync(cliState, { recursive: true });
+      fs.copyFileSync(workers, path.join(cliState, "workers.json"));
+      const deadline = "2028-02-29T08:00:00Z";
+      const { target, payload, message: escalation } = JSON.parse(execFileSync(process.execPath, [
+        path.join(ROOT, "bin", "awb.mjs"), "escalate", "--home", cliHome, "--json", "--kind", "blocker",
+        "--summary", "Review the delivery window", "--deadline", deadline, "--re", referral,
+        "--source-thread", "authored-sender", "--lane", "example-lane",
+      ], { env: { ...process.env, ...env }, encoding: "utf8" }));
+      assert.equal(payload.deadline, deadline);
+      assert.deepEqual(target, { threadId: sendChief.thread, environmentId: sendChief.environment });
+
+      for (const transport of allTransports) {
+        const { wrap, nested, expected } = transport;
+        for (const args of [input, toCoordinator]) {
+          const queued = updates(call(wrap(args)));
+          const message = stamped(nested(queued), manager);
+          assert.deepEqual(queued, expected({ ...args, mode: "queue", message }));
+        }
+
+        for (const message of [
+          ...["status", "eta", "progress", "ack"].map((kind) => `Lane update.\n\n-- WB_MSG kind=${kind}`),
+          forecast.message,
+          `${routineStatus}\nFurther details.`,
+          `Lane update.\n-- WB_MSG kind=alert\n-- WB_MSG kind=progress`,
+        ]) {
+          for (const args of [input, toCoordinator]) {
+            const routine = call(wrap({ ...args, mode: "queue", message }));
+            assert.equal(disposition(routine), "deny");
+            assert.match(reason(routine), /in your Ostrom lane record/);
+            assert.equal(updates(routine), undefined);
+          }
+        }
+        assert.match(reason(call(wrap(forecast))), /in your Ostrom lane record/);
+        assert.match(reason(call(wrap({ ...toCoordinator, mode: "queue", message: `${routineStatus}\nFurther details.` }), worker)),
+          /in your Ostrom lane record/);
+
+        assertWorkerQueueContract(transport);
+        for (const args of [input, toCoordinator, { ...input, threadId: manager }]) {
+          for (const mode of [undefined, "auto", "steer", "restart"]) {
+            const blocked = call(wrap({ ...args, mode, message: prose }), worker);
+            assert.equal(disposition(blocked), "deny");
+            assert.match(reason(blocked), /Retry with mode: "queue"/);
+            assert.equal(updates(blocked), undefined);
+          }
+        }
+        const invalidMode = call(wrap({ ...toCoordinator, mode: "invalid", message: prose }), worker);
+        assert.equal(disposition(invalidMode), "deny");
+        assert.equal(updates(invalidMode), undefined);
+
+        const unfooted = updates(call(wrap({ ...toCoordinator, message: prose })));
+        assert.deepEqual(unfooted, host === "antigravity" && wrap === direct ? { mode: "queue" } :
+          expected({ ...toCoordinator, mode: "queue", message: prose }));
+
+        for (const message of [prose, request]) {
+          const blocked = call(wrap({ ...input, mode: "queue", message }));
+          assert.equal(disposition(blocked), "deny");
+          assert.match(reason(blocked), /Chief PM requires/);
+          assert.doesNotMatch(reason(blocked), /kind=status/);
+          assert.equal(updates(blocked), undefined);
+        }
+
+        const escalated = updates(call(wrap({ ...input, ...target, message: escalation })));
+        const escalatedMessage = nested(escalated).message;
+        assert.equal(escalatedMessage.split("\n").slice(0, -1).join("\n"), escalation.split("\n").slice(0, -1).join("\n"));
+        assert.match(escalatedMessage, new RegExp(`\\n-- WB_MSG from=env-1/${manager} kind=blocked .* re=${referral}$`));
+        assert.deepEqual(escalated, expected({ ...input, ...target, mode: "queue", message: escalatedMessage }));
+      }
+
+      if (!windows) {
+        const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+        const keyFile = path.join(directory, "shadow.pem");
+        fs.writeFileSync(keyFile, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+        fs.writeFileSync(path.join(enrolment, "wb-msg-signing.json"), JSON.stringify({
+          version: 1, enabled: true,
+          bindings: [manager, worker].map((thread) => ({ harness: host, environment: "env-1", thread, key_file: keyFile })),
+        }), { mode: 0o600 });
+        const kid = "ed25519-" + createHash("sha256").update(publicKey.export({ type: "spki", format: "der" })).digest("hex");
+        const assertSigned = ({ wrap, nested, expected }, args, mode) => {
+          const result = call(wrap(args));
+          assert.notEqual(disposition(result), "deny");
+          const update = updates(result);
+          const { message } = nested(update);
+          const signature = / sig_v=1 kid=(ed25519-[0-9a-f]{64}) sig=([\w-]{86})$/.exec(message);
+          assert.ok(signature, "the hook appends a signature to the final stamp");
+          assert.equal(signature[1], kid);
+          stamped({ message: message.slice(0, signature.index) }, manager);
+          const payload = ["awb-wb-msg/v1", args.environmentId ?? "env-1", args.threadId,
+            message.slice(0, message.lastIndexOf(" sig="))].join("\n");
+          assert.equal(verify(null, Buffer.from(payload), publicKey, Buffer.from(signature[2], "base64url")), true);
+          assert.deepEqual(update, expected({ ...args, mode, message }));
+          return message;
+        };
+        configureChief(sendChief, [manager]);
+        const signed = assertSigned(offDirectTransport, localChief, "steer");
+        if (host === "claude") {
+          const receipt = call(direct({ ...localChief, message: signed }), manager, "PostToolUse");
+          assert.equal(receipt.additionalContext, / id=(\S+)/.exec(signed)[1]);
+        }
+        for (const transport of transports) assertSigned(transport, toCoordinator, "steer");
+
+        configureChief(sendChief, [manager], { coordinator });
+        for (const transport of allTransports) {
+          assertSigned(transport, toCoordinator, "queue");
+          const denied = call(transport.wrap({ ...input, message: routineStatus }));
+          assert.equal(disposition(denied), "deny");
+          assert.match(reason(denied), /in your Ostrom lane record/);
+        }
+        const fromWorker = { ...toCoordinator, mode: "queue" };
+        const workerUpdate = updates(call(dispatch(fromWorker), worker, "PreToolUse", host !== "claude"));
+        const workerMessage = stamped(workerUpdate.arguments, worker);
+        assert.deepEqual(workerUpdate, transports[0].expected({ ...fromWorker, message: workerMessage }));
+      }
+
+      configureChief(sendChief, [manager, coordinator.thread], { coordinator });
+      const enrolledCoordinator = { ...toCoordinator, environmentId: "other-env", message: prose };
+      assert.match(reason(call(dispatch(enrolledCoordinator), worker)), /Retry with mode: "queue"/);
+      const defaultRequest = updates(call(dispatch({ ...toCoordinator, message: prose })));
+      assert.match(defaultRequest.arguments.message, /kind=request/);
+
+      const counter = counterPath(worker);
+      fs.writeFileSync(counter, "invalid counter\n");
+      const stampFailure = call(dispatch({ ...toCoordinator, mode: "queue", message: request }), worker);
+      assert.equal(disposition(stampFailure), "deny");
+      assert.match(reason(stampFailure), /Could not stamp the intake message/);
+      assert.equal(updates(stampFailure), undefined);
+
+      for (const args of [
+        { ...input, environmentId: "other-env" }, { ...toCoordinator, environmentId: sendChief.environment },
+        { ...input, threadId: "unrelated-thread" },
+      ]) {
+        const unrelated = updates(call(dispatch({ ...args, message: routineStatus })));
+        assert.equal(unrelated.arguments.mode, "steer");
+        assert.match(unrelated.arguments.message, /kind=status/);
+      }
+
+      const malformed = call(dispatch({ ...input, threadId: 42 }));
+      assert.equal(disposition(malformed), "deny");
+      assert.equal(updates(malformed), undefined);
+      for (const args of [null, [input], JSON.stringify(input)]) {
+        const result = call(dispatch(args), worker);
+        assert.equal(disposition(result), "deny");
+        assert.equal(updates(result), undefined);
+      }
+      if (host === "antigravity") {
+        assert.deepEqual(call(lazy("tool_call", dispatch(input)[1], "other-server")), { decision: "allow" });
+      }
+      assert.equal(updates(call([prefix + "tool_call_extra", dispatch(input)[1]], worker)), undefined);
+      for (let i = 1; i < limit; i++) {
+        const unrelated = call(dispatch(input, "t3_thread_send_extra"));
+        assert.notEqual(disposition(unrelated), "deny");
+        assert.equal(updates(unrelated), undefined);
+      }
+      assert.ok(updates(call(dispatch(input))), "a valid send stays exempt at the work limit");
+      const unrelatedDispatch = dispatch(input, "t3_thread_read");
+      const overLimit = call(host === "antigravity" ? lazy("tool_call", unrelatedDispatch[1]) : unrelatedDispatch);
+      assert.equal(disposition(overLimit), "deny");
+      assert.match(reason(overLimit), /counted work call/);
+    });
+  }
+
   test("Claude Worker sends to configured Managers and a T3 parent require queue mode", () => {
     const env = { ...t3Env("claude-child"), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
     mapT3Sessions(env.T3CODE_HOME, "claude-child", { relationshipToParent: "subagent", parentThreadId: sendParent }, [], "claude");
@@ -222,6 +655,8 @@ describe("policy hook", () => {
       assert.match(result.updatedInput.message, new RegExp(`kind=${kind}`));
     }
     for (const message of [status, "Digest without a footer.", "Digest.\n-- WB_MSG kind=decision",
+      `Routine status.\n\n-- WB_MSG kind=status re=${sampleMessageRef("a0000001", "1")}`,
+      "ETA: 2026-12-04T14:00Z\n\n-- WB_MSG kind=status",
       "Ambiguous.\n-- WB_MSG kind=alert kind=status", "Digest.\n-- WB_MSG kind=alert\nFurther status.",
       "Digest.\n-- WB_MSG kind=alert\n-- WB_MSG kind=status", "-- WB_MSG kind=alert"]) {
       assert.match(call(message).permissionDecisionReason, /in Ostrom or your own thread/, message);
@@ -230,26 +665,43 @@ describe("policy hook", () => {
     assert.match(call(status, { environmentId: "another-env" }).updatedInput.message, /kind=status/);
   });
 
-  test("Chief results require the registered WB_MSG ID format without message history", () => {
-    const chief = { environment: "chief-env", thread: "chief-thread-abcd1234" };
+  test("Chief results and ETA replies require the registered WB_MSG ID format without message history", () => {
+    const chief = { environment: "chief-env", thread: "chief-thread-a0000001" };
     const env = t3Env("manager-thread");
-    const call = (footer, input = {}) => invoke(JSON.stringify({
+    const call = (footer, kind = "result", input = {}) => invoke(JSON.stringify({
       hook_event_name: "PreToolUse", session_id: "manager-session", tool_name: "mcp__t3-code__t3_thread_send",
       tool_input: { threadId: chief.thread, environmentId: chief.environment,
-        message: `Result.\n\n-- WB_MSG kind=result${footer}`, ...input },
+        message: `Result.\n\n-- WB_MSG kind=${kind}${footer}`, ...input },
     }), env);
     configureChief(chief);
     assert.equal(fs.existsSync(path.join(env.T3CODE_HOME, "userdata/statev2.sqlite")), false);
     for (const ordinal of [1, 27]) {
-      assert.ok(call(` re=abcd1234:${ordinal}`).updatedInput.message.endsWith(`re=abcd1234:${ordinal}`));
+      assert.ok(call(` re=a0000001:${ordinal}`).updatedInput.message.endsWith(`re=a0000001:${ordinal}`));
     }
-    for (const footer of ["", " re=none", " re=abcd1234", " re=abcd1234:", " re=ABCD1234:1",
-      " re=other123:1", " re=chief-thread-abcd1234:1", " re=abcd1234:+1", " re=abcd1234:0", " re=abcd1234:01",
-      " re=abcd1234:1.5", " re=abcd1234:1foo", " re=abcd1234:1 re=abcd1234:2", " re=abcd1234:1\nWrong position."]) {
+    assert.equal(call("", "status").permissionDecision, "deny");
+    assert.equal(call(` re=${sampleMessageRef("a0000001", "7")}`, "status").permissionDecision, "deny");
+    assert.equal(call(" eta=2026-12-04T14:00Z", "status").permissionDecision, "deny");
+    const inferredStatus = call("", "status", {
+      mode: "queue",
+      message: `Revised deadline. ETA: 2026-12-04T14:00Z.\n\n-- WB_MSG kind=status re=${sampleMessageRef("a0000001", "7")}`,
+    });
+    assert.match(inferredStatus.updatedInput.message, new RegExp(String.raw`kind=status .*re=${sampleMessageRef("a0000001", "7")} eta=2026-12-04T14:00Z$`));
+    assert.match(inferredStatus.updatedInput.message, /id=\S+:3 /);
+    assert.equal(inferredStatus.updatedInput.mode, "queue");
+    assert.ok(call(` re=${sampleMessageRef("a0000001", "7")} eta=2026-12-04T15:00Z`, "status").updatedInput);
+    assert.equal(call(" re=other123:7 eta=2026-12-04T15:00Z", "status").permissionDecision, "deny");
+    assert.equal(call(` re=${sampleMessageRef("a0000001", "7")} eta=2026-02-30T15:00Z`, "status").permissionDecision, "deny");
+    assert.equal(call(` re=${sampleMessageRef("a0000001", "7")} eta=2026-12-04T15:00Z eta=2026-12-04T16:00Z`, "status").permissionDecision, "deny");
+    const resultWithBadEta = call(` re=${sampleMessageRef("a0000001", "7")} eta=2026-02-30T15:00Z`);
+    assert.match(resultWithBadEta.updatedInput.message, new RegExp(String.raw` re=${sampleMessageRef("a0000001", "7")}$`));
+    assert.match(resultWithBadEta.additionalContext, /valid UTC timestamp/);
+    for (const footer of ["", " re=none", " re=a0000001", " re=a0000001:", ` re=${sampleMessageRef("a0000002", "1")}`,
+      " re=other123:1", ` re=chief-thread-${sampleMessageRef("a0000001", "1")}`, " re=a0000001:+1", ` re=${sampleMessageRef("a0000001", "0")}`, ` re=${sampleMessageRef("a0000001", "01")}`,
+      ` re=${sampleMessageRef("a0000001", "1")}.5`, " re=a0000001:1foo", ` re=${sampleMessageRef("a0000001", "1")} re=${sampleMessageRef("a0000001", "2")}`, ` re=${sampleMessageRef("a0000001", "1")}\nWrong position.`]) {
       assert.equal(call(footer).permissionDecision, "deny", footer);
     }
     configureChief({ ...chief, environment: "env-1" });
-    assert.match(call(" re=abcd1234:7", { environmentId: undefined }).updatedInput.message, /re=abcd1234:7$/);
+    assert.match(call(` re=${sampleMessageRef("a0000001", "7")}`, "result", { environmentId: undefined }).updatedInput.message, new RegExp(String.raw`re=${sampleMessageRef("a0000001", "7")}$`));
   });
 
   const BOT = "bot-github";
@@ -284,6 +736,68 @@ describe("policy hook", () => {
     hook_event_name: "PreToolUse", session_id, tool_name, tool_input, ...extras,
   }));
   const preview = (session, tool, input, extras) => browserCall(session, `mcp__t3-code__preview_${tool}`, input, extras);
+
+  const checkpointCommands = [
+    " ostrom checkpoint add --kind status --summary 'Weekly status is ready' ",
+    "ostrom checkpoint list --lane awb",
+    `ostrom checkpoint show ${["chk", "a0000007"].join("_")} --json`,
+  ];
+  const rejectedCheckpointCommands = [
+    "ostrom checkpoint list && pwd",
+    "ostrom checkpoint list | cat",
+    "ostrom checkpoint show 7 >out",
+    "ostrom <in checkpoint list",
+    "3<input ostrom checkpoint list",
+    "ostrom 3<input checkpoint list",
+    "ostrom checkpoint list 3<input",
+    "2>/dev/null ostrom checkpoint list",
+    "ostrom 2>/dev/null checkpoint list",
+    "ostrom &>/dev/null checkpoint list",
+    "ostrom checkpoint list 2>&1",
+    'ostrom checkpoint add --kind status --summary "Weekly status"',
+    'ostrom checkpoint add --kind status --summary "$(date)"',
+    "ostrom checkpoint add --kind status --summary 'Use ; and | as text'",
+    "ostrom checkpoint add --kind status --summary '%USERPROFILE%'",
+    "ostrom checkpoint list @args",
+    "ostrom checkpoint add --kind status --summary 'unfinished",
+    'echo "$(ostrom checkpoint list)"',
+    'echo "$(echo "$(ostrom checkpoint list)")"',
+    "echo `ostrom checkpoint list`",
+    "cat <(ostrom checkpoint list)",
+    "bash -c 'ostrom checkpoint list'",
+    "env T3CODE_THREAD_ID=another ostrom checkpoint list",
+    "T3CODE_THREAD_ID=another ostrom checkpoint list",
+    "./ostrom checkpoint list",
+    "ostrom.exe checkpoint list",
+    "'ostrom' checkpoint list",
+    "ostrom checkpoint other",
+    "ostrom --json checkpoint list",
+    "ostrom --db other.db checkpoint list",
+    "ostrom --socket=other.sock checkpoint list",
+    "ostrom checkpoint list --db=other.db",
+    "ostrom checkpoint list --config other.toml",
+    "ostrom checkpoint list --token-file token",
+    "ostrom checkpoint add --file example.txt",
+    "ostrom checkpoint add '--stdin-json'",
+  ];
+  const escalationJson = "awb escalate --json --kind alert --summary 'Summary includes --json literally'";
+  const nonExemptEscalations = [
+    "awb escalate --kind alert --summary '--json'",
+    "awb escalate --kind alert --summary=--json",
+    "awb escalate --kind alert --summary Status -- --json",
+    "awb escalate --kind alert --summary Status --json=true",
+    "awb escalate --kind alert --summary Status --json",
+    "agent-workbench escalate --json --kind alert --summary Status",
+    "./awb escalate --json --kind alert --summary Status",
+    "awb.exe escalate --json --kind alert --summary Status",
+    'awb escalate --json --kind alert --summary "Weekly status"',
+    "awb escalate --json --kind alert --summary 'One and two; three'",
+    "awb escalate --json --help",
+    "awb escalate --json -h",
+    "awb escalate --json --send",
+    "awb escalate --json --send=true",
+    "awb escalate --json '--send'",
+  ];
 
   const githubReads = [
     "gh pr view 1 --json headRefOid,statusCheckRollup",
@@ -411,7 +925,9 @@ describe("policy hook", () => {
     bundle = workerBundle(WORKERS, [NEUTRAL_OVERRIDE]);
     bundle.profiles.neutral.tiers.fast.access = "read-only";
     fs.writeFileSync(workers, JSON.stringify(bundle));
-    const call = (tool, input, agent_type) => browserCall("child-session", tool, input, { agent_id: "child", agent_type });
+    const call = (tool, input, agent_type) => browserCall("child-session", tool, input, {
+      cwd: directory, agent_id: "child", agent_type,
+    });
     for (const tool of ["Edit", "Write", "NotebookEdit", "MultiEdit"]) {
       assert.match(call(tool, { file_path: "notes.md" }, "fast").permissionDecisionReason, readOnlyDenial);
       for (const type of ["standard", "unknown", undefined]) assert.equal(call(tool, { file_path: "notes.md" }, type), null);
@@ -445,8 +961,9 @@ describe("policy hook", () => {
       assert.equal(browserCall(session, tool, { command: read }, worker), null);
       for (const command of ["Set-Content notes.md value", "Get-Location | Out-File notes.md",
         "Get-Content $(New-Item notes.md)", "unknown-command"]) {
-        assert.match(browserCall(session, tool, { command }).permissionDecisionReason, /Manager work approval/);
-        assert.match(browserCall(session, tool, { command }, worker).permissionDecisionReason, readOnlyDenial);
+        const extras = command === "unknown-command" ? {} : { cwd: directory };
+        assert.match(browserCall(session, tool, { command }, extras).permissionDecisionReason, /Manager work approval/);
+        assert.match(browserCall(session, tool, { command }, { ...worker, ...extras }).permissionDecisionReason, readOnlyDenial);
       }
     }
   });
@@ -484,7 +1001,7 @@ describe("policy hook", () => {
     fs.mkdirSync(state, { recursive: true });
     const log = path.join(state, "denials");
     fs.writeFileSync(log, "not a directory");
-    const result = browserCall("denial-manager", "Bash", { command: "touch notes.md" });
+    const result = browserCall("denial-manager", "Bash", { command: "touch notes.md" }, { cwd: directory });
     assert.equal(result.permissionDecision, "deny");
     assert.match(result.permissionDecisionReason, /changes files or state/);
     assert.equal(fs.readFileSync(log, "utf8"), "not a directory");
@@ -685,19 +1202,94 @@ describe("policy hook", () => {
   test("thread send footer is stamped from T3 identity", () => {
     const env = t3Env();
     const thread = env.T3CODE_THREAD_ID;
-    const first = send("Done.\n\n-- WB_MSG from=x/duhem-pm kind=result id=duhempm:1 re=89effeb3:2", env);
+    const first = send(`Done.\n\n-- WB_MSG from=x/duhem-pm kind=result id=duhempm:1 re=${sampleMessageRef("a0000003", "2")}`, env);
     assert.equal("permissionDecision" in first, false);
     const sent = (message) => message.match(/ sent=(\d{4}-\d\d-\d\dT\d\d:\d\dZ) /)?.[1];
     const firstSent = sent(first.updatedInput.message);
     assert.ok(Math.abs(Date.parse(firstSent) - Date.now()) < 120000);
     assert.deepEqual(first.updatedInput, {
       threadId: "peer", mode: "auto",
-      message: `Done.\n\n-- WB_MSG from=env-1/${thread} kind=result sent=${firstSent} id=74859825:1 re=89effeb3:2`,
+      message: `Done.\n\n-- WB_MSG from=env-1/${thread} kind=result sent=${firstSent} id=${sampleMessageRef("a0000004", "1")} re=${sampleMessageRef("a0000003", "2")}`,
     });
     const second = send("Decided.\n\n-- WB_MSG kind=decision sent=2000-01-01T00:00Z", env);
     assert.equal(second.updatedInput.message,
-      `Decided.\n\n-- WB_MSG from=env-1/${thread} kind=decision sent=${sent(second.updatedInput.message)} id=74859825:2 re=none`);
+      `Decided.\n\n-- WB_MSG from=env-1/${thread} kind=decision sent=${sent(second.updatedInput.message)} id=${sampleMessageRef("a0000004", "2")} re=none`);
     assert.notEqual(sent(second.updatedInput.message), "2000-01-01T00:00Z");
+  });
+
+  test("an unavailable signing key or unknown harness keeps legacy stamping", { skip: windows }, () => {
+    const env = { ...t3Env(), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+      AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
+    const thread = env.T3CODE_THREAD_ID;
+    const session = "shadow-claude-session";
+    mapT3Sessions(env.T3CODE_HOME, thread, { relationshipToParent: null }, [session], "claudeAgent");
+    const state = path.join(env.AGENT_WORKBENCH_STATE_HOME, "agent-workbench");
+    fs.mkdirSync(state, { recursive: true });
+    const keyFile = path.join(directory, "shadow.pem");
+    const { privateKey } = generateKeyPairSync("ed25519");
+    fs.writeFileSync(keyFile, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+    const toolInput = { threadId: "peer", environmentId: "env-2", mode: "auto",
+      message: "Done.\n\n-- WB_MSG kind=result re=previous:1 sig_v=1 kid=claimed sig=claimed\n" };
+    const payload = JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: session, tool_name: "mcp__t3_code__t3_thread_send", tool_input: toolInput,
+    });
+    for (const [index, [harness, key_file]] of [["claude", path.join(directory, "missing.pem")], ["unknown", keyFile]].entries()) {
+      fs.writeFileSync(path.join(state, "wb-msg-signing.json"), JSON.stringify({
+        version: 1, enabled: true, bindings: [{ harness, environment: "env-1", thread, key_file }],
+      }), { mode: 0o600 });
+      const { stdout } = run(payload, { env, args: ["--workers", workers, "--host", harness] });
+      const result = JSON.parse(stdout).hookSpecificOutput;
+      const sent = result.updatedInput.message.match(/ sent=(\S+) /)?.[1];
+      assert.ok(Number.isFinite(Date.parse(sent)));
+      assert.deepEqual(result.updatedInput, {
+        ...toolInput,
+        message: `Done.\n\n-- WB_MSG from=env-1/${thread} kind=result sent=${sent} id=${thread.slice(-8)}:${index + 1} re=previous:1\n`,
+      });
+      assert.equal(result.permissionDecision, undefined);
+    }
+  });
+
+  test("successful Claude send reports only the final locally stamped WB_MSG ID", () => {
+    const env = t3Env();
+    const stamped = send("Sent.\n\n-- WB_MSG kind=task goal=weekly-42", env).updatedInput.message;
+    const id = stamped.match(/ id=(\S+) /)[1];
+    const post = (tool_name, message, hook_event_name = "PostToolUse") => invoke(JSON.stringify({
+      hook_event_name, tool_name, tool_input: { message },
+    }), env);
+    for (const tool of ["mcp__t3_code__t3_thread_send", "mcp__t3_code_direct__t3_thread_send"]) {
+      assert.equal(post(tool, stamped).additionalContext, id);
+      assert.equal(post(tool, `${stamped} sig_v=1 kid=example sig=example`).additionalContext, id);
+    }
+    for (const message of ["Plain message", `Sent.\n-- WB_MSG kind=result id=${sampleMessageRef("a0000004", "1")} re=none`,
+      `${stamped}\n-- WB_MSG kind=result`, stamped.replace("from=env-1/", "from=other/"),
+      stamped.replace("from=", "from=extra from="), stamped.replace("sent=", "sent=extra sent="),
+      stamped.replace(`id=${id}`, "id=foreign:1")]) {
+      assert.equal(post("mcp__t3_code__t3_thread_send", message), null);
+    }
+    assert.equal(post("mcp__t3_code__t3_thread_send", stamped, "PostToolUseFailure"), null);
+    assert.equal(post("mcp__t3_code__unrelated", stamped), null);
+  });
+
+  test("task goal survives stamping and correlated replies infer only one valid ETA", () => {
+    const env = t3Env();
+    const task = send("Please handle this.\n\n-- WB_MSG kind=task goal=weekly-42", env);
+    assert.match(task.updatedInput.message, new RegExp(String.raw`kind=task sent=\S+ id=${sampleMessageRef("a0000004", "1")} re=none goal=weekly-42$`));
+    const legacy = send("Older task.\n\n-- WB_MSG kind=task", env);
+    assert.match(legacy.updatedInput.message, /kind=task sent=\S+ id=\S+ re=none$/);
+    const reply = send(`I will finish soon. ETA: 2026-12-04T14:00Z\n\n-- WB_MSG kind=status re=${sampleMessageRef("a0000004", "1")} goal=weekly-42`, env);
+    assert.match(reply.updatedInput.message, new RegExp(String.raw`kind=status sent=\S+ id=\S+ re=${sampleMessageRef("a0000004", "1")} eta=2026-12-04T14:00Z$`));
+    assert.doesNotMatch(reply.updatedInput.message, /goal=/);
+    const noEta = send(`Still working.\n\n-- WB_MSG kind=status re=${sampleMessageRef("a0000004", "1")}`, env);
+    assert.match(noEta.updatedInput.message, new RegExp(String.raw` re=${sampleMessageRef("a0000004", "1")}$`));
+    assert.equal(noEta.additionalContext, undefined);
+    const ambiguous = send(`ETA: 2026-12-04T14:00Z then ETA: 2026-12-04T15:00Z\n\n-- WB_MSG kind=result re=${sampleMessageRef("a0000004", "1")}`, env);
+    assert.match(ambiguous.updatedInput.message, new RegExp(String.raw` re=${sampleMessageRef("a0000004", "1")}$`));
+    assert.match(ambiguous.additionalContext, /could not add an ETA/);
+    const invalid = send(`ETA: 2026-02-30T14:00Z\n\n-- WB_MSG kind=result re=${sampleMessageRef("a0000004", "1")}`, env);
+    assert.match(invalid.additionalContext, /could not add an ETA/);
+    const authoredInvalid = send(`Done.\n\n-- WB_MSG kind=result re=${sampleMessageRef("a0000004", "1")} eta=2026-02-30T14:00Z`, env);
+    assert.doesNotMatch(authoredInvalid.updatedInput.message, / eta=/);
+    assert.match(authoredInvalid.additionalContext, /valid UTC timestamp/);
   });
 
   test("thread send without footer or identity is unchanged", () => {
@@ -708,7 +1300,7 @@ describe("policy hook", () => {
   });
 
   test("thread send seeds a hashed counter from a regular legacy file", (t) => {
-    const thread = "5f9a6b10-be25-429c-abb6-1ebd74859825";
+    const thread = "5f9a6b10-be25-429c-abb6-1ebda0000004";
     const env = t3Env(thread);
     const counter = counterPath(thread);
     const legacy = path.join(path.dirname(counter), thread + ".seq");
@@ -716,12 +1308,12 @@ describe("policy hook", () => {
     fs.mkdirSync(path.dirname(counter), { recursive: true });
     fs.writeFileSync(legacy, "41");
     for (const sequence of [42, 43]) {
-      assert.match(send(message, env).updatedInput.message, new RegExp(`id=74859825:${sequence} `));
+      assert.match(send(message, env).updatedInput.message, new RegExp(`id=a0000004:${sequence} `));
       assert.equal(fs.readFileSync(counter, "utf8"), String(sequence));
     }
     assert.equal(fs.readFileSync(legacy, "utf8"), "41");
 
-    const linkedThread = "6f9a6b10-be25-429c-abb6-1ebd74859826";
+    const linkedThread = "6f9a6b10-be25-429c-abb6-1ebda0000005";
     const linkedLegacy = path.join(path.dirname(counter), linkedThread + ".seq");
     try {
       fs.symlinkSync(legacy, linkedLegacy, "file");
@@ -730,14 +1322,14 @@ describe("policy hook", () => {
       t.diagnostic("File symlinks require additional privileges on this Windows host.");
       return;
     }
-    assert.match(send(message, t3Env(linkedThread)).updatedInput.message, /id=74859826:1 /);
+    assert.match(send(message, t3Env(linkedThread)).updatedInput.message, new RegExp(String.raw`id=${sampleMessageRef("a0000005", "1")} `));
     assert.equal(fs.readFileSync(counterPath(linkedThread), "utf8"), "1");
     assert.equal(fs.lstatSync(linkedLegacy).isSymbolicLink(), true);
     assert.equal(fs.readFileSync(legacy, "utf8"), "41");
   });
 
   test("thread send ignores legacy counters in a symlinked wbmsg directory", (t) => {
-    const thread = "thread-12345678";
+    const thread = "thread-a0000006";
     const counter = counterPath(thread);
     const target = path.join(directory, "other-counters");
     fs.mkdirSync(target);
@@ -750,13 +1342,13 @@ describe("policy hook", () => {
     const legacy = path.join(target, thread + ".seq");
     fs.writeFileSync(legacy, "41");
     const result = send("Done.\n-- WB_MSG kind=result", t3Env(thread));
-    assert.match(result.updatedInput.message, /id=12345678:1 /);
+    assert.match(result.updatedInput.message, new RegExp(String.raw`id=${sampleMessageRef("a0000006", "1")} `));
     assert.equal(fs.readFileSync(counter, "utf8"), "1");
     assert.equal(fs.readFileSync(legacy, "utf8"), "41");
   });
 
   test("thread send keeps distinct sequence files inside the counter directory", () => {
-    const threads = ["Thread-12345678", "thread-12345678", "thread/12345678", "thread_12345678", "..\\outside-12345678"];
+    const threads = ["Thread-a0000006", "thread-a0000006", "thread/a0000006", "thread_a0000006", "..\\outside-a0000006"];
     for (const thread of threads) {
       const env = t3Env(thread);
       assert.match(send("Done.\n-- WB_MSG kind=result", env).updatedInput.message, /id=\S+:1 /);
@@ -764,7 +1356,7 @@ describe("policy hook", () => {
     const entries = fs.readdirSync(path.join(directory, "wbmsg"));
     assert.equal(entries.length, threads.length);
     assert.ok(entries.every((entry) => /^[0-9a-f]{64}\.seq$/.test(entry)));
-    assert.ok(!fs.existsSync(path.join(directory, "outside-12345678.seq")));
+    assert.ok(!fs.existsSync(path.join(directory, "outside-a0000006.seq")));
   });
 
   test("thread send fails open without stamping while another process holds the counter lock", () => {
@@ -787,7 +1379,7 @@ describe("policy hook", () => {
     fs.mkdirSync(counter + ".lock");
     fs.writeFileSync(path.join(counter + ".lock", "pid"), String(dead.pid));
     const result = send("Hi.\n\n-- WB_MSG kind=request", env);
-    assert.match(result.updatedInput.message, /id=74859825:1 /);
+    assert.match(result.updatedInput.message, new RegExp(String.raw`id=${sampleMessageRef("a0000004", "1")} `));
     assert.deepEqual(fs.readdirSync(path.dirname(counter)).sort(), [path.basename(counter)]);
   });
 
@@ -863,7 +1455,7 @@ describe("policy hook", () => {
   test("Manager turn state gates main-loop work, counts calls, and honors approval", () => {
     const session = "manager-session";
     const stateHome = path.join(directory, "state");
-    const env = { AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: stateHome, T3CODE_HOME: directory, T3CODE_THREAD_ID: "" };
     const prompt = (text) => invoke(JSON.stringify({
       hook_event_name: "UserPromptSubmit", session_id: session, prompt: text,
     }), env);
@@ -883,8 +1475,11 @@ describe("policy hook", () => {
     assert.equal(call("Bash", { command: "git status" }), null);
     for (const command of ["git add file", "echo hi > output", "echo hi >> output", "tee output",
       "sed -i s/a/b/ file", "rm file", "mv a b", "cp a b", "mkdir dir", "touch file",
-      "chmod 600 file", "git stash", "npm install", "pnpm publish", "yarn install", "pip install x",
-      "ssh host 'touch file'"]) {
+      "chmod 600 file", "git stash"]) {
+      prompt("Fresh command check.");
+      assert.equal(call("Bash", { command }, { cwd: directory }).permissionDecision, "deny", command);
+    }
+    for (const command of ["npm install", "pnpm publish", "yarn install", "pip install x", "ssh host 'touch file'"]) {
       prompt("Fresh command check.");
       assert.equal(call("Bash", { command }).permissionDecision, "deny", command);
     }
@@ -908,7 +1503,7 @@ describe("policy hook", () => {
       "unwatch_pull_request", "pull_request_create"]) {
       assert.equal(call(tool), null, tool);
     }
-    assert.equal(call("watch_pull_request", { repository: "org/project", number: 1 }), null);
+    assert.equal(call("watch_pull_request", { repository: "org/project", number: 1, host: "cafe" }), null);
     for (let i = 0; i < 5; i++) assert.equal(call("Read"), null);
     assert.equal(call("mcp__t3-code__t3_thread_configure"), null);
     const afterConfigure = call("Read");
@@ -955,11 +1550,12 @@ describe("policy hook", () => {
         continue;
       }
       assert.equal(read(), null);
-      for (const [command, reason] of [["git worktree add task main", /local main branch is protected/],
-        ["while true; do sleep 1; done", /Sleep loops are disabled/]]) {
-        assert.match(call({ tool_name: "Bash", tool_input: { command } }).permissionDecisionReason, reason);
-      }
-      assert.match(call({ tool_name: "Edit", tool_input: { file_path: "notes.md" } }).permissionDecisionReason, /Manager work approval/);
+      assert.match(call({ tool_name: "Bash", tool_input: { command: "git worktree add task main" } })
+        .permissionDecisionReason, /local main branch is protected/);
+      assert.match(call({ tool_name: "Bash", tool_input: { command: "while true; do sleep 1; done" } })
+        .permissionDecisionReason, /Sleep loops are disabled/);
+      assert.match(call({ tool_name: "Edit", cwd: directory,
+        tool_input: { file_path: "notes.md" } }).permissionDecisionReason, /Manager work approval/);
     }
     mapT3Sessions(env.T3CODE_HOME, observer, lineage, ["ambiguous-native"], "claudeAgent");
     mapT3Sessions(env.T3CODE_HOME, "other-observer-thread", lineage, ["ambiguous-native"], "claudeAgent");
@@ -980,17 +1576,21 @@ describe("policy hook", () => {
     }), env);
 
     prompt("manager-observation");
+    const observationInput = (tool) => tool.includes("thread_list")
+      ? { limit: 25, settled: false, statuses: ["running"] }
+      : tool.includes("thread_read") ? { limit: 20, runLimit: 3 }
+        : { view: "activity" };
     for (const tool of [
       "mcp__t3-code__t3_thread_list", "mcp__t3_code__t3_thread_list",
       "mcp__t3-code__t3_thread_read", "mcp__t3_code__t3_thread_search",
       "mcp__t3_code__t3_environment_links",
       "mcp__t3-code__t3_thread_read",
-    ]) assert.equal(call("manager-observation", tool, { view: "activity" }), null, tool);
+    ]) assert.equal(call("manager-observation", tool, observationInput(tool)), null, tool);
     for (let index = 0; index < 5; index++) assert.equal(call("manager-observation", "Read"), null);
     for (const tool of [
       "mcp__t3-code__t3_thread_list", "mcp__t3_code__t3_thread_read",
       "mcp__t3_code__t3_thread_search", "mcp__t3-code__t3_environment_links",
-    ]) assert.equal(call("manager-observation", tool), null, tool);
+    ]) assert.equal(call("manager-observation", tool, observationInput(tool)), null, tool);
     const sixth = call("manager-observation", "Read");
     assert.equal(sixth.permissionDecision, "deny");
     assert.match(sixth.permissionDecisionReason, /sixth counted work call \(Read\)/);
@@ -1011,6 +1611,68 @@ describe("policy hook", () => {
     ]) assert.equal(call("manager-observation-actions", tool, input), null, tool);
     assert.equal(call("manager-observation-actions", "Edit", { file_path: "/tmp/file" }).permissionDecision, "deny");
     assert.equal(call("manager-observation-actions", "Bash", { command: "touch file" }).permissionDecision, "deny");
+  });
+
+  test("thread list and read calls require bounded, scoped arguments for Managers and Workers", () => {
+    const call = (role, tool_name, tool_input) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: `thread-limits-${role}`, ...(role === "worker" ? { agent_id: "worker" } : {}),
+      tool_name, tool_input,
+    }));
+    for (const role of ["manager", "worker"]) {
+      const list = (input, alias = "mcp__t3-code__t3_thread_list") => call(role, alias, input);
+      const read = (input, alias = "mcp__t3_code__t3_thread_read") => call(role, alias, input);
+      assert.equal(list({ limit: 25, statuses: ["running"] }), null);
+      assert.equal(list({ limit: 25, settled: false, allProjects: true, statuses: ["completed"] }), null);
+      assert.equal(list({ limit: 25, settled: false, allProjects: true, titleContains: "incident" }), null);
+      assert.equal(list({ limit: 25, settled: false, includeSubagents: true, projectId: "project" }), null);
+      assert.equal(read({ limit: 20 }), null);
+      assert.equal(read({ limit: 20, runLimit: 3 }), null);
+      assert.equal(read({ limit: 20, runLimit: 3 }, "mcp__t3-code__t3_thread_read"), null);
+
+      for (const [input, field] of [[{ limit: 0, settled: false }, "limit"], [{ limit: 26, settled: false }, "limit"],
+        [{ limit: 1 }, "settled"], [{ limit: 1, statuses: [""] }, "statuses"],
+        [{ limit: 1, settled: false, allProjects: true }, "titleContains"],
+        [{ limit: 1, settled: false, allProjects: true, titleContains: " " }, "titleContains"],
+        [{ limit: 1, settled: false, includeSubagents: true }, "projectId"],
+        [{ limit: 1, settled: false, includeSubagents: true, projectId: " " }, "projectId"], [{ limit: 20.5 }, "limit"]]) {
+        const result = list(input);
+        assert.equal(result.permissionDecision, "deny");
+        assert.match(result.permissionDecisionReason, new RegExp(field));
+        assert.equal(result.permissionDecisionReason.split("\n").length, 1);
+      }
+      assert.equal(read({ limit: 20, runLimit: 3 }), null);
+      const excessiveRunLimit = read({ limit: 20, runLimit: 4 });
+      assert.equal(excessiveRunLimit.permissionDecision, "deny");
+      assert.match(excessiveRunLimit.permissionDecisionReason, /runLimit.*3/);
+      const excessiveLimit = read({ limit: 21 });
+      assert.equal(excessiveLimit.permissionDecision, "deny");
+      assert.match(excessiveLimit.permissionDecisionReason, /limit.*20/);
+    }
+  });
+
+  test("thread observation overrides lower caps and malformed data cannot raise them", () => {
+    const configured = JSON.parse(fs.readFileSync(workers, "utf8"));
+    configured.base.policy.thread_limits = { list_limit: 8, read_limit: 10, run_limit: 2 };
+    configured.profiles.codex.policy.thread_limits = { list_limit: 8, read_limit: 10, run_limit: 2 };
+    fs.writeFileSync(workers, JSON.stringify(configured));
+    const call = (tool_name, tool_input) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: "thread-limit-override", tool_name, tool_input,
+    }));
+    const list = call("mcp__t3_code__t3_thread_list", { limit: 9, settled: false });
+    assert.equal(list.permissionDecision, "deny");
+    assert.match(list.permissionDecisionReason, /at most 8/);
+    const read = call("mcp__t3_code__t3_thread_read", { limit: 10, runLimit: 3 });
+    assert.equal(read.permissionDecision, "deny");
+    assert.match(read.permissionDecisionReason, /at most 2/);
+  });
+
+  test("Codex Worker events run the shared thread observation gate", () => {
+    const result = run(JSON.stringify({ hook_event_name: "PreToolUse", session_id: "codex-thread-worker", agent_type: "worker",
+      tool_name: "mcp__t3_code__t3_thread_list", tool_input: { limit: 26, settled: false } }),
+    { args: ["--host", "codex", "--workers", workers] });
+    const decision = JSON.parse(result.stdout).hookSpecificOutput;
+    assert.equal(decision.permissionDecision, "deny");
+    assert.match(decision.permissionDecisionReason, /at most 25/);
   });
 
   test("Manager cleanup and browser list calls stay available after the five counted calls", () => {
@@ -1542,16 +2204,18 @@ describe("policy hook", () => {
   });
 
   test("Managers can use current-thread wakeups and existing watches; Workers cannot create them", () => {
+    const env = { ...process.env, T3CODE_HOME: directory, T3CODE_THREAD_ID: "" };
     const call = (session_id, tool_name, tool_input = {}) => invoke(JSON.stringify({
       hook_event_name: "PreToolUse", session_id, tool_name, tool_input,
-    }));
+    }), env);
     invoke(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "local-manager", prompt: "Continue." }));
     assert.equal(call("local-manager", "CronCreate", { cron: "7 * * * *", prompt: "Check status." }), null);
     assert.equal(call("local-manager", "Skill", { skill: "loop", args: "Check status." }), null);
     assert.equal(call("local-manager", "Bash", { command: "systemd-run --unit=job true" }), null);
     assert.equal(call("local-manager", "watch_pull_request").permissionDecision, "deny");
-    assert.equal(call("local-manager", "watch_pull_request", { repository: "org/project", number: 1 }), null);
-    assert.equal(call("local-manager", "mcp__t3-code__watch_pull_request", { repository: "org/project", number: 1 }), null);
+    const target = { repository: "org/project", number: 1, host: "cafe" };
+    assert.equal(call("local-manager", "watch_pull_request", target), null);
+    assert.equal(call("local-manager", "mcp__t3-code__watch_pull_request", target), null);
 
     invoke(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "local-worker",
       prompt: "Manager work approval: https://example.test/approval\nRole: Worker\nCheck status." }));
@@ -1565,6 +2229,38 @@ describe("policy hook", () => {
     assert.equal(call("wake-cap", "CronCreate", { cron: "7 * * * *", prompt: "Check status." }), null);
     assert.equal(call("wake-cap", "Skill", { skill: "loop", args: "Check status." }), null);
     assert.equal(call("wake-cap", "Read").permissionDecision, "deny");
+  });
+
+  test("Claude checks GitHub PR state only for supported watches and fails open on unavailable status", { skip: windows }, () => {
+    const gh = mockPrStatus();
+    const open = { state: "OPEN", isDraft: false, mergeable: "MERGEABLE" };
+    const target = { url: "https://github.com/org/project/pull/27" };
+    const call = (status, tool_input = target, tool_name = "mcp__t3-code__watch_pull_request") => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: "watch-manager", tool_name, tool_input,
+    }), { ...process.env, ...gh.env(status), T3CODE_HOME: directory, T3CODE_THREAD_ID: "" });
+    const draft = { ...open, isDraft: true };
+    assert.equal(call(draft, { ...target, until: "merged" })?.permissionDecisionReason, PR_WATCH_DENIAL);
+    assert.equal(call(draft, { ...target, until: "checks" }), null);
+    assert.equal(call(draft), null);
+    for (const status of [{ ...open, mergeable: "CONFLICTING" }, { ...open, state: "CLOSED", mergeable: "UNKNOWN" }]) {
+      for (const until of ["checks", "merged"]) {
+        assert.equal(call(status, { ...target, until })?.permissionDecisionReason, PR_WATCH_DENIAL);
+      }
+    }
+    for (const status of [open, { ...open, mergeable: "UNKNOWN" }, { ...open, state: "MERGED" },
+      { state: "CLOSED" }, "not JSON", "outage"]) {
+      assert.equal(call(status), null);
+    }
+    for (const input of [{ ...target, environmentId: "linked" }, { threadId: "thread-only" },
+      { url: "https://elsewhere.example/org/project/pull/27" },
+      { ...target, repository: "org/../../other" }, { ...target, repository: 27 },
+      { ...target, number: "27" }, { ...target, number: 0 },
+      { repository: "org/../../other", number: 27, host: "github.com" }]) {
+      assert.equal(call({ ...open, state: "CLOSED" }, input), null);
+    }
+    assert.equal(call({ ...open, state: "CLOSED" }, target, "mcp__t3-code__unwatch_pull_request"), null);
+    assert.deepEqual(gh.calls(), Array.from({ length: 13 }, () =>
+      ["pr", "view", "27", "--repo", "github.com/org/project", "--json", "state,isDraft,mergeable"]));
   });
 
   test("delegate_task stamps Worker role after its existing checks pass", () => {
@@ -1581,6 +2277,83 @@ describe("policy hook", () => {
       assert.equal(denied.permissionDecision, "deny");
       assert.equal(denied.updatedInput, undefined);
     }
+  });
+
+  test("worker.dispatch observes repository would-deny without changing enforcement in the installed layout", () => {
+    const repository = path.join(directory, "repository");
+    fs.mkdirSync(repository);
+    fs.writeFileSync(path.join(repository, ".awb.yml"),
+      "version: 1\nrules:\n  - id: demo-worker-dispatch\n    decide: deny\n");
+    const installed = path.join(directory, "home", ".agents", "skills");
+    fs.mkdirSync(installed, { recursive: true });
+    for (const skill of ["workbench-setup", "orchestrate-harnesses"]) {
+      fs.cpSync(path.join(ROOT, "skills", skill), path.join(installed, skill), { recursive: true });
+    }
+    const stateHome = path.join(directory, "state");
+    const tool = "mcp__t3-code__delegate_task";
+    const payload = JSON.stringify({
+      hook_event_name: "PreToolUse", tool_name: tool, session_id: "observer-test",
+      cwd: repository,
+      tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
+    });
+    const result = run(payload, {
+      hook: path.join(installed, "orchestrate-harnesses/scripts/policy-hook"),
+      env: { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome },
+    });
+    assert.notEqual(result.stdout, "");
+    const output = JSON.parse(result.stdout).hookSpecificOutput;
+    assert.equal(output.permissionDecision, undefined);
+    assert.equal(output.updatedInput.task, "Role: Worker\nReview the change.");
+
+    const date = new Date().toISOString().slice(0, 10);
+    const audit = path.join(stateHome, "agent-workbench", "denials", `${date}.jsonl`);
+    const entries = fs.readFileSync(audit, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(entries, [{
+      time: entries[0].time, host: "claude", rule: "demo-worker-dispatch",
+      decision: "would-deny", origin: "repository", scope: "repository",
+    }]);
+    assert.deepEqual(Object.keys(entries[0]).sort(), ["decision", "host", "origin", "rule", "scope", "time"]);
+    assert.equal(JSON.stringify(entries[0]).includes(repository), false);
+    assert.equal(JSON.stringify(entries[0]).includes("Review the change"), false);
+
+    const unstamped = run(JSON.stringify({
+      hook_event_name: "PreToolUse", tool_name: "mcp__t3_code_direct__delegate_task", session_id: "observer-no-stamp",
+      agent_id: "child-worker", cwd: repository,
+      tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
+    }), {
+      hook: path.join(installed, "orchestrate-harnesses/scripts/policy-hook"),
+      env: { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome },
+    });
+    assert.equal(unstamped.stdout, "");
+    const allEntries = fs.readFileSync(audit, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.equal(allEntries.length, 2);
+    assert.deepEqual(allEntries.map(({ decision, rule }) => ({ decision, rule })), [
+      { decision: "would-deny", rule: "demo-worker-dispatch" },
+      { decision: "would-deny", rule: "demo-worker-dispatch" },
+    ]);
+  });
+
+  test("invalid repository observation leaves the worker dispatch decision unchanged", () => {
+    const repository = path.join(directory, "repository");
+    fs.mkdirSync(repository);
+    fs.writeFileSync(path.join(repository, ".awb.yml"), "version: 1\nrules: not-a-sequence\n");
+    const stateHome = path.join(directory, "state");
+    const output = invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", tool_name: "mcp__t3-code__delegate_task",
+      session_id: "observer-error-test", cwd: repository,
+      tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
+    }), { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome });
+    assert.equal(output.permissionDecision, undefined);
+    assert.equal(output.updatedInput.task, "Role: Worker\nReview the change.");
+    assert.equal(fs.existsSync(path.join(stateHome, "agent-workbench", "denials")), false);
+
+    const noCwd = invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", tool_name: "mcp__t3-code__delegate_task",
+      session_id: "observer-missing-cwd",
+      tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
+    }), { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome });
+    assert.equal(noCwd.updatedInput.task, "Role: Worker\nReview the change.");
+    assert.equal(fs.existsSync(path.join(stateHome, "agent-workbench", "denials")), false);
   });
 
   test("delegate_task matches provider tiers only by exact provider and model", () => {
@@ -2074,6 +2847,54 @@ describe("policy hook", () => {
     }
   });
 
+  test("stop blocks explicit unpunctuated decision requests but ignores lists and reported speech", () => {
+    for (const message of [
+      "Waiting on your OK to proceed.",
+      "Decision needed: approve the change or defer.",
+      "- Waiting on your approval to continue",
+      "Next:\n- Let me know whether to deploy",
+      "Status:\n- Waiting on your OK to proceed",
+    ]) {
+      assert.equal(invokeStop({ hook_event_name: "Stop", last_assistant_message: message }).decision, "block", message);
+    }
+    for (const message of [
+      "Decisions: approve the change or defer.",
+      "Status: Why did CI retry?\nThe latest run is still in progress.",
+      "The reviewer is waiting on your approval to proceed.",
+      "They ask you to approve the change.",
+      'The example is `Decision needed: approve or defer.`',
+      'The quoted request is "Waiting on your OK to proceed."',
+      "```text\nDecision needed: approve or defer.\n```",
+    ]) {
+      assert.equal(invokeStop({ hook_event_name: "Stop", last_assistant_message: message }), null, message);
+    }
+  });
+
+  test("stop blocks direct Chinese asks with a short conditional tail", () => {
+    const colleagueMessage = `其他要求不变：…推完后检查 CI。进度在这里：<link>
+
+要不要把"以后新功能只管 V2"记下来，作为之后派任务的默认规则？如果只是这个 Spec 这样处理，就不用记。`;
+    for (const message of [
+      colleagueMessage,
+      "要不要继续？",
+      "是否需要把规则写进指南？",
+      "需要你确认是否继续。",
+      "需要你决定下一步。",
+      "请确认默认规则是否适用。",
+      "进度：\n请确认默认规则是否适用。",
+      "Would you like to record this? If this is only for this spec, there is no need.",
+    ]) {
+      assert.equal(invokeStop({ hook_event_name: "Stop", last_assistant_message: message }).decision, "block", message);
+    }
+    for (const message of [
+      "状态：CI 还在运行。刚才讨论的问题是“要不要把规则记下来？”，这里只同步进度。",
+      "记录：说明文档讨论了是否适用这条规则。",
+      "有人问是否需要记录；当前只是在描述讨论内容。",
+    ]) {
+      assert.equal(invokeStop({ hook_event_name: "Stop", last_assistant_message: message }), null, message);
+    }
+  });
+
   test("stop blocks a question from the transcript tail", () => {
     const transcript = path.join(tmp(), "transcript.jsonl");
     fs.writeFileSync(transcript, JSON.stringify({
@@ -2295,6 +3116,43 @@ describe("policy hook", () => {
       db.close();
     });
 
+    test("thread observation bounds apply to enrolled Managers and Workers", () => {
+      const managerDenied = antigravity(call("t3_thread_list", { limit: 26, settled: false }), env);
+      assert.equal(managerDenied.decision, "deny");
+      assert.match(managerDenied.reason, /at most 25/);
+      const workerDenied = antigravity(call("t3_thread_read", { limit: 21 }), { ...env, T3CODE_THREAD_ID: child });
+      assert.equal(workerDenied.decision, "deny");
+      assert.match(workerDenied.reason, /at most 20/);
+    });
+
+    test("Antigravity assumes GitHub when a numbered watch omits the host", { skip: windows }, () => {
+      const gh = mockPrStatus();
+      const status = { state: "OPEN", isDraft: true, mergeable: "UNKNOWN" };
+      const hookEnv = { ...env, ...gh.env(status) };
+      const target = { repository: "org/project", number: 27, until: "merged" };
+      assert.deepEqual(antigravity(call("watch_pull_request", target), hookEnv), { decision: "deny", reason: PR_WATCH_DENIAL });
+      assert.deepEqual(antigravity(call("watch_pull_request", { ...target, host: "cafe" }), hookEnv), { decision: "allow" });
+      assert.deepEqual(gh.calls(), [["pr", "view", "27", "--repo", "github.com/org/project", "--json", "state,isDraft,mergeable"]]);
+    });
+
+    test("Antigravity share exceptions require an enrolled top-level Manager", { skip: windows }, () => {
+      const staging = shareStaging();
+      fs.writeFileSync(path.join(directory, "original.txt"), "fixture");
+      fs.writeFileSync(path.join(staging, "staged.txt"), "fixture");
+      const shell = (CommandLine, Cwd, thread = manager) => antigravity({
+        name: "run_command", args: { CommandLine, Cwd },
+      }, { ...env, HOME: directory, T3CODE_THREAD_ID: thread });
+      const get = `awb share get ${SHARE_ID}`;
+      for (const command of [get, "awb share put original.txt"]) {
+        assert.equal(shell(command, directory).decision, "allow");
+        assert.match(shell(command, directory, writer).reason, /require .*staging/);
+        assert.match(shell(command, directory, child).reason, /Read-only Workers/);
+        assert.equal(shell(command, directory, "thread-unenrolled").decision, "deny");
+      }
+      assert.equal(shell(get, staging, writer).decision, "allow");
+      assert.equal(shell("awb share put staged.txt", staging, writer).decision, "allow");
+    });
+
     test("only enrolled top-level T3 threads have the Manager role", () => {
       // A conversation ID is the native ID, not a substitute for the T3 thread ID.
       assert.deepEqual(antigravity(launch, env, { conversationId: child }), { decision: "allow" });
@@ -2466,7 +3324,7 @@ describe("policy hook", () => {
       fs.writeFileSync(outside, "outside");
       const scopedEnv = { ...env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CODEX_HOME: path.join(home, ".codex") };
       const read = (Path) => antigravity({ name: "read_file", args: { Path } }, scopedEnv, { lastUserInput: "Inspect installed policy." });
-      for (let index = 0; index < 7; index++) assert.equal(read(skill)?.decision, "allow");
+      for (let index = 0; index < 9; index++) assert.equal(read(skill)?.decision, "allow");
       const escaped = path.join(home, ".agents/secret.md");
       fs.writeFileSync(escaped, "secret");
       fs.symlinkSync(path.dirname(escaped), path.join(home, ".agents/skills/escape"), windows ? "junction" : "dir");
@@ -2477,8 +3335,10 @@ describe("policy hook", () => {
       ]) {
         const scenarioRead = (target) => antigravity({ name: "read_file", args: { Path: target } }, scopedEnv,
           { lastUserInput: `Inspect ${label}.` });
-        for (let index = 0; index < 5; index++) assert.equal(scenarioRead(Path)?.decision, "allow", `${label} #${index + 1}`);
-        assert.equal(scenarioRead(Path).decision, "deny", label);
+      for (let index = 0; index < 8; index++) assert.equal(scenarioRead(Path)?.decision, "allow", `${label} #${index + 1}`);
+      const ninth = scenarioRead(Path);
+      assert.equal(ninth.decision, "deny", label);
+      assert.match(ninth.reason, /The ninth counted work call/);
         assert.equal(denialEntries().at(-1).rule, "manager-work-limit", label);
       }
     });
@@ -2590,12 +3450,17 @@ describe("policy hook", () => {
     test("Workers can read but cannot edit installed job sources, the bundle, or claims", () => {
       const home = path.join(directory, "home");
       const workerEnv = { ...env, HOME: home, USERPROFILE: home, T3CODE_THREAD_ID: writer };
-      const personal = path.join(home, ".agents/skills/workbench-personal");
+      const personal = path.join(home, ".agents/skills/example-workbench");
+      const operator = path.join(home, ".config/agent-workbench/operator.json");
+      bundle.personalPolicyPaths = ["workers.yml", "workers.d", "automations.yml", "automations.d"]
+        .map((file) => path.join(personal, file));
+      fs.writeFileSync(workers, JSON.stringify(bundle));
       const state = path.join(home, ".local/state/agent-workbench");
       const claims = path.join(state, "one-shot-claims");
       const shell = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine, Cwd: home } }, workerEnv);
       const expected = /cannot change the installed one-shot job policy/;
       for (const command of [
+        `printf x > ${shellQuote(operator)}`,
         `printf '{}\\n' > ${shellQuote(workers)}`, `tee ${shellQuote(workers)}`, `cp tmp ${shellQuote(workers)}`,
         "rm -rf ~/.local/state/agent-workbench/one-shot-claims/example-once",
         "rm -rf ~/.local/state/agent-workbench/*",
@@ -2614,8 +3479,8 @@ describe("policy hook", () => {
       assert.match(antigravity(edit("write_to_file", path.join(personal, "workers.yml")), workerEnv).reason, expected);
       assert.match(antigravity({ name: "delete_file", args: { Path: claims } }, workerEnv).reason, expected);
 
-      for (const file of ["automations.yml", "workers.d/example.yml", "automations.d/example.yml"]) {
-        const target = path.join(personal, file);
+      for (const target of [operator, ...["automations.yml", "workers.d/example.yml", "automations.d/example.yml"]
+        .map((file) => path.join(personal, file))]) {
         assert.match(antigravity(edit("write_to_file", target), workerEnv).reason, expected);
         const command = `*** Begin Patch\n*** Add File: ${target}\n+content\n*** End Patch`;
         const result = run(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "apply_patch",
@@ -2624,11 +3489,38 @@ describe("policy hook", () => {
         });
         assert.match(JSON.parse(result.stdout).hookSpecificOutput.permissionDecisionReason, expected);
       }
+      fs.mkdirSync(personal, { recursive: true });
+      const legacyBundle = { ...bundle };
+      delete legacyBundle.personalPolicyPaths;
+      fs.writeFileSync(workers, JSON.stringify(legacyBundle));
+      assert.match(shell(`cd ${shellQuote(personal)} && printf x > workers.yml`).reason, expected);
+      assert.match(shell(`cd ${shellQuote(personal)} && rm automations.d/*.yml`).reason, expected);
+    });
+
+    test("a hook configured for another home protects that home's bootstrap, policies, and claims", () => {
+      const selected = path.join(directory, "selected");
+      const state = path.join(selected, ".local/state/agent-workbench");
+      const selectedWorkers = path.join(state, "workers.json");
+      fs.mkdirSync(state, { recursive: true });
+      fs.writeFileSync(selectedWorkers, JSON.stringify(bundle));
+      const hookEnv = { ...process.env, ...env, T3CODE_THREAD_ID: writer,
+        HOME: path.join(directory, "login-home"), USERPROFILE: path.join(directory, "login-home"),
+        XDG_CONFIG_HOME: path.join(directory, "xdg-config"),
+      };
+      for (const target of [selectedWorkers, path.join(state, "one-shot-claims/example"),
+        path.join(selected, ".config/agent-workbench/operator.json"),
+        path.join(selected, ".config/agent-workbench/workers.yml"),
+        path.join(selected, ".agents/skills/orchestrate-harnesses/workers.yml")]) {
+        const result = run(JSON.stringify({ toolCall: edit("write_to_file", target) }), {
+          env: hookEnv, args: ["--workers", selectedWorkers, "--host", "antigravity"],
+        });
+        assert.match(JSON.parse(result.stdout).reason, /cannot change the installed one-shot job policy/, target);
+      }
     });
 
     test("Worker policy writes resolve a directory link before POSIX parent traversal", (t) => {
       const home = path.join(directory, "home");
-      const nested = path.join(home, ".agents/skills/workbench-personal/workers.d/nested");
+      const nested = path.join(home, ".agents/skills/example-workbench/workers.d/nested");
       const alias = path.join(directory, "linked-directory");
       fs.mkdirSync(nested, { recursive: true });
       try {
@@ -2644,7 +3536,7 @@ describe("policy hook", () => {
 
     test("Worker policy writes resolve a dangling file link", (t) => {
       const home = path.join(directory, "home");
-      const target = path.join(home, ".agents/skills/workbench-personal/automations.d/new.yml");
+      const target = path.join(home, ".agents/skills/example-workbench/automations.d/new.yml");
       const alias = path.join(directory, "linked-file");
       fs.mkdirSync(path.dirname(target), { recursive: true });
       try {
@@ -2657,15 +3549,52 @@ describe("policy hook", () => {
       assert.match(antigravity(edit("write_to_file", alias), workerEnv).reason, /cannot change the installed one-shot job policy/);
     });
 
-    test("Antigravity Managers can record goals with standalone counted commands", () => {
+    test("Antigravity Managers can use eight counted work calls and are blocked on the ninth", () => {
       const run = (command) => ({ name: "run_command", args: { CommandLine: command } });
       for (const [index, command] of compoundGoalCommands.entries()) {
         assert.equal(antigravity(run(command), env, { lastUserInput: `Goal check ${index}` }).decision, "deny", command);
       }
       const turn = { lastUserInput: "Record weekly goals." };
-      for (let index = 0; index < 5; index++) assert.deepEqual(antigravity(run(goalCommand), env, turn), { decision: "allow" });
-      assert.match(antigravity(run(goalCommand), env, turn).reason, /sixth counted work call/);
+      for (let index = 0; index < 8; index++) assert.deepEqual(antigravity(run(goalCommand), env, turn), { decision: "allow" });
+      const ninth = antigravity(run(goalCommand), env, turn);
+      assert.equal(ninth.decision, "deny");
+      assert.match(ninth.reason, /The ninth counted work call \(run_command\)/);
+      assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
       assert.match(antigravity(run(goalCommand), { ...env, T3CODE_THREAD_ID: child }).reason, readOnlyDenial);
+    });
+
+    test("Antigravity checkpoint calls count normally and JSON escalation works at the limit", () => {
+      const run = (command, thread = manager, promptText = "Record status.") => antigravity(
+        { name: "run_command", args: { CommandLine: command } }, { ...env, T3CODE_THREAD_ID: thread },
+        { lastUserInput: promptText });
+      const [checkpoint] = checkpointCommands;
+      for (const command of checkpointCommands) {
+        assert.deepEqual(run(command), { decision: "allow" }, command);
+      }
+      for (const command of rejectedCheckpointCommands) {
+        const result = run(command);
+        assert.equal(result.decision, "deny", command);
+        assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint", command);
+      }
+      for (let index = 0; index < 8; index++) {
+        assert.deepEqual(run(checkpoint, manager, "Checkpoint budget."), { decision: "allow" });
+      }
+      const overBudget = run(checkpoint, manager, "Checkpoint budget.");
+      assert.equal(overBudget.decision, "deny");
+      assert.match(overBudget.reason, /ninth counted work call/);
+
+      const budget = "Escalation budget.";
+      assert.deepEqual(run(escalationJson, manager, budget), { decision: "allow" });
+      for (let index = 0; index < 7; index++) assert.deepEqual(run("pwd", manager, budget), { decision: "allow" });
+      assert.equal(run("pwd", manager, budget).decision, "deny");
+      assert.deepEqual(run(escalationJson, manager, budget), { decision: "allow" });
+      const legacyEscalation = "agent-workbench escalate --json --kind alert --summary Status";
+      assert.equal(run(legacyEscalation, manager, budget).decision, "deny");
+
+      for (const thread of [child, writer, "thread-unenrolled"]) {
+        assert.equal(run(checkpoint, thread).decision, "deny", thread);
+        assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint", thread);
+      }
     });
 
     test("ACP file tools and native state changes require Manager approval and are denied to read-only Workers", () => {
@@ -2726,13 +3655,16 @@ describe("policy hook", () => {
       }
       const prompt = { lastUserInput: "Check task progress." };
       const read = { name: "view_file", args: {} };
-      for (let i = 0; i < 5; i++) assert.deepEqual(antigravity(read, env, prompt), { decision: "allow" });
+      for (let i = 0; i < 8; i++) assert.deepEqual(antigravity(read, env, prompt), { decision: "allow" });
       for (const tool of [{ name: "manage_task", args: { Action: "list" } },
         { name: "manage_task", args: { Action: "status", TaskId: "task" } }, { name: "manage_subagents", args: { Action: "list" } }]) {
         assert.deepEqual(antigravity(tool, env, prompt), { decision: "allow" }, tool.name);
         assert.deepEqual(antigravity(tool, readOnly), { decision: "allow" }, tool.name);
       }
-      assert.match(antigravity(read, env, prompt).reason, /sixth counted work call/);
+      const ninth = antigravity(read, env, prompt);
+      assert.equal(ninth.decision, "deny");
+      assert.match(ninth.reason, /The ninth counted work call \(view_file\)/);
+      assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
     });
 
     test("image output requires approval and has no memory-path exception", () => {
@@ -2778,12 +3710,15 @@ describe("policy hook", () => {
       assert.match(run("codex exec 'Review.'").reason, /Set an explicit Worker model/);
     });
 
-    test("Antigravity Manager read-only Codex dispatches count toward the work limit", () => {
+    test("Antigravity Manager read-only Codex dispatches count toward the eight-call limit", () => {
       const prompt = { lastUserInput: "Review the change." };
       const run = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine } }, env, { ...prompt, cwd: directory });
       for (const command of readOnlyCodexCommands) assert.deepEqual(run(command), { decision: "allow" }, command);
-      for (let i = 0; i < 2; i++) assert.deepEqual(run("git status"), { decision: "allow" });
-      assert.match(run(readOnlyCodexCommands[0]).reason, /sixth counted work call/);
+      for (let i = 0; i < 5; i++) assert.deepEqual(run("git status"), { decision: "allow" });
+      const ninth = run(readOnlyCodexCommands[0]);
+      assert.equal(ninth.decision, "deny");
+      assert.match(ninth.reason, /The ninth counted work call/);
+      assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
     });
 
     test("T3-delegated Claude and Codex sessions can resolve tier without native subagent fields", () => {
@@ -2817,12 +3752,15 @@ describe("policy hook", () => {
       });
     });
 
-    test("the sixth work call is blocked until lastUserInput changes", () => {
+    test("the ninth work call is blocked until lastUserInput changes", () => {
       const read = { name: "view_file", args: { AbsolutePath: "/workspace/file.mjs" } };
       const prompt = { lastUserInput: "Review this." };
-      for (let i = 0; i < 5; i++) assert.deepEqual(antigravity(read, env, prompt), { decision: "allow" });
+      for (let i = 0; i < 8; i++) assert.deepEqual(antigravity(read, env, prompt), { decision: "allow" });
       assert.deepEqual(antigravity(call("t3_thread_send"), env, prompt), { decision: "allow" });
-      assert.match(antigravity(read, env, prompt).reason, /sixth counted work call/);
+      const ninth = antigravity(read, env, prompt);
+      assert.equal(ninth.decision, "deny");
+      assert.match(ninth.reason, /The ninth counted work call \(view_file\)/);
+      assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
       assert.deepEqual(antigravity(read, env, { lastUserInput: "Review the next file." }), { decision: "allow" });
     });
 
@@ -2830,7 +3768,7 @@ describe("policy hook", () => {
       configureObservers(manager);
       const prompt = { lastUserInput: "Inspect the workspace." };
       const read = { name: "view_file", args: { AbsolutePath: "/workspace/file.mjs" } };
-      for (let index = 0; index < 6; index++) assert.deepEqual(antigravity(read, env, prompt), { decision: "allow" });
+      for (let index = 0; index < 9; index++) assert.deepEqual(antigravity(read, env, prompt), { decision: "allow" });
       assert.match(antigravity(edit(), env, prompt).reason, /Manager work approval/);
       const run = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine } }, env, prompt);
       assert.match(run("git worktree add task main").reason, /local main branch is protected/);
@@ -3020,14 +3958,14 @@ describe("policy hook", () => {
   });
 
   test("Antigravity overwrites only the message for a stampable T3 send", () => {
-    const env = t3Env("thread-12345678");
+    const env = t3Env("thread-a0000006");
     const send = (message, hookEnv) => antigravity({ name: "mcp_t3-code_t3_thread_send", args: {
       threadId: "peer", mode: "auto", message, toolSummary: "Sending an update",
     } }, hookEnv);
     const message = "Done.\n-- WB_MSG kind=result re=previous";
     const result = send(message, env);
     assert.match(result.overwrite.message,
-      /^Done\.\n-- WB_MSG from=env-1\/thread-12345678 kind=result sent=\S+ id=12345678:1 re=previous$/);
+      new RegExp(String.raw`^Done\.\n-- WB_MSG from=env-1\/thread-a0000006 kind=result sent=\S+ id=${sampleMessageRef("a0000006", "1")} re=previous$`));
     assert.deepEqual(result, { decision: "allow", overwrite: { message: result.overwrite.message } });
     assert.deepEqual(send("No footer.", env), { decision: "allow" });
     assert.deepEqual(send(message, { ...env, T3CODE_THREAD_ID: "" }), { decision: "allow" });
@@ -3126,6 +4064,83 @@ describe("policy hook", () => {
     assert.match(call(goalCommand).permissionDecisionReason, /sixth counted work call/);
   });
 
+  test("Claude Manager shell checkpoints stay standalone and escalation JSON survives the call limit", () => {
+    const [checkpoint] = checkpointCommands;
+    const call = (session, command) => browserCall(session, "Bash", { command });
+    browserPrompt("checkpoint-literal", "Record status.");
+    for (const command of [...checkpointCommands, "echo 'ostrom checkpoint list'"]) {
+      assert.equal(call("checkpoint-literal", command), null, command);
+    }
+    browserPrompt("checkpoint-compounds", "Manager work approval: https://example.test/approval");
+    for (const command of rejectedCheckpointCommands) {
+      const denied = call("checkpoint-compounds", command);
+      assert.equal(denied.permissionDecision, "deny", command);
+      assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint", command);
+    }
+    const mixed = "ostrom checkpoint list | ostrom --db other.db connect --daemon";
+    assert.equal(call("checkpoint-connect", mixed).permissionDecision, "deny");
+    assert.equal(denialEntries().at(-1).rule, "ostrom-connect");
+    browserPrompt("checkpoint-budget", "Record status.");
+    for (let index = 0; index < 5; index++) assert.equal(call("checkpoint-budget", checkpoint), null);
+    assert.match(call("checkpoint-budget", checkpoint).permissionDecisionReason, /sixth counted work call/);
+
+    browserPrompt("escalation-budget", "Escalate if needed.");
+    assert.equal(call("escalation-budget", escalationJson), null);
+    for (let index = 0; index < 4; index++) assert.equal(call("escalation-budget", "pwd"), null);
+    assert.equal(call("escalation-budget", escalationJson), null);
+    assert.match(call("escalation-budget", "pwd").permissionDecisionReason, /sixth counted work call/);
+    assert.equal(call("escalation-budget", escalationJson), null);
+
+    browserPrompt("escalation-options", "Escalate if needed.");
+    for (let index = 0; index < 5; index++) assert.equal(call("escalation-options", "pwd"), null);
+    for (const command of [
+      "awb escalate --json && pwd",
+      "awb escalate --json | cat",
+      "awb escalate --json > out.json",
+      'awb escalate --kind alert --summary "unterminated --json',
+      "awb status --json",
+      "awb update",
+    ]) {
+      const denied = call("escalation-options", command);
+      assert.equal(denied.permissionDecision, "deny", command);
+      assert.match(denied.permissionDecisionReason, /sixth counted work call/, command);
+    }
+    for (const command of nonExemptEscalations) {
+      assert.equal(call("escalation-options", command).permissionDecision, "deny", command);
+      assert.equal(denialEntries().at(-1).rule, "manager-work-limit", command);
+    }
+    assert.equal(call("escalation-options", "awb escalate --json --kind alert --summary=--send"), null);
+    const nonShell = browserCall("escalation-options", "Read", { command: escalationJson });
+    assert.equal(nonShell.permissionDecision, "deny");
+    assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
+  });
+
+  test("Claude shell exceptions require a current Manager turn and exclude a T3 delegate without native Worker markers", () => {
+    const [checkpoint] = checkpointCommands;
+    const session = "claude-role";
+    const home = path.join(directory, "t3");
+    const manager = "top-level-claude";
+    const child = "delegated-claude";
+    mapT3Sessions(home, manager, { relationshipToParent: null }, [], "claudeAgent");
+    mapT3Sessions(home, child, { relationshipToParent: "subagent", parentThreadId: manager }, [], "claudeAgent");
+    const call = (thread, command, extras = {}) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: session, tool_name: "Bash", tool_input: { command }, ...extras,
+    }), { ...process.env, T3CODE_HOME: home, T3CODE_THREAD_ID: thread, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" });
+
+    assert.equal(call(manager, checkpoint).permissionDecision, "deny");
+    browserPrompt(session, "Record status.");
+    assert.equal(call(manager, checkpoint), null);
+    for (const markers of [{ agent_id: "child" }, { agent_type: "haiku" }]) {
+      assert.equal(call(manager, checkpoint, markers).permissionDecision, "deny");
+    }
+    assert.equal(call(child, checkpoint).permissionDecision, "deny");
+    assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint");
+    for (let index = 0; index < 4; index++) assert.equal(call(child, "pwd"), null);
+    assert.equal(call(child, escalationJson).permissionDecision, "deny");
+    assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
+    assert.equal(call(manager, escalationJson), null);
+  });
+
   test("Claude Managers can redirect to /dev/null and use quoted angle brackets", () => {
     const commands = [
       "curl -s --max-time 5 http://127.0.0.1:3773/ | grep -o '<title>[^<]*' | head -1; tailscale serve status 2>/dev/null | head -5",
@@ -3140,14 +4155,15 @@ describe("policy hook", () => {
     for (const command of ["echo x >/dev/null-extra", "echo x &>out.txt", 'echo "$(date >out.txt)"',
       "gh run view 123 --log-failed > failed.log", "gh run download 123", "gh api -X POST repos/o/r"]) {
       browserPrompt("manager-shell-writes", "Review only.");
-      assert.match(browserCall("manager-shell-writes", "Bash", { command }).permissionDecisionReason, /changes files or state/, command);
+      assert.match(browserCall("manager-shell-writes", "Bash", { command }, { cwd: directory })
+        .permissionDecisionReason, /changes files or state/, command);
     }
   });
 
   test("Claude Managers delegate shell commands when redirect parsing fails", () => {
     const session = "manager-shell-parse";
     for (const command of ["cat > f <<EOF\nit's\nEOF", `echo "unfinished > f`]) {
-      const result = browserCall(session, "Bash", { command });
+      const result = browserCall(session, "Bash", { command }, { cwd: directory });
       assert.equal(result.permissionDecision, "deny", command);
       assert.match(result.permissionDecisionReason, /changes files or state/, command);
     }
@@ -3160,7 +4176,8 @@ describe("policy hook", () => {
     const homeRelative = "~/" + shellQuote(path.relative(os.homedir(), memory));
     const call = (command) => {
       browserPrompt("manager-memory", "Update memory.");
-      return browserCall("manager-memory", "Bash", { command });
+      const cwd = /outside\.md/.test(command) ? { cwd: directory } : {};
+      return browserCall("manager-memory", "Bash", { command }, cwd);
     };
     assert.equal(call(`printf note >> ${shellQuote(memory)} 2>/dev/null`), null);
     assert.equal(call(`printf note >> ${homeRelative}`), null);
@@ -3506,7 +4523,10 @@ describe("policy hook", () => {
         assert.equal(tool("lifecycle", tool_name), null, tool_name);
         assert.equal(JSON.parse(fs.readFileSync(stateFile("lifecycle"), "utf8")).count, 5, tool_name);
       }
-      assert.match(tool("lifecycle", "Read").permissionDecisionReason, /sixth counted work call/);
+      const sixth = tool("lifecycle", "Read");
+      assert.equal(sixth.permissionDecision, "deny");
+      assert.match(sixth.permissionDecisionReason, /sixth counted work call/);
+      assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
     });
 
     test("Codex observer sessions require a matching native session mapping", () => {
@@ -3617,6 +4637,271 @@ describe("policy hook", () => {
       assert.match(reason, /awb or agent-workbench with workers, status \[--json\], version, lanes \[--json\], ops thermal now, or escalate/);
       assert.match(reason, /gh pr view\/checks\/list, gh issue view\/list, gh run view\/list, or read-only gh api/);
       assert.match(reason, /without pipes or &&.*rg or git.*L1\/L2 Worker/);
+    });
+
+    test("Codex checkpoint commands are Manager-only, standalone, and normally counted", () => {
+      enrol("manager");
+      const [checkpoint] = checkpointCommands;
+      for (const command of checkpointCommands) {
+        prompt("manager");
+        assert.equal(bash("manager", command), null, command);
+        assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 1);
+      }
+      prompt("manager", APPROVED);
+      for (const command of ["ostrom 2>/dev/null checkpoint list", 'echo "$(echo "$(ostrom checkpoint list)")"']) {
+        const denied = bash("manager", command);
+        assert.equal(denied.permissionDecision, "deny", command);
+        assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint", command);
+      }
+      prompt("manager");
+      assert.match(bash("manager", checkpoint, { agent_id: "worker", agent_type: "haiku" })
+        .permissionDecisionReason, /Only an enrolled Manager/);
+      const unenrolled = tool("outside", "exec_command", { command: "ostrom checkpoint list" });
+      assert.match(unenrolled.permissionDecisionReason, /Only an enrolled Manager/);
+      const conflict = tool("manager", "exec_command", { cmd: checkpoint, command: "pwd" });
+      assert.equal(conflict.permissionDecision, "deny");
+      assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint");
+      assert.equal(bash("manager", checkpoint, { turn_id: "another-turn" }).permissionDecision, "deny");
+      assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint");
+      prompt("manager", "Role: Worker");
+      assert.equal(bash("manager", checkpoint).permissionDecision, "deny");
+
+      const child = "mapped-delegate";
+      mapCodexSessions(child, { relationshipToParent: "subagent", parentThreadId: "manager-t3" }, ["child-session"]);
+      writeEnrolment({ threads: [child] });
+      prompt("child-session");
+      assert.equal(tool("child-session", "exec_command", { cmd: "ostrom checkpoint list" }).permissionDecision, "deny");
+      assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint");
+    });
+
+    test("Codex PowerShell and Windows exec_command allow only literal Manager checkpoints", () => {
+      enrol("manager");
+      for (const [name, key] of [["PowerShell", "command"], ["exec_command", "cmd"]]) {
+        const shell = (command) => tool("manager", name, { [key]: command });
+        const nativeWindows = name === "PowerShell" || windows;
+        for (const command of checkpointCommands) {
+          prompt("manager");
+          assert.equal(shell(command), null, command);
+        }
+        prompt("manager", APPROVED);
+        for (const command of [
+          String.raw`& 'C:\Program Files\Ostrom\ostrom.exe' checkpoint list`,
+          'cmd.exe /c "ostrom checkpoint list"',
+          'powershell.exe -Command "ostrom checkpoint list"',
+          'ostrom checkpoint list | Out-Host',
+          'ostrom checkpoint add --kind status --summary "Weekly status"',
+          "ostrom.exe checkpoint list",
+          "ostrom checkpoint add --kind status --summary '%USERPROFILE%'",
+        ]) {
+          assert.equal(shell(command).permissionDecision, "deny", command);
+          assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint", command);
+        }
+        if (nativeWindows) {
+          prompt("manager");
+          assert.equal(shell("ostrom status").permissionDecision, "deny");
+          assert.equal(denialEntries().at(-1).rule, "codex-shell-approval");
+        }
+      }
+    });
+
+    test("Codex JSON escalation is exempt at the cap only for shell calls in the current turn", () => {
+      enrol("manager");
+      prompt("manager");
+      assert.equal(bash("manager", "awb escalate --help"), null);
+      assert.equal(bash("manager", 'agent-workbench escalate --kind alert --summary "Weekly status" --json'), null);
+      assert.equal(bash("manager", escalationJson), null);
+      for (let index = 0; index < 2; index++) assert.equal(bash("manager", "pwd"), null);
+      assert.equal(bash("manager", escalationJson), null);
+      assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 5);
+      assert.match(bash("manager", "pwd").permissionDecisionReason, /sixth counted work call/);
+
+      prompt("manager");
+      for (let index = 0; index < 5; index++) assert.equal(bash("manager", "pwd"), null);
+      assert.equal(bash("manager", escalationJson, { turn_id: "stale-turn" }).permissionDecision, "deny");
+      assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
+      assert.equal(tool("manager", "Read", { command: escalationJson }).permissionDecision, "deny");
+      assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
+      assert.equal(tool("manager", "exec_command", { cmd: "pwd", command: "awb escalate --json" })
+        .permissionDecision, "deny");
+      assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
+      for (const command of nonExemptEscalations) {
+        assert.equal(bash("manager", command).permissionDecision, "deny", command);
+      }
+      assert.equal(tool("manager", "exec_command", { cmd: escalationJson }), null);
+      assert.equal(tool("manager", "PowerShell", { command: escalationJson }), null);
+    });
+
+    test("share transfers accept literal sources and keep downloads inside the share directory", { skip: windows }, () => {
+      enrol("manager");
+      const home = path.join(directory, "home");
+      const staging = shareStaging(home);
+      const homeAlias = path.join(directory, "home-alias");
+      fs.symlinkSync(home, homeAlias);
+      const sibling = staging + "-other";
+      fs.mkdirSync(sibling);
+      const config = path.join(home, ".config", "agent-workbench", "share.json");
+      const init = path.join(home, ".zshrc");
+      fs.mkdirSync(path.dirname(config), { recursive: true });
+      const repository = path.join(home, "repo");
+      fs.mkdirSync(repository);
+      const repositoryFile = path.join(repository, "source.pdf");
+      fs.writeFileSync(repositoryFile, "fixture");
+      fs.mkdirSync(path.join(home, "Attachments"), { recursive: true });
+      for (const file of [config, init, path.join(sibling, "file"), path.join(staging, "report (draft).txt")]) {
+        fs.writeFileSync(file, "fixture");
+      }
+      fs.symlinkSync(sibling, path.join(staging, "outside"));
+      fs.symlinkSync(config, path.join(staging, "source-link"));
+      fs.symlinkSync(path.join(home, "absent"), path.join(staging, "destination-link"));
+      const alias = path.join(homeAlias, path.relative(home, staging));
+      const runShare = (session, cmd, workdir, details, HOME = homeAlias) => event("PreToolUse", session, {
+        tool_name: "exec_command", tool_input: { cmd, workdir }, ...details,
+      }, { HOME });
+      const url = `https://example.invalid/bucket/${SHARE_ID}?X-Amz-Expires=900&X-Amz-Signature=fake`;
+      const installedScript = shellQuote(path.join(ROOT, "skills/workbench-setup/scripts/workbench.mjs"));
+      const absoluteLauncher = shellQuote(path.join(homeAlias, ".local/bin/awb"));
+      for (const command of [
+        "awb share put 'report (draft).txt'",
+        `agent-workbench share get '${url}' --out 'report & notes.txt'`,
+        `awb share get "${url}"`,
+        "awb help share",
+        "awb status",
+      ]) {
+        prompt("manager");
+        assert.equal(runShare("manager", command, alias), null, command);
+      }
+      prompt("manager");
+      assert.equal(runShare("manager", `awb share put ${shellQuote(path.join(alias, "report (draft).txt"))}`, directory), null);
+      for (const file of [path.join(home, "Attachments", "report (draft).txt"), repositoryFile, path.join(sibling, "file")]) {
+        if (!fs.existsSync(file)) fs.writeFileSync(file, "fixture");
+        prompt("manager");
+        assert.equal(runShare("manager", `awb share put ${shellQuote(file)}`, directory), null, file);
+      }
+      prompt("manager");
+      assert.equal(runShare("manager", `awb share get ${SHARE_ID}`, directory), null);
+
+      for (const [command, cwd = staging] of [
+        [`awb share get id --out ${shellQuote(init)}`],
+        ["awb share put source-link"],
+        ["awb share put missing"],
+        ["awb share get id --out destination-link"],
+        ["awb share get id --out 'report (draft).txt'"],
+        ["awb share get id --out outside/new"],
+        ["awb share get id --out missing/new"],
+        ["awb share get id --out ~/.local/share/agent-workbench/share/new"],
+      ]) {
+        prompt("manager");
+        const denied = runShare("manager", command, cwd);
+        assert.equal(denied.permissionDecision, "deny", command);
+        assert.match(denied.permissionDecisionReason, /~\/\.local\/share\/agent-workbench\/share\//, command);
+      }
+      const canonicalHint = "Use one canonical standalone `awb share put|get` command with literal arguments.";
+      for (const command of [
+        `${installedScript} share get ${SHARE_ID}`,
+        `node ${installedScript} share get ${SHARE_ID}`,
+        `npx @onsager/awb@0.2.66 share get ${SHARE_ID}`,
+        `pnpm dlx agent-workbench@0.2.66 share get ${SHARE_ID}`,
+        `cd ${shellQuote(sibling)} && awb share put file`,
+        `${absoluteLauncher} share get ${SHARE_ID}`,
+        "awb --home share put 'report (draft).txt'",
+        "awb --json share get id",
+        "awb share put test && pwd",
+        "awb share put test > log.txt",
+        `awb share get ${url}`,
+        'awb share put "$(pwd)"',
+        "awb share get ID; pwd",
+        "awb share get ID | cat",
+        "awb share put test\npwd",
+        "awb share put test extra",
+      ]) {
+        prompt("manager", "Manager work approval: https://example.invalid/approved");
+        for (const session of ["manager", "unenrolled"]) {
+          const denied = runShare(session, command, staging);
+          assert.equal(denied.permissionDecision, "deny", command);
+          assert.equal(denied.permissionDecisionReason.slice(0, canonicalHint.length), canonicalHint, command);
+          const enrolmentSuffix = session === "unenrolled"
+            ? " This top-level Codex session is not enrolled as a Manager. To use Manager rules, ask the harness owner to enrol session unenrolled."
+            : "";
+          assert.equal(denied.permissionDecisionReason.slice(canonicalHint.length), enrolmentSuffix, command);
+        }
+      }
+      const outside = `awb share put ${shellQuote(repositoryFile)}`;
+      const writer = { agent_id: "writer", agent_type: "haiku" };
+      for (const result of [runShare("unenrolled", outside, directory), runShare("manager", outside, directory, writer)]) {
+        assert.match(result.permissionDecisionReason, /require .*staging/);
+      }
+      const aliasedConfig = path.join(homeAlias, path.relative(home, config));
+      fs.linkSync(config, path.join(staging, "config-hardlink"));
+      for (const [session, file, details] of [
+        ["manager", config], ["manager", aliasedConfig],
+        ["manager", path.join(staging, "config-hardlink"), writer], ["unenrolled", config],
+      ]) {
+        assert.match(runShare(session, `awb share put ${shellQuote(file)}`, directory, details).permissionDecisionReason,
+          /cannot include the local share credential file/);
+      }
+      assert.equal(runShare("manager", "awb share put 'report (draft).txt'", staging, writer), null);
+      for (const command of [
+        "awb share put 'report (draft).txt'",
+        `agent-workbench share get ${SHARE_ID}`,
+      ]) {
+        const result = runShare("manager", command, staging, { agent_id: "read-only-worker", agent_type: "haiku-review" });
+        assert.match(result.permissionDecisionReason, /Read-only Workers cannot edit files or run shell commands/, command);
+      }
+
+      prompt("manager");
+      const get = `awb share get ${SHARE_ID}`;
+      const attachment = path.join(home, "Attachments", "report (draft).txt");
+      const saved = path.join(staging, SHARE_ID);
+      fs.writeFileSync(saved, "already here");
+      assert.equal(runShare("manager", get, repository).permissionDecision, "deny");
+      fs.unlinkSync(saved);
+      fs.symlinkSync(path.join(home, "absent"), saved);
+      assert.equal(runShare("manager", get, repository).permissionDecision, "deny");
+      for (const invalidHome of [path.join(home, "absent"), repositoryFile, "relative-home"]) {
+        assert.equal(runShare("manager", get, repository, {}, invalidHome).permissionDecision, "deny");
+      }
+      fs.renameSync(staging, staging + "-original");
+      assert.equal(runShare("manager", get, repository), null);
+      assert.equal(runShare("manager", "awb share put source.pdf", repository), null);
+      assert.equal(runShare("manager", `awb share put ${shellQuote(attachment)}`, repository), null);
+      assert.equal(runShare("manager", get, repository, writer).permissionDecision, "deny");
+      fs.symlinkSync(sibling, staging);
+      assert.equal(runShare("manager", get, repository).permissionDecision, "deny");
+      assert.equal(runShare("manager", "awb share put source.pdf", repository), null);
+      assert.equal(runShare("manager", `awb share put ${shellQuote(attachment)}`, repository), null);
+      assert.equal(runShare("manager", "awb share put file", staging, writer).permissionDecision, "deny");
+    });
+
+    test("share downloads obey normal Worker protections for explicit and default destinations", { skip: windows }, () => {
+      const staging = shareStaging();
+      const protectedCwd = path.join(directory, ".agents/skills/example-workbench/automations.d");
+      fs.mkdirSync(protectedCwd, { recursive: true });
+      const protectedFile = path.join(protectedCwd, "new.yml");
+      const runShare = (cmd, workdir = staging) => event("PreToolUse", "writer", {
+        tool_name: "exec_command", tool_input: { cmd, workdir }, agent_id: "writer", agent_type: "haiku",
+      }, { HOME: directory });
+      const url = shellQuote(`https://example.invalid/bucket/${SHARE_ID}?X-Amz-Signature=fixture`);
+      assert.match(runShare(`awb share get ${SHARE_ID} --out ${shellQuote(protectedFile)}`).permissionDecisionReason,
+        /cannot change the installed one-shot job policy/);
+      assert.match(runShare(`agent-workbench share get ${url}`, protectedCwd).permissionDecisionReason, /require .*staging/);
+      assert.equal(runShare(`awb share get ${SHARE_ID}`), null);
+      assert.equal(runShare(`awb share get ${SHARE_ID} --out ${shellQuote(path.join(staging, "received.pdf"))}`, protectedCwd), null);
+      assert.equal(fs.existsSync(protectedFile), false);
+      assert.equal(fs.existsSync(path.join(protectedCwd, SHARE_ID)), false);
+    });
+
+    test("share transfers explain the Windows restriction", { skip: !windows }, () => {
+      enrol("manager");
+      for (const cmd of [
+        "awb.cmd --home alternate share put report.pdf",
+        `node "C:\\cli\\bin\\awb.mjs" share get ${SHARE_ID}`,
+        `npx agent-workbench share get ${SHARE_ID}`,
+      ]) {
+        prompt("manager");
+        const result = tool("manager", "exec_command", { cmd, workdir: directory });
+        assert.equal(result.permissionDecision, "deny", cmd);
+        assert.match(result.permissionDecisionReason, /requires POSIX file permissions.*unsupported on Windows/, cmd);
+      }
     });
 
     test("enrolled Codex Managers can prepare escalations with standalone read-only commands", () => {
@@ -4022,13 +5307,27 @@ describe("policy hook", () => {
     test("Codex PR watches require an enrolled Manager under both T3 namespaces", () => {
       enrol("manager");
       prompt("manager");
-      const target = { repository: "org/project", number: 1 };
+      const target = { repository: "org/project", number: 1, host: "cafe" };
       for (const watch of ["mcp__t3_code__watch_pull_request", "mcp__t3_code_direct__watch_pull_request"]) {
         assert.equal(tool("manager", watch, target), null);
         assert.equal(tool("outside", watch, target).permissionDecision, "deny");
         assert.equal(tool("manager", watch, target, { agent_id: "child" }).permissionDecision, "deny");
         assert.equal(tool("manager", watch, target, { agent_type: "worker" }).permissionDecision, "deny");
       }
+    });
+
+    test("Codex applies PR status under both installed watch matchers after enrolment checks", { skip: windows }, () => {
+      enrol("manager");
+      prompt("manager");
+      const gh = mockPrStatus();
+      const target = { repository: "org/project", number: 27, host: "github.com" };
+      const env = gh.env({ state: "OPEN", isDraft: false, mergeable: "CONFLICTING" });
+      for (const tool_name of ["mcp__t3_code__watch_pull_request", "mcp__t3_code_direct__watch_pull_request"]) {
+        assert.equal(event("PreToolUse", "manager", { tool_name, tool_input: target }, env)?.permissionDecisionReason, PR_WATCH_DENIAL);
+        assert.match(event("PreToolUse", "worker", { tool_name, tool_input: target, agent_id: "child" }, env)
+          .permissionDecisionReason, /Workers cannot create automation/);
+      }
+      assert.equal(gh.calls().length, 2);
     });
 
     test("only enrolled non-Worker Codex Managers can request secrets through either namespace or the bare tool", () => {
@@ -4142,7 +5441,7 @@ describe("policy hook", () => {
           tool_input: { threadId: "peer", message: "Hi.\n\n-- WB_MSG kind=request" },
         }, env);
         assert.equal(result.permissionDecision, "allow");
-        assert.match(result.updatedInput.message, /^Hi\.\n\n-- WB_MSG from=env-1\/.* kind=request sent=\d{4}-\d\d-\d\dT\d\d:\d\dZ id=74859825:\d+ re=none$/);
+        assert.match(result.updatedInput.message, /^Hi\.\n\n-- WB_MSG from=env-1\/.* kind=request sent=\d{4}-\d\d-\d\dT\d\d:\d\dZ id=a0000004:\d+ re=none$/);
       }
     });
 

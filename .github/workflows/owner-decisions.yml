@@ -1,3 +1,4 @@
+# Trusted pull_request_target workflow: never check out or execute PR code; do not reference repository or organization secrets; keep permissions at pull-requests: read; pin actions/github-script to a full commit SHA.
 name: Owner decisions
 
 on:

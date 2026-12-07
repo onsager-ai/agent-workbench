@@ -4,9 +4,94 @@ import path from "node:path";
 
 const windows = process.platform === "win32";
 
-export const NOT_INSTALLED = "not installed; run awb setup (or npx @onsager/awb setup)";
+export const notInstalled = (home) =>
+  `not installed in ${home}; run awb setup (or npx @onsager/awb setup) with the selected home`;
+
+export const LIMIT = 10 * 1024 * 1024;
+export const NATIVE_SKILLS = "skills@1.10.1";
 
 export const workbenchStateDir = (home) => path.resolve(home, ".local/state/agent-workbench");
+
+export const operatorConfigPath = (home) => path.resolve(home, ".config/agent-workbench/operator.json");
+
+export const present = (target) => {
+  try {
+    fs.lstatSync(target);
+    return true;
+  } catch {
+    return false;
+  }
+};
+export const isSymlink = (target) => {
+  try {
+    return fs.lstatSync(target).isSymbolicLink();
+  } catch {
+    return false;
+  }
+};
+
+export function isRelativeTo(child, parent) {
+  const relative = path.relative(parent, child);
+  return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep);
+}
+
+// Never traverse symlink parents or read a foreign-owned entry.
+export function inspect(target, home, { link = false, directory = false } = {}) {
+  if (!isRelativeTo(target, home)) throw new Conflict(`path escapes selected home: ${target}; choose a path within the selected home`);
+  let homeInfo = null;
+  try {
+    homeInfo = fs.lstatSync(home);
+  } catch {}
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  if (!homeInfo || homeInfo.isSymbolicLink() || !homeInfo.isDirectory() || (uid !== undefined && homeInfo.uid !== uid)) {
+    throw new Conflict(`home must be an owned directory: ${home}; select an existing directory owned by the current user`);
+  }
+  const root = path.parse(home).root;
+  for (let parent = path.dirname(home); ; parent = path.dirname(parent)) {
+    if (isSymlink(parent)) throw new Conflict(`selected home has a symlink ancestor: ${home}; choose a path without symlinked parents`);
+    if (parent === root) break;
+  }
+  let current = home;
+  const parts = path.relative(home, target).split(path.sep);
+  for (const part of parts.slice(0, -1)) {
+    current = path.join(current, part);
+    if (present(current)) {
+      const info = fs.lstatSync(current);
+      if (info.isSymbolicLink() || !info.isDirectory() || (uid !== undefined && info.uid !== uid)) throw new Conflict(`unsafe parent directory: ${current}; replace it with a directory owned by the current user`);
+    }
+  }
+  if (!present(target)) return;
+  const info = fs.lstatSync(target);
+  if (uid !== undefined && info.uid !== uid) throw new Conflict(`entry owned by another user: ${target}; have its owner resolve it or choose another home`);
+  let allowed = directory ? info.isDirectory() : info.isFile();
+  if (link && info.isSymbolicLink()) allowed = true;
+  if (!allowed) throw new Conflict(`unexpected file type or symlink: ${target}; replace it with a regular ${directory ? "directory" : "file"} and retry`);
+  if (!directory && info.isFile() && info.size > LIMIT) throw new Conflict(`file too large for bounded inspection: ${target}; reduce its size below 10 MiB and retry`);
+}
+
+export function readOperatorConfig(home) {
+  home = path.resolve(home);
+  const file = operatorConfigPath(home);
+  inspect(file, home);
+  if (!present(file)) return {};
+  let config;
+  try {
+    config = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    throw new Conflict(`cannot read operator.json as JSON: ${file}`);
+  }
+  if (!config || typeof config !== "object" || Array.isArray(config)) {
+    throw new Conflict("operator.json must contain a JSON object");
+  }
+  if (config.personalSkill !== undefined &&
+      (typeof config.personalSkill !== "string" || !/^[a-z0-9][a-z0-9-]*$/.test(config.personalSkill))) {
+    throw new Conflict("operator.json personalSkill must be a lowercase skill name");
+  }
+  if (Object.hasOwn(config, "thermalHosts")) {
+    throw new Conflict(`move thermalHosts from ${file} to policy.one_shot_thermal_hosts in workers.yml, then refresh with awb install`);
+  }
+  return config;
+}
 
 export function npmInvocation(command, args) {
   if (!windows || (command !== "npm" && command !== "npx")) return [command, args];

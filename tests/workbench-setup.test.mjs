@@ -6,10 +6,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-import { Setup, cliErrorMessage, codexHookHash, codexHookKey, effectiveWorkers, shellQuote, shellSplit } from "../skills/workbench-setup/scripts/workbench.mjs";
+import { Setup, cliErrorMessage, codexHookHash, codexHookKey, effectiveWorkers, mergeWorkers, shellQuote, shellSplit } from "../skills/workbench-setup/scripts/workbench.mjs";
 
 import { launcherName, runLauncher, windows, writeNodeTool } from "./fixtures/executables.mjs";
 
@@ -114,10 +114,11 @@ class Fixture {
     fs.mkdirSync(path.join(this.home, ".agents/skills/host-ops"), { recursive: true });
   }
 
-  personalCommit(commit = "0123456789abcdef0123456789abcdef01234567") {
+  personalCommit(commit = "0123456789abcdef0123456789abcdef01234567", sourceType = "github") {
     const lockPath = path.join(this.home, ".agents/.skill-lock.json");
     const lock = exists(lockPath) ? this.json(lockPath) : { version: 3, skills: {} };
-    lock.skills["workbench-personal"] = { sourceType: "github", commit };
+    const config = exists(this.operatorConfig) ? this.json(this.operatorConfig) : {};
+    lock.skills[config.personalSkill ?? "example-workbench"] = { sourceType, commit };
     this.write(lockPath, JSON.stringify(lock));
   }
 
@@ -173,8 +174,15 @@ class Fixture {
     return path.join(this.home, ".codex/hooks.json");
   }
 
+  get operatorConfig() {
+    return path.join(this.home, ".config/agent-workbench/operator.json");
+  }
+
   personalFile(name = "AGENTS.md") {
-    return path.join(this.home, ".agents/skills/workbench-personal", name);
+    if (!fs.existsSync(this.operatorConfig)) {
+      this.write(this.operatorConfig, JSON.stringify({ personalSkill: "example-workbench" }));
+    }
+    return path.join(this.home, ".agents/skills/example-workbench", name);
   }
 }
 
@@ -209,17 +217,29 @@ describe("workbench setup", () => {
     assert.ok(!exists(path.join(workspace, ".agents/hooks.json")));
   });
 
+  test("thread observation limits only merge toward stricter valid values", () => {
+    const base = { policy: { thread_limits: { list_limit: 25, read_limit: 20, run_limit: 3 } } };
+    assert.deepEqual(mergeWorkers(base, { policy: { thread_limits: { list_limit: 8, read_limit: 12, run_limit: 1 } } }).policy.thread_limits,
+      { list_limit: 8, read_limit: 12, run_limit: 1 });
+    assert.deepEqual(mergeWorkers(base, { policy: { thread_limits: { list_limit: 40, read_limit: 0, run_limit: "bad" } } }).policy.thread_limits,
+      base.policy.thread_limits);
+    const strict = { policy: { thread_limits: { list_limit: 6, read_limit: 9, run_limit: 2 } } };
+    assert.deepEqual(mergeWorkers(strict, { policy: { thread_limits: { list_limit: 25, read_limit: "bad", run_limit: 8 } } }).policy.thread_limits,
+      strict.policy.thread_limits);
+  });
+
   const legacyAntigravityMatcher = "^(run_command|mcp_t3-code_(delegate_task|t3_thread_send)|invoke_subagent|define_subagent|swarm|run_workflow)$";
   const managerAntigravityMatcher = "^(run_command|write_to_file|replace_file_content|multi_replace_file_content|generate_image|" +
     "view_file|list_dir|find_by_name|grep_search|read_url_content|" +
-    "mcp_t3-code_(delegate_task|t3_thread_(send|launch|configure)|create_threads|schedule_task|watch_pull_request|(t3_)?preview_.+)|" +
+    "mcp_t3-code_(delegate_task|t3_thread_(list|read|send|launch|configure)|create_threads|schedule_task|watch_pull_request|(t3_)?preview_.+)|" +
     "invoke_subagent|define_subagent|swarm|run_workflow)$";
   const addedAntigravityTools = ["write_file", "edit_file", "create_file", "delete_file", "file_delete", "client_edit_file",
     "schedule", "manage_task", "manage_subagents"];
   const previousAntigravityMatcher = `^(${addedAntigravityTools.join("|")}|${managerAntigravityMatcher.slice(2)}`;
   const environmentLinkAntigravityMatcher = `${previousAntigravityMatcher.slice(0, -2)}|(?:mcp_t3-code_)?t3_environment_(?:un)?link)$`;
   const sendAntigravityMatcher = `${environmentLinkAntigravityMatcher.slice(0, -2)}|t3_thread_send)$`;
-  const antigravityMatcher = `${sendAntigravityMatcher.slice(0, -2)}|ask_question)$`;
+  const askAntigravityMatcher = `${sendAntigravityMatcher.slice(0, -2)}|ask_question)$`;
+  const antigravityMatcher = `${askAntigravityMatcher.slice(0, -2)}|mcp_t3-code_tool_call|call_mcp_tool)$`;
   const antigravityGroup = (f) => ({ enabled: true, PreToolUse: [{ matcher: antigravityMatcher, hooks: [{ type: "command",
     command: [path.resolve(process.execPath), path.resolve(f.hook), "--host", "antigravity", "--workers", path.join(f.state, "workers.json")].map(shellQuote).join(" "),
   }] }] });
@@ -235,7 +255,8 @@ describe("workbench setup", () => {
     f.run("install", ["--antigravity", "--workspace", workspace]);
     const expectedGroup = antigravityGroup(f);
     const matcher = new RegExp(f.json(hooksFile)["agent-workbench"].PreToolUse[0].matcher);
-    for (const tool of ["run_command", "mcp_t3-code_delegate_task", "mcp_t3-code_t3_thread_send", "t3_thread_send", "ask_question",
+    for (const tool of ["run_command", "mcp_t3-code_delegate_task", "mcp_t3-code_t3_thread_send", "mcp_t3-code_t3_thread_list", "mcp_t3-code_t3_thread_read", "t3_thread_send", "ask_question",
+      "mcp_t3-code_tool_call", "call_mcp_tool",
       "write_to_file", "replace_file_content", "multi_replace_file_content", "generate_image", "view_file", "list_dir", "find_by_name", "grep_search",
       "read_url_content", "mcp_t3-code_t3_thread_launch", "mcp_t3-code_t3_thread_configure", "mcp_t3-code_create_threads",
       "mcp_t3-code_schedule_task", "mcp_t3-code_watch_pull_request", "mcp_t3-code_preview_open", "mcp_t3-code_t3_preview_close",
@@ -243,7 +264,7 @@ describe("workbench setup", () => {
       "mcp_t3-code_t3_environment_link", "mcp_t3-code_t3_environment_unlink", "t3_environment_link", "t3_environment_unlink"]) assert.match(tool, matcher);
     for (const tool of ["other_run_command", "mcp_t3-code_delegate_task_extra", "mcp_t3-code_pull_request_read",
       "mcp_other_preview_open", "read_file", "list_directory", "search_directory", "find_file",
-      "mcp_t3-code_t3_environment_links", "t3_environment_links"]) assert.doesNotMatch(tool, matcher);
+      "mcp_t3-code_t3_environment_links", "t3_environment_links", "mcp_other_tool_call"]) assert.doesNotMatch(tool, matcher);
     assert.deepEqual(f.json(hooksFile), {
       foreign: { enabled: true, PreToolUse: [{ matcher: "other", hooks: [{ type: "command", command: "foreign" }] }] },
       "agent-workbench": expectedGroup,
@@ -267,7 +288,7 @@ describe("workbench setup", () => {
   });
 
   for (const matcher of ["run_command", legacyAntigravityMatcher, managerAntigravityMatcher, previousAntigravityMatcher,
-    environmentLinkAntigravityMatcher, sendAntigravityMatcher]) {
+    environmentLinkAntigravityMatcher, sendAntigravityMatcher, askAntigravityMatcher]) {
     test(`explicit install upgrades an unchanged owned Antigravity hook with matcher ${matcher}`, () => {
       const f = new Fixture();
       const workspace = path.join(f.temporary, "workspace");
@@ -569,7 +590,7 @@ describe("workbench setup", () => {
     const invalid = spawnSync(process.execPath, [f.script, "unknown"], { encoding: "utf8" });
     assert.equal(invalid.status, 2);
     assert.match(invalid.stderr, /^usage: awb [^\n]+\nawb: error: /);
-    assert.equal(f.run("status", [], false).stderr, "awb: not installed; run awb setup (or npx @onsager/awb setup)\n");
+    assert.equal(f.run("status", [], false).stderr, `awb: not installed in ${f.home}; run awb setup (or npx @onsager/awb setup) with the selected home\n`);
     assert.match(spawnSync(process.execPath, [f.script, "status", "--help"], { encoding: "utf8" }).stdout, /--json/);
     f.run("install");
     assert.equal(f.private().length, 0);
@@ -577,6 +598,13 @@ describe("workbench setup", () => {
     assert.deepEqual(read(f.codex), read(f.shared));
     assert.deepEqual(read(f.claude), cat(IMPORT, NL));
     const env = { ...process.env, PATH: [path.dirname(process.execPath), process.env.PATH].join(path.delimiter) };
+    const shareHelp = runLauncher(f.launcher, ["help", "share"], { encoding: "utf8", env });
+    assert.equal(shareHelp.status, 0, shareHelp.stderr);
+    assert.match(shareHelp.stdout, /Usage: awb share put/);
+    const share = runLauncher(f.launcher, ["share", "get", "invalid"], { encoding: "utf8", env });
+    assert.equal(share.status, 1);
+    assert.equal(share.stdout, "");
+    assert.match(share.stderr, /awb share: .*share\.json|awb share: share requires POSIX/);
     const result = runLauncher(f.launcher, ["status", "--json"], { encoding: "utf8", env });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(JSON.parse(result.stdout).private_bytes, 0);
@@ -696,7 +724,7 @@ describe("workbench setup", () => {
     assert.deepEqual(read(f.codex), read(f.shared));
   });
 
-  test("personal provenance records deterministic whole-tree baseline and detects offline drift", () => {
+  test("personal provenance records the selected canonical skill tree and detects offline drift", () => {
     const f = new Fixture();
     const commit = "0123456789abcdef0123456789abcdef01234567";
     f.write(f.personalFile(), "rules\n");
@@ -704,14 +732,15 @@ describe("workbench setup", () => {
     f.personalCommit(commit);
     f.run("install");
     const record = f.stateJson().personal;
-    const expectedFiles = {
+    const files = {
       "AGENTS.md": hex(Buffer.from("rules\n")),
       "workers.d/team.yml": hex(Buffer.from("team\n")),
     };
-    const serialized = `AGENTS.md\t${expectedFiles["AGENTS.md"]}\nworkers.d/team.yml\t${expectedFiles["workers.d/team.yml"]}\n`;
-    assert.deepEqual(record.files, expectedFiles);
-    assert.equal(record.manifest_sha256, hex(Buffer.from(serialized)));
+    const manifest = `AGENTS.md\t${files["AGENTS.md"]}\nworkers.d/team.yml\t${files["workers.d/team.yml"]}\n`;
+    assert.deepEqual(record.files, files);
+    assert.equal(record.schema, 1);
     assert.equal(record.commit, commit);
+    assert.equal(record.manifest_sha256, hex(Buffer.from(manifest)));
     assert.match(record.installed_at, /^\d{4}-\d\d-\d\dT.*Z$/);
     const status = () => JSON.parse(f.run("status").stdout);
     assert.deepEqual(status().personal, { commit, manifest_sha256: record.manifest_sha256, local_match: true });
@@ -724,9 +753,9 @@ describe("workbench setup", () => {
     fs.unlinkSync(f.personalFile("extra.txt"));
     assert.equal(status().personal.local_match, true);
 
-    f.write(f.personalFile(), "locally edited\n");
+    f.write(f.personalFile(), "local edit\n");
     f.run("install");
-    assert.deepEqual(f.stateJson().personal, record, "same-commit install must keep the original baseline");
+    assert.deepEqual(f.stateJson().personal, record, "same-commit install keeps the original baseline");
     assert.equal(status().personal.local_match, false);
 
     f.personalCommit("abcdef0123456789abcdef0123456789abcdef01");
@@ -735,34 +764,73 @@ describe("workbench setup", () => {
     assert.equal(status().personal.local_match, true);
   });
 
-  test("personal provenance stays unavailable without a resolved lock commit", () => {
+  test("personal provenance is additive, supports custom names, and tolerates missing or invalid lock evidence", () => {
+    const legacy = new Fixture();
+    legacy.run("install");
+    assert.equal(Object.hasOwn(legacy.stateJson(), "personal"), false);
+    assert.deepEqual(JSON.parse(legacy.run("status").stdout).personal, {
+      commit: null, manifest_sha256: null, local_match: null,
+    });
+
+    const custom = new Fixture();
+    custom.write(custom.operatorConfig, JSON.stringify({ personalSkill: "custom-profile" }));
+    const root = path.join(custom.home, ".agents/skills/custom-profile");
+    custom.write(path.join(root, "AGENTS.md"), "custom\n");
+    custom.personalCommit("0123456789abcdef0123456789abcdef01234567");
+    custom.run("install");
+    assert.equal(custom.stateJson().personal.commit, "0123456789abcdef0123456789abcdef01234567");
+    assert.equal(JSON.parse(custom.run("status").stdout).personal.local_match, true);
+
+    for (const [sourceType, commit] of [["local", "0123456789abcdef0123456789abcdef01234567"], ["github", "not-a-commit"]]) {
+      const invalid = new Fixture();
+      invalid.write(invalid.personalFile(), "rules\n");
+      invalid.personalCommit(commit, sourceType);
+      invalid.run("install");
+      assert.equal(Object.hasOwn(invalid.stateJson(), "personal"), false);
+      assert.deepEqual(JSON.parse(invalid.run("status").stdout).personal, {
+        commit: null, manifest_sha256: null, local_match: null,
+      });
+    }
+  });
+
+  test("disabled personal skill stays unavailable and unsupported tree entries do not block install", (t) => {
     const f = new Fixture();
     f.write(f.personalFile(), "rules\n");
-    f.personalCommit(null);
+    f.personalCommit();
+    fs.unlinkSync(f.operatorConfig);
     f.run("install");
     assert.equal(Object.hasOwn(f.stateJson(), "personal"), false);
-    assert.deepEqual(JSON.parse(f.run("status").stdout).personal, { commit: null, manifest_sha256: null, local_match: null });
+    assert.deepEqual(JSON.parse(f.run("status").stdout).personal, {
+      commit: null, manifest_sha256: null, local_match: null,
+    });
+
+    const linked = new Fixture();
+    linked.write(linked.personalFile(), "rules\n");
+    linked.personalCommit();
+    const outside = path.join(linked.temporary, "outside.txt");
+    linked.write(outside, "external\n");
+    try {
+      fs.symlinkSync(outside, linked.personalFile("linked.txt"));
+    } catch (error) {
+      if (["EPERM", "EACCES", "ENOSYS", "ENOTSUP"].includes(error.code)) {
+        t.skip(`symlinks unavailable: ${error.code}`);
+        return;
+      }
+      throw error;
+    }
+    linked.run("install");
+    assert.equal(Object.hasOwn(linked.stateJson(), "personal"), false);
+    assert.equal(JSON.parse(linked.run("status").stdout).personal.local_match, null);
   });
 
-  test("personal provenance hashes a native top-level symlink target", () => {
-    const f = new Fixture();
-    const linked = path.join(f.temporary, "native-personal-target");
-    fs.mkdirSync(linked);
-    fs.rmSync(path.join(f.home, ".agents/skills/workbench-personal"), { recursive: true, force: true });
-    fs.symlinkSync(linked, path.join(f.home, ".agents/skills/workbench-personal"), "dir");
-    fs.writeFileSync(path.join(linked, "AGENTS.md"), "linked rules\n");
-    f.personalCommit();
-    f.run("install");
-    assert.equal(JSON.parse(f.run("status").stdout).personal.local_match, true);
-  });
-
-  test("failed install preserves an existing personal baseline", (t) => {
+  test("failed new-commit install preserves the previous personal baseline", (t) => {
     const f = new Fixture();
     f.write(f.personalFile(), "rules\n");
     f.personalCommit();
     f.run("install");
     const baseline = f.stateJson().personal;
-    f.write(f.personalFile(), "changed\n");
+    f.write(f.personalFile(), "new package bytes\n");
+    f.personalCommit("abcdef0123456789abcdef0123456789abcdef01");
     const rename = fs.renameSync;
     t.mock.method(fs, "renameSync", (source, target) => {
       if (target === f.claude) throw new Error("fixture: cannot publish Claude instructions");
@@ -770,6 +838,56 @@ describe("workbench setup", () => {
     });
     assert.throws(() => new Setup(f.home).install(), /cannot publish Claude instructions/);
     assert.deepEqual(f.stateJson().personal, baseline);
+  });
+
+  test("the selected home configures personal policy and losing it preserves the installed policy", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const personal = path.join(f.home, ".agents/skills/custom-profile");
+    f.write(f.operatorConfig, JSON.stringify({ personalSkill: "custom-profile" }));
+    f.write(path.join(personal, "workers.yml"), "defaults: {timeout_s: 800}\n");
+    f.run("install", [], true, { XDG_CONFIG_HOME: path.join(f.temporary, "different-config") });
+    const workers = path.join(f.state, "workers.json");
+    const bundle = f.json(workers);
+    assert.equal(bundle.base.defaults.timeout_s, 800);
+    assert.deepEqual(bundle.personalPolicyPaths, ["workers.yml", "workers.d", "automations.yml", "automations.d"]
+      .map((name) => path.join(personal, name)));
+    fs.unlinkSync(f.operatorConfig);
+    const before = f.snapshot();
+    for (const command of ["workers", "install", "update", "status"]) {
+      const result = f.run(command, [], false);
+      assert.match(result.stderr, /set personalSkill in operator.json/);
+      assert.ok(result.stderr.includes(f.operatorConfig));
+      if (command === "status") {
+        assert.match(JSON.parse(result.stdout).personal_package.error, /set personalSkill/);
+      }
+    }
+    assert.deepEqual(f.snapshot(), before);
+  });
+
+  test("refresh requires a selector on legacy installations with only automation policy", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const personal = path.join(f.home, ".agents/skills/example-workbench");
+    f.write(path.join(personal, "automations.d/example.yml"), "jobs: []\n");
+    const workers = path.join(f.state, "workers.json");
+    const legacy = f.json(workers);
+    delete legacy.personalPolicyPaths;
+    const bytes = JSON.stringify(legacy);
+    f.write(workers, bytes);
+    const state = f.stateJson();
+    assert.deepEqual(state.personal_files, []);
+    f.write(path.join(f.state, "state.json"), JSON.stringify({ ...state, workers_hash: hex(bytes) }));
+
+    const before = f.snapshot();
+    for (const command of ["workers", "install", "update", "status"]) {
+      assert.match(f.run(command, [], false).stderr, /set personalSkill in operator.json/);
+    }
+    assert.deepEqual(f.snapshot(), before);
+    f.write(f.operatorConfig, JSON.stringify({ personalSkill: "example-workbench" }));
+    f.run("install");
+    assert.ok(f.json(workers).personalPolicyPaths.includes(path.join(personal, "automations.d")));
   });
 
   test("personal block removed with file or package", () => {
@@ -1108,7 +1226,7 @@ describe("workbench setup", () => {
       f.nativeLock();
       const lockPath = path.join(f.home, ".agents/.skill-lock.json");
       const lock = f.json(lockPath);
-      lock.skills["workbench-personal"] = { source: "private/personal", sourceType: "git" };
+      lock.skills["example-workbench"] = { source: "private/personal", sourceType: "git" };
       fs.writeFileSync(lockPath, JSON.stringify(lock));
       const log = path.join(f.home, "calls.json");
       const personal = f.personalFile("workers.yml");
@@ -1119,7 +1237,7 @@ describe("workbench setup", () => {
         (repaired ? `fs.writeFileSync(${JSON.stringify(personal)}, "defaults: {timeout_s: 800}\\n");\n` : ""));
       const before = read(path.join(f.state, "workers.json"));
       const result = f.run("update", ["--skills-cmd", command], repaired);
-      assert.deepEqual(f.json(log), ["update", "host-ops", "workbench-personal", "workbench-setup", "-g", "-y"]);
+      assert.deepEqual(f.json(log), ["update", "example-workbench", "host-ops", "workbench-setup", "-g", "-y"]);
       if (repaired) {
         assert.equal(f.json(path.join(f.state, "workers.json")).base.defaults.timeout_s, 800);
       } else {
@@ -1175,17 +1293,17 @@ describe("workbench setup", () => {
     assert.equal(status().installed_release, release);
   });
 
-  test("human status checks for a newer release and keeps working offline", () => {
+  test("human status reads a cached release and keeps working without it", () => {
     const f = new Fixture();
     f.run("install");
-    const release = JSON.parse(fs.readFileSync(path.join(ROOT, "skills/workbench-setup/package.json"), "utf8")).version;
-    const [major, minor, patch] = release.split(".").map(Number);
+    const release = f.run("version").stdout.trim();
+    const [major, minor, patch] = release.split(/[+-]/, 1)[0].split(".").map(Number);
     const newerRelease = `${major}.${minor}.${patch + 1}`;
     const bin = path.join(f.temporary, "mock-bin");
     fs.mkdirSync(bin);
     const marker = path.join(f.temporary, "npm-called");
     const npmPath = `${bin}${path.delimiter}${process.env.PATH}`;
-    writeNodeTool(bin, "npm", `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(marker)}, "called");\nprocess.stdout.write(JSON.stringify(${JSON.stringify(newerRelease)}));\n`);
+    writeNodeTool(bin, "npm", `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(marker)}, JSON.stringify(process.argv.slice(2)));\nprocess.stdout.write(JSON.stringify(${JSON.stringify(newerRelease)}));\n`);
     const runStatus = (args = []) => spawnSync(process.execPath, [f.script, "--home", f.home, "status", ...args], {
       encoding: "utf8", env: { ...process.env, PATH: npmPath, XDG_CONFIG_HOME: "" },
     });
@@ -1193,7 +1311,7 @@ describe("workbench setup", () => {
     const human = runStatus();
     assert.equal(human.status, 0, human.stderr);
     assert.match(human.stdout, new RegExp(`AWB update available: v${newerRelease.replaceAll(".", "\\.")}; run awb update`));
-    assert.ok(fs.existsSync(marker));
+    assert.deepEqual(f.json(marker), ["view", "@onsager/awb", "version", "--json", "--offline"]);
     fs.unlinkSync(marker);
 
     const machine = runStatus(["--json"]);
@@ -1201,7 +1319,7 @@ describe("workbench setup", () => {
     assert.deepEqual(Object.keys(JSON.parse(machine.stdout)).sort(), [
       "agents", "available_release", "available_template_hash", "available_version", "claude", "codex",
       "codex_hooks", "codex_trust", "hooks", "installed_release", "installed_template_hash", "installed_version",
-      "launcher", "native_settings", "personal_package", "private_bytes", "resolved_workers", "shared",
+      "launcher", "native_settings", "personal", "personal_package", "policy_rules_commit", "policy_rules_drift", "private_bytes", "resolved_workers", "shared",
       ...(windows ? ["codex_instructions"] : []),
     ].sort());
     assert.ok(!fs.existsSync(marker), "JSON status does not make a network lookup");
@@ -1496,14 +1614,15 @@ describe("workbench setup", () => {
   test("personal worker fragments reject forbidden keys and invalid list entries", () => {
     const f = new Fixture();
     f.installOrchestration();
-    const setup = new Setup(f.home);
     const fragment = f.personalFile("workers.d/example.yml");
+    const setup = new Setup(f.home);
     for (const [config, expected] of [
       [{ profiles: {}, policy: {} }, /unknown keys.*profiles/],
       [{ tiers: {}, policy: {} }, /unknown keys.*tiers/],
       [{ routing: {}, policy: {} }, /unknown keys.*routing/],
       [{ policy: { manager_models: [] } }, /unknown keys.*manager_models/],
       [{ policy: { chief_pm: {} } }, /unknown keys.*chief_pm/],
+      [{ policy: { inbox_intake: false } }, /unknown keys.*inbox_intake/],
       [{ policy: { max_auto_rework: 1 } }, /unknown keys.*max_auto_rework/],
       [{ policy: { manager_threads: "example-thread" } }, /manager_threads must be a list/],
       [{ policy: { manager_model_pairs: [{}] } }, /must contain nonblank thread and model IDs/],
@@ -1520,13 +1639,198 @@ describe("workbench setup", () => {
     }
   });
 
-  test("personal worker fragments reject duplicate identities and identify both files", () => {
+  test("inbox intake uses distinct addresses from the base worker policy", () => {
     const f = new Fixture();
     f.installOrchestration();
     const setup = new Setup(f.home);
+    const chief = { environment: "example-env", thread: "example-chief" };
+    const intake = { coordinator: { environment: "example-env", thread: "example-coordinator" } };
+    const load = (config) => {
+      f.write(f.overridePath, JSON.stringify(config));
+      return setup.workersBundle();
+    };
+    assert.equal(load({}).base.policy.inbox_intake, undefined);
+    assert.equal(load({ policy: { inbox_intake: false } }).base.policy.inbox_intake, false);
+    assert.deepEqual(load({ policy: { chief_pm: chief, inbox_intake: intake } }).base.policy.inbox_intake, intake);
+    assert.throws(() => load({ policy: { inbox_intake: intake } }), /requires a policy.chief_pm address/);
+    assert.throws(() => load({ policy: { chief_pm: chief, inbox_intake: { coordinator: chief } } }), /distinct/);
+    assert.throws(() => load({ policy: { inbox_intake: true } }), /inbox_intake.*mapping/);
+    assert.throws(() => load({ policy: { inbox_intake: { coordinator: { ...intake.coordinator, thread: "two words" } } } }), /exact nonblank/);
+    assert.throws(() => load({ profiles: { example: { policy: { inbox_intake: false } } } }), /belongs in the base policy/);
+  });
+
+  test("install compiles the distributed base rules and reports unavailable release provenance", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const setup = new Setup(f.home);
+    const workers = path.join(f.state, "workers.json");
+    const base = fs.readFileSync(setup.models, "utf8").replaceAll("\r\n", "\n")
+      .replace(/^  rules:\n(?:^    .*\n)+/m, "");
+    f.write(setup.models, base);
+    const rule = {
+      id: "schedule-worker-confirm", action: "schedule.write",
+      when: { senderRole: "worker", scheduleOperation: ["create", "update"] },
+      decide: "ask", reason: "Confirm a Worker schedule change.",
+    };
+    const setRules = (rules) => f.write(setup.models, base.replace(/^policy:$/m, `policy:\n  rules: ${JSON.stringify(rules)}`));
+    const status = () => JSON.parse(f.run("status").stdout);
+
+    f.run("install");
+    assert.equal(f.json(workers).base.policy.rules, undefined);
+    setRules([rule]);
+    f.run("install", ["--antigravity", "--workspace", f.temporary]);
+    assert.deepEqual(f.json(workers).base.policy.rules, [rule]);
+    assert.deepEqual(f.json(workers).profiles.codex.policy.rules, [rule]);
+    assert.deepEqual(JSON.parse(f.run("workers").stdout).policy.rules, [rule]);
+    assert.equal(status().policy_rules_drift, "unknown");
+
+    f.write(f.overridePath, JSON.stringify({ policy: { max_auto_rework: 0 } }));
+    assert.equal(status().policy_rules_drift, "unknown");
+    assert.match(status().resolved_workers, /^outdated/);
+    f.run("install");
+    const installed = f.json(workers);
+    setRules([{ ...rule, when: {} }]);
+    assert.match(f.run("install", [], false).stderr, /policy\.rules.*nonempty mapping/);
+    assert.deepEqual(f.json(workers), installed);
+  });
+
+  test("verified rule references follow successful installs and report rules-only drift offline", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.nativeLock();
+    const { models } = new Setup(f.home);
+    const workers = path.join(f.state, "workers.json");
+    const lockFile = path.join(f.home, ".agents/.skill-lock.json");
+    const lock = f.json(lockFile);
+    const skill = lock.skills["orchestrate-harnesses"] = {
+      source: "onsager-ai/agent-workbench", sourceType: "github",
+      skillPath: "skills/orchestrate-harnesses/SKILL.md", ref: "a".repeat(40), skillFolderHash: "c".repeat(40),
+    };
+    const base = fs.readFileSync(models, "utf8").replaceAll("\r\n", "\n")
+      .replace(/^  rules:\n(?:^    .*\n)+/m, "");
+    const rule = {
+      id: "schedule-worker-confirm", action: "schedule.write",
+      when: { senderRole: "worker" }, decide: "ask", reason: "Confirm a Worker schedule change.",
+    };
+    const nextRule = { ...rule, decide: "deny" };
+    const rulesYaml = (rule) => base.replace(/^policy:$/m, `policy:\n  rules: ${JSON.stringify([rule])}`);
+    const firstCommit = skill.ref;
+    const nextCommit = "b".repeat(40);
+    const remote = { [firstCommit]: rulesYaml(rule), [nextCommit]: rulesYaml(nextRule) };
+    const urls = (commit) => `https://raw.githubusercontent.com/onsager-ai/agent-workbench/${commit}/skills/orchestrate-harnesses/workers.yml`;
+    const calls = path.join(f.temporary, "reference-fetches");
+    const preload = path.join(f.temporary, "reference-fixture.mjs");
+    f.write(preload, `
+import fs from "node:fs";
+const releases = ${JSON.stringify(Object.fromEntries(Object.entries(remote).map(([commit, yaml]) => [urls(commit), yaml])))};
+globalThis.fetch = async (url) => {
+  fs.appendFileSync(${JSON.stringify(calls)}, url + "\\n");
+  return new Response(releases[url] ?? null, { status: Object.hasOwn(releases, url) ? 200 : 404 });
+};
+`);
+    const env = { NODE_OPTIONS: `--import=${pathToFileURL(preload)}` };
+    const run = (command, args = [], ok = true) => f.run(command, args, ok, env);
+    const status = () => {
+      const report = JSON.parse(run("status").stdout);
+      return [report.policy_rules_commit, report.policy_rules_drift];
+    };
+    const setSource = (commit, yaml, exit = 0) => {
+      skill.commit = commit;
+      return f.fakeCommand(`
+import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(lockFile)}, ${JSON.stringify(JSON.stringify(lock))});
+fs.writeFileSync(${JSON.stringify(models)}, ${JSON.stringify(yaml)});
+process.exitCode = ${exit};
+`);
+    };
+
+    f.write(models, remote[firstCommit]);
+    f.write(lockFile, JSON.stringify(lock));
+    run("install");
+    assert.deepEqual(status(), [null, "unknown"]);
+    assert.equal(f.stateJson().policy_rules_reference, undefined);
+    assert.ok(!fs.existsSync(calls));
+
+    const missingCommit = "d".repeat(40);
+    skill.commit = missingCommit;
+    f.write(lockFile, JSON.stringify(lock));
+    run("install");
+    assert.deepEqual(status(), [missingCommit, "unknown"]);
+    assert.equal(f.stateJson().policy_rules_reference, undefined);
+
+    skill.commit = firstCommit;
+    f.write(lockFile, JSON.stringify(lock));
+    assert.deepEqual(status(), [firstCommit, "unknown"]);
+    f.write(models, remote[nextCommit]);
+    run("install");
+    assert.deepEqual(status(), [firstCommit, "unknown"]);
+    const skillsCmd = setSource(firstCommit, remote[firstCommit]);
+    const setup = spawnSync(process.execPath, [path.join(ROOT, "bin/awb.mjs"), "--home", f.home,
+      "setup", "--skills-cmd", skillsCmd], { encoding: "utf8", env: { ...process.env, XDG_CONFIG_HOME: "", ...env } });
+    assert.equal(setup.status, 0, setup.stdout + setup.stderr);
+    assert.deepEqual(status(), [firstCommit, "match"]);
+    assert.deepEqual(f.stateJson().policy_rules_reference, { commit: firstCommit, rules: [rule] });
+
+    f.write(f.overridePath, JSON.stringify({ policy: { max_auto_rework: 0 } }));
+    assert.deepEqual(status(), [firstCommit, "match"]);
+    const compiled = f.json(workers);
+    const edited = f.json(workers);
+    edited.profiles.codex.policy.rules = [];
+    f.write(workers, JSON.stringify(edited));
+    assert.deepEqual(status(), [firstCommit, "drift"]);
+    f.write(workers, JSON.stringify(compiled));
+    f.write(models, remote[nextCommit]);
+    assert.deepEqual(status(), [firstCommit, "drift"]);
+    run("install");
+    assert.deepEqual(status(), [firstCommit, "drift"]);
+    const installCalls = [missingCommit, firstCommit, firstCommit].map(urls);
+    assert.deepEqual(fs.readFileSync(calls, "utf8").trimEnd().split("\n"), installCalls);
+
+    const savedReference = f.stateJson().policy_rules_reference;
+    const failed = setSource(nextCommit, remote[nextCommit], 7);
+    assert.match(run("update", ["--skills-cmd", failed], false).stderr, /native skills update failed/);
+    assert.deepEqual(f.stateJson().policy_rules_reference, savedReference);
+    assert.deepEqual(status(), [nextCommit, "unknown"]);
+    assert.deepEqual(fs.readFileSync(calls, "utf8").trimEnd().split("\n"), installCalls);
+
+    const installed = f.json(workers);
+    const invalidUpdate = setSource(nextCommit, rulesYaml({ ...nextRule, when: {} }));
+    assert.match(run("update", ["--skills-cmd", invalidUpdate], false).stderr, /policy\.rules.*nonempty mapping/);
+    assert.deepEqual(f.stateJson().policy_rules_reference, savedReference);
+    assert.deepEqual(f.json(workers), installed);
+
+    const updated = setSource(nextCommit, remote[nextCommit]);
+    run("update", ["--skills-cmd", updated]);
+    assert.deepEqual(status(), [nextCommit, "match"]);
+    const rollback = setSource(firstCommit, remote[firstCommit]);
+    run("update", ["--skills-cmd", rollback]);
+    assert.deepEqual(f.stateJson().policy_rules_reference, savedReference);
+    assert.deepEqual(status(), [firstCommit, "match"]);
+  });
+
+  test("policy rules cannot be supplied by Worker overlays, fragments, or profiles", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const personal = f.personalFile("workers.yml");
+    const setup = new Setup(f.home);
+    const config = JSON.stringify({ policy: { rules: [] } });
+    for (const file of [f.overridePath, personal, f.personalFile("workers.d/rules.yml")]) {
+      f.write(file, config);
+      assert.throws(() => setup.workersBundle(), /policy\.rules belongs in the distributed base|unknown keys in fragment policy: rules/);
+      fs.unlinkSync(file);
+    }
+    const base = fs.readFileSync(setup.models, "utf8");
+    f.write(setup.models, base.replace(/^profiles:$/m, "profiles:\n  example: {policy: {rules: []}}"));
+    assert.throws(() => setup.workersBundle(), /policy\.rules belongs in the distributed base/);
+  });
+
+  test("personal worker fragments reject duplicate identities and identify both files", () => {
+    const f = new Fixture();
+    f.installOrchestration();
     const personal = f.personalFile("workers.yml");
     const first = f.personalFile("workers.d/a.yml");
     const last = f.personalFile("workers.d/z.yml");
+    const setup = new Setup(f.home);
     const thread = "example-thread";
     const pair = { thread, model: "example/model" };
     const schedule = { thread, name: "Daily check", task_id: "example-task", schedule: { type: "fixed_time", timeOfDay: "09:00" } };
@@ -1555,9 +1859,9 @@ describe("workbench setup", () => {
   test("personal worker fragments refuse symlinks that escape the personal skill", (t) => {
     const f = new Fixture();
     f.installOrchestration();
-    const setup = new Setup(f.home);
     const outside = path.join(f.temporary, "outside.yml");
     const fragment = f.personalFile("workers.d/linked.yml");
+    const setup = new Setup(f.home);
     f.write(outside, "policy: {}\n");
     fs.mkdirSync(path.dirname(fragment), { recursive: true });
     try {
@@ -1591,7 +1895,7 @@ describe("workbench setup", () => {
     f.nativeLock();
     const lockPath = path.join(f.home, ".agents/.skill-lock.json");
     const lock = f.json(lockPath);
-    lock.skills["workbench-personal"] = { source: "private/personal", sourceType: "git" };
+    lock.skills["example-workbench"] = { source: "private/personal", sourceType: "git" };
     f.write(lockPath, JSON.stringify(lock));
     const command = f.fakeCommand('import fs from "node:fs";\n' +
       `fs.writeFileSync(${JSON.stringify(fragment)}, ${JSON.stringify(config("example-refreshed"))});\n`);
@@ -1623,6 +1927,104 @@ describe("workbench setup", () => {
       f.run("install");
       assert.equal(status(), "applied");
     }
+  });
+
+  test("human status totals past-day denials and shows breakdown only when verbose", () => {
+    const f = new Fixture();
+    f.run("install");
+    const now = Date.now();
+    const stateRoot = path.join(f.temporary, "state-root");
+    const directory = path.join(stateRoot, "agent-workbench", "denials");
+    const entries = [
+      { time: new Date(now - 23 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "protect-main", lane: "lane-one", reason: "private reason", transcript: "private transcript" },
+      { time: new Date(now - 2 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "protect-main", lane: "lane-two" },
+      { time: new Date(now - 60 * 60 * 1000).toISOString(), host: "claude", rule: "protect-main", config: "private config" },
+      { time: new Date(now - 25 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "too-old" },
+      { time: new Date(now + 60 * 1000).toISOString(), host: "codex", rule: "future" },
+    ];
+    const files = new Map();
+    for (const entry of entries) {
+      const date = entry.time.slice(0, 10);
+      const file = path.join(directory, `${date}.jsonl`);
+      files.set(file, [...(files.get(file) ?? []), JSON.stringify(entry)]);
+    }
+    for (const [file, lines] of files) f.write(file, lines.join("\n") + "\n");
+    const env = { ...process.env, XDG_CONFIG_HOME: "", AGENT_WORKBENCH_STATE_HOME: stateRoot };
+    const textStatus = spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status"], { encoding: "utf8", env });
+    assert.equal(textStatus.status, 0, textStatus.stdout + textStatus.stderr);
+    assert.match(textStatus.stdout, /Recent policy denials \(past 24h\): 3/);
+    assert.doesNotMatch(textStatus.stdout, /protect-main:/);
+    assert.doesNotMatch(textStatus.stdout, /too-old|future|private reason|private transcript|private config/);
+    const verbose = spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status", "--verbose"], { encoding: "utf8", env });
+    assert.equal(verbose.status, 0, verbose.stdout + verbose.stderr);
+    assert.match(verbose.stdout, /protect-main: 3 \(denials; harnesses: claude, codex\)/);
+    assert.match(verbose.stdout, /lane lane-one: 1 denial/);
+    assert.match(verbose.stdout, /lane lane-two: 1 denial/);
+    assert.match(verbose.stdout, /unlabeled lane: 1 denial/);
+    assert.doesNotMatch(verbose.stdout, /too-old|future|private reason|private transcript|private config/);
+    const json = JSON.parse(f.run("status", [], true, { AGENT_WORKBENCH_STATE_HOME: stateRoot }).stdout);
+    assert.equal(Object.hasOwn(json, "recent_denials"), false);
+  });
+
+  test("status distinguishes missing, malformed, and unreadable denial logs", () => {
+    const f = new Fixture();
+    f.run("install");
+    const stateRoot = path.join(f.temporary, "state-root");
+    const env = { ...process.env, XDG_CONFIG_HOME: "", AGENT_WORKBENCH_STATE_HOME: stateRoot };
+    const status = () => spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status"], { encoding: "utf8", env });
+    assert.equal(status().status, 0);
+    assert.doesNotMatch(status().stdout, /Recent policy denial/);
+
+    const directory = path.join(stateRoot, "agent-workbench", "denials");
+    fs.mkdirSync(directory, { recursive: true });
+    assert.match(status().stdout, /^Recent policy denials \(past 24h\): none$/m);
+    const today = new Date().toISOString().slice(0, 10);
+    f.write(path.join(directory, `${today}.jsonl`), [
+      "not-json",
+      JSON.stringify({ time: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString() }),
+      JSON.stringify({ time: new Date().toISOString(), rule: "missing-host" }),
+    ].join("\n") + "\n");
+    const malformed = status();
+    assert.equal(malformed.status, 0, malformed.stderr);
+    assert.match(malformed.stdout, /Recent policy denials \(past 24h\): 0 \(incomplete\)/);
+
+    fs.unlinkSync(path.join(directory, `${today}.jsonl`));
+    fs.mkdirSync(path.join(directory, `${today}.jsonl`));
+    const unreadable = status();
+    assert.equal(unreadable.status, 0, unreadable.stderr);
+    assert.match(unreadable.stdout, /Recent policy denials \(past 24h\): 0 \(incomplete\)/);
+  });
+
+  test("status tail-reads oversized daily logs and skips symlinked logs", (t) => {
+    const f = new Fixture();
+    f.run("install");
+    const stateRoot = path.join(f.temporary, "state-root");
+    const directory = path.join(stateRoot, "agent-workbench", "denials");
+    const today = new Date().toISOString().slice(0, 10);
+    const env = { ...process.env, XDG_CONFIG_HOME: "", AGENT_WORKBENCH_STATE_HOME: stateRoot };
+    const status = () => spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status"], { encoding: "utf8", env });
+    const recent = { time: new Date().toISOString(), host: "codex", rule: "tail-rule" };
+    f.write(path.join(directory, `${today}.jsonl`), JSON.stringify({
+      time: new Date().toISOString(), host: "codex", rule: "discarded", padding: "x".repeat(9 * 1024 * 1024),
+    }) + "\n" + JSON.stringify(recent) + "\n");
+    const oversized = status();
+    assert.equal(oversized.status, 0, oversized.stdout + oversized.stderr);
+    assert.match(oversized.stdout, /Recent policy denials \(past 24h\): 1 \(incomplete\)/);
+
+    fs.unlinkSync(path.join(directory, `${today}.jsonl`));
+    const outside = path.join(f.temporary, "outside.jsonl");
+    f.write(outside, JSON.stringify({ ...recent, rule: "must-not-be-read" }) + "\n");
+    try {
+      f.linkEntry(outside, path.join(directory, `${today}.jsonl`));
+    } catch (error) {
+      if (!["EPERM", "EACCES", "ENOSYS", "ENOTSUP"].includes(error.code)) throw error;
+      t.skip(`symlinks unavailable: ${error.code}`);
+      return;
+    }
+    const symlinked = status();
+    assert.equal(symlinked.status, 0, symlinked.stdout + symlinked.stderr);
+    assert.match(symlinked.stdout, /Recent policy denials \(past 24h\): 0 \(incomplete\)/);
+    assert.doesNotMatch(symlinked.stdout, /must-not-be-read/);
   });
 
   test("status reports invalid Worker fragments in JSON", () => {
@@ -1931,6 +2333,17 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("install");
     const installed = f.json(path.join(f.state, "workers.json"));
     assert.deepEqual(installed.base.policy.one_shot_jobs, [job]);
+    assert.deepEqual(installed.base.policy.one_shot_thermal_hosts, []);
+    configure({ policy: { one_shot_jobs: [job], one_shot_thermal_hosts: [job.host] } });
+    f.run("install");
+    assert.deepEqual(f.json(path.join(f.state, "workers.json")).base.policy.one_shot_thermal_hosts, [job.host]);
+    for (const config of [
+      { profiles: { codex: { policy: { one_shot_thermal_hosts: [job.host] } } } },
+      ...[null, job.host, ["example.host"]].map((one_shot_thermal_hosts) => ({ policy: { one_shot_thermal_hosts } })),
+    ]) {
+      configure(config);
+      assert.match(f.run("install", [], false).stderr, /policy\.one_shot_thermal_hosts/);
+    }
     for (const config of [
       { profiles: { codex: { policy: { one_shot_jobs: [job] } } } },
       ...[[job, job], [{ ...job, argv: ["relative"] }], [{ ...job, cwd: "relative" }],
@@ -2073,9 +2486,10 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(entries.slice(1).map((entry) => entry.matcher),
       [".*"]);
     assert.deepEqual(settings.hooks.UserPromptSubmit, [{ hooks: [f.claudeHandler] }]);
-    assert.deepEqual(settings.hooks.PostToolUse, [{
-      matcher: "Agent|Task", hooks: [f.claudeHandler],
-    }]);
+    assert.deepEqual(settings.hooks.PostToolUse, [
+      { matcher: "Agent|Task", hooks: [f.claudeHandler] },
+      { matcher: "^mcp__t3[-_]code(?:_direct)?__t3_thread_send$", hooks: [f.claudeHandler] },
+    ]);
     const stopEntry = settings.hooks.Stop.at(-1);
     assert.deepEqual(stopEntry, { hooks: [f.claudeHandler] });
     for (const entry of entries.slice(1)) {
@@ -2085,19 +2499,22 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(f.stateJson().hooks, [
       ...entries.slice(1).map((entry) => ({ ...entry, key: `PreToolUse:${entry.matcher}` })),
       { ...settings.hooks.UserPromptSubmit[0], key: "UserPromptSubmit" },
-      { ...settings.hooks.PostToolUse[0], key: "PostToolUse:Agent|Task" },
+      ...settings.hooks.PostToolUse.map((entry) => ({ ...entry, key: `PostToolUse:${entry.matcher}` })),
       { ...stopEntry, key: "Stop" },
     ]);
     assert.deepEqual(JSON.parse(f.run("status").stdout).hooks, {
       ".*": "applied", UserPromptSubmit: "applied",
-      "PostToolUse:Agent|Task": "applied", Stop: "applied",
+      "PostToolUse:Agent|Task": "applied",
+      "PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$": "applied", Stop: "applied",
     });
-    const postEntry = settings.hooks.PostToolUse[0];
+    const postEntries = settings.hooks.PostToolUse;
     settings.hooks.PostToolUse = [];
     fs.writeFileSync(settingsPath, JSON.stringify(settings));
-    assert.equal(JSON.parse(f.run("status").stdout).hooks["PostToolUse:Agent|Task"], "missing");
+    const missing = JSON.parse(f.run("status").stdout).hooks;
+    assert.equal(missing["PostToolUse:Agent|Task"], "missing");
+    assert.equal(missing["PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$"], "missing");
     f.run("install");
-    assert.deepEqual(f.json(settingsPath).hooks.PostToolUse, [postEntry]);
+    assert.deepEqual(f.json(settingsPath).hooks.PostToolUse, postEntries);
     const before = f.snapshot();
     assert.match(f.run("install").stdout, /no-op/);
     assert.deepEqual(f.snapshot(), before);
@@ -2117,11 +2534,11 @@ process.stdout.write(${JSON.stringify(stdout)});
     const fresh = f.stateJson();
     const settings = f.json(settingsPath);
     const post = fresh.hooks.find((entry) => entry.key === "PostToolUse:Agent|Task");
-    const older = fresh.hooks.filter((entry) => entry !== post && entry.key !== "UserPromptSubmit");
+    const older = fresh.hooks.filter((entry) => !entry.key.startsWith("PostToolUse:") && entry.key !== "UserPromptSubmit");
     const olderSettings = { ...settings.hooks };
     delete olderSettings.PostToolUse;
     delete olderSettings.UserPromptSubmit;
-    const splitSettings = { ...settings.hooks };
+    const splitSettings = { ...settings.hooks, PostToolUse: settings.hooks.PostToolUse.filter((entry) => entry.matcher === post.matcher) };
     delete splitSettings.UserPromptSubmit;
     for (const split of [false, true]) {
       f.write(statePath, JSON.stringify({ ...fresh, hooks: older, ...(split ? { post_hooks: [post] } : {}) }));
@@ -2130,6 +2547,7 @@ process.stdout.write(${JSON.stringify(stdout)});
       assert.equal(status[".*"], "applied");
       assert.equal(status.Stop, "applied");
       assert.equal(status["PostToolUse:Agent|Task"], split ? "applied" : undefined);
+      assert.equal(status["PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$"], undefined);
       f.run("install");
       const upgraded = f.stateJson();
       assert.deepEqual(upgraded.hooks, fresh.hooks);
@@ -2161,7 +2579,8 @@ process.stdout.write(${JSON.stringify(stdout)});
     fs.writeFileSync(settingsPath, JSON.stringify(settings));
     assert.deepEqual(JSON.parse(f.run("status").stdout).hooks, {
       ".*": "missing", UserPromptSubmit: "applied",
-      "PostToolUse:Agent|Task": "applied", Stop: "applied",
+      "PostToolUse:Agent|Task": "applied",
+      "PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$": "applied", Stop: "applied",
     });
     f.run("install");
     const reapplied = f.json(settingsPath).hooks.PreToolUse;
@@ -2196,7 +2615,8 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("install");
     const saved = f.stateJson().hooks;
     assert.deepEqual(saved.map((entry) => entry.key), [
-      "PreToolUse:.*", "UserPromptSubmit", "PostToolUse:Agent|Task", "Stop",
+      "PreToolUse:.*", "UserPromptSubmit", "PostToolUse:Agent|Task",
+      "PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$", "Stop",
     ]);
     f.run("uninstall");
     const hooks = f.json(settingsPath).hooks;
@@ -2230,7 +2650,7 @@ process.stdout.write(${JSON.stringify(stdout)});
   const codexEnvironmentMatcher = "^mcp__t3_code(?:_direct)?__t3_environment_(?:un)?link$";
   const CODEX_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegate_task", "mcp__t3_code__t3_thread_send", "mcp__t3_code__t3_thread_launch", "mcp__t3_code__t3_thread_configure", "mcp__t3_code__schedule_task", "mcp__t3_code__create_threads", "mcp__t3_code__watch_pull_request", "mcp__t3_code__preview_.*", "mcp__t3_code__t3_preview_.*", "mcp__t3_code_direct__(preview_|t3_preview_).*", "^apply_patch$",
     "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$",
-    "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$"];
+    "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$", "^mcp__t3_code__tool_call$"];
   if (windows) CODEX_MATCHERS.push("^(PowerShell|powershell)$");
   CODEX_MATCHERS.push(codexEnvironmentMatcher);
   const CODEX_LABELS = [...CODEX_MATCHERS, "Stop", "UserPromptSubmit"];
@@ -2254,7 +2674,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(file.hooks.UserPromptSubmit, [foreignPrompt, prompt]);
     assert.deepEqual(f.stateJson().codex_hooks, [...file.hooks.PreToolUse.slice(1), file.hooks.Stop[0],
       { ...prompt, event: "UserPromptSubmit" }]);
-    assert.deepEqual(f.stateJson().hooks.length, 4);
+    assert.deepEqual(f.stateJson().hooks.length, 5);
     assert.deepEqual(JSON.parse(f.run("status").stdout).codex_hooks, codexStatuses("applied"));
     const before = f.snapshot();
     assert.match(f.run("install").stdout, /no-op/);
@@ -2271,14 +2691,36 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("install");
     const matchers = f.json(f.codexHooksPath).hooks.PreToolUse.map(({ matcher }) => new RegExp(matcher));
     for (const name of ["Bash", "exec_command", "apply_patch", ...(windows ? ["PowerShell", "powershell"] : []), "mcp__t3_code_direct__preview_open",
-      "mcp__t3_code_direct__t3_preview_list", ...["delegate_task", "t3_thread_launch", "t3_thread_configure",
+      "mcp__t3_code_direct__t3_preview_list", "mcp__t3_code__tool_call", ...["delegate_task", "t3_thread_launch", "t3_thread_configure",
         "create_threads", "schedule_task", "watch_pull_request", "t3_thread_send", "t3_environment_link", "t3_environment_unlink"]
         .flatMap((tool) => [`mcp__t3_code__${tool}`, `mcp__t3_code_direct__${tool}`])]) {
       assert.equal(matchers.filter((matcher) => matcher.test(name)).length, 1, name);
     }
-    for (const name of ["mcp__t3_code__t3_environment_links", "mcp__t3_code_direct__t3_environment_links"]) {
+    for (const name of ["mcp__t3_code__t3_environment_links", "mcp__t3_code_direct__t3_environment_links",
+      "mcp__t3_code_direct__tool_call", "mcp__other__tool_call"]) {
       assert.equal(matchers.filter((matcher) => matcher.test(name)).length, 0, name);
     }
+  });
+
+  test("install keeps retired Codex matchers and the original handlers for existing owned matchers", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const hooks = f.json(f.codexHooksPath);
+    const state = f.stateJson();
+    const retired = { matcher: "mcp__t3_code__t3_thread_(list|read)", hooks: [codexHandler(f)] };
+    hooks.hooks.PreToolUse.push(retired);
+    state.codex_hooks.splice(CODEX_MATCHERS.length, 0, retired);
+    for (const entry of [hooks.hooks.PreToolUse[0], hooks.hooks.Stop[0], hooks.hooks.UserPromptSubmit[0],
+      ...state.codex_hooks.filter((entry) => !entry.matcher || entry.matcher === CODEX_MATCHERS[0])]) {
+      entry.hooks[0].timeout = 45;
+    }
+    const before = Buffer.from(JSON.stringify(hooks));
+    f.write(f.codexHooksPath, before);
+    f.write(path.join(f.state, "state.json"), JSON.stringify(state));
+    f.run("install");
+    assert.deepEqual(read(f.codexHooksPath), before);
+    assert.deepEqual(f.stateJson().codex_hooks, state.codex_hooks);
   });
 
   test("install appends new Codex tool hooks without shifting existing entries", () => {
@@ -2360,15 +2802,16 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(h.json(h.codexHooksPath).hooks.PreToolUse, [same]);
   });
 
-  test("codex hooks removed when orchestration is removed; invalid file conflicts", () => {
+  test("codex hooks are retained when orchestration is removed; invalid file conflicts", () => {
     const f = new Fixture();
     f.installOrchestration();
     f.run("install");
+    const before = read(f.codexHooksPath);
+    const owned = f.stateJson().codex_hooks;
     fs.rmSync(path.join(f.home, ".agents/skills/orchestrate-harnesses"), { recursive: true });
     f.run("install");
-    assert.deepEqual(f.stateJson().codex_hooks, []);
-    assert.deepEqual(f.json(f.codexHooksPath).hooks.PreToolUse, []);
-    assert.deepEqual(f.json(f.codexHooksPath).hooks.UserPromptSubmit, []);
+    assert.deepEqual(f.stateJson().codex_hooks, owned);
+    assert.deepEqual(read(f.codexHooksPath), before);
     for (const [index, data] of ['{"hooks":{"PreToolUse":{}}}', '{"hooks":{"UserPromptSubmit":{}}}', "{broken", '{"hooks":null}'].entries()) {
       const g = new Fixture();
       g.configureHome(path.join(g.temporary, `invalid-${index}`));
