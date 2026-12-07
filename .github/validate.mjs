@@ -176,6 +176,7 @@ async function hookUpgrade(tmp, env, release64, release65) {
     ["edited-combined", release65, "0.2.65"],
   ]) {
     const home = path.join(tmp, scenario);
+    fs.mkdirSync(home);
     const skills = path.join(home, ".agents", "skills");
     const { codexHooks, codexSettings, statePath, workersPath, shared } = new Setup(home);
     const awb = (release, ...args) => run(process.execPath, [path.join(release, "bin/awb.mjs"), "--home", home, ...args],
