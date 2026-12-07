@@ -317,7 +317,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const allTransports = [directTransport, ...transports];
 
       if (host === "claude") {
-        configureChief(sendChief, [manager], { coordinator: sendChief });
+        configureChief(sendChief, [manager], { coordinator });
         const routine = "Routine status.\n\n-- WB_MSG kind=status";
         const withoutAdmission = "Important result without an admitted footer.";
         const claudeChild = (transport, args) => call(transport.wrap(args), worker, "PreToolUse", false);
