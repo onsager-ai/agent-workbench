@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { npmInvocation } from "../skills/workbench-setup/scripts/cli.mjs";
+import { NATIVE_SKILLS, npmInvocation } from "../skills/workbench-setup/scripts/cli.mjs";
 import { launcherName, runLauncher } from "../tests/fixtures/executables.mjs";
 
 const skills = ["app-build-publish", "host-ops", "manage-lane", "orchestrate-harnesses", "prompt-for-decisions", "review-storybook", "workbench-setup"];
@@ -49,7 +49,7 @@ function copiedSkills(directory, found = new Set()) {
 }
 
 function discoverSkills(env) {
-  const output = npm("npx", ["--yes", "skills@1.7.4", "add", process.cwd(), "--list"], { env });
+  const output = npm("npx", ["--yes", NATIVE_SKILLS, "add", process.cwd(), "--list"], { env });
   process.stdout.write(output);
   for (const skill of skills) assert.ok(output.includes(skill), `skills CLI did not discover ${skill}`);
 }
@@ -375,7 +375,7 @@ if (check === "tests") {
       fs.mkdirSync(home);
       env.HOME = home;
       env.USERPROFILE = home;
-      const args = ["--yes", "skills@1.7.4", "add", process.env.GITHUB_WORKSPACE];
+      const args = ["--yes", NATIVE_SKILLS, "add", process.env.GITHUB_WORKSPACE];
       if (check === "hook-smoke") {
         hookSmoke(home, env);
       } else if (check === "discovery") {
