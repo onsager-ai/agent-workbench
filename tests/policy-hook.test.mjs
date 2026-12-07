@@ -315,6 +315,31 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         expected: (args) => host === "antigravity" ? { message: args.message, mode: args.mode } : args,
       };
       const allTransports = [directTransport, ...transports];
+
+      if (host === "claude") {
+        configureChief(sendChief, [manager], { coordinator: sendChief });
+        const routine = "Routine status.\n\n-- WB_MSG kind=status";
+        const withoutAdmission = "Important result without an admitted footer.";
+        const claudeChild = (transport, args) => call(transport.wrap(args), worker, "PreToolUse", false);
+        const admissionReason = "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, or kind=result with re in Chief PM's WB_MSG ID format. Record routine status and heartbeats in Ostrom or your own thread.";
+        const routineReason = "Record routine status, ETAs, progress, and acknowledgments in your Ostrom lane record.";
+        const workerModeReason = 'Worker sends to a Manager must use mode: "queue" so they never steer a Manager turn ' +
+          'or cancel an open question. Retry with mode: "queue".';
+        for (const transport of allTransports) {
+          const unadmitted = claudeChild(transport, { ...input, mode: "queue", message: withoutAdmission });
+          assert.equal(disposition(unadmitted), "deny");
+          assert.equal(reason(unadmitted), admissionReason);
+
+          const steeringRoutine = claudeChild(transport, { ...input, mode: "steer", message: routine });
+          assert.equal(disposition(steeringRoutine), "deny");
+          assert.equal(reason(steeringRoutine), workerModeReason);
+
+          const queuedRoutine = claudeChild(transport, { ...input, mode: "queue", message: routine });
+          assert.equal(disposition(queuedRoutine), "deny");
+          assert.equal(reason(queuedRoutine), routineReason);
+        }
+      }
+
       for (const setting of [undefined, false]) {
         configureChief(sendChief, [manager], setting);
         const off = updates(call(dispatch({ ...toCoordinator, message: routineStatus })));
