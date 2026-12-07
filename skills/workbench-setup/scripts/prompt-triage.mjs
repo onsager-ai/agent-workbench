@@ -20,7 +20,7 @@ function finalFooter(lines) {
   if (!line.startsWith("-- WB_MSG ")) return;
   const fields = new Map();
   for (const token of line.slice("-- WB_MSG ".length).split(" ")) {
-    const field = /^(from|kind|sent|id|re|scope)=(\S+)$/.exec(token);
+    const field = /^(from|kind|sent|id|re)=(\S+)$/.exec(token);
     if (!field || fields.has(field[1])) return;
     fields.set(field[1], field[2]);
   }
@@ -28,7 +28,6 @@ function finalFooter(lines) {
   const kind = fields.get("kind") ?? "";
   const id = fields.get("id") ?? "";
   const reply = fields.get("re") ?? "";
-  if (fields.has("scope") && !["ops", "direct"].includes(fields.get("scope"))) return;
   if (!source || !/^[a-z][a-z-]{0,31}$/.test(kind) || !FOOTER_ID.test(id) ||
       !id.startsWith(source.slice(-8) + ":") || (reply !== "none" && !FOOTER_ID.test(reply))) return;
   const sent = fields.get("sent");
@@ -36,7 +35,7 @@ function finalFooter(lines) {
     const time = Date.parse(sent);
     if (!Number.isFinite(time) || new Date(time).toISOString().slice(0, 16) + "Z" !== sent) return;
   }
-  return { id, kind, scope: fields.get("scope") };
+  return { id, kind };
 }
 
 function inspectPrompt(prompt) {
@@ -48,7 +47,6 @@ function inspectPrompt(prompt) {
   const ids = { message_id: footer?.id ?? null, sender_thread_id: preamble && sender ? sender[1] : null };
   if (!preamble) return { ...ids, reason: "owner/no-preamble" };
   if (!footer) return { ...ids, reason: "no-valid-footer" };
-  if (footer.scope === "direct") return { ...ids, reason: "direct-scope" };
   if (PROTECTED.has(footer.kind)) return { ...ids, reason: "protected-kind" };
 
   const body = lines.slice(2, -1).join("\n").trim();

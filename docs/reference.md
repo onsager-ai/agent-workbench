@@ -129,8 +129,6 @@ Set `policy.chief_pm: {environment: example-env, thread: example-thread}` in the
 
 The [WB_MSG footer contract](../skills/orchestrate-harnesses/references/manager-sync.md#wb-msg-footer) supports `kind=task` with an optional `goal=<opaque-id>`. For the first ETA reply and any revision, copy the exact delivered task ID into `re` so reporting can join the reply to its task.
 
-The [optional intake hook](inbox-intake.md) is disabled by default. It adds queue delivery and routine-update denials at two configured inboxes and retains direct delivery for messages whose urgency or authority cannot be verified.
-
 The hook covers the matched T3 send tools, including the Codex direct alias once its new hook is trusted. It does not cover human messages, attachment sends, or changes to already queued messages.
 
 Managers never contact the owner directly. From Claude Code, Codex, or Antigravity, use `awb escalate --json` to prepare owner-level decisions, blockers, and alerts and MCP `t3_thread_send` to deliver them to `policy.chief_pm`.

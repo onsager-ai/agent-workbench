@@ -231,7 +231,7 @@ describe("workbench setup", () => {
   const environmentLinkAntigravityMatcher = `${previousAntigravityMatcher.slice(0, -2)}|(?:mcp_t3-code_)?t3_environment_(?:un)?link)$`;
   const sendAntigravityMatcher = `${environmentLinkAntigravityMatcher.slice(0, -2)}|t3_thread_send)$`;
   const askAntigravityMatcher = `${sendAntigravityMatcher.slice(0, -2)}|ask_question)$`;
-  const antigravityMatcher = `${askAntigravityMatcher.slice(0, -2)}|mcp_t3-code_tool_call)$`;
+  const antigravityMatcher = `${askAntigravityMatcher.slice(0, -2)}|mcp_t3-code_tool_call|call_mcp_tool)$`;
   const antigravityGroup = (f) => ({ enabled: true, PreToolUse: [{ matcher: antigravityMatcher, hooks: [{ type: "command",
     command: [path.resolve(process.execPath), path.resolve(f.hook), "--host", "antigravity", "--workers", path.join(f.state, "workers.json")].map(shellQuote).join(" "),
   }] }] });
@@ -248,12 +248,12 @@ describe("workbench setup", () => {
     const expectedGroup = antigravityGroup(f);
     const matcher = new RegExp(f.json(hooksFile)["agent-workbench"].PreToolUse[0].matcher);
     for (const tool of ["run_command", "mcp_t3-code_delegate_task", "mcp_t3-code_t3_thread_send", "mcp_t3-code_t3_thread_list", "mcp_t3-code_t3_thread_read", "t3_thread_send", "ask_question",
+      "mcp_t3-code_tool_call", "call_mcp_tool",
       "write_to_file", "replace_file_content", "multi_replace_file_content", "generate_image", "view_file", "list_dir", "find_by_name", "grep_search",
       "read_url_content", "mcp_t3-code_t3_thread_launch", "mcp_t3-code_t3_thread_configure", "mcp_t3-code_create_threads",
       "mcp_t3-code_schedule_task", "mcp_t3-code_watch_pull_request", "mcp_t3-code_preview_open", "mcp_t3-code_t3_preview_close",
       "invoke_subagent", "define_subagent", "swarm", "run_workflow", ...addedAntigravityTools,
-      "mcp_t3-code_t3_environment_link", "mcp_t3-code_t3_environment_unlink", "t3_environment_link", "t3_environment_unlink",
-      "mcp_t3-code_tool_call"]) assert.match(tool, matcher);
+      "mcp_t3-code_t3_environment_link", "mcp_t3-code_t3_environment_unlink", "t3_environment_link", "t3_environment_unlink"]) assert.match(tool, matcher);
     for (const tool of ["other_run_command", "mcp_t3-code_delegate_task_extra", "mcp_t3-code_pull_request_read",
       "mcp_other_preview_open", "read_file", "list_directory", "search_directory", "find_file",
       "mcp_t3-code_t3_environment_links", "t3_environment_links", "mcp_other_tool_call"]) assert.doesNotMatch(tool, matcher);
@@ -1498,7 +1498,6 @@ describe("workbench setup", () => {
       [{ routing: {}, policy: {} }, /unknown keys.*routing/],
       [{ policy: { manager_models: [] } }, /unknown keys.*manager_models/],
       [{ policy: { chief_pm: {} } }, /unknown keys.*chief_pm/],
-      [{ policy: { inbox_intake: false } }, /unknown keys.*inbox_intake/],
       [{ policy: { max_auto_rework: 1 } }, /unknown keys.*max_auto_rework/],
       [{ policy: { manager_threads: "example-thread" } }, /manager_threads must be a list/],
       [{ policy: { manager_model_pairs: [{}] } }, /must contain nonblank thread and model IDs/],
@@ -1513,25 +1512,6 @@ describe("workbench setup", () => {
         return true;
       });
     }
-  });
-
-  test("inbox intake uses only distinct addresses in the base policy", () => {
-    const f = new Fixture();
-    f.installOrchestration();
-    const setup = new Setup(f.home);
-    const chief = { environment: "example-env", thread: "example-chief" };
-    const intake = { coordinator: { environment: "example-env", thread: "example-coordinator" } };
-    const load = (config) => {
-      f.write(f.overridePath, JSON.stringify(config));
-      return setup.workersBundle();
-    };
-    assert.equal(load({}).base.policy.inbox_intake, undefined);
-    assert.equal(load({ policy: { inbox_intake: false } }).base.policy.inbox_intake, false);
-    assert.deepEqual(load({ policy: { chief_pm: chief, inbox_intake: intake } }).base.policy.inbox_intake, intake);
-    assert.throws(() => load({ policy: { inbox_intake: intake } }), /requires a policy.chief_pm address/);
-    assert.throws(() => load({ policy: { chief_pm: chief, inbox_intake: { coordinator: chief } } }), /distinct/);
-    assert.throws(() => load({ policy: { inbox_intake: true } }), /inbox_intake.*mapping/);
-    assert.throws(() => load({ profiles: { example: { policy: { inbox_intake: false } } } }), /belongs in the base policy/);
   });
 
   test("personal worker fragments reject duplicate identities and identify both files", () => {
@@ -2406,7 +2386,8 @@ process.stdout.write(${JSON.stringify(stdout)});
         .flatMap((tool) => [`mcp__t3_code__${tool}`, `mcp__t3_code_direct__${tool}`])]) {
       assert.equal(matchers.filter((matcher) => matcher.test(name)).length, 1, name);
     }
-    for (const name of ["mcp__t3_code__t3_environment_links", "mcp__t3_code_direct__t3_environment_links", "mcp__other__tool_call"]) {
+    for (const name of ["mcp__t3_code__t3_environment_links", "mcp__t3_code_direct__t3_environment_links",
+      "mcp__t3_code_direct__tool_call", "mcp__other__tool_call"]) {
       assert.equal(matchers.filter((matcher) => matcher.test(name)).length, 0, name);
     }
   });
