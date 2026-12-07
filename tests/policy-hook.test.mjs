@@ -14,6 +14,8 @@ import { Worker } from "node:worker_threads";
 import { windows, writeNodeTool } from "./fixtures/executables.mjs";
 import { workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
 
+const sampleMessageRef = (threadSuffix, ordinal) => [threadSuffix, ordinal].join(":");
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOOK = path.join(ROOT, "skills/orchestrate-harnesses/scripts/policy-hook");
 const WORKERS = path.join(ROOT, "skills/orchestrate-harnesses/workers.yml");
@@ -148,7 +150,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     child.stdin.end(JSON.stringify(event));
   });
 
-  function t3Env(thread = "mcp:launch:5f9a6b10-be25-429c-abb6-1ebd74859825") {
+  function t3Env(thread = "mcp:launch:5f9a6b10-be25-429c-abb6-1ebda0000004") {
     const home = path.join(directory, "t3");
     fs.mkdirSync(path.join(home, "userdata"), { recursive: true });
     fs.writeFileSync(path.join(home, "userdata/environment-id"), "env-1\n");
@@ -272,7 +274,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(result.updatedInput.message, new RegExp(`kind=${kind}`));
     }
     for (const message of [status, "Digest without a footer.", "Digest.\n-- WB_MSG kind=decision",
-      "Routine status.\n\n-- WB_MSG kind=status re=abcd1234:1",
+      `Routine status.\n\n-- WB_MSG kind=status re=${sampleMessageRef("a0000001", "1")}`,
       "ETA: 2026-12-04T14:00Z\n\n-- WB_MSG kind=status",
       "Ambiguous.\n-- WB_MSG kind=alert kind=status", "Digest.\n-- WB_MSG kind=alert\nFurther status.",
       "Digest.\n-- WB_MSG kind=alert\n-- WB_MSG kind=status", "-- WB_MSG kind=alert"]) {
@@ -283,7 +285,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   });
 
   test("Chief results and ETA replies require the registered WB_MSG ID format without message history", () => {
-    const chief = { environment: "chief-env", thread: "chief-thread-abcd1234" };
+    const chief = { environment: "chief-env", thread: "chief-thread-a0000001" };
     const env = t3Env("manager-thread");
     const call = (footer, kind = "result", input = {}) => invoke(JSON.stringify({
       hook_event_name: "PreToolUse", session_id: "manager-session", tool_name: "mcp__t3-code__t3_thread_send",
@@ -293,32 +295,32 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     configureChief(chief);
     assert.equal(fs.existsSync(path.join(env.T3CODE_HOME, "userdata/statev2.sqlite")), false);
     for (const ordinal of [1, 27]) {
-      assert.ok(call(` re=abcd1234:${ordinal}`).updatedInput.message.endsWith(`re=abcd1234:${ordinal}`));
+      assert.ok(call(` re=a0000001:${ordinal}`).updatedInput.message.endsWith(`re=a0000001:${ordinal}`));
     }
     assert.equal(call("", "status").permissionDecision, "deny");
-    assert.equal(call(" re=abcd1234:7", "status").permissionDecision, "deny");
+    assert.equal(call(` re=${sampleMessageRef("a0000001", "7")}`, "status").permissionDecision, "deny");
     assert.equal(call(" eta=2026-12-04T14:00Z", "status").permissionDecision, "deny");
     const inferredStatus = call("", "status", {
       mode: "queue",
-      message: "Revised deadline. ETA: 2026-12-04T14:00Z.\n\n-- WB_MSG kind=status re=abcd1234:7",
+      message: `Revised deadline. ETA: 2026-12-04T14:00Z.\n\n-- WB_MSG kind=status re=${sampleMessageRef("a0000001", "7")}`,
     });
-    assert.match(inferredStatus.updatedInput.message, /kind=status .*re=abcd1234:7 eta=2026-12-04T14:00Z$/);
+    assert.match(inferredStatus.updatedInput.message, new RegExp(String.raw`kind=status .*re=${sampleMessageRef("a0000001", "7")} eta=2026-12-04T14:00Z$`));
     assert.match(inferredStatus.updatedInput.message, /id=\S+:3 /);
     assert.equal(inferredStatus.updatedInput.mode, "queue");
-    assert.ok(call(" re=abcd1234:7 eta=2026-12-04T15:00Z", "status").updatedInput);
+    assert.ok(call(` re=${sampleMessageRef("a0000001", "7")} eta=2026-12-04T15:00Z`, "status").updatedInput);
     assert.equal(call(" re=other123:7 eta=2026-12-04T15:00Z", "status").permissionDecision, "deny");
-    assert.equal(call(" re=abcd1234:7 eta=2026-02-30T15:00Z", "status").permissionDecision, "deny");
-    assert.equal(call(" re=abcd1234:7 eta=2026-12-04T15:00Z eta=2026-12-04T16:00Z", "status").permissionDecision, "deny");
-    const resultWithBadEta = call(" re=abcd1234:7 eta=2026-02-30T15:00Z");
-    assert.match(resultWithBadEta.updatedInput.message, / re=abcd1234:7$/);
+    assert.equal(call(` re=${sampleMessageRef("a0000001", "7")} eta=2026-02-30T15:00Z`, "status").permissionDecision, "deny");
+    assert.equal(call(` re=${sampleMessageRef("a0000001", "7")} eta=2026-12-04T15:00Z eta=2026-12-04T16:00Z`, "status").permissionDecision, "deny");
+    const resultWithBadEta = call(` re=${sampleMessageRef("a0000001", "7")} eta=2026-02-30T15:00Z`);
+    assert.match(resultWithBadEta.updatedInput.message, new RegExp(String.raw` re=${sampleMessageRef("a0000001", "7")}$`));
     assert.match(resultWithBadEta.additionalContext, /valid UTC timestamp/);
-    for (const footer of ["", " re=none", " re=abcd1234", " re=abcd1234:", " re=ABCD1234:1",
-      " re=other123:1", " re=chief-thread-abcd1234:1", " re=abcd1234:+1", " re=abcd1234:0", " re=abcd1234:01",
-      " re=abcd1234:1.5", " re=abcd1234:1foo", " re=abcd1234:1 re=abcd1234:2", " re=abcd1234:1\nWrong position."]) {
+    for (const footer of ["", " re=none", " re=a0000001", " re=a0000001:", ` re=${sampleMessageRef("a0000002", "1")}`,
+      " re=other123:1", ` re=chief-thread-${sampleMessageRef("a0000001", "1")}`, " re=a0000001:+1", ` re=${sampleMessageRef("a0000001", "0")}`, ` re=${sampleMessageRef("a0000001", "01")}`,
+      ` re=${sampleMessageRef("a0000001", "1")}.5`, " re=a0000001:1foo", ` re=${sampleMessageRef("a0000001", "1")} re=${sampleMessageRef("a0000001", "2")}`, ` re=${sampleMessageRef("a0000001", "1")}\nWrong position.`]) {
       assert.equal(call(footer).permissionDecision, "deny", footer);
     }
     configureChief({ ...chief, environment: "env-1" });
-    assert.match(call(" re=abcd1234:7", "result", { environmentId: undefined }).updatedInput.message, /re=abcd1234:7$/);
+    assert.match(call(` re=${sampleMessageRef("a0000001", "7")}`, "result", { environmentId: undefined }).updatedInput.message, new RegExp(String.raw`re=${sampleMessageRef("a0000001", "7")}$`));
   });
 
   const BOT = "bot-github";
@@ -357,7 +359,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   const checkpointCommands = [
     " ostrom checkpoint add --kind status --summary 'Weekly status is ready' ",
     "ostrom checkpoint list --lane awb",
-    "ostrom checkpoint show chk_0123456789ab --json",
+    `ostrom checkpoint show ${["chk", "a0000007"].join("_")} --json`,
   ];
   const rejectedCheckpointCommands = [
     "ostrom checkpoint list && pwd",
@@ -819,18 +821,18 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   test("thread send footer is stamped from T3 identity", () => {
     const env = t3Env();
     const thread = env.T3CODE_THREAD_ID;
-    const first = send("Done.\n\n-- WB_MSG from=x/duhem-pm kind=result id=duhempm:1 re=89effeb3:2", env);
+    const first = send(`Done.\n\n-- WB_MSG from=x/duhem-pm kind=result id=duhempm:1 re=${sampleMessageRef("a0000003", "2")}`, env);
     assert.equal("permissionDecision" in first, false);
     const sent = (message) => message.match(/ sent=(\d{4}-\d\d-\d\dT\d\d:\d\dZ) /)?.[1];
     const firstSent = sent(first.updatedInput.message);
     assert.ok(Math.abs(Date.parse(firstSent) - Date.now()) < 120000);
     assert.deepEqual(first.updatedInput, {
       threadId: "peer", mode: "auto",
-      message: `Done.\n\n-- WB_MSG from=env-1/${thread} kind=result sent=${firstSent} id=74859825:1 re=89effeb3:2`,
+      message: `Done.\n\n-- WB_MSG from=env-1/${thread} kind=result sent=${firstSent} id=${sampleMessageRef("a0000004", "1")} re=${sampleMessageRef("a0000003", "2")}`,
     });
     const second = send("Decided.\n\n-- WB_MSG kind=decision sent=2000-01-01T00:00Z", env);
     assert.equal(second.updatedInput.message,
-      `Decided.\n\n-- WB_MSG from=env-1/${thread} kind=decision sent=${sent(second.updatedInput.message)} id=74859825:2 re=none`);
+      `Decided.\n\n-- WB_MSG from=env-1/${thread} kind=decision sent=${sent(second.updatedInput.message)} id=${sampleMessageRef("a0000004", "2")} re=none`);
     assert.notEqual(sent(second.updatedInput.message), "2000-01-01T00:00Z");
   });
 
@@ -844,7 +846,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     for (const tool of ["mcp__t3_code__t3_thread_send", "mcp__t3_code_direct__t3_thread_send"]) {
       assert.equal(post(tool, stamped).additionalContext, id);
     }
-    for (const message of ["Plain message", "Sent.\n-- WB_MSG kind=result id=74859825:1 re=none",
+    for (const message of ["Plain message", `Sent.\n-- WB_MSG kind=result id=${sampleMessageRef("a0000004", "1")} re=none`,
       `${stamped}\n-- WB_MSG kind=result`, stamped.replace("from=env-1/", "from=other/"),
       stamped.replace("from=", "from=extra from="), stamped.replace("sent=", "sent=extra sent="),
       stamped.replace(`id=${id}`, "id=foreign:1")]) {
@@ -857,21 +859,21 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   test("task goal survives stamping and correlated replies infer only one valid ETA", () => {
     const env = t3Env();
     const task = send("Please handle this.\n\n-- WB_MSG kind=task goal=weekly-42", env);
-    assert.match(task.updatedInput.message, /kind=task sent=\S+ id=74859825:1 re=none goal=weekly-42$/);
+    assert.match(task.updatedInput.message, new RegExp(String.raw`kind=task sent=\S+ id=${sampleMessageRef("a0000004", "1")} re=none goal=weekly-42$`));
     const legacy = send("Older task.\n\n-- WB_MSG kind=task", env);
     assert.match(legacy.updatedInput.message, /kind=task sent=\S+ id=\S+ re=none$/);
-    const reply = send("I will finish soon. ETA: 2026-12-04T14:00Z\n\n-- WB_MSG kind=status re=74859825:1 goal=weekly-42", env);
-    assert.match(reply.updatedInput.message, /kind=status sent=\S+ id=\S+ re=74859825:1 eta=2026-12-04T14:00Z$/);
+    const reply = send(`I will finish soon. ETA: 2026-12-04T14:00Z\n\n-- WB_MSG kind=status re=${sampleMessageRef("a0000004", "1")} goal=weekly-42`, env);
+    assert.match(reply.updatedInput.message, new RegExp(String.raw`kind=status sent=\S+ id=\S+ re=${sampleMessageRef("a0000004", "1")} eta=2026-12-04T14:00Z$`));
     assert.doesNotMatch(reply.updatedInput.message, /goal=/);
-    const noEta = send("Still working.\n\n-- WB_MSG kind=status re=74859825:1", env);
-    assert.match(noEta.updatedInput.message, / re=74859825:1$/);
+    const noEta = send(`Still working.\n\n-- WB_MSG kind=status re=${sampleMessageRef("a0000004", "1")}`, env);
+    assert.match(noEta.updatedInput.message, new RegExp(String.raw` re=${sampleMessageRef("a0000004", "1")}$`));
     assert.equal(noEta.additionalContext, undefined);
-    const ambiguous = send("ETA: 2026-12-04T14:00Z then ETA: 2026-12-04T15:00Z\n\n-- WB_MSG kind=result re=74859825:1", env);
-    assert.match(ambiguous.updatedInput.message, / re=74859825:1$/);
+    const ambiguous = send(`ETA: 2026-12-04T14:00Z then ETA: 2026-12-04T15:00Z\n\n-- WB_MSG kind=result re=${sampleMessageRef("a0000004", "1")}`, env);
+    assert.match(ambiguous.updatedInput.message, new RegExp(String.raw` re=${sampleMessageRef("a0000004", "1")}$`));
     assert.match(ambiguous.additionalContext, /could not add an ETA/);
-    const invalid = send("ETA: 2026-02-30T14:00Z\n\n-- WB_MSG kind=result re=74859825:1", env);
+    const invalid = send(`ETA: 2026-02-30T14:00Z\n\n-- WB_MSG kind=result re=${sampleMessageRef("a0000004", "1")}`, env);
     assert.match(invalid.additionalContext, /could not add an ETA/);
-    const authoredInvalid = send("Done.\n\n-- WB_MSG kind=result re=74859825:1 eta=2026-02-30T14:00Z", env);
+    const authoredInvalid = send(`Done.\n\n-- WB_MSG kind=result re=${sampleMessageRef("a0000004", "1")} eta=2026-02-30T14:00Z`, env);
     assert.doesNotMatch(authoredInvalid.updatedInput.message, / eta=/);
     assert.match(authoredInvalid.additionalContext, /valid UTC timestamp/);
   });
@@ -884,7 +886,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   });
 
   test("thread send seeds a hashed counter from a regular legacy file", (t) => {
-    const thread = "5f9a6b10-be25-429c-abb6-1ebd74859825";
+    const thread = "5f9a6b10-be25-429c-abb6-1ebda0000004";
     const env = t3Env(thread);
     const counter = counterPath(thread);
     const legacy = path.join(path.dirname(counter), thread + ".seq");
@@ -892,12 +894,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     fs.mkdirSync(path.dirname(counter), { recursive: true });
     fs.writeFileSync(legacy, "41");
     for (const sequence of [42, 43]) {
-      assert.match(send(message, env).updatedInput.message, new RegExp(`id=74859825:${sequence} `));
+      assert.match(send(message, env).updatedInput.message, new RegExp(`id=a0000004:${sequence} `));
       assert.equal(fs.readFileSync(counter, "utf8"), String(sequence));
     }
     assert.equal(fs.readFileSync(legacy, "utf8"), "41");
 
-    const linkedThread = "6f9a6b10-be25-429c-abb6-1ebd74859826";
+    const linkedThread = "6f9a6b10-be25-429c-abb6-1ebda0000005";
     const linkedLegacy = path.join(path.dirname(counter), linkedThread + ".seq");
     try {
       fs.symlinkSync(legacy, linkedLegacy, "file");
@@ -906,14 +908,14 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       t.diagnostic("File symlinks require additional privileges on this Windows host.");
       return;
     }
-    assert.match(send(message, t3Env(linkedThread)).updatedInput.message, /id=74859826:1 /);
+    assert.match(send(message, t3Env(linkedThread)).updatedInput.message, new RegExp(String.raw`id=${sampleMessageRef("a0000005", "1")} `));
     assert.equal(fs.readFileSync(counterPath(linkedThread), "utf8"), "1");
     assert.equal(fs.lstatSync(linkedLegacy).isSymbolicLink(), true);
     assert.equal(fs.readFileSync(legacy, "utf8"), "41");
   });
 
   test("thread send ignores legacy counters in a symlinked wbmsg directory", (t) => {
-    const thread = "thread-12345678";
+    const thread = "thread-a0000006";
     const counter = counterPath(thread);
     const target = path.join(directory, "other-counters");
     fs.mkdirSync(target);
@@ -926,13 +928,13 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const legacy = path.join(target, thread + ".seq");
     fs.writeFileSync(legacy, "41");
     const result = send("Done.\n-- WB_MSG kind=result", t3Env(thread));
-    assert.match(result.updatedInput.message, /id=12345678:1 /);
+    assert.match(result.updatedInput.message, new RegExp(String.raw`id=${sampleMessageRef("a0000006", "1")} `));
     assert.equal(fs.readFileSync(counter, "utf8"), "1");
     assert.equal(fs.readFileSync(legacy, "utf8"), "41");
   });
 
   test("thread send keeps distinct sequence files inside the counter directory", () => {
-    const threads = ["Thread-12345678", "thread-12345678", "thread/12345678", "thread_12345678", "..\\outside-12345678"];
+    const threads = ["Thread-a0000006", "thread-a0000006", "thread/a0000006", "thread_a0000006", "..\\outside-a0000006"];
     for (const thread of threads) {
       const env = t3Env(thread);
       assert.match(send("Done.\n-- WB_MSG kind=result", env).updatedInput.message, /id=\S+:1 /);
@@ -940,7 +942,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const entries = fs.readdirSync(path.join(directory, "wbmsg"));
     assert.equal(entries.length, threads.length);
     assert.ok(entries.every((entry) => /^[0-9a-f]{64}\.seq$/.test(entry)));
-    assert.ok(!fs.existsSync(path.join(directory, "outside-12345678.seq")));
+    assert.ok(!fs.existsSync(path.join(directory, "outside-a0000006.seq")));
   });
 
   test("thread send fails open without stamping while another process holds the counter lock", () => {
@@ -963,7 +965,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     fs.mkdirSync(counter + ".lock");
     fs.writeFileSync(path.join(counter + ".lock", "pid"), String(dead.pid));
     const result = send("Hi.\n\n-- WB_MSG kind=request", env);
-    assert.match(result.updatedInput.message, /id=74859825:1 /);
+    assert.match(result.updatedInput.message, new RegExp(String.raw`id=${sampleMessageRef("a0000004", "1")} `));
     assert.deepEqual(fs.readdirSync(path.dirname(counter)).sort(), [path.basename(counter)]);
   });
 
@@ -3034,12 +3036,17 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     test("Workers can read but cannot edit installed job sources, the bundle, or claims", () => {
       const home = path.join(directory, "home");
       const workerEnv = { ...env, HOME: home, USERPROFILE: home, T3CODE_THREAD_ID: writer };
-      const personal = path.join(home, ".agents/skills/workbench-personal");
+      const personal = path.join(home, ".agents/skills/example-workbench");
+      const operator = path.join(home, ".config/agent-workbench/operator.json");
+      bundle.personalPolicyPaths = ["workers.yml", "workers.d", "automations.yml", "automations.d"]
+        .map((file) => path.join(personal, file));
+      fs.writeFileSync(workers, JSON.stringify(bundle));
       const state = path.join(home, ".local/state/agent-workbench");
       const claims = path.join(state, "one-shot-claims");
       const shell = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine, Cwd: home } }, workerEnv);
       const expected = /cannot change the installed one-shot job policy/;
       for (const command of [
+        `printf x > ${shellQuote(operator)}`,
         `printf '{}\\n' > ${shellQuote(workers)}`, `tee ${shellQuote(workers)}`, `cp tmp ${shellQuote(workers)}`,
         "rm -rf ~/.local/state/agent-workbench/one-shot-claims/example-once",
         "rm -rf ~/.local/state/agent-workbench/*",
@@ -3058,8 +3065,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(antigravity(edit("write_to_file", path.join(personal, "workers.yml")), workerEnv).reason, expected);
       assert.match(antigravity({ name: "delete_file", args: { Path: claims } }, workerEnv).reason, expected);
 
-      for (const file of ["automations.yml", "workers.d/example.yml", "automations.d/example.yml"]) {
-        const target = path.join(personal, file);
+      for (const target of [operator, ...["automations.yml", "workers.d/example.yml", "automations.d/example.yml"]
+        .map((file) => path.join(personal, file))]) {
         assert.match(antigravity(edit("write_to_file", target), workerEnv).reason, expected);
         const command = `*** Begin Patch\n*** Add File: ${target}\n+content\n*** End Patch`;
         const result = run(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "apply_patch",
@@ -3072,7 +3079,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
 
     test("Worker policy writes resolve a directory link before POSIX parent traversal", (t) => {
       const home = path.join(directory, "home");
-      const nested = path.join(home, ".agents/skills/workbench-personal/workers.d/nested");
+      const nested = path.join(home, ".agents/skills/example-workbench/workers.d/nested");
       const alias = path.join(directory, "linked-directory");
       fs.mkdirSync(nested, { recursive: true });
       try {
@@ -3088,7 +3095,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
 
     test("Worker policy writes resolve a dangling file link", (t) => {
       const home = path.join(directory, "home");
-      const target = path.join(home, ".agents/skills/workbench-personal/automations.d/new.yml");
+      const target = path.join(home, ".agents/skills/example-workbench/automations.d/new.yml");
       const alias = path.join(directory, "linked-file");
       fs.mkdirSync(path.dirname(target), { recursive: true });
       try {
@@ -3510,14 +3517,14 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   });
 
   test("Antigravity overwrites only the message for a stampable T3 send", () => {
-    const env = t3Env("thread-12345678");
+    const env = t3Env("thread-a0000006");
     const send = (message, hookEnv) => antigravity({ name: "mcp_t3-code_t3_thread_send", args: {
       threadId: "peer", mode: "auto", message, toolSummary: "Sending an update",
     } }, hookEnv);
     const message = "Done.\n-- WB_MSG kind=result re=previous";
     const result = send(message, env);
     assert.match(result.overwrite.message,
-      /^Done\.\n-- WB_MSG from=env-1\/thread-12345678 kind=result sent=\S+ id=12345678:1 re=previous$/);
+      new RegExp(String.raw`^Done\.\n-- WB_MSG from=env-1\/thread-a0000006 kind=result sent=\S+ id=${sampleMessageRef("a0000006", "1")} re=previous$`));
     assert.deepEqual(result, { decision: "allow", overwrite: { message: result.overwrite.message } });
     assert.deepEqual(send("No footer.", env), { decision: "allow" });
     assert.deepEqual(send(message, { ...env, T3CODE_THREAD_ID: "" }), { decision: "allow" });
@@ -4426,7 +4433,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
 
     test("share downloads obey normal Worker protections for explicit and default destinations", { skip: windows }, () => {
       const staging = shareStaging();
-      const protectedCwd = path.join(directory, ".agents/skills/workbench-personal/automations.d");
+      const protectedCwd = path.join(directory, ".agents/skills/example-workbench/automations.d");
       fs.mkdirSync(protectedCwd, { recursive: true });
       const protectedFile = path.join(protectedCwd, "new.yml");
       const runShare = (cmd, workdir = staging) => event("PreToolUse", "writer", {
@@ -4993,7 +5000,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           tool_input: { threadId: "peer", message: "Hi.\n\n-- WB_MSG kind=request" },
         }, env);
         assert.equal(result.permissionDecision, "allow");
-        assert.match(result.updatedInput.message, /^Hi\.\n\n-- WB_MSG from=env-1\/.* kind=request sent=\d{4}-\d\d-\d\dT\d\d:\d\dZ id=74859825:\d+ re=none$/);
+        assert.match(result.updatedInput.message, /^Hi\.\n\n-- WB_MSG from=env-1\/.* kind=request sent=\d{4}-\d\d-\d\dT\d\d:\d\dZ id=a0000004:\d+ re=none$/);
       }
     });
 

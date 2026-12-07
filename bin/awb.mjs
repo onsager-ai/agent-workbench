@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { homeEnvironment, NOT_INSTALLED, npmInvocation, shellSplit } from "../skills/workbench-setup/scripts/cli.mjs";
+import { homeEnvironment, NOT_INSTALLED, npmInvocation, readOperatorConfig, shellSplit } from "../skills/workbench-setup/scripts/cli.mjs";
 import { runPrune } from "../skills/workbench-setup/scripts/prune.mjs";
 import { runOps } from "../skills/workbench-setup/scripts/ops.mjs";
 import { runEscalate } from "../skills/workbench-setup/scripts/escalate.mjs";
@@ -140,6 +140,13 @@ if (command === "setup") {
     console.error("awb: --skills-cmd must name a command");
     process.exit(2);
   }
+  let personal;
+  try {
+    ({ personalSkill: personal } = readOperatorConfig(home));
+  } catch (error) {
+    console.error(`awb: ${error.message}`);
+    process.exit(1);
+  }
   const [skills, ...prefix] = skillArgs;
   const env = homeEnvironment(home);
   if (home !== realHome) delete env.XDG_STATE_HOME;
@@ -149,11 +156,10 @@ if (command === "setup") {
     "-a", "claude-code", "--skill", "*", "-y",
   ]);
   if (result !== 0) process.exit(result);
-  const personal = "workbench-personal";
   const lock = env.XDG_STATE_HOME
     ? path.join(env.XDG_STATE_HOME, "skills", ".skill-lock.json")
     : path.join(home, ".agents", ".skill-lock.json");
-  if (pathExists(path.join(home, ".agents", "skills", personal)) && hasLockedPersonalSkill(lock, personal)) {
+  if (personal && pathExists(path.join(home, ".agents", "skills", personal)) && hasLockedPersonalSkill(lock, personal)) {
     const updateResult = runSkills(["update", personal, "-g", "-y"]);
     if (updateResult !== 0) process.exit(updateResult);
   }

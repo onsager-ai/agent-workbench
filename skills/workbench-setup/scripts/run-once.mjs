@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { workbenchStateDir } from "./cli.mjs";
+import { readOperatorConfig, workbenchStateDir } from "./cli.mjs";
 import { isRunOnceHelp, runOnceHelp } from "./ops.mjs";
 
 const JOB_ID = /^[a-z][a-z0-9-]{0,63}$/;
@@ -15,7 +15,11 @@ const absolutePath = (value) => validArgument(value) && path.isAbsolute(value);
 const exactText = (value, pattern) => typeof value === "string" && value === value.trim() && pattern.test(value);
 const modulePath = fileURLToPath(import.meta.url);
 const thermal = fileURLToPath(new URL("./thermal", import.meta.url));
-const thermalHosts = new Set(["hp-code-1", "hp-code-2"]);
+function thermalGateRequired(home, host) {
+  const { thermalHosts } = readOperatorConfig(home);
+  if (!thermalHosts) throw new Error("set thermalHosts in operator.json before running one-shot jobs");
+  return thermalHosts.includes(host);
+}
 
 export function validOneShotJob(job) {
   if (!job || !exactText(job.id, JOB_ID) || !exactText(job.host, SHORT_HOST) ||
@@ -76,6 +80,12 @@ export async function runOnce(id, home, { launch = spawnSync, host = shortHost()
     console.error("awb ops run-once: no active job for this host and T3 Worker");
     return 1;
   }
+  try {
+    thermalGateRequired(home, job.host);
+  } catch (error) {
+    console.error(`awb ops run-once: ${error.message}`);
+    return 1;
+  }
   const claims = path.join(state, "one-shot-claims");
   try {
     fs.mkdirSync(claims, { recursive: true, mode: 0o700 });
@@ -115,7 +125,7 @@ function runInCgroup(encoded, home, afterThermal = false) {
   delete env.THERMAL_SYSFS;
   delete env.THERMAL_SETTLE_SECONDS;
   // Repeat the expiry and cgroup checks after the thermal gate's admission wait.
-  const argv = thermalHosts.has(job.host) && !afterThermal
+  const argv = thermalGateRequired(home, job.host) && !afterThermal
     ? ["/bin/sh", thermal, "gate", "--max-seconds", String(job.timeout_s), "--",
       process.execPath, modulePath, "--after-thermal", encoded, home]
     : job.argv;

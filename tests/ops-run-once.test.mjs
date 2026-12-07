@@ -17,6 +17,9 @@ function fixture(t) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "awb-once-")));
   const state = path.join(home, ".local/state/agent-workbench");
   fs.mkdirSync(state, { recursive: true });
+  const operatorConfig = path.join(home, ".config/agent-workbench/operator.json");
+  fs.mkdirSync(path.dirname(operatorConfig), { recursive: true });
+  fs.writeFileSync(operatorConfig, JSON.stringify({ thermalHosts: [] }));
   const t3 = path.join(home, "t3", "userdata");
   fs.mkdirSync(t3, { recursive: true });
   const db = new DatabaseSync(path.join(t3, "statev2.sqlite"));
@@ -48,7 +51,7 @@ function fixture(t) {
     },
   }));
   install();
-  return { home, state, job, install };
+  return { home, state, job, install, operatorConfig };
 }
 
 test("run-once help works on all platforms", (t) => {
@@ -94,6 +97,14 @@ test("a one-shot claim wins once, even with concurrent calls and a failed start"
   assert.deepEqual(statuses.sort(), [1, 7]);
   assert.equal(await runOnce(job.id, home, { launch }), 1);
   assert.equal(starts, 1);
+});
+
+test("missing thermal policy refuses the registered job before consuming its claim", linuxOnly, async (t) => {
+  const { home, state, job, operatorConfig } = fixture(t);
+  fs.unlinkSync(operatorConfig);
+  const launch = () => assert.fail("job without configured thermal policy reached systemd");
+  assert.equal(await runOnce(job.id, home, { launch }), 1);
+  assert.equal(fs.existsSync(path.join(state, "one-shot-claims")), false);
 });
 
 test("wrong parent, read-only and missing Workers, host mismatch, and expiry never reach systemd", linuxOnly, async (t) => {

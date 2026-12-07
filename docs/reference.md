@@ -256,7 +256,7 @@ Limits: This gate is a cooperative guardrail for agents that follow these rules,
 
 ### Neutral profile for provider switching
 
-For a gateway or CC Switch setup, copy this profile into `~/.agents/skills/workbench-personal/workers.yml` or `~/.config/agent-workbench/workers.yml`. If the file already has a `profiles` mapping, add `neutral` under it.
+For a gateway or CC Switch setup, copy this profile into `~/.agents/skills/example-workbench/workers.yml` or `~/.config/agent-workbench/workers.yml`. If the file already has a `profiles` mapping, add `neutral` under it.
 
 ```yaml
 profiles:
@@ -368,15 +368,15 @@ The installed launcher requires Linux with a systemd user manager that supports 
 
 Expiry applies before the job is accepted and before the registered executable starts, including after a thermal admission wait. An accepted job is claimed once on that host before systemd starts. A failed start or timeout consumes the claim. Check the command output and systemd journal, then register a new approved ID if a retry is needed. Keep the original claim under `~/.local/state/agent-workbench/one-shot-claims/`.
 
-The hook blocks ordinary Worker edits to the installed policy sources, bundle, and one-shot claims. This is a Workbench workflow control for normal hooked calls. A process with the same OS account can modify the user's installed files, state, or environment.
+The hook blocks ordinary Worker edits to the operator configuration, installed policy sources, bundle, and one-shot claims. This is a Workbench workflow control for normal hooked calls. A process with the same OS account can modify the user's installed files, state, or environment.
 
 ## Personal configuration across machines
 
-Create your own repo with `skills/workbench-personal/SKILL.md` and optional `workers.yml` and `AGENTS.md` in that directory. The skill needs name and description frontmatter:
+Create your own repo with `skills/example-workbench/SKILL.md` and optional `workers.yml` and `AGENTS.md` in that directory. The skill needs name and description frontmatter:
 
 ```yaml
 ---
-name: workbench-personal
+name: example-workbench
 description: Personal Worker overrides and instructions.
 ---
 ```
@@ -388,7 +388,18 @@ npx skills add <you>/<repo> -g -a codex -a claude-code -y
 awb install
 ```
 
-Private repos work through `gh` authentication or SSH. To change shared personal settings, edit the package, push, and run `awb update` on each machine. Worker configuration layers distributed defaults, `~/.agents/skills/workbench-personal/workers.yml`, then `~/.config/agent-workbench/workers.yml` (or the absolute `$XDG_CONFIG_HOME` equivalent); the last file remains for machine-specific settings and overrides the package.
+Before the first `awb install`, create `~/.config/agent-workbench/operator.json` in the selected home with the installed skill name. Keep the file private and provision it before upgrading an existing personal installation. This path is fixed so setup and the systemd job runner read the same file.
+
+```json
+{
+  "personalSkill": "example-workbench",
+  "thermalHosts": ["example-build-host"]
+}
+```
+
+Omit `personalSkill` for an installation without a personal skill. Before using one-shot jobs, set `thermalHosts` to the short hostnames that require the thermal gate. Use an empty array when no registered hosts require it.
+
+Private repos work through `gh` authentication or SSH. To change shared personal settings, edit the package, push, and run `awb update` on each machine. Worker configuration layers distributed defaults, `~/.agents/skills/example-workbench/workers.yml`, then `~/.config/agent-workbench/workers.yml` (or the absolute `$XDG_CONFIG_HOME` equivalent); the last file remains for machine-specific settings and overrides the package.
 
 Use an optional `workers.d/` directory in the personal skill to keep entries in separate `.yml` files. Each fragment accepts only `policy.schedules`, `policy.manager_threads`, and `policy.manager_model_pairs`, plus an optional `version: 2`. Setup appends entries to the personal lists in filename order before applying machine-specific overrides. Duplicate thread IDs, exact thread and model pairs, and schedules with the same task ID or thread and name fail validation. Run `awb install` after a local edit or `awb update` to fetch and apply edits from the personal package.
 
@@ -504,7 +515,7 @@ Get verifies the SHA-256 stored in the object's R2 metadata to detect corruption
 ```sh
 # Reapply already distributed public assets (idempotent).
 awb install
-# Update this repository's installed skills and workbench-personal, then apply setup.
+# Update this repository's installed skills and example-workbench, then apply setup.
 awb update
 # Inspect hashes, versions, native paths, managed edits and masking overrides.
 awb status [--json]
@@ -527,7 +538,7 @@ awb prune --apply
 
 `lanes` makes one `gh pr list` call for up to 100 of your open PRs. It shows the check rollup for each head without required-check metadata. The displayed age is the time since the PR was last updated. Worktrees match same-repository PRs by branch name and count commits ahead of the matching `origin` branch, or `origin/HEAD` when there is no remote branch. Worktrees still appear if GitHub is unavailable. Semon ASI will supply Worker state and session stats.
 
-`update` reads native version-3 skills lock ownership (`~/.agents/.skill-lock.json`, or `$XDG_STATE_HOME/skills/.skill-lock.json` when configured) and delegates to `skills@1.7.4 update` with this repository's installed skill names plus `workbench-personal` when present in the lock, regardless of its source. Owned lock entries whose skill directory under `~/.agents/skills` is gone (skills removed upstream and deleted locally) are dropped from the lock first, so the native update stops warning about them. A failed native update leaves global instruction files unchanged. Updates honor the installed native skill source/ref metadata. `npx skills update -g -y` remains available for ordinary updates across all skills; use `awb install` afterward to apply any newly distributed instruction template.
+`update` reads native version-3 skills lock ownership (`~/.agents/.skill-lock.json`, or `$XDG_STATE_HOME/skills/.skill-lock.json` when configured) and delegates to `skills@1.7.4 update` with this repository's installed skill names plus the configured personal skill when present in the lock, regardless of its source. Owned lock entries whose skill directory under `~/.agents/skills` is gone (skills removed upstream and deleted locally) are dropped from the lock first, so the native update stops warning about them. A failed native update leaves global instruction files unchanged. Updates honor the installed native skill source/ref metadata. `npx skills update -g -y` remains available for ordinary updates across all skills; use `awb install` afterward to apply any newly distributed instruction template.
 
 `awb update` and `awb setup` refresh the installed personal skill before validating Worker configuration. This lets you recover from a bad installed `workers.yml` by pushing a corrected personal package and rerunning either command. Like its `skills add` step, `awb setup` refreshes the personal skill without the symlink and ownership checks that `awb update` runs before fetching, so rerun `awb setup` if the refresh fails.
 

@@ -8,6 +8,36 @@ export const NOT_INSTALLED = "not installed; run awb setup (or npx @onsager/awb 
 
 export const workbenchStateDir = (home) => path.resolve(home, ".local/state/agent-workbench");
 
+export const operatorConfigPath = (home) => path.join(home, ".config/agent-workbench/operator.json");
+
+export function readOperatorConfig(home) {
+  const file = operatorConfigPath(home);
+  let config;
+  try {
+    const info = fs.lstatSync(file);
+    if (!info.isFile() || (process.getuid && info.uid !== process.getuid())) {
+      throw new Conflict("operator.json must be a regular file owned by the current user");
+    }
+    config = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT") return {};
+    if (error instanceof Conflict) throw error;
+    throw new Conflict("cannot read operator.json as JSON");
+  }
+  if (!config || typeof config !== "object" || Array.isArray(config)) {
+    throw new Conflict("operator.json must contain a JSON object");
+  }
+  if (config.personalSkill !== undefined &&
+      (typeof config.personalSkill !== "string" || !/^[a-z0-9][a-z0-9-]*$/.test(config.personalSkill))) {
+    throw new Conflict("operator.json personalSkill must be a lowercase skill name");
+  }
+  if (config.thermalHosts !== undefined && (!Array.isArray(config.thermalHosts) ||
+      config.thermalHosts.some((host) => typeof host !== "string" || !/^[a-z0-9][a-z0-9-]*$/.test(host)))) {
+    throw new Conflict("operator.json thermalHosts must be a list of short hostnames");
+  }
+  return config;
+}
+
 export function npmInvocation(command, args) {
   if (!windows || (command !== "npm" && command !== "npx")) return [command, args];
   // Node's Windows distribution ships npm and npx beside node.exe as batch shims.

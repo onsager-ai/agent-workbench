@@ -11,7 +11,7 @@ import { isDeepStrictEqual } from "node:util";
 import { runOps, opsHelp } from "./ops.mjs";
 import { runOnceCommand, validOneShotJob } from "./run-once.mjs";
 import { showLanes } from "./lanes.mjs";
-import { Conflict, homeEnvironment, NOT_INSTALLED, npmInvocation, runFixedCommand, shellSplit, whichAll, workbenchStateDir } from "./cli.mjs";
+import { Conflict, homeEnvironment, NOT_INSTALLED, npmInvocation, operatorConfigPath, readOperatorConfig, runFixedCommand, shellSplit, whichAll, workbenchStateDir } from "./cli.mjs";
 import { runPrune } from "./prune.mjs";
 import { escalateHelp, runEscalate } from "./escalate.mjs";
 import { runShare, shareHelp } from "./share.mjs";
@@ -1217,10 +1217,15 @@ export class Setup {
     this.codexSettings = at(".codex/config.toml");
     this.codexHooks = at(".codex/hooks.json");
     this.models = path.join(orchestration, "workers.yml");
-    this.personal = at(".agents/skills/workbench-personal");
-    this.personalWorkers = path.join(this.personal, "workers.yml");
-    this.personalWorkersDir = path.join(this.personal, "workers.d");
-    this.personalInstructions = path.join(this.personal, "AGENTS.md");
+    const operatorFile = operatorConfigPath(this.home);
+    if (present(operatorFile)) inspect(operatorFile, this.home);
+    this.personalName = readOperatorConfig(this.home).personalSkill;
+    if (this.personalName) {
+      this.personal = at(".agents", "skills", this.personalName);
+      this.personalWorkers = path.join(this.personal, "workers.yml");
+      this.personalWorkersDir = path.join(this.personal, "workers.d");
+      this.personalInstructions = path.join(this.personal, "AGENTS.md");
+    }
     this.gemini = at(".gemini/AGENTS.md");
     this.workersPath = path.join(this.root, "workers.json");
     this.worker = path.join(orchestration, "references/worker.md");
@@ -1291,6 +1296,7 @@ export class Setup {
   }
 
   personalWorkerFragments() {
+    if (!this.personalWorkersDir) return [];
     inspect(this.personalWorkersDir, this.home, { directory: true });
     if (!present(this.personalWorkersDir)) return [];
     const files = fs.readdirSync(this.personalWorkersDir, { withFileTypes: true })
@@ -1302,14 +1308,17 @@ export class Setup {
 
   workersBundle({ config = true, fragments } = {}) {
     inspect(this.models, this.home);
-    inspect(this.personalWorkers, this.home);
+    if (this.personalWorkers) inspect(this.personalWorkers, this.home);
     if (present(this.override)) {
       inspect(this.override, isRelativeTo(this.override, this.home) ? this.home : path.dirname(this.override));
     }
     if (!config || !present(this.models)) return null;
-    return workerBundle(this.models, [this.override], this.home, {
+    const bundle = workerBundle(this.models, [this.override], this.home, {
       personal: this.personalWorkers, fragments: fragments ?? this.personalWorkerFragments(),
     });
+    bundle.personalPolicyPaths = this.personal ? [this.personalWorkers, this.personalWorkersDir,
+      path.join(this.personal, "automations.yml"), path.join(this.personal, "automations.d")] : [];
+    return bundle;
   }
 
   resolvedWorkersDrift(state, current) {
@@ -2057,11 +2066,16 @@ export class Setup {
       const template = read(this.template);
       utf8(template);
       if (MARKERS.some((marker) => template.includes(marker))) throw new Conflict("template must not contain managed markers; remove those markers from the distributed template");
-      inspect(this.personal, this.home, { directory: true });
-      inspect(this.personalInstructions, this.home);
-      const personal = read(this.personalInstructions);
-      utf8(personal);
-      if (MARKERS.some((marker) => personal.includes(marker))) throw new Conflict("personal instructions must not contain managed markers; remove those markers from the personal instructions file");
+      if (!this.personal && state?.personal_files.length && !status) {
+        throw new Conflict("set personalSkill in operator.json before refreshing the installed personal configuration");
+      }
+      if (this.personal) {
+        inspect(this.personal, this.home, { directory: true });
+        inspect(this.personalInstructions, this.home);
+        const personal = read(this.personalInstructions);
+        utf8(personal);
+        if (MARKERS.some((marker) => personal.includes(marker))) throw new Conflict("personal instructions must not contain managed markers; remove those markers from the personal instructions file");
+      }
     }
     return [state, block, private_];
   }
@@ -2634,7 +2648,7 @@ export class Setup {
     if (!present(lockFile)) throw new Conflict("native skills lock is missing; install global skills first, then rerun awb update");
     let names;
     let native;
-    const personalName = path.basename(this.personal);
+    const personalName = this.personalName;
     try {
       native = JSON.parse(utf8(read(lockFile)));
       const skills = native.skills;

@@ -166,8 +166,15 @@ class Fixture {
     return path.join(this.home, ".codex/hooks.json");
   }
 
+  get operatorConfig() {
+    return path.join(this.home, ".config/agent-workbench/operator.json");
+  }
+
   personalFile(name = "AGENTS.md") {
-    return path.join(this.home, ".agents/skills/workbench-personal", name);
+    if (!fs.existsSync(this.operatorConfig)) {
+      this.write(this.operatorConfig, JSON.stringify({ personalSkill: "example-workbench" }));
+    }
+    return path.join(this.home, ".agents/skills/example-workbench", name);
   }
 }
 
@@ -707,6 +714,26 @@ describe("workbench setup", () => {
     assert.deepEqual(read(f.codex), read(f.shared));
   });
 
+  test("the selected home configures personal policy and losing it preserves the installed policy", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const personal = path.join(f.home, ".agents/skills/custom-profile");
+    f.write(f.operatorConfig, JSON.stringify({ personalSkill: "custom-profile" }));
+    f.write(path.join(personal, "workers.yml"), "defaults: {timeout_s: 800}\n");
+    f.run("install", [], true, { XDG_CONFIG_HOME: path.join(f.temporary, "different-config") });
+    const workers = path.join(f.state, "workers.json");
+    const bundle = f.json(workers);
+    assert.equal(bundle.base.defaults.timeout_s, 800);
+    assert.deepEqual(bundle.personalPolicyPaths, ["workers.yml", "workers.d", "automations.yml", "automations.d"]
+      .map((name) => path.join(personal, name)));
+    fs.unlinkSync(f.operatorConfig);
+    const before = f.snapshot();
+    for (const command of ["install", "update"]) {
+      assert.match(f.run(command, [], false).stderr, /set personalSkill in operator.json/);
+    }
+    assert.deepEqual(f.snapshot(), before);
+  });
+
   test("personal block removed with file or package", () => {
     for (const removePackage of [false, true]) {
       const f = new Fixture();
@@ -1043,7 +1070,7 @@ describe("workbench setup", () => {
       f.nativeLock();
       const lockPath = path.join(f.home, ".agents/.skill-lock.json");
       const lock = f.json(lockPath);
-      lock.skills["workbench-personal"] = { source: "private/personal", sourceType: "git" };
+      lock.skills["example-workbench"] = { source: "private/personal", sourceType: "git" };
       fs.writeFileSync(lockPath, JSON.stringify(lock));
       const log = path.join(f.home, "calls.json");
       const personal = f.personalFile("workers.yml");
@@ -1054,7 +1081,7 @@ describe("workbench setup", () => {
         (repaired ? `fs.writeFileSync(${JSON.stringify(personal)}, "defaults: {timeout_s: 800}\\n");\n` : ""));
       const before = read(path.join(f.state, "workers.json"));
       const result = f.run("update", ["--skills-cmd", command], repaired);
-      assert.deepEqual(f.json(log), ["update", "host-ops", "workbench-personal", "workbench-setup", "-g", "-y"]);
+      assert.deepEqual(f.json(log), ["update", "host-ops", "example-workbench", "workbench-setup", "-g", "-y"]);
       if (repaired) {
         assert.equal(f.json(path.join(f.state, "workers.json")).base.defaults.timeout_s, 800);
       } else {
@@ -1526,7 +1553,7 @@ describe("workbench setup", () => {
     f.nativeLock();
     const lockPath = path.join(f.home, ".agents/.skill-lock.json");
     const lock = f.json(lockPath);
-    lock.skills["workbench-personal"] = { source: "private/personal", sourceType: "git" };
+    lock.skills["example-workbench"] = { source: "private/personal", sourceType: "git" };
     f.write(lockPath, JSON.stringify(lock));
     const command = f.fakeCommand('import fs from "node:fs";\n' +
       `fs.writeFileSync(${JSON.stringify(fragment)}, ${JSON.stringify(config("example-refreshed"))});\n`);
