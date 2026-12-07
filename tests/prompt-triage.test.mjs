@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { advisePrompt } from "../skills/workbench-setup/scripts/prompt-triage.mjs";
 import { launcherName, runLauncher, windows } from "./fixtures/executables.mjs";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
@@ -25,6 +26,31 @@ const footer = (kind = "status") =>
 const prompt = (start = SAME, body = STATUS, end = footer()) => `${start}\n\n${body}\n\n${end}`;
 const guard = (reason) => `awb triage: keep (guard: ${reason})`;
 const CANDIDATE = "awb triage: drop-candidate";
+
+test("WB_MSG attribution fields preserve triage decisions and message IDs", (t) => {
+  const stateDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "awb-triage-attribution-"));
+  t.after(() => fs.rmSync(stateDirectory, { recursive: true, force: true }));
+  const advise = (end) => advisePrompt(prompt(SAME, STATUS, end), { stateDirectory });
+  const signature = ` sig_v=1 kid=ed25519-${"a".repeat(64)} sig=${"b".repeat(86)}`;
+  const metadata = " eta=2026-11-25T06:40Z goal=example-goal";
+  for (const [kind, expected] of [["status", CANDIDATE], ["result", guard("protected-kind")]]) {
+    const stamped = footer(kind) + metadata;
+    assert.equal(advise(stamped), expected);
+    assert.equal(advise(stamped + signature), expected);
+  }
+  for (const end of [footer() + signature + " sig=duplicate", footer() + metadata + " goal=duplicate",
+    footer() + signature + " unknown=field", footer().replace(/ re=\S+/, "") + signature]) {
+    assert.equal(advise(end), guard("no-valid-footer"));
+  }
+  const audit = path.join(stateDirectory, "prompt-triage");
+  const rows = fs.readdirSync(audit).sort()
+    .flatMap((file) => fs.readFileSync(path.join(audit, file), "utf8").trim().split("\n").map(JSON.parse));
+  assert.deepEqual(rows.map(({ message_id, action, reason }) => [message_id, action, reason]), [
+    ...Array(2).fill([MESSAGE_ID, "drop-candidate", null]),
+    ...Array(2).fill([MESSAGE_ID, "keep", "protected-kind"]),
+    ...Array(4).fill([null, "keep", "no-valid-footer"]),
+  ]);
+});
 
 function fixture(t) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "awb-triage-")));

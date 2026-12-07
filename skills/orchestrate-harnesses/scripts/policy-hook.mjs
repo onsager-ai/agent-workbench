@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { denialLane, denialModel } from "./denial-metadata.mjs";
+import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
@@ -2847,6 +2848,24 @@ async function main() {
         } else if (queueInbox && input.mode !== "queue") updated = sendInput;
       } catch (error) {
         if (!queueInbox) throw error;
+      }
+      if (updated && needsStamp && target && mainLoop && !workerContext && event.agent_id == null &&
+          caller?.relationship !== "subagent" &&
+          identity?.[1] && identity[1] === sender[1] &&
+          (input.environmentId === undefined || explicitSendEnvironment(input))) {
+        const footer = readFooter(updated.message);
+        if (footer?.final) {
+          updated.message = await shadowSignWbMsg(updated.message, {
+            stateDirectory: policyStateDirectory(),
+            harness: host,
+            sender,
+            recipient: [explicitSendEnvironment(input) || identity[0], target],
+            footerEnd: footer.match.index + footer.match[0].length,
+            observeCaller: () => host === "claude"
+              ? t3Thread(event.session_id, { sessionDriver: "claudeAgent" })
+              : caller,
+          });
+        }
       }
       if (updated && wrappedSend) {
         const overwrite = wrappedSend.wrap(updated);

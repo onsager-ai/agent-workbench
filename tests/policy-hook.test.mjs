@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, verify } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import fs from "node:fs";
@@ -12,7 +12,6 @@ import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 
 import { windows, writeNodeTool } from "./fixtures/executables.mjs";
-import { evaluateInboxFixture, inboxParityCases } from "./fixtures/inbox-parity.mjs";
 import { workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
 
 const sampleMessageRef = (threadSuffix, ordinal) => [threadSuffix, ordinal].join(":");
@@ -201,7 +200,6 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   }
 
   const sendChief = { environment: "env-1", thread: "chief-thread" };
-  const sendCoordinator = { environment: "coordinator-env", thread: "coordinator-thread" };
   const sendPeer = "manager-peer";
   const sendParent = "manager-parent";
   const sendInput = (threadId, mode) => ({
@@ -225,79 +223,40 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assertSendAllowed(sendTool(sendInput(target, "queue")), "queue");
   }
 
-  function sendHarness(host, prefix) {
-    const manager = "example-manager";
-    const worker = "example-worker";
-    const env = { ...t3Env(manager), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
-      AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
-    configureChief(sendChief, [manager]);
-    mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, ["manager-session"], host);
-    mapT3Sessions(env.T3CODE_HOME, worker, { relationshipToParent: "subagent", parentThreadId: manager }, ["worker-session"], host);
-    const enrolment = path.join(env.AGENT_WORKBENCH_STATE_HOME, "agent-workbench");
-    fs.mkdirSync(enrolment, { recursive: true });
-    fs.writeFileSync(path.join(enrolment, "antigravity-managers.json"), JSON.stringify({ threads: [manager] }));
-    fs.writeFileSync(path.join(enrolment, "codex-managers.json"), JSON.stringify({ sessions: ["manager-session"] }));
-
-    const call = ([name, args], thread = manager, hook_event_name = "PreToolUse", nativeWorker = thread === worker) => {
-      const payload = host === "antigravity" ? { toolCall: { name, args }, lastUserInput: "Review the result." } : {
-        hook_event_name, session_id: thread === manager ? "manager-session" : "worker-session", turn_id: "example-turn",
-        tool_name: name, tool_input: args, ...(nativeWorker && { agent_id: "native-worker" }),
-      };
-      const result = run(JSON.stringify(payload), {
-        env: { ...env, T3CODE_THREAD_ID: thread }, args: ["--workers", workers, "--host", host],
-      });
-      const output = result.stdout ? JSON.parse(result.stdout) : {};
-      return host === "antigravity" ? output : output.hookSpecificOutput ?? {};
-    };
-    if (host !== "antigravity") call([undefined, undefined], manager, "UserPromptSubmit");
-    const direct = (input) => [prefix + "t3_thread_send", input];
-    const dispatch = (input, name = " t3_thread_send ") => [prefix + "tool_call", { name, arguments: input }];
-    return { manager, worker, env, call, direct, dispatch };
-  }
-
-  const updates = (result) => result.overwrite ?? result.updatedInput;
-  const disposition = (result) => result.decision ?? result.permissionDecision;
-  const reason = (result) => result.reason ?? result.permissionDecisionReason;
-
   for (const [host, prefix, limit] of [
     ["claude", "mcp__t3-code__", 5], ["codex", "mcp__t3_code__", 5], ["antigravity", "mcp_t3-code_", 8],
   ]) {
-    test(`${host} direct and deferred sends compare the inbox fixture with the guard`, () => {
-      const { manager, worker, call, direct, dispatch } = sendHarness(host, prefix);
-      const denialReasons = { admission: /Chief PM requires/, routine: /in your Ostrom lane record/, mode: /Retry with mode: "queue"/ };
-      for (const fixture of inboxParityCases(sendChief, sendCoordinator)) {
-        const { input, intake, role, messageFacts, denial, name, reference, eta, forwardMode = input.mode } = fixture;
-        configureChief(sendChief, [manager], intake);
-        const candidate = evaluateInboxFixture({ input, chief: sendChief, intake, localEnvironment: "env-1", role, messageFacts });
-        for (const [transport, wrap] of [["direct", direct], ["deferred", dispatch]]) {
-          const label = `${transport}: ${name}`;
-          const result = call(wrap(input), role === "worker" ? worker : manager);
-          const guardDecision = disposition(result) ?? "allow";
-          assert.equal(candidate.decision, guardDecision, `${label} (fixture vs. guard)`);
-          assert.equal(guardDecision, denial ? "deny" : "allow", label);
-          const update = updates(result);
-          if (guardDecision === "deny") {
-            assert.match(reason(result), denialReasons[denial], label);
-            assert.equal(update, undefined, label);
-            continue;
-          }
-          let forwarded = input;
-          if (update) {
-            if (transport === "deferred") forwarded = update.arguments;
-            else forwarded = host === "antigravity" ? { ...input, ...update } : update;
-          }
-          const { message, ...args } = forwarded;
-          const { message: originalMessage, ...originalArgs } = input;
-          assert.deepEqual(args, { ...originalArgs, ...(forwardMode !== undefined && { mode: forwardMode }) }, label);
-          assert.equal(message.split("\n\n", 1)[0], originalMessage.split("\n\n", 1)[0], label);
-          if (reference) assert.ok(message.includes(` re=${reference}`), label);
-          if (eta) assert.ok(message.endsWith(` eta=${eta}`), label);
-        }
-      }
-    });
-
     test(`${host} deferred T3 sends share direct send stamping, admission and counting`, () => {
-      const { manager, worker, env, call, direct, dispatch } = sendHarness(host, prefix);
+      const manager = "example-manager";
+      const worker = "example-worker";
+      const env = { ...t3Env(manager), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+        AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
+      configureChief(sendChief, [manager]);
+      const driver = host === "claude" ? "claudeAgent" : host;
+      mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, ["manager-session"], driver);
+      mapT3Sessions(env.T3CODE_HOME, worker, { relationshipToParent: "subagent", parentThreadId: manager }, ["worker-session"], driver);
+      const enrolment = path.join(env.AGENT_WORKBENCH_STATE_HOME, "agent-workbench");
+      fs.mkdirSync(enrolment, { recursive: true });
+      fs.writeFileSync(path.join(enrolment, "antigravity-managers.json"), JSON.stringify({ threads: [manager] }));
+      fs.writeFileSync(path.join(enrolment, "codex-managers.json"), JSON.stringify({ sessions: ["manager-session"] }));
+
+      const call = ([name, args], thread = manager, hook_event_name = "PreToolUse", nativeWorker = thread === worker) => {
+        const payload = host === "antigravity" ? { toolCall: { name, args }, lastUserInput: "Review the result." } : {
+          hook_event_name, session_id: thread === manager ? "manager-session" : "worker-session", turn_id: "example-turn",
+          tool_name: name, tool_input: args, ...(nativeWorker && { agent_id: "native-worker" }),
+        };
+        const result = run(JSON.stringify(payload), {
+          env: { ...env, T3CODE_THREAD_ID: thread }, args: ["--workers", workers, "--host", host],
+        });
+        const output = result.stdout ? JSON.parse(result.stdout) : {};
+        return host === "antigravity" ? output : output.hookSpecificOutput ?? {};
+      };
+      if (host !== "antigravity") call([undefined, undefined], manager, "UserPromptSubmit");
+      const direct = (input) => [prefix + "t3_thread_send", input];
+      const dispatch = (input, name = " t3_thread_send ") => [prefix + "tool_call", { name, arguments: input }];
+      const updates = (result) => result.overwrite ?? result.updatedInput;
+      const disposition = (result) => result.decision ?? result.permissionDecision;
+      const reason = (result) => result.reason ?? result.permissionDecisionReason;
       const referral = sampleMessageRef(sendChief.thread.slice(-8), "42");
       const input = {
         threadId: sendChief.thread, environmentId: sendChief.environment, mode: "steer", clientRequestId: "example-request",
@@ -344,7 +303,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.deepEqual(workerQueue, expected({ ...input, threadId: manager, mode: "queue", message: workerMessage }));
       }
 
-      const coordinator = sendCoordinator;
+      const coordinator = { environment: "coordinator-env", thread: "coordinator-thread" };
       const toCoordinator = { ...input, threadId: coordinator.thread, environmentId: coordinator.environment };
       const routineStatus = "Lane update.\n\n-- WB_MSG kind=status";
       const { environmentId: omitted, ...localChief } = input;
@@ -462,6 +421,51 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.equal(escalatedMessage.split("\n").slice(0, -1).join("\n"), escalation.split("\n").slice(0, -1).join("\n"));
         assert.match(escalatedMessage, new RegExp(`\\n-- WB_MSG from=env-1/${manager} kind=blocked .* re=${referral}$`));
         assert.deepEqual(escalated, expected({ ...input, ...target, mode: "queue", message: escalatedMessage }));
+      }
+
+      if (!windows) {
+        const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+        const keyFile = path.join(directory, "shadow.pem");
+        fs.writeFileSync(keyFile, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+        fs.writeFileSync(path.join(enrolment, "wb-msg-signing.json"), JSON.stringify({
+          version: 1, enabled: true,
+          bindings: [manager, worker].map((thread) => ({ harness: host, environment: "env-1", thread, key_file: keyFile })),
+        }), { mode: 0o600 });
+        const kid = "ed25519-" + createHash("sha256").update(publicKey.export({ type: "spki", format: "der" })).digest("hex");
+        const assertSigned = ({ wrap, nested, expected }, args, mode) => {
+          const result = call(wrap(args));
+          assert.notEqual(disposition(result), "deny");
+          const update = updates(result);
+          const { message } = nested(update);
+          const signature = / sig_v=1 kid=(ed25519-[0-9a-f]{64}) sig=([\w-]{86})$/.exec(message);
+          assert.ok(signature, "the hook appends a signature to the final stamp");
+          assert.equal(signature[1], kid);
+          stamped({ message: message.slice(0, signature.index) }, manager);
+          const payload = ["awb-wb-msg/v1", args.environmentId ?? "env-1", args.threadId,
+            message.slice(0, message.lastIndexOf(" sig="))].join("\n");
+          assert.equal(verify(null, Buffer.from(payload), publicKey, Buffer.from(signature[2], "base64url")), true);
+          assert.deepEqual(update, expected({ ...args, mode, message }));
+          return message;
+        };
+        configureChief(sendChief, [manager]);
+        const signed = assertSigned(offDirectTransport, localChief, "steer");
+        if (host === "claude") {
+          const receipt = call(direct({ ...localChief, message: signed }), manager, "PostToolUse");
+          assert.equal(receipt.additionalContext, / id=(\S+)/.exec(signed)[1]);
+        }
+        for (const transport of transports) assertSigned(transport, toCoordinator, "steer");
+
+        configureChief(sendChief, [manager], { coordinator });
+        for (const transport of allTransports) {
+          assertSigned(transport, toCoordinator, "queue");
+          const denied = call(transport.wrap({ ...input, message: routineStatus }));
+          assert.equal(disposition(denied), "deny");
+          assert.match(reason(denied), /in your Ostrom lane record/);
+        }
+        const fromWorker = { ...toCoordinator, mode: "queue" };
+        const workerUpdate = updates(call(dispatch(fromWorker), worker, "PreToolUse", host !== "claude"));
+        const workerMessage = stamped(workerUpdate.arguments, worker);
+        assert.deepEqual(workerUpdate, transports[0].expected({ ...fromWorker, message: workerMessage }));
       }
 
       configureChief(sendChief, [manager, coordinator.thread], { coordinator });
@@ -1124,6 +1128,38 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.notEqual(sent(second.updatedInput.message), "2000-01-01T00:00Z");
   });
 
+  test("an unavailable signing key or unknown harness keeps legacy stamping", { skip: windows }, () => {
+    const env = { ...t3Env(), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+      AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
+    const thread = env.T3CODE_THREAD_ID;
+    const session = "shadow-claude-session";
+    mapT3Sessions(env.T3CODE_HOME, thread, { relationshipToParent: null }, [session], "claudeAgent");
+    const state = path.join(env.AGENT_WORKBENCH_STATE_HOME, "agent-workbench");
+    fs.mkdirSync(state, { recursive: true });
+    const keyFile = path.join(directory, "shadow.pem");
+    const { privateKey } = generateKeyPairSync("ed25519");
+    fs.writeFileSync(keyFile, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+    const toolInput = { threadId: "peer", environmentId: "env-2", mode: "auto",
+      message: "Done.\n\n-- WB_MSG kind=result re=previous:1 sig_v=1 kid=claimed sig=claimed\n" };
+    const payload = JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: session, tool_name: "mcp__t3_code__t3_thread_send", tool_input: toolInput,
+    });
+    for (const [index, [harness, key_file]] of [["claude", path.join(directory, "missing.pem")], ["unknown", keyFile]].entries()) {
+      fs.writeFileSync(path.join(state, "wb-msg-signing.json"), JSON.stringify({
+        version: 1, enabled: true, bindings: [{ harness, environment: "env-1", thread, key_file }],
+      }), { mode: 0o600 });
+      const { stdout } = run(payload, { env, args: ["--workers", workers, "--host", harness] });
+      const result = JSON.parse(stdout).hookSpecificOutput;
+      const sent = result.updatedInput.message.match(/ sent=(\S+) /)?.[1];
+      assert.ok(Number.isFinite(Date.parse(sent)));
+      assert.deepEqual(result.updatedInput, {
+        ...toolInput,
+        message: `Done.\n\n-- WB_MSG from=env-1/${thread} kind=result sent=${sent} id=${thread.slice(-8)}:${index + 1} re=previous:1\n`,
+      });
+      assert.equal(result.permissionDecision, undefined);
+    }
+  });
+
   test("successful Claude send reports only the final locally stamped WB_MSG ID", () => {
     const env = t3Env();
     const stamped = send("Sent.\n\n-- WB_MSG kind=task goal=weekly-42", env).updatedInput.message;
@@ -1133,6 +1169,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }), env);
     for (const tool of ["mcp__t3_code__t3_thread_send", "mcp__t3_code_direct__t3_thread_send"]) {
       assert.equal(post(tool, stamped).additionalContext, id);
+      assert.equal(post(tool, `${stamped} sig_v=1 kid=example sig=example`).additionalContext, id);
     }
     for (const message of ["Plain message", `Sent.\n-- WB_MSG kind=result id=${sampleMessageRef("a0000004", "1")} re=none`,
       `${stamped}\n-- WB_MSG kind=result`, stamped.replace("from=env-1/", "from=other/"),

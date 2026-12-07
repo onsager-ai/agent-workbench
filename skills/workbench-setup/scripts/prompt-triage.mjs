@@ -20,7 +20,7 @@ function finalFooter(lines) {
   if (!line.startsWith("-- WB_MSG ")) return;
   const fields = new Map();
   for (const token of line.slice("-- WB_MSG ".length).split(" ")) {
-    const field = /^(from|kind|sent|id|re)=(\S+)$/.exec(token);
+    const field = /^(from|kind|sent|id|re|eta|goal|sig_v|kid|sig)=(\S+)$/.exec(token);
     if (!field || fields.has(field[1])) return;
     fields.set(field[1], field[2]);
   }
