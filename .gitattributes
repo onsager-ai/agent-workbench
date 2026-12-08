@@ -1,0 +1,2 @@
+# Preserve the released skill bytes for the retirement digest test.
+tests/fixtures/review-storybook-v0.2.73-SKILL.md -text
