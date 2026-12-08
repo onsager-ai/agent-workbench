@@ -1312,6 +1312,114 @@ describe("workbench setup", () => {
     assert.deepEqual(Object.keys(f.json(lockPath).skills).sort(), ["host-ops", "unrelated", "workbench-setup"]);
   });
 
+  test("install retires only verified public skill copies and is idempotent", () => {
+    const f = new Fixture();
+    f.nativeLock();
+    const content = "---\nname: retired\ndescription: fixture\n---\npristine\n";
+    const hash = crypto.createHash("sha256").update("SKILL.md\0" + Buffer.byteLength(content) + "\0" + content).digest("hex");
+    let script = fs.readFileSync(f.script, "utf8");
+    script = script.replace("24414d23c4dd200e8075a4dd3e7de42bdc68ccac82a3c4b46de8cb793eda1cec", hash);
+    script = script.replace("99d6b31441c6e25a1a3492674a78ced3ef1a49a1b184a79793a5d90c260e6588", hash);
+    fs.writeFileSync(f.script, script);
+
+    const lockPath = path.join(f.home, ".agents/.skill-lock.json");
+    const lock = f.json(lockPath);
+    for (const [name, source] of [["review-storybook", "onsager-ai/agent-workbench"],
+      ["app-build-publish", "onsager-ai/agent-workbench"], ["foreign-skill", "another/project"]]) {
+      lock.skills[name] = { source, sourceType: "github", skillPath: `skills/${name}/SKILL.md`, retained: "metadata" };
+    }
+    fs.writeFileSync(lockPath, JSON.stringify(lock));
+    const review = path.join(f.home, ".agents/skills/review-storybook");
+    const app = path.join(f.home, ".agents/skills/app-build-publish");
+    f.write(path.join(review, "SKILL.md"), content);
+    f.write(path.join(app, "SKILL.md"), content);
+    f.write(path.join(app, "user-notes.md"), "edited copy\n");
+    const foreign = path.join(f.home, ".agents/skills/foreign-skill");
+    f.write(path.join(foreign, "SKILL.md"), content);
+    const externalSkill = path.join(f.home, "external-skill-copy");
+    f.write(path.join(externalSkill, "SKILL.md"), content);
+    const codexSkills = path.join(f.home, ".codex/skills");
+    fs.mkdirSync(codexSkills, { recursive: true });
+    fs.symlinkSync(externalSkill, path.join(codexSkills, "app-build-publish"), windows ? "junction" : undefined);
+    const claudeSkills = path.join(f.home, ".claude/skills");
+    fs.mkdirSync(claudeSkills, { recursive: true });
+    fs.symlinkSync(review, path.join(claudeSkills, "review-storybook"), windows ? "junction" : undefined);
+
+    f.run("install");
+    assert.equal(fs.existsSync(review), false);
+    assert.equal(fs.existsSync(path.join(claudeSkills, "review-storybook")), false);
+    assert.equal(fs.existsSync(path.join(app, "SKILL.md")), true);
+    assert.equal(fs.existsSync(path.join(app, "user-notes.md")), true);
+    assert.equal(fs.lstatSync(path.join(codexSkills, "app-build-publish")).isSymbolicLink(), true);
+    assert.equal(fs.existsSync(path.join(externalSkill, "SKILL.md")), true);
+    assert.equal(fs.existsSync(path.join(foreign, "SKILL.md")), true);
+    let after = f.json(lockPath);
+    assert.equal(after.skills["review-storybook"], undefined);
+    assert.equal(after.skills["app-build-publish"].retained, "metadata");
+    assert.equal(after.skills["foreign-skill"].source, "another/project");
+    const snapshot = f.snapshot();
+    f.run("install");
+    assert.deepEqual(f.snapshot(), snapshot);
+  });
+
+  test("install preserves retired skill copies with line-ending edits or added empty directories", () => {
+    const f = new Fixture();
+    f.nativeLock();
+    const content = "---\nname: retired\ndescription: fixture\n---\npristine\n";
+    const hash = crypto.createHash("sha256").update("SKILL.md\0" + Buffer.byteLength(content) + "\0" + content).digest("hex");
+    let script = fs.readFileSync(f.script, "utf8");
+    script = script.replace("24414d23c4dd200e8075a4dd3e7de42bdc68ccac82a3c4b46de8cb793eda1cec", hash);
+    script = script.replace("99d6b31441c6e25a1a3492674a78ced3ef1a49a1b184a79793a5d90c260e6588", hash);
+    fs.writeFileSync(f.script, script);
+    const lockPath = path.join(f.home, ".agents/.skill-lock.json");
+    const lock = f.json(lockPath);
+    for (const name of ["review-storybook", "app-build-publish"]) {
+      lock.skills[name] = { source: "onsager-ai/agent-workbench", sourceType: "github", skillPath: `skills/${name}/SKILL.md` };
+    }
+    fs.writeFileSync(lockPath, JSON.stringify(lock));
+    const lineEdited = path.join(f.home, ".agents/skills/review-storybook");
+    const dirEdited = path.join(f.home, ".agents/skills/app-build-publish");
+    f.write(path.join(lineEdited, "SKILL.md"), content.replaceAll("\n", "\r\n"));
+    f.write(path.join(dirEdited, "SKILL.md"), content);
+    fs.mkdirSync(path.join(dirEdited, "user-empty-directory"));
+
+    f.run("install");
+    assert.equal(fs.existsSync(path.join(lineEdited, "SKILL.md")), true);
+    assert.equal(fs.existsSync(path.join(dirEdited, "SKILL.md")), true);
+    assert.equal(fs.existsSync(path.join(dirEdited, "user-empty-directory")), true);
+    assert.ok(f.json(lockPath).skills["review-storybook"]);
+    assert.ok(f.json(lockPath).skills["app-build-publish"]);
+  });
+
+  test("update retires pristine skills before Native Skills update and repeats safely", () => {
+    const f = new Fixture();
+    f.nativeLock();
+    f.run("install");
+    const content = "---\nname: retired\ndescription: fixture\n---\npristine\n";
+    const hash = crypto.createHash("sha256").update("SKILL.md\0" + Buffer.byteLength(content) + "\0" + content).digest("hex");
+    let script = fs.readFileSync(f.script, "utf8");
+    script = script.replace("24414d23c4dd200e8075a4dd3e7de42bdc68ccac82a3c4b46de8cb793eda1cec", hash);
+    fs.writeFileSync(f.script, script);
+    const lockPath = path.join(f.home, ".agents/.skill-lock.json");
+    const lock = f.json(lockPath);
+    lock.skills["review-storybook"] = { source: "onsager-ai/agent-workbench", sourceType: "github", skillPath: "skills/review-storybook/SKILL.md" };
+    f.write(lockPath, JSON.stringify(lock));
+    const retired = path.join(f.home, ".agents/skills/review-storybook");
+    f.write(path.join(retired, "SKILL.md"), content);
+    const log = path.join(f.temporary, "skills-update.json");
+    const commandFile = path.join(f.temporary, "fake-skills.mjs");
+    fs.writeFileSync(commandFile, `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)));\n`);
+    const command = [process.execPath, commandFile].map(shellQuote).join(" ");
+
+    f.run("update", ["--skills-cmd", command]);
+    assert.equal(fs.existsSync(retired), false);
+    assert.equal(f.json(lockPath).skills["review-storybook"], undefined);
+    assert.deepEqual(f.json(log), ["update", "host-ops", "workbench-setup", "-g", "-y"]);
+    const snapshot = f.snapshot();
+    f.run("update", ["--skills-cmd", command]);
+    assert.deepEqual(f.snapshot(), snapshot);
+  });
+
   test("version matches the package release", () => {
     const f = new Fixture();
     const release = JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "../package.json"), "utf8")).version;

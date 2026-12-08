@@ -9,12 +9,10 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const EXPECTED_SKILLS = [
-  "app-build-publish",
   "host-ops",
   "manage-lane",
   "orchestrate-harnesses",
   "prompt-for-decisions",
-  "review-storybook",
   "workbench-setup",
 ];
 // AWS's public SigV4 query-string example uses these documentation credentials:
