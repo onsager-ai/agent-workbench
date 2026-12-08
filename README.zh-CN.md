@@ -112,7 +112,7 @@ awb uninstall                       # 恢复说明、设置和 hook；保留你�
 npx skills remove -g --all          # 移除已安装的所有全局 skill
 ```
 
-若只想移除这些 skill，请明确列出名称：`npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup review-storybook app-build-publish`。
+若只想移除这些 skill，请明确列出名称：`npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup`。
 
 如果全局安装了 npm 包，可用 `npm uninstall -g @onsager/awb` 移除。
 
@@ -123,8 +123,6 @@ npx skills remove -g --all          # 移除已安装的所有全局 skill
 - **prompt-for-decisions** — 根据证据和权衡说明尚未解决的选择。
 - **host-ops** — 在受支持的机器上限制高 CPU 负载，并检查或释放本地磁盘空间。
 - **workbench-setup** — 应用共享全局说明，同时保留个人文本。
-- **review-storybook** 为可选项。
-- **app-build-publish** 提供 Expo 项目模板，以及原生应用构建、登录和分发指南。
 
 ## 许可证
 
