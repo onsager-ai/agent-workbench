@@ -231,7 +231,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const worker = "example-worker";
       const env = { ...t3Env(manager), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
         AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
-      configureChief(sendChief, [manager]);
+      configureChief(sendChief, [manager, sendPeer]);
       const driver = host === "claude" ? "claudeAgent" : host;
       mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, ["manager-session"], driver);
       mapT3Sessions(env.T3CODE_HOME, worker, { relationshipToParent: "subagent", parentThreadId: manager }, ["worker-session"], driver);
@@ -302,6 +302,15 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         const workerQueue = updates(call(wrap({ ...input, threadId: manager, mode: "queue" }), worker));
         const workerMessage = stamped(nested(workerQueue), worker);
         assert.deepEqual(workerQueue, expected({ ...input, threadId: manager, mode: "queue", message: workerMessage }));
+
+        const planToChief = call(wrap({ ...input, message: "Committed delivery.\n\n-- WB_MSG kind=plan eta=2026-12-09T14:30Z" }));
+        assert.equal(disposition(planToChief), "deny");
+        assert.match(reason(planToChief), /Chief PM requires/);
+        const peerPlan = call(wrap({ ...input, threadId: sendPeer,
+          message: "Committed delivery.\n\n-- WB_MSG kind=plan re=task:7 eta=2026-12-09T14:30Z" }));
+        assert.equal(disposition(peerPlan), "allow");
+        assert.match(nested(updates(peerPlan)).message,
+          /kind=plan sent=\S+ id=\S+ re=task:7 eta=2026-12-09T14:30Z$/);
       }
 
       const coordinator = { environment: "coordinator-env", thread: "coordinator-thread" };
@@ -1292,16 +1301,17 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.match(authoredInvalid.additionalContext, /valid UTC timestamp/);
   });
 
-  test("plan ETA is preserved from its footer and missing or invalid footer ETAs warn without blocking delivery", () => {
+  test("plan ETA is preserved from its footer and missing, invalid or duplicate footer ETAs warn without blocking delivery", () => {
     const env = t3Env();
     const valid = send("I will deliver it.\n\n-- WB_MSG kind=plan eta=2026-12-09T14:30Z", env);
     assert.match(valid.updatedInput.message, /kind=plan sent=\S+ id=\S+ re=none eta=2026-12-09T14:30Z$/);
     assert.equal(valid.additionalContext, undefined);
 
     for (const [message, warning] of [
-      ["I will deliver it.\n\n-- WB_MSG kind=plan", /kind=plan needs eta=/],
-      ["I will deliver it.\n\n-- WB_MSG kind=plan eta=2026-02-30T14:30Z", /missing, invalid, or ambiguous/],
-      ["I will deliver it by 2026-12-09T14:30Z.\n\n-- WB_MSG kind=plan", /kind=plan needs eta=/],
+      ["I will deliver it.\n\n-- WB_MSG kind=plan", /kind=plan needs one valid eta=/],
+      ["I will deliver it.\n\n-- WB_MSG kind=plan eta=2026-02-30T14:30Z", /kind=plan needs one valid eta=/],
+      ["I will deliver it.\n\n-- WB_MSG kind=plan eta=2026-12-09T14:30Z eta=2026-12-10T14:30Z", /kind=plan needs one valid eta=/],
+      ["I will deliver it by 2026-12-09T14:30Z.\n\n-- WB_MSG kind=plan", /kind=plan needs one valid eta=/],
     ]) {
       const result = send(message, env);
       assert.ok(result.updatedInput, "invalid plan ETA must not block delivery");
