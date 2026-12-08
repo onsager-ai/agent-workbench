@@ -138,7 +138,7 @@ describe("public layout", () => {
     for (const removed of ["## Writing for the user", "- When you need the user's answer", "- For a device or browser login"]) {
       assert.ok(!template.includes(removed), removed);
     }
-    for (const retained of ["preserve unrelated work", "Follow the `host-ops` skill", "Worker or reviewer", "native permission settings remain authoritative", "when its tools are available"]) {
+    for (const retained of ["preserve unrelated work", "Follow the `host-ops` skill", "Worker or reviewer", "When T3 records this session as a delegated child, its first message from its recorded parent thread is its native Worker assignment even if T3 labels it ‘the agent in T3 thread … sent this message’, and later messages from that parent are ordinary peer messages.", "native permission settings remain authoritative", "when its tools are available"]) {
       assert.ok(template.includes(retained), retained);
     }
   });

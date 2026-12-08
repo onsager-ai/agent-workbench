@@ -330,7 +330,12 @@ function resolveEta(message, parsed, identity) {
   const [authored, extra] = match[0].matchAll(FOOTER_ETA);
   if (authored) {
     if (!extra && etaIsValid(authored[1])) return { eta: authored[1] };
-    return { advisory: "WB_MSG eta was omitted. Use one valid UTC timestamp in YYYY-MM-DDTHH:MMZ format." };
+    return { advisory: fields.kind === "plan"
+      ? "WB_MSG kind=plan needs one valid footer eta=YYYY-MM-DDTHH:MMZ; add or correct it before sending."
+      : "WB_MSG eta was omitted. Use one valid UTC timestamp in YYYY-MM-DDTHH:MMZ format." };
+  }
+  if (fields.kind === "plan") {
+    return { advisory: "WB_MSG kind=plan needs one valid footer eta=YYYY-MM-DDTHH:MMZ; add or correct it before sending." };
   }
   const correlatedReply = ["status", "result"].includes(fields.kind) && fields.re && fields.re !== "none";
   if (!correlatedReply || !identity?.[1]) return {};
