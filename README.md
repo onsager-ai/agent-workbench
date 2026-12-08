@@ -9,9 +9,15 @@ English | [简体中文](README.zh-CN.md)
 
 # Agent Workbench
 
-Think of Claude Code or Codex as a factory where AI workers do the coding. Agent Workbench supplies the work rules and the foreman’s playbook so the workers know how to split up a job and check the result. Run `npx @onsager/awb setup` to install those rules into the tool that runs your agents.
+Think of AI coding tools like Claude Code or Codex as factories where AI workers write code. Agent Workbench gives your main chat a foreman’s playbook and work rules for splitting up a job, assigning it to workers, and checking their results.
 
-CLI skills and policy hooks that help Claude Code and Codex delegate coding tasks and check the results.
+Install those rules into Claude Code or Codex with one command.
+
+```sh
+npx @onsager/awb setup
+```
+
+CLI skills and policy hooks for Claude Code and Codex.
 
 [onsager-ai/agent-workbench on GitHub](https://github.com/onsager-ai/agent-workbench) · [`@onsager/awb` on npm](https://www.npmjs.com/package/@onsager/awb)
 
@@ -51,11 +57,10 @@ You’ll need Linux, macOS, or Windows, Node.js 22.20 or newer, Git, and Claude 
 1. Install the skills and apply the shared setup.
 
    ```sh
-   npm install -g @onsager/awb
-   awb setup
+   npx @onsager/awb setup
    ```
 
-   For setup without a global npm install, run `npx @onsager/awb setup` and follow the PATH hint if shown. `agent-workbench` remains available as a compatibility alias.
+   For a global npm install, run `npm install -g @onsager/awb` and then `awb setup`. Follow the PATH hint if shown. `agent-workbench` remains available as a compatibility alias.
 
 2. If you use Codex, approve the hooks with `/hooks` in Codex or run the explicit trust command.
 

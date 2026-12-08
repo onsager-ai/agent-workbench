@@ -9,9 +9,15 @@
 
 # Agent Workbench
 
-Claude Code 或 Codex 就像一家工厂，里面有帮你写代码的 AI 工人。Agent Workbench 给工厂加上一套工作规则和一本工头手册，告诉工人怎么分工、怎么检查结果。运行 `npx @onsager/awb setup`，就能把这套规则装进你用的工具。
+Claude Code 和 Codex 这类 AI 编程工具就像工厂，里面有 AI 工人帮你写代码。Agent Workbench 给工厂加上一套工作规程，告诉跟你对话的 AI 怎么拆任务、怎么派活、干完怎么验收。
 
-Agent Workbench 为 Codex 和 Claude Code 提供一组可移植的 skill，帮助 Manager（负责规划和验收的主会话）把工程任务分配给 Worker（执行任务的子会话），并跟踪跨会话、跨机器的交接。
+用下面这一行命令，就能把规则装进 Claude Code 或 Codex。
+
+```sh
+npx @onsager/awb setup
+```
+
+Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话、跨机器的交接。
 
 ## 为什么要用
 
@@ -49,14 +55,13 @@ Agent Workbench 为 Codex 和 Claude Code 提供一组可移植的 skill，帮�
 
 你需要 Linux、macOS 或 Windows、Node.js 22.20 或更高版本、Git，以及已安装并登录的 Claude Code 或 Codex CLI。
 
-1. 设置 Agent Workbench：
+1. 安装 Agent Workbench 的技能和共享设置。
 
    ```sh
-   npm install -g @onsager/awb
-   awb setup
+   npx @onsager/awb setup
    ```
 
-   这会安装 skill 并应用共享全局设置。也可以直接运行 `npx @onsager/awb setup`，无需全局安装 npm 包。如果命令提示设置 PATH，按提示操作即可。旧命令 `agent-workbench` 仍可使用。
+   如果想全局安装 npm 包，先运行 `npm install -g @onsager/awb`，再运行 `awb setup`。如果提示设置 PATH，按提示操作即可。旧命令 `agent-workbench` 仍可使用。
 
    <img src="docs/media/demo.svg" alt="终端演示：setup 安装 skill、Worker subagent 和策略 hook。在智能体会话中，hook 会阻止在 main 上提交和轮询 CI，在启动 Opus Worker 前询问，并让它改用提问工具，而不是在正文里提问。" width="720">
 
