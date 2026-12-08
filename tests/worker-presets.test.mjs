@@ -63,11 +63,11 @@ test("example worker presets resolve the ladder and generated Claude agents", ()
   assert.deepEqual(Object.keys(openrouter.tiers), ["fast", "standard"]);
   assert.deepEqual(openrouter.ladder.map(({ level, tiers }) => [level, tiers]), [["L1", ["fast"]], ["L2", ["standard"]]]);
   assert.deepEqual(Object.fromEntries(Object.entries(openrouter.tiers).map(([name, tier]) => [name, [tier.harness, tier.model]])), {
-    fast: ["claude", "deepseek/deepseek-v4-flash"], standard: ["claude", "deepseek/deepseek-v4-pro"],
+    fast: ["claude", "deepseek/deepseek-v4-flash-0731"], standard: ["claude", "deepseek/deepseek-v4-pro-0813"],
   });
   assert.ok(openrouterBundle.profiles.codex.ladder.every(({ level }) => level !== "L3"));
   const openrouterAgents = generatedAgents(openrouterBundle);
   assert.deepEqual(Object.keys(openrouterAgents).sort(), ["fast", "standard"]);
-  assert.match(openrouterAgents.fast.toString(), /^model: "deepseek\/deepseek-v4-flash"$/m);
-  assert.match(openrouterAgents.standard.toString(), /^model: "deepseek\/deepseek-v4-pro"$/m);
+  assert.match(openrouterAgents.fast.toString(), /^model: "deepseek\/deepseek-v4-flash-0731"$/m);
+  assert.match(openrouterAgents.standard.toString(), /^model: "deepseek\/deepseek-v4-pro-0813"$/m);
 });
