@@ -13,11 +13,11 @@ Choose a preset for the coding tool and account you use. Claude Code and Codex r
 Run `npx @onsager/awb setup` if you’re setting up AWB for the first time. Open the preset you chose and save its raw YAML as `~/.config/agent-workbench/workers.yml`. If `XDG_CONFIG_HOME` is set to an absolute path, use `$XDG_CONFIG_HOME/agent-workbench/workers.yml`. If you already have a `workers.yml`, save a copy before replacing it.
 
 ```sh
-awb install
-awb workers
+npx @onsager/awb install
+npx @onsager/awb workers
 ```
 
-`awb install` applies the settings. `awb workers` shows the selected profile and its models. Start a new coding session to pick up the changes.
+The first command applies the settings. The second shows the selected profile and its models. Start a new coding session to pick up the changes.
 
 ## Use DeepSeek in Claude Code
 
