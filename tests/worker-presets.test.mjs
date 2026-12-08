@@ -49,11 +49,11 @@ test("example worker presets resolve the ladder and generated Claude agents", ()
   assert.deepEqual(Object.keys(deepseek.tiers), ["fast", "standard"]);
   assert.deepEqual(deepseek.ladder.map(({ level, tiers }) => [level, tiers]), [["L1", ["fast"]], ["L2", ["standard"]]]);
   assert.deepEqual(Object.fromEntries(Object.entries(deepseek.tiers).map(([name, tier]) => [name, [tier.harness, tier.model]])), {
-    fast: ["claude", "deepseek-flash"], standard: ["claude", "deepseek-v4-pro"],
+    fast: ["claude", "deepseek-v4-flash"], standard: ["claude", "deepseek-v4-pro"],
   });
   assert.ok(deepseekBundle.profiles.codex.ladder.every(({ level }) => level !== "L3"));
   const agents = generatedAgents(deepseekBundle);
   assert.deepEqual(Object.keys(agents).sort(), ["fast", "standard"]);
-  assert.match(agents.fast.toString(), /^model: "deepseek-flash"$/m);
+  assert.match(agents.fast.toString(), /^model: "deepseek-v4-flash"$/m);
   assert.match(agents.standard.toString(), /^model: "deepseek-v4-pro"$/m);
 });

@@ -7,7 +7,7 @@ tiers:
   sonnet: null
   sonnet-review: null
   opus: null
-  fast: {harness: claude, model: deepseek-flash}
+  fast: {harness: claude, model: deepseek-v4-flash}
   standard: {harness: claude, model: deepseek-v4-pro}
 ladder:
   - {level: L1, tiers: [fast]}
