@@ -331,11 +331,11 @@ function resolveEta(message, parsed, identity) {
   if (authored) {
     if (!extra && etaIsValid(authored[1])) return { eta: authored[1] };
     return { advisory: fields.kind === "plan"
-      ? "WB_MSG kind=plan needs one valid eta=YYYY-MM-DDTHH:MMZ in its footer; correct it before sending."
+      ? "WB_MSG kind=plan needs one valid footer eta=YYYY-MM-DDTHH:MMZ; add or correct it before sending."
       : "WB_MSG eta was omitted. Use one valid UTC timestamp in YYYY-MM-DDTHH:MMZ format." };
   }
   if (fields.kind === "plan") {
-    return { advisory: "WB_MSG kind=plan needs one valid eta=YYYY-MM-DDTHH:MMZ in its footer; add it before sending." };
+    return { advisory: "WB_MSG kind=plan needs one valid footer eta=YYYY-MM-DDTHH:MMZ; add or correct it before sending." };
   }
   const correlatedReply = ["status", "result"].includes(fields.kind) && fields.re && fields.re !== "none";
   if (!correlatedReply || !identity?.[1]) return {};
