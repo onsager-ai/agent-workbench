@@ -1406,8 +1406,10 @@ describe("workbench setup", () => {
     f.write(lockPath, JSON.stringify(lock));
     const retired = path.join(f.home, ".agents/skills/review-storybook");
     f.write(path.join(retired, "SKILL.md"), content);
-    const log = path.join(f.home, "skills-update.json");
-    const command = f.fakeCommand(`import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)));\n`);
+    const log = path.join(f.temporary, "skills-update.json");
+    const commandFile = path.join(f.temporary, "fake-skills.mjs");
+    fs.writeFileSync(commandFile, `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)));\n`);
+    const command = [process.execPath, commandFile].map(shellQuote).join(" ");
 
     f.run("update", ["--skills-cmd", command]);
     assert.equal(fs.existsSync(retired), false);
