@@ -12,7 +12,7 @@ const BASE = path.join(ROOT, "skills/orchestrate-harnesses/workers.yml");
 const EXAMPLES = path.join(ROOT, "docs/examples/workers");
 
 function generatedAgents(bundle) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "awb-worker-presets-"));
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "awb-worker-presets-")));
   try {
     fs.cpSync(path.join(ROOT, "skills/workbench-setup"), path.join(home, ".agents/skills/workbench-setup"), { recursive: true });
     fs.cpSync(path.join(ROOT, "skills/orchestrate-harnesses"), path.join(home, ".agents/skills/orchestrate-harnesses"), { recursive: true });
