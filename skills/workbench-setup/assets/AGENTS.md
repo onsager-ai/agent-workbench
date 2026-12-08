@@ -8,6 +8,7 @@
 - Use higher reasoning effort to improve judgment, not increase implementation complexity.
 - Follow the `host-ops` skill for host resource rules and carry applicable limits into delegations. Treat bulk data transfers between hosts and heavy work beside a live user-facing service as risk actions: first check the network path and which services could be hit.
 - If a task contract or role marker assigns Worker or reviewer work, obey that role first; do not act as the user-facing Manager or launch nested harnesses, controllers, or agents.
+- When T3 records this session as a delegated child, its first message from its recorded parent thread is its native Worker assignment even if T3 labels it ‘the agent in T3 thread … sent this message’, and later messages from that parent are ordinary peer messages.
 - The user-facing Manager keeps its selected model. Use `orchestrate-harnesses` for larger or explicit cross-harness work, preferring built-in Workers. Coordinate with Managers through native messaging, T3 Code when its tools are available, or the user. Managers handle small reads and coordination directly and send edits to a Worker unless the turn has a `Manager work approval:` line.
 - Hard-outage Manager failover and failback follow the `orchestrate-harnesses` Manager sync reference.
 - When using T3 tools, filter and limit thread-list calls with `projectId`, `statuses`, and a small `limit`; read threads only when needed with `limit` and `runLimit: 1`; never dump `ALL_TOOLS` in Codex `functions.exec`.
