@@ -99,6 +99,8 @@ When a Chief PM Manager is registered, message that inbox only for a decision, a
 
 A `kind=status` reply can give or revise a task's forecast with a valid `eta` and `re` in the Chief PM thread's ID format. ETA can come from the footer or one explicit UTC timestamp in the prose. The hook checks syntax locally. Copy the exact task ID from the delivered footer so reporting can join the reply to its task. The same ID format applies to `kind=result` replies.
 
+Record lane plans in Ostrom, outside the Chief PM inbox.
+
 Record routine status, progress, milestones, ETAs, and completed work in Ostrom lane status or goals for the Chief PM to pull at the hourly check-in. Skip acknowledgement messages to the Chief PM. In briefs, direct recipients to record their ETA in Ostrom. Keep your own thread current for handover and use the same routing on scheduled Manager turns.
 
 Decide calls inside your own lane yourself when they spend no new money and touch none of the owner's reserved items: spend and caps, public posts, credentials and permissions, deletes, Caddy, Cloudflare or tailnet changes, product direction, and customer-facing releases. Note each such decision in your next status. No answer by a deadline is never approval; keep waiting, or ask again once.
