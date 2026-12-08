@@ -9,7 +9,15 @@ English | [简体中文](README.zh-CN.md)
 
 # Agent Workbench
 
-CLI skills and policy hooks that help Claude Code and Codex delegate coding tasks and check the results.
+Think of AI coding tools like Claude Code or Codex as factories. They run the AI workers that write your code. Agent Workbench gives your main chat a foreman’s playbook and work rules for splitting up a job, assigning it to workers, and checking their results.
+
+Install those rules into Claude Code or Codex with one command.
+
+```sh
+npx @onsager/awb setup
+```
+
+CLI skills and policy hooks for Claude Code and Codex.
 
 [onsager-ai/agent-workbench on GitHub](https://github.com/onsager-ai/agent-workbench) · [`@onsager/awb` on npm](https://www.npmjs.com/package/@onsager/awb)
 
@@ -49,11 +57,10 @@ You’ll need Linux, macOS, or Windows, Node.js 22.20 or newer, Git, and Claude 
 1. Install the skills and apply the shared setup.
 
    ```sh
-   npm install -g @onsager/awb
-   awb setup
+   npx @onsager/awb setup
    ```
 
-   For setup without a global npm install, run `npx @onsager/awb setup` and follow the PATH hint if shown. `agent-workbench` remains available as a compatibility alias.
+   For a global npm install, run `npm install -g @onsager/awb` and then `awb setup`. Follow the PATH hint if shown. `agent-workbench` remains available as a compatibility alias.
 
 2. If you use Codex, approve the hooks with `/hooks` in Codex or run the explicit trust command.
 
@@ -83,7 +90,7 @@ You’ll need Linux, macOS, or Windows, Node.js 22.20 or newer, Git, and Claude 
    awb lanes
    ```
 
-For handoffs and comparisons with other tools, see the [overview](docs/overview.md). For manual and project-local installs, updates, and branch cleanup, see the [reference](docs/reference.md). It also explains how to set up [Worker profiles for switching providers](docs/reference.md#neutral-profile-for-provider-switching).
+For provider-specific setup with Claude Pro/Max, ChatGPT Plus/Pro, or DeepSeek API, see the [Worker provider setup guide](docs/worker-provider-setup.md). T3 is optional for local Claude Code and Codex. It adds cross-provider Worker delegation. For handoffs and comparisons with other tools, see the [overview](docs/overview.md). For manual and project-local installs, updates, and branch cleanup, see the [reference](docs/reference.md). It also explains how to set up [Worker profiles for switching providers](docs/reference.md#neutral-profile-for-provider-switching).
 
 ## What setup changes
 

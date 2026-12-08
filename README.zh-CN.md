@@ -9,7 +9,15 @@
 
 # Agent Workbench
 
-Agent Workbench 为 Codex 和 Claude Code 提供一组可移植的 skill，帮助 Manager（负责规划和验收的主会话）把工程任务分配给 Worker（执行任务的子会话），并跟踪跨会话、跨机器的交接。
+Claude Code 和 Codex 这类 AI 编程工具就像工厂。帮你写代码的 AI 工人都在这些工具里运行。Agent Workbench 给工厂加上一套工作规程，告诉跟你对话的 AI 怎么拆任务、怎么派活、干完怎么验收。
+
+用下面这一行命令，就能把规则装进 Claude Code 或 Codex。
+
+```sh
+npx @onsager/awb setup
+```
+
+Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话、跨机器的交接。
 
 ## 为什么要用
 
@@ -47,14 +55,13 @@ Agent Workbench 为 Codex 和 Claude Code 提供一组可移植的 skill，帮�
 
 你需要 Linux、macOS 或 Windows、Node.js 22.20 或更高版本、Git，以及已安装并登录的 Claude Code 或 Codex CLI。
 
-1. 设置 Agent Workbench：
+1. 安装 Agent Workbench 的技能和共享设置。
 
    ```sh
-   npm install -g @onsager/awb
-   awb setup
+   npx @onsager/awb setup
    ```
 
-   这会安装 skill 并应用共享全局设置。也可以直接运行 `npx @onsager/awb setup`，无需全局安装 npm 包。如果命令提示设置 PATH，按提示操作即可。旧命令 `agent-workbench` 仍可使用。
+   如果想全局安装 npm 包，先运行 `npm install -g @onsager/awb`，再运行 `awb setup`。如果提示设置 PATH，按提示操作即可。旧命令 `agent-workbench` 仍可使用。
 
    <img src="docs/media/demo.svg" alt="终端演示：setup 安装 skill、Worker subagent 和策略 hook。在智能体会话中，hook 会阻止在 main 上提交和轮询 CI，在启动 Opus Worker 前询问，并让它改用提问工具，而不是在正文里提问。" width="720">
 
@@ -68,7 +75,7 @@ Agent Workbench 为 Codex 和 Claude Code 提供一组可移植的 skill，帮�
 
 运行 `awb lanes` 查看你发起且仍处于打开状态的 PR，以及本地 worktree。
 
-手动安装 skill、更新、安装到项目本地、使用 `awb prune` 清理以及详细配置，见[参考文档](docs/reference.md)。设置过程不会安装智能体工具，也不会为 harness 完成身份验证。
+Claude Pro/Max、ChatGPT Plus/Pro 和 DeepSeek API 的 Worker 配置方法见[Worker 服务商设置指南](docs/worker-provider-setup.md)。Claude Code 和 Codex 都可以直接用自带的子智能体。需要跨服务商分派任务时，可以选用 T3。手动安装 skill、更新、安装到项目本地、使用 `awb prune` 清理以及详细配置，见[参考文档](docs/reference.md)。设置过程不会安装智能体工具，也不会为 harness 完成身份验证。
 
 使用网关或 CC Switch 的用户，可以复制[通用 Worker 配置](docs/reference.md#neutral-profile-for-provider-switching)，使用普通 Worker 名称，并遵循服务商提供的模型别名。
 

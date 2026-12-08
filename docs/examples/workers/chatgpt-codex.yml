@@ -1,0 +1,19 @@
+version: 2
+tiers:
+  haiku: null
+  haiku-review: null
+  sonnet: null
+  sonnet-review: null
+  opus: null
+  luna: {harness: codex, model: gpt-6-luna, claude_route: null}
+  sol: {harness: codex, model: gpt-6.2-sol, claude_route: null}
+  terra: {harness: codex, model: gpt-6.1-terra, claude_route: null, opt_in: true}
+ladder:
+  - {level: L1, tiers: [luna]}
+  - {level: L2, tiers: [sol], start_for: [spike, research, architecture]}
+profiles:
+  codex:
+    ladder:
+      - {level: L1, tiers: [luna]}
+      - {level: L2, tiers: [sol], start_for: [spike, research, architecture]}
+profile: codex
