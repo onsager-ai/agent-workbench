@@ -29,7 +29,7 @@ test("example worker presets resolve the ladder and generated Claude agents", ()
   assert.deepEqual(claude.ladder.map(({ level, tiers }) => [level, tiers]), [
     ["L1", ["haiku", "haiku-review"]], ["L2", ["sonnet", "sonnet-review"]], ["L3", ["opus"]],
   ]);
-  assert.match(generatedAgents(claudeBundle).opus.toString(), /model: claude-opus-5-5/);
+  assert.match(generatedAgents(claudeBundle).opus.toString(), /^model: "claude-opus-5-5"$/m);
 
   const codexBundle = workerBundle(BASE, [path.join(EXAMPLES, "chatgpt-codex.yml")]);
   const codex = effectiveWorkers(codexBundle, ROOT);
@@ -54,6 +54,6 @@ test("example worker presets resolve the ladder and generated Claude agents", ()
   assert.ok(deepseekBundle.profiles.codex.ladder.every(({ level }) => level !== "L3"));
   const agents = generatedAgents(deepseekBundle);
   assert.deepEqual(Object.keys(agents).sort(), ["fast", "standard"]);
-  assert.match(agents.fast.toString(), /model: deepseek-flash/);
-  assert.match(agents.standard.toString(), /model: deepseek-v4-pro/);
+  assert.match(agents.fast.toString(), /^model: "deepseek-flash"$/m);
+  assert.match(agents.standard.toString(), /^model: "deepseek-v4-pro"$/m);
 });
