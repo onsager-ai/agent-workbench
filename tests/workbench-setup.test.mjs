@@ -1340,10 +1340,10 @@ describe("workbench setup", () => {
     f.write(path.join(externalSkill, "SKILL.md"), content);
     const codexSkills = path.join(f.home, ".codex/skills");
     fs.mkdirSync(codexSkills, { recursive: true });
-    f.linkEntry(externalSkill, path.join(codexSkills, "app-build-publish"));
+    fs.symlinkSync(externalSkill, path.join(codexSkills, "app-build-publish"), windows ? "junction" : undefined);
     const claudeSkills = path.join(f.home, ".claude/skills");
     fs.mkdirSync(claudeSkills, { recursive: true });
-    f.linkEntry(review, path.join(claudeSkills, "review-storybook"));
+    fs.symlinkSync(review, path.join(claudeSkills, "review-storybook"), windows ? "junction" : undefined);
 
     f.run("install");
     assert.equal(fs.existsSync(review), false);
