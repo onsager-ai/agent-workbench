@@ -80,30 +80,3 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: node --test tests/share.test.mjs
 
-  expo-starter:
-    name: Expo starter (${{ matrix.platform }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: ios
-            os: macos-latest
-          - platform: android
-            os: ubuntu-latest
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        working-directory: skills/app-build-publish/assets/expo-starter
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22.20'
-      - name: Install locked dependencies
-        run: npm ci
-      - name: Typecheck starter
-        run: npm run typecheck
-      - name: Generate native project
-        run: npx --no-install expo prebuild --no-install --platform ${{ matrix.platform }}
-      - name: Export Metro bundle
-        run: npx --no-install expo export --platform ${{ matrix.platform }}

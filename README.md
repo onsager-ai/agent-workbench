@@ -115,8 +115,6 @@ The skills are published on [skills.sh](https://skills.sh/onsager-ai/agent-workb
 - **prompt-for-decisions** presents choices with a recommendation.
 - **host-ops** manages CPU-heavy work and disk space.
 - **workbench-setup** applies shared instructions while preserving your own text.
-- **review-storybook** is optional and covers reviewing Storybook previews on mobile.
-- **app-build-publish** provides an Expo starter and guides native builds, sign-in, and distribution.
 
 ## Thermal helper (Linux)
 
@@ -128,7 +126,7 @@ If you enabled the optional thermal logger, run `awb ops thermal uninstall` firs
 
 ```sh
 awb uninstall
-npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup review-storybook app-build-publish
+npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup
 ```
 
 The first command rolls back managed setup and preserves your own edits. The second removes the Agent Workbench skills. To remove every global skill, use `npx skills remove -g --all`.

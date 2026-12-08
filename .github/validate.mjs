@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { NATIVE_SKILLS, npmInvocation } from "../skills/workbench-setup/scripts/cli.mjs";
 import { launcherName, runLauncher } from "../tests/fixtures/executables.mjs";
 
-const skills = ["app-build-publish", "host-ops", "manage-lane", "orchestrate-harnesses", "prompt-for-decisions", "review-storybook", "workbench-setup"];
+const skills = ["host-ops", "manage-lane", "orchestrate-harnesses", "prompt-for-decisions", "workbench-setup"];
 
 function run(command, args, options) {
   const result = spawnSync(command, args, { encoding: "utf8", ...options });
@@ -419,12 +419,6 @@ if (check === "tests") {
           { cwd: project, env, stdio: "inherit" });
         const installed = copiedSkills(project);
         for (const skill of skills) assert.ok(installed.has(skill), `project install did not copy ${skill}/SKILL.md`);
-        for (const agent of [".agents", ".claude"]) {
-          const starter = path.join(project, agent, "skills", "app-build-publish", "assets", "expo-starter");
-          for (const asset of ["package.json", "package-lock.json", "app.json", "eas.json", "src/App.tsx"]) {
-            assert.ok(fs.existsSync(path.join(starter, asset)), `project install did not copy the starter's ${asset} for ${agent}`);
-          }
-        }
         assert.deepEqual(globalSnapshot(home), before);
       } else {
         assert.fail(`Unknown validation step: ${check}`);

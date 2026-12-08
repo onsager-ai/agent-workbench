@@ -33,6 +33,16 @@ export const VERSION = "1";
 // Agent Workbench release; tests keep it equal to package.json.
 export const RELEASE = "0.3.0";
 const SOURCE = "onsager-ai/agent-workbench";
+const RETIRED_PUBLIC_SKILLS = {
+  "review-storybook": {
+    skillPath: "skills/review-storybook/SKILL.md",
+    hashes: ["24414d23c4dd200e8075a4dd3e7de42bdc68ccac82a3c4b46de8cb793eda1cec"],
+  },
+  "app-build-publish": {
+    skillPath: "skills/app-build-publish/SKILL.md",
+    hashes: ["99d6b31441c6e25a1a3492674a78ced3ef1a49a1b184a79793a5d90c260e6588"],
+  },
+};
 const RULES_SKILL = "orchestrate-harnesses";
 const RULES_SOURCE_DIR = `skills/${RULES_SKILL}`;
 const WORKERS_SOURCE_MISSING = "regeneration needs workers.yml restored";
@@ -738,6 +748,39 @@ export function effectiveWorkers(bundle, cwd) {
 }
 
 const digest = (data) => crypto.createHash("sha256").update(data).digest("hex");
+
+function retiredSkillDigest(directory) {
+  const files = [];
+  let total = 0;
+  function collect(current, prefix = "") {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const file = path.join(current, entry.name);
+      if (entry.isSymbolicLink()) return false;
+      if (entry.isDirectory()) {
+        if (!collect(file, `${prefix}${entry.name}/`)) return false;
+      } else if (entry.isFile()) {
+        const info = fs.lstatSync(file);
+        if (info.size > LIMIT || (total += info.size) > LIMIT) return false;
+        let content = fs.readFileSync(file);
+        if (!content.includes(0) && content.includes(Buffer.from("\r\n"))) {
+          content = Buffer.from(content.toString("latin1").replaceAll("\r\n", "\n"), "latin1");
+        }
+        files.push([Buffer.from(`${prefix}${entry.name}`), content]);
+      } else return false;
+    }
+    return true;
+  }
+  if (!collect(directory) || files.length === 0) return null;
+  const hash = crypto.createHash("sha256");
+  for (const [name, content] of files.sort(([a], [b]) => Buffer.compare(a, b))) {
+    hash.update(name);
+    hash.update("\0");
+    hash.update(String(content.length));
+    hash.update("\0");
+    hash.update(content);
+  }
+  return hash.digest("hex");
+}
 const personalIdentityMatches = (saved, current) => isDict(saved) && isDict(current) && saved.name === current.name &&
   ["source", "sourceType", "skillPath"].every((key) => typeof current[key] !== "string" || saved[key] === current[key]);
 const sha256File = (file) => {
@@ -2292,6 +2335,12 @@ export class Setup {
     let preserveCodex;
     this.withLock(() => {
       const [state, oldBlock, private_] = this.preflight();
+      let nativeLock;
+      try {
+        const lockFile = this.nativeLockPath();
+        if (present(lockFile)) nativeLock = JSON.parse(utf8(read(lockFile)));
+      } catch {}
+      if (nativeLock) this.retirePublicSkills(nativeLock);
       // Saving the new release completes the one-time transition.
       preserveCodex = state?.release === "0.2.65" && state.codex_hooks?.length > 0;
       const codexBefore = windows ? snapshot(this.codex) : null;
@@ -2827,7 +2876,56 @@ export class Setup {
     console.log(`uninstalled from ${this.home}; current private instructions and private backups retained`);
     if (!this.isRealHome) return;
     const removeNpm = whichAll("awb").some(isOwnAwbBin) ? "; remove the npm CLI with npm uninstall -g @onsager/awb" : "";
-    console.log(`Optional: remove the skills with npx skills remove -g host-ops manage-lane orchestrate-harnesses prompt-for-decisions review-storybook workbench-setup${removeNpm}`);
+    console.log(`Optional: remove the skills with npx skills remove -g host-ops manage-lane orchestrate-harnesses prompt-for-decisions workbench-setup${removeNpm}`);
+  }
+
+  retirePublicSkills(lock) {
+    if (lock?.version !== 3 || !isDict(lock.skills)) return [];
+    const removed = [];
+    const lockFile = this.nativeLockPath();
+    for (const [name, baseline] of Object.entries(RETIRED_PUBLIC_SKILLS)) {
+      const entry = lock.skills[name];
+      if (!isDict(entry) || entry.source !== SOURCE || entry.sourceType !== "github" || entry.skillPath !== baseline.skillPath) continue;
+      const canonical = path.join(this.home, ".agents/skills", name);
+      const claudeHome = process.env.CLAUDE_CONFIG_DIR || path.join(this.home, ".claude");
+      const codexHome = process.env.CODEX_HOME || path.join(this.home, ".codex");
+      const candidates = [canonical, path.join(claudeHome, "skills", name), path.join(codexHome, "skills", name)];
+      const verified = [];
+      let ambiguous = false;
+      for (const candidate of candidates) {
+        if (!present(candidate)) continue;
+        const candidateBase = path.dirname(candidate);
+        if (isSymlink(candidateBase)) {
+          const baseTarget = path.resolve(path.dirname(candidateBase), fs.readlinkSync(candidateBase));
+          if (baseTarget === path.join(this.home, ".agents/skills")) continue;
+        }
+        try { inspect(candidate, this.home, { link: true, directory: true }); }
+        catch { ambiguous = true; continue; }
+        const info = fs.lstatSync(candidate);
+        if (info.isSymbolicLink()) {
+          const target = path.resolve(path.dirname(candidate), fs.readlinkSync(candidate));
+          if (candidate !== canonical && target === canonical) verified.push([candidate, "link"]);
+          else ambiguous = true;
+        } else if (candidate === canonical || candidate === candidates[1] || candidate === candidates[2]) {
+          if (baseline.hashes.includes(retiredSkillDigest(candidate))) verified.push([candidate, "directory"]);
+          else ambiguous = true;
+        }
+      }
+      if (!verified.some(([, type]) => type === "directory")) continue;
+      const canonicalVerified = verified.some(([file, type]) => file === canonical && type === "directory");
+      for (const [file, type] of verified.sort((a, b) => (a[1] === "link" ? -1 : 0) - (b[1] === "link" ? -1 : 0))) {
+        if (type === "link" && !canonicalVerified) continue;
+        if (type === "link") fs.unlinkSync(file);
+        else fs.rmSync(file, { recursive: true });
+        removed.push(file);
+      }
+      if (!ambiguous && verified.length > 0) delete lock.skills[name];
+    }
+    if (removed.length) {
+      atomic(lockFile, Buffer.from(`${JSON.stringify(lock, null, 2)}\n`), fs.statSync(lockFile).mode & 0o777);
+      console.log(`retired verified AWB skill copies: ${removed.join(", ")}`);
+    }
+    return removed;
   }
 
   update(command) {
@@ -2854,12 +2952,14 @@ export class Setup {
       throw new Conflict("unsupported native skills lock or missing repository ownership; restore a supported native skills lock, then rerun awb update");
     }
     // Skills removed upstream and already deleted locally would make the native update warn every run.
-    const stale = names.filter((name) => name !== "workbench-setup" && name !== personalName &&
+    const stale = names.filter((name) => !Object.hasOwn(RETIRED_PUBLIC_SKILLS, name) && name !== "workbench-setup" && name !== personalName &&
       !present(path.join(this.home, ".agents/skills", name)));
     const args = command ? shellSplit(command) : ["npx", "--yes", NATIVE_SKILLS];
     if (!args.length) throw new Conflict("empty skills command; provide an executable command with --skills-cmd");
     this.withLock(() => {
       this.preflight({ config: false });
+      this.retirePublicSkills(native);
+      names = names.filter((name) => !Object.hasOwn(RETIRED_PUBLIC_SKILLS, name));
       if (stale.length) {
         for (const name of stale) delete native.skills[name];
         const temporary = `${lockFile}.${process.pid}.tmp`;
