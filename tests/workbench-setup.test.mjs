@@ -1362,6 +1362,23 @@ describe("workbench setup", () => {
     assert.deepEqual(f.snapshot(), snapshot);
   });
 
+  test("install retires a pristine released Storybook skill copy", () => {
+    const f = new Fixture();
+    f.nativeLock();
+    // Exact historical skill bytes from v0.2.73; public mainline history has one Storybook tree through #363.
+    const content = read(path.join(ROOT, "tests/fixtures/review-storybook-v0.2.73-SKILL.md"));
+    const lockPath = path.join(f.home, ".agents/.skill-lock.json");
+    const lock = f.json(lockPath);
+    lock.skills["review-storybook"] = { source: "onsager-ai/agent-workbench", sourceType: "github", skillPath: "skills/review-storybook/SKILL.md", ref: "723f20d967e234f43f2c446f00d2974cf18dbb0d" };
+    f.write(lockPath, JSON.stringify(lock));
+    const retired = path.join(f.home, ".agents/skills/review-storybook");
+    f.write(path.join(retired, "SKILL.md"), content);
+
+    f.run("install");
+    assert.equal(fs.existsSync(retired), false);
+    assert.equal(f.json(lockPath).skills["review-storybook"], undefined);
+  });
+
   test("install preserves retired skill copies with line-ending edits or added empty directories", () => {
     const f = new Fixture();
     f.nativeLock();
