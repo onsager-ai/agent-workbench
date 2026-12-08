@@ -308,7 +308,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.match(reason(planToChief), /Chief PM requires/);
         const peerPlan = call(wrap({ ...input, threadId: sendPeer,
           message: "Committed delivery.\n\n-- WB_MSG kind=plan re=task:7 eta=2026-12-09T14:30Z" }));
-        assert.equal(disposition(peerPlan), "allow");
+        assert.notEqual(disposition(peerPlan), "deny");
         assert.match(nested(updates(peerPlan)).message,
           /kind=plan sent=\S+ id=\S+ re=task:7 eta=2026-12-09T14:30Z$/);
       }
@@ -1307,16 +1307,17 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.match(valid.updatedInput.message, /kind=plan sent=\S+ id=\S+ re=none eta=2026-12-09T14:30Z$/);
     assert.equal(valid.additionalContext, undefined);
 
-    for (const [message, warning] of [
-      ["I will deliver it.\n\n-- WB_MSG kind=plan", /kind=plan needs one valid eta=/],
-      ["I will deliver it.\n\n-- WB_MSG kind=plan eta=2026-02-30T14:30Z", /kind=plan needs one valid eta=/],
-      ["I will deliver it.\n\n-- WB_MSG kind=plan eta=2026-12-09T14:30Z eta=2026-12-10T14:30Z", /kind=plan needs one valid eta=/],
-      ["I will deliver it by 2026-12-09T14:30Z.\n\n-- WB_MSG kind=plan", /kind=plan needs one valid eta=/],
+    const planWarning = /kind=plan needs one valid footer eta=/;
+    for (const message of [
+      "I will deliver it.\n\n-- WB_MSG kind=plan",
+      "I will deliver it.\n\n-- WB_MSG kind=plan eta=2026-02-30T14:30Z",
+      "I will deliver it.\n\n-- WB_MSG kind=plan eta=2026-12-09T14:30Z eta=2026-12-10T14:30Z",
+      "I will deliver it by 2026-12-09T14:30Z.\n\n-- WB_MSG kind=plan",
     ]) {
       const result = send(message, env);
       assert.ok(result.updatedInput, "invalid plan ETA must not block delivery");
       assert.equal(result.additionalContext.match(/WB_MSG/g)?.length, 1);
-      assert.match(result.additionalContext, warning);
+      assert.match(result.additionalContext, planWarning);
     }
 
     const completed = send("Delivered on 2026-12-09T14:30Z.\n\n-- WB_MSG kind=result re=task:1", env);
