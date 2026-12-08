@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import tty from "node:tty";
 import { isDeepStrictEqual } from "node:util";
 import { runOps, opsHelp } from "./ops.mjs";
@@ -147,13 +147,12 @@ function rulesFromPolicy(config) {
   return config.policy && has(config.policy, "rules") ? config.policy.rules : [];
 }
 
-function recentDenialSummary(now = Date.now()) {
+function recentDenialSummary(now = Date.now(), stateRoot = workbenchStateDir(os.homedir())) {
   const day = 24 * 60 * 60 * 1000;
   const cutoff = now - day;
   const today = new Date(now).toISOString().slice(0, 10);
   const yesterday = new Date(now - day).toISOString().slice(0, 10);
-  const root = process.env.AGENT_WORKBENCH_STATE_HOME || process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
-  const directory = path.join(root, "agent-workbench", "denials");
+  const directory = path.join(stateRoot, "denials");
   const groups = new Map();
   const lanes = new Map();
   let unlabeled = 0;
@@ -1222,6 +1221,8 @@ export class Setup {
     this.launcher = at(".local/bin", "agent-workbench" + extension);
     this.awbLauncher = at(".local/bin", "awb" + extension);
     this.root = workbenchStateDir(this.home);
+    this.rosterRoot = undefined;
+    this.rosterModule = undefined;
     this.statePath = path.join(this.root, "state.json");
     this.script = at(".agents/skills/workbench-setup/scripts/workbench.mjs");
     this.template = path.join(path.dirname(this.script), "../assets/AGENTS.md");
@@ -2225,25 +2226,80 @@ export class Setup {
   }
 
   // Atomic mkdir lock holding the owner pid. A lock whose owner is gone is stale and removed.
-  withLock(action) {
-    mkdirLeaf(this.root, 0o700);
+  withLock(action, lockPath = this.lockPath) {
+    mkdirLeaf(path.dirname(lockPath), 0o700);
     for (let attempt = 0; ; attempt++) {
       try {
-        fs.mkdirSync(this.lockPath, { mode: 0o700 });
+        fs.mkdirSync(lockPath, { mode: 0o700 });
         break;
       } catch (error) {
         if (error.code !== "EEXIST") throw error;
-        if (attempt > 0 || !reclaimStaleLock(this.lockPath)) {
+        if (attempt > 0 || !reclaimStaleLock(lockPath)) {
           throw new Conflict("another awb operation holds the lock; wait for it to finish, then rerun the command");
         }
       }
     }
     try {
-      fs.writeFileSync(path.join(this.lockPath, "pid"), String(process.pid));
+      fs.writeFileSync(path.join(lockPath, "pid"), String(process.pid));
       return action();
     } finally {
-      releaseLock(this.lockPath);
+      releaseLock(lockPath);
     }
+  }
+
+  async loadRoster({ requireAbsoluteOverride = false, allowMissing = false } = {}) {
+    if (this.rosterModule) return this.rosterModule;
+    const skillRoot = path.join(this.home, ".agents", "skills");
+    const orchestration = path.join(skillRoot, RULES_SKILL);
+    const identityPath = path.join(orchestration, "scripts", "roster-identity.mjs");
+    if (!present(identityPath)) {
+      if (allowMissing) return null;
+      throw new Conflict("orchestrate-harnesses is not installed; install it before using lane roster commands");
+    }
+    const identity = await import(pathToFileURL(identityPath).href);
+    const override = process.env.AGENT_WORKBENCH_STATE_HOME || process.env.XDG_STATE_HOME;
+    const env = override ? process.env : {};
+    try {
+      this.rosterRoot = path.resolve(identity.rosterStateDirectory(this.home, env, { requireAbsoluteOverride }));
+    } catch (error) {
+      throw new Conflict(error.message);
+    }
+    const rosterPath = path.join(skillRoot, "workbench-setup", "scripts", "roster-sync.mjs");
+    this.rosterModule = { ...await import(pathToFileURL(rosterPath).href), identity };
+    return this.rosterModule;
+  }
+
+  prepareRosterRoot() {
+    const root = path.resolve(this.rosterRoot);
+    const parsed = path.parse(root).root;
+    const parts = root.slice(parsed.length).split(path.sep).filter(Boolean);
+    let current = parsed;
+    for (const part of parts) {
+      current = path.join(current, part);
+      try {
+        const info = fs.lstatSync(current);
+        if (info.isSymbolicLink() || !info.isDirectory()) throw new Conflict(`unsafe roster state directory: ${current}`);
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
+    fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+    const info = fs.lstatSync(root);
+    const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+    if (info.isSymbolicLink() || !info.isDirectory() || (uid !== undefined && info.uid !== uid)) {
+      throw new Conflict(`roster state directory must be an owned directory: ${root}`);
+    }
+    fs.chmodSync(root, 0o700);
+  }
+
+  syncRoster({ recordFailure = true } = {}) {
+    const roster = this.rosterModule;
+    if (!roster) throw new Conflict("orchestrate-harnesses is not installed; install it before syncing the lane roster");
+    this.prepareRosterRoot();
+    for (const name of ["roster.json", "roster-status.json", "identity-mode.json", "roster-codex-managers.json", "roster-antigravity-managers.json"]) {
+      inspect(path.join(this.rosterRoot, name), this.rosterRoot);
+    }
+    return roster.syncRoster(this.home, { recordFailure });
   }
 
   backup(name, target) {
@@ -2552,16 +2608,16 @@ export class Setup {
     }
     if (this.isRealHome && !onPath) this.printPathHint(name);
     refreshAntigravityWorkspaces(this, { skipWorkspace });
-    if (fromSetup) this.status({ internalSetup: true });
     if (preserveCodex || (fromSetup && needsTrust)) {
       console.log("Open /hooks in Codex to review awb's hook registrations.");
     }
     return command;
   }
 
-  status({ json = false, verbose = false, internalSetup = false } = {}) {
+  async status({ json = false, verbose = false, internalSetup = false } = {}) {
     const [state, , private_] = this.preflight({ status: true, config: false });
     if (!state) throw new Conflict(notInstalled(this.home));
+    const roster = internalSetup ? null : await this.loadRoster({ allowMissing: true });
     const template = read(this.template);
     const errors = [];
     const currentWorkers = present(this.workersPath) ? read(this.workersPath) : null;
@@ -2599,6 +2655,7 @@ export class Setup {
     const { commit: rulesCommit, drift: rulesDrift } = this.policyRulesStatus(state, currentWorkers);
     const report = {
       installed_version: state.version, available_version: VERSION,
+      ...(roster ? roster.rosterStatus(this.home) : {}),
       installed_release: state.release ?? null, available_release: RELEASE,
       installed_template_hash: state.template_hash,
       available_template_hash: digest(template),
@@ -2615,6 +2672,8 @@ export class Setup {
       launcher: this.launcher,
       agents: Object.fromEntries(Object.keys(state.agents).sort().map((name) => [name, this.agentPath(name)])),
     };
+    if (!internalSetup && !roster) report.roster = { state: "unavailable", diagnostic: "orchestration not installed" };
+    if (roster) report.roster_root = this.rosterRoot;
     if (state.personal) {
       try {
         report.personal.local_match = Boolean(this.personal && present(this.personal) && isDeepStrictEqual(personalManifestFor(this.personal, this.home), {
@@ -2652,6 +2711,13 @@ export class Setup {
       const templateCurrent = state.template_hash === digest(template) && state.version === VERSION;
       add(setupCurrent ? "ok" : "action needed", "Setup", setupCurrent ? `v${RELEASE} is current` : "setup files need refreshing",
         setupCurrent ? "" : "run awb install");
+      if (roster) {
+        const identity = report.roster;
+        add(identity.state === "valid" ? "ok" : "action needed", "Lane roster",
+          `${report.identity_mode} (${report.identity_mode_state}); ${identity.state}${identity.generation ? `, generation ${identity.generation}` : ""}${report.roster_last_failure ? `; last sync failed: ${report.roster_last_failure}` : ""}${report.roster_stale ? "; last successful sync is missing or older than 24 hours" : ""}${report.roster_enrolment_warning ? `; warning: ${report.roster_enrolment_warning}` : ""}`,
+          identity.state === "valid" ? "run awb sync to refresh" : "run awb sync");
+        add("ok", "Roster root", this.rosterRoot);
+      } else if (!internalSetup) add("optional", "roster", "orchestration not installed");
       if (windows) add(report.codex_instructions === "applied" ? "ok" : "action needed", "Codex instructions",
         report.codex_instructions, report.codex_instructions === "applied" ? "" : "run awb install");
       if (workersStatus === "applied") add("ok", "Resolved Worker configuration", "applied");
@@ -2722,21 +2788,23 @@ export class Setup {
         if (!verbose && row.state === "ok") continue;
         console.log(`${row.state}  ${row.name}: ${row.detail}${row.action ? `; ${row.action}` : ""}`);
       }
-      const recent = recentDenialSummary();
-      if (recent.total || recent.incomplete) {
-        console.log(`Recent policy denials (past 24h): ${recent.total}${recent.incomplete ? " (incomplete)" : ""}`);
-      } else if (recent.exists) {
-        console.log("Recent policy denials (past 24h): none");
-      }
-      if (verbose && recent.total) {
-        for (const [rule, group] of [...recent.groups].sort(([left], [right]) => left.localeCompare(right))) {
-          console.log(`  ${rule}: ${group.count} (${group.count === 1 ? "denial" : "denials"}; harnesses: ${[...group.harnesses].sort().join(", ")})`);
+      if (roster) {
+        const recent = recentDenialSummary(Date.now(), this.rosterRoot);
+        if (recent.total || recent.incomplete) {
+          console.log(`Recent policy denials (past 24h): ${recent.total}${recent.incomplete ? " (incomplete)" : ""}`);
+        } else if (recent.exists) {
+          console.log("Recent policy denials (past 24h): none");
         }
-        for (const [lane, count] of [...recent.lanes].sort(([left], [right]) => left.localeCompare(right))) {
-          console.log(`  lane ${lane}: ${count} ${count === 1 ? "denial" : "denials"}`);
-        }
-        if (recent.unlabeled) {
-          console.log(`  unlabeled lane: ${recent.unlabeled} ${recent.unlabeled === 1 ? "denial" : "denials"}`);
+        if (verbose && recent.total) {
+          for (const [rule, group] of [...recent.groups].sort(([left], [right]) => left.localeCompare(right))) {
+            console.log(`  ${rule}: ${group.count} (${group.count === 1 ? "denial" : "denials"}; harnesses: ${[...group.harnesses].sort().join(", ")})`);
+          }
+          for (const [lane, count] of [...recent.lanes].sort(([left], [right]) => left.localeCompare(right))) {
+            console.log(`  lane ${lane}: ${count} ${count === 1 ? "denial" : "denials"}`);
+          }
+          if (recent.unlabeled) {
+            console.log(`  unlabeled lane: ${recent.unlabeled} ${recent.unlabeled === 1 ? "denial" : "denials"}`);
+          }
         }
       }
     }
@@ -3081,6 +3149,8 @@ const COMMANDS = {
   decide: "Evaluate a decision from JSON on stdin using the configured System One provider",
   triage: "Report local Claude prompt triage",
   version: "Print the installed Agent Workbench version",
+  sync: "Fetch and validate the Ostrom lane roster snapshot",
+  mode: "Set lane identity mode (legacy, shadow, or roster)",
 };
 const USAGE = "usage: awb [--home HOME] [--skills-cmd SKILLS_CMD] [--cwd CWD] " +
   `{${Object.keys(COMMANDS).join(",")}}`;
@@ -3113,6 +3183,10 @@ function parseArguments(argv) {
       fail(`unrecognized arguments: ${argv[index]}`);
     } else if (options.command === undefined) {
       options.command = flag;
+      if (flag === "mode") {
+        options.subcommandArgs = [argv[++index]].filter((value) => value !== undefined);
+        continue;
+      }
       if (["ops", "prune", "escalate", "share", "rules", "decide", "triage"].includes(flag)) {
         options.subcommandArgs = argv.slice(index + 1);
         if (flag === "decide" && options.subcommandArgs.some((arg) => arg === "--help" || arg === "-h")) {
@@ -3159,6 +3233,10 @@ function printHelp(command) {
     console.log("usage: awb decide [--home HOME]\n\nRead one JSON item or an array from stdin and print advisory choices as JSON.");
   } else if (command === "triage") {
     console.log(triageHelp);
+  } else if (command === "sync") {
+    console.log("usage: awb sync [--home HOME]\n\nFetch a validated roster snapshot using ostrom roster snapshot.");
+  } else if (command === "mode") {
+    console.log("usage: awb mode <legacy|shadow|roster> [--home HOME]");
   } else if (!command) {
     console.log(`${USAGE}\n\nCommands:`);
     for (const [name, description] of Object.entries(COMMANDS)) console.log(`  ${name.padEnd(10)} ${description}`);
@@ -3182,6 +3260,30 @@ export async function main(argv = process.argv.slice(2)) {
   if (args.help) { printHelp(args.helpCommand ?? (args.command === "help" ? undefined : args.command)); return 0; }
   try {
     if (args.command === "version") { console.log(RELEASE); return 0; }
+    if (args.command === "sync") {
+      const setup = new Setup(args.home);
+      await setup.loadRoster({ requireAbsoluteOverride: true });
+      setup.prepareRosterRoot();
+      const result = setup.withLock(() => setup.syncRoster(), path.join(setup.rosterRoot, "lock.d"));
+      console.log(`roster ${result.unchanged ? "unchanged" : "accepted"} at generation ${result.generation}`);
+      return 0;
+    }
+    if (args.command === "mode") {
+      const mode = args.subcommandArgs?.[0];
+      if (args.subcommandArgs?.length !== 1 || !["legacy", "shadow", "roster"].includes(mode)) {
+        throw new Conflict("usage: awb mode <legacy|shadow|roster>");
+      }
+      const setup = new Setup(args.home);
+      const roster = await setup.loadRoster({ requireAbsoluteOverride: true });
+      setup.prepareRosterRoot();
+      setup.withLock(() => {
+        inspect(path.join(setup.rosterRoot, "identity-mode.json"), setup.rosterRoot);
+        inspect(path.join(setup.rosterRoot, "roster.json"), setup.rosterRoot);
+        roster.setIdentityMode(setup.home, mode);
+      }, path.join(setup.rosterRoot, "lock.d"));
+      console.log(`lane identity mode: ${mode}`);
+      return 0;
+    }
     if (args.command === "prune") return runPrune(args.subcommandArgs);
     if (args.command === "escalate") return runEscalate(args.subcommandArgs, { home: args.home });
     if (args.command === "share") return runShare(args.subcommandArgs, args.home);
@@ -3220,11 +3322,12 @@ export async function main(argv = process.argv.slice(2)) {
       console.log(`Setup is already installed. Run ${command} update or npx @onsager/awb setup to refresh it.`);
     } else if (args.command === "workers") setup.workers(args.cwd);
     else if (args.command === "update") return setup.update(args.skillsCmd);
-    else if (args.command === "status") setup.status({ json: args.json, verbose: args.verbose });
+    else if (args.command === "status") await setup.status({ json: args.json, verbose: args.verbose });
     else if (args.command === "trust") setup.trust();
     else if (args.command === "install") {
       const rulesReference = args.workspace === undefined ? await setup.readRulesReference() : null;
       setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup, rulesReference });
+      if (args.fromSetup) await setup.status({ internalSetup: true });
     }
     else setup[args.command]();
     if (args.workspace !== undefined) antigravityWorkspace(args.workspace, setup);

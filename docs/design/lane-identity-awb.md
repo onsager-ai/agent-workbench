@@ -1,12 +1,12 @@
 # Lane identity in Agent Workbench
 
-**Status:** implementation design draft. This document does not change live policy or enable lane-ID resolution.
+**Status:** implementation draft. Legacy remains the default; no live policy or production rollout is enabled by this work.
 
 ## Purpose and boundary
 
 Agent Workbench currently stores Manager identity in compiled `workers.json` and in separate Codex and Antigravity enrolment files. A lane move can therefore leave local policy and enrolment pointing at an old thread. This design adds a locally cached roster as the mapping between stable lane IDs and current owner threads.
 
-This is the AWB portion of the migration only. It covers roster sync, install and update integration, hook identity resolution, shadow comparison, and acceptance criteria. Other consumers and policy-file migrations remain later work. No implementation, production activation, deployment, or policy change is part of this draft.
+This is the AWB portion of the migration only. It covers roster sync, install and update integration, hook identity resolution, shadow comparison, and acceptance criteria. Other consumers and policy-file migrations remain later work. This draft does not authorize production activation or deployment.
 
 ## Current implementation points
 
@@ -38,9 +38,9 @@ Use the existing `/v1` read authentication through the Unix socket, loopback HTT
 
 Successful sync, including a confirmed `304`, records a local `synced_at`. `awb status` warns when the last success was more than 24 hours ago or the last attempt failed, and reports a missing or invalid local roster. An unchanged `as_of` can describe the current generation for days. The hook skips roster freshness checks.
 
-Derive `codex-managers.json` and `antigravity-managers.json` for the local host from active lanes and their `harness` values. Parked lanes and lanes without a matching harness are excluded. Use the T3 thread for Codex enrolment, resolving any required native Codex session IDs from local harness or orchestrator state. Validate both generated outputs before publication. During `legacy` and `shadow`, keep the effective legacy enrolment inputs available for the live policy decision. Switching the authoritative enrolment inputs is part of promotion to `roster`.
+Derive roster enrolments from active lanes whose `env` exactly matches the local T3 `userdata/environment-id`, then split by `harness`. The roster `host` label is informational for AWB enrolment; do not infer it from the machine hostname or require it to be unique. Parked lanes and lanes without a matching harness are excluded. If matching lanes have multiple `host` labels, sync still succeeds and `awb status` reports a warning. Use T3 threads for Codex enrolment; resolve native Codex session IDs from local harness or orchestrator state only if a consumer requires them. Write generated projections separately from live legacy enrolment files so `legacy` and `shadow` keep their existing inputs. Switching the authoritative identity decision is part of promotion to `roster`.
 
-`awb install` invokes sync, and `awb update` inherits it through its fresh install process. Show sync failures and preserve the last good copy. First-time install can finish without a roster in `legacy` or `shadow`, where legacy authorizes calls. The lane-move procedure runs `awb sync` on each host as its final AWB step and reports each host's accepted generation.
+`awb install` invokes sync, and `awb update` inherits it through its fresh install process. Show sync failures and preserve the last good copy. First-time install can finish without a roster in `legacy` or `shadow`, where legacy authorizes calls. After Ostrom completes an authorized lane move, run `awb sync` on each affected AWB host as the final AWB step. Check `awb status` on each host and report its accepted generation and any environment host-label warning. Do not change Ostrom as part of this AWB step.
 
 The hook uses only the local file for roster data. In `roster` mode, a missing or unusable roster fails Chief checks closed. Routine sends continue through the existing policy checks.
 

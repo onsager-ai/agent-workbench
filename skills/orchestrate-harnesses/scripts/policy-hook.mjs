@@ -8,6 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { denialLane, denialModel } from "./denial-metadata.mjs";
 import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
+import { decodeRosterSnapshot, readIdentityMode, rosterStateDirectory } from "./roster-identity.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
@@ -430,12 +431,26 @@ async function routineIntakeDenial(rules, intakeEnabled, kind) {
   }
 }
 
-function chiefInboxAdmits(chief, parsed, eta, allowCorrelatedStatus) {
+function chiefInboxAdmits(chief, parsed, eta, allowCorrelatedStatus, rosterLane) {
+  if (!chief) return false;
   const footer = parsed?.final ? parsed.fields : undefined;
   if (["decision-request", "blocked", "alert"].includes(footer?.kind)) return true;
-  const prefix = footerIdPrefix(chief.thread);
-  const correlated = footer?.re?.startsWith(prefix) && /^[1-9]\d*$/.test(footer.re.slice(prefix.length));
+  const owners = chief ? [{ thread: chief.thread }, ...(rosterLane?.previous_threads ?? [])] : [];
+  const now = Date.now();
+  const correlated = owners.some((owner) => {
+    if (owner.moved_at) {
+      const moved = Date.parse(owner.moved_at);
+      if (!Number.isFinite(moved) || moved > now || now - moved > 30 * 24 * 60 * 60 * 1000) return false;
+    }
+    const prefix = footerIdPrefix(owner.thread);
+    return footer?.re?.startsWith(prefix) && /^[1-9]\d*$/.test(footer.re.slice(prefix.length));
+  });
   return correlated && (footer.kind === "result" || (allowCorrelatedStatus && footer.kind === "status" && eta));
+}
+
+function denyChiefAdmission() {
+  return "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, " +
+    "or kind=result with re in Chief PM's WB_MSG ID format. Record routine status and heartbeats in Ostrom or your own thread.";
 }
 
 function isManagerSendTarget(workers, event, input, targetThread, caller) {
@@ -447,6 +462,8 @@ function isManagerSendTarget(workers, event, input, targetThread, caller) {
   try {
     const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
     const chief = config.policy.chief_pm;
+    const roster = rosterIdentityState();
+    if (roster.mode === "roster" && rosterOwner(roster, targetEnvironment, targetThread)) return true;
     return config.policy.manager_threads?.includes(targetThread) ||
       (chief && targetEnvironment === chief.environment && targetThread === chief.thread);
   } catch {
@@ -1551,8 +1568,17 @@ function openAuditFile(file) {
 }
 
 function policyStateDirectory() {
-  const root = process.env.AGENT_WORKBENCH_STATE_HOME || process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
-  return path.join(root, "agent-workbench");
+  return rosterStateDirectory(os.homedir());
+}
+
+function readLocalStateBytes(file, limit) {
+  const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | noFollow);
+  try {
+    const info = fs.fstatSync(fd);
+    if (!info.isFile() || info.size > limit) throw new Error("local roster state is not a bounded regular file");
+    return fs.readFileSync(fd);
+  } finally { fs.closeSync(fd); }
 }
 
 async function promptTriageContext(workers, thread, prompt) {
@@ -1679,6 +1705,41 @@ function antigravityManager(thread, row) {
   } catch {
     return false;
   }
+}
+
+function rosterIdentityState() {
+  const identity = readIdentityMode(path.join(policyStateDirectory(), "identity-mode.json"));
+  if (identity.mode === "legacy") return { mode: "legacy" };
+  try {
+    const rosterBytes = readLocalStateBytes(path.join(policyStateDirectory(), "roster.json"), 40 * 1024);
+    return { mode: identity.mode, ...decodeRosterSnapshot(rosterBytes) };
+  } catch {
+    return identity.mode === "roster" ? { mode: "legacy", explicitRosterUnavailable: true } : { mode: "shadow" };
+  }
+}
+
+function rosterOwner(identity, environment, thread) {
+  if (!identity?.snapshot || !environment || !thread) return undefined;
+  return identity.snapshot.lanes.find((lane) => lane.state === "active" && lane.role !== "observer" &&
+    lane.env === environment && lane.thread === thread);
+}
+
+function recordShadowIdentity(identity, lane, legacy, roster, live) {
+  if (identity?.mode !== "shadow") return;
+  const row = { at: new Date().toISOString(), lane: lane?.id ?? "unmatched",
+    generation: identity.snapshot?.generation ?? null, unavailable: !identity.snapshot,
+    agreement: Boolean(identity.snapshot) && legacy === roster, legacy,
+    roster: identity.snapshot ? roster : null, live };
+  try {
+    const file = path.join(policyStateDirectory(), "roster-shadow.jsonl");
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+    const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | noFollow, 0o600);
+    try {
+      fs.fchmodSync(fd, 0o600);
+      fs.writeSync(fd, JSON.stringify(row) + "\n");
+    } finally { fs.closeSync(fd); }
+  } catch {}
 }
 
 async function readOnlyWorker(workers, event, agy, agyManager, agyThread) {
@@ -2378,6 +2439,7 @@ async function main() {
     logModel = event.model;
     const thread = process.env.T3CODE_THREAD_ID?.trim();
     let agyManager = false;
+    let agyRosterLane;
     let agyThread;
     let agyTurn;
     let agyStateFile;
@@ -2393,7 +2455,13 @@ async function main() {
       }
       agyThread = await t3Thread(thread);
       logModel ??= agyThread?.model;
-      agyManager = antigravityManager(thread, agyThread);
+      const roster = rosterIdentityState();
+      const localIdentity = roster.mode === "legacy" ? null : t3Identity();
+      const legacyManager = antigravityManager(thread, agyThread);
+      agyRosterLane = topLevelT3Thread(agyThread)
+        ? rosterOwner(roster, localIdentity?.[0], thread) : undefined;
+      if (roster.mode === "shadow") recordShadowIdentity(roster, agyRosterLane, legacyManager, Boolean(agyRosterLane), legacyManager);
+      agyManager = roster.mode === "roster" ? Boolean(agyRosterLane) : legacyManager;
       agyRoleResolved = true;
       if (!agyManager && topLevelT3Thread(agyThread)) {
         enrolmentHint = "This top-level Antigravity thread is not enrolled as a Manager, so Worker rules apply. " +
@@ -2425,15 +2493,22 @@ async function main() {
     }
     const stateFile = agy ? agyStateFile : managerStatePath(event);
     const codexTopLevel = codex && topLevelCodex(event);
+    const roster = rosterIdentityState();
     const enrolment = codexTopLevel ? codexManagerEnrolment() : undefined;
     const sessions = enrolment?.sessions;
     const threads = enrolment?.threads;
     const sessionEnrolled = Array.isArray(sessions) && sessions.every(isSessionId) && sessions.includes(event.session_id);
-    const codexThread = codexTopLevel && !sessionEnrolled ? await t3Thread(event.session_id, { sessionDriver: "codex" }) : undefined;
+    const codexThread = codexTopLevel && (!sessionEnrolled || roster.mode !== "legacy")
+      ? await t3Thread(event.session_id, { sessionDriver: "codex" }) : undefined;
     logModel ??= codexThread?.model;
     const threadEnrolled = topLevelT3Thread(codexThread) && Array.isArray(threads) && threads.every(isT3ThreadId) &&
       threads.includes(codexThread.threadId);
-    const codexManager = sessionEnrolled || threadEnrolled;
+    const legacyCodexManager = sessionEnrolled || threadEnrolled;
+    const localIdentity = roster.mode === "legacy" ? null : t3Identity();
+    const codexRosterLane = topLevelT3Thread(codexThread)
+      ? rosterOwner(roster, localIdentity?.[0], codexThread.threadId) : undefined;
+    if (roster.mode === "shadow") recordShadowIdentity(roster, codexRosterLane, legacyCodexManager, Boolean(codexRosterLane), legacyCodexManager);
+    const codexManager = roster.mode === "roster" ? Boolean(codexRosterLane) : legacyCodexManager;
     if (codexTopLevel && !codexManager && (!codexThread || topLevelT3Thread(codexThread))) {
       enrolmentHint = "This top-level Codex session is not enrolled as a Manager. " +
         "To use Manager rules, ask the harness owner to " + (codexThread
@@ -2493,7 +2568,15 @@ async function main() {
     const tool = event.tool_name;
     if (!agy) logTool = tool;
     const args = "tool_input" in event ? event.tool_input : {};
-    const mainLoop = agy ? agyManager : codex ? codexManager : !event.agent_id;
+    const claudeThread = roster.mode !== "legacy" && !agy && !codex && event.agent_id == null && thread
+      ? await t3Thread(thread) : undefined;
+    const claudeRosterLane = topLevelT3Thread(claudeThread)
+      ? rosterOwner(roster, localIdentity?.[0], claudeThread.threadId) : undefined;
+    const legacyClaudeManager = event.agent_id == null;
+    if (roster.mode === "shadow" && !agy && !codex) recordShadowIdentity(roster, claudeRosterLane, legacyClaudeManager, Boolean(claudeRosterLane), legacyClaudeManager);
+    const claudeManager = roster.mode === "roster" ? Boolean(claudeRosterLane) && event.agent_id == null : legacyClaudeManager;
+    const mainLoop = agy ? agyManager : codex ? codexManager : claudeManager;
+    const rosterMainLoop = agy ? Boolean(agyRosterLane) : codex ? Boolean(codexRosterLane) : Boolean(claudeRosterLane) && event.agent_id == null;
     // An unenrolled session must not keep using state from its time as a Manager.
     let managerState = readManagerState(codex && !codexManager ? null : stateFile);
     if (agyManager && managerState.turn !== agyTurn) {
@@ -2506,7 +2589,8 @@ async function main() {
         return;
       }
     }
-    const workerContext = (agy && !agyManager) || managerState.worker || Boolean(event.agent_id) || (codex && event.agent_type != null);
+    const workerContext = (agy && !agyManager) || (roster.mode === "roster" && !mainLoop && (codex || host === "claude")) ||
+      managerState.worker || Boolean(event.agent_id) || (codex && event.agent_type != null);
     if (!agy) role = workerContext ? "worker" : mainLoop ? "manager" : "unknown";
     const observationTool = typeof tool === "string" ? tool.replaceAll("-", "_") : "";
     const observationDenial = threadObservationDenial(observationTool, args, workers, event);
@@ -2825,6 +2909,7 @@ async function main() {
       let queueInbox = false;
       let intakeRules;
       let chief;
+      let rosterChiefLane;
       let toChief = false;
       const identity = t3Identity();
       const parsed = readFooter(input?.message);
@@ -2838,11 +2923,18 @@ async function main() {
         target = typeof input?.threadId === "string" ? input.threadId.trim() : "";
         const policy = readInboxPolicy(workers);
         intakeRules = policy.rules;
-        chief = policy.chief_pm;
+        const legacyChief = policy.chief_pm;
+        rosterChiefLane = roster.snapshot?.lanes.find((lane) => lane.state === "active" && lane.role === "chief_pm");
+        chief = roster.mode === "roster" ? (rosterChiefLane ? { environment: rosterChiefLane.env, thread: rosterChiefLane.thread } : undefined) : legacyChief;
         const environment = explicitSendEnvironment(input) || identity?.[0];
-        toChief = targetsInbox(chief, target, environment);
+        toChief = targetsInbox(chief, target, environment) ||
+          (roster.mode === "roster" && !rosterChiefLane && targetsInbox(legacyChief, target, environment));
         const coordinator = policy.inbox_intake?.coordinator;
         queueInbox = Boolean(coordinator && (toChief || targetsInbox(coordinator, target, environment)));
+        if (roster.explicitRosterUnavailable && targetsInbox(legacyChief, target, environment)) {
+          emitPreToolUse("deny", denyChiefAdmission(), RULE.chiefInbox);
+          return;
+        }
         if (sendingWorker && target && input.mode !== "queue" &&
             (queueInbox || isManagerSendTarget(workers, event, input, target, caller))) {
           role = "worker";
@@ -2853,16 +2945,31 @@ async function main() {
       }
       const sender = queueInbox && identity ? [identity[0], caller?.threadId ?? identity[1]] : identity;
       const { eta, advisory } = resolveEta(input?.message, parsed, sender);
+      if (roster.mode === "shadow") {
+        const rosterEnvironment = explicitSendEnvironment(input) || identity?.[0];
+        const rosterTargetsChief = rosterChiefLane?.env === rosterEnvironment && rosterChiefLane?.thread === target;
+        const legacyChiefApplies = mainLoop && !workerContext && toChief;
+        const rosterChiefApplies = rosterMainLoop && rosterTargetsChief;
+        const legacyAdmission = !legacyChiefApplies || chiefInboxAdmits(chief, parsed, eta, !queueInbox);
+        const rosterAdmission = !rosterChiefApplies || chiefInboxAdmits(
+          rosterChiefLane ? { environment: rosterChiefLane.env, thread: rosterChiefLane.thread } : undefined,
+          parsed, eta, !queueInbox, rosterChiefLane);
+        recordShadowIdentity(roster, rosterChiefLane, legacyAdmission, rosterAdmission, legacyAdmission);
+      }
       const routineDenial = await routineIntakeDenial(intakeRules, queueInbox, parsed?.fields.kind);
       if (routineDenial) {
         emitPreToolUse("deny", routineDenial.reason, routineDenial.id);
         return;
       }
-      if (mainLoop && !workerContext && toChief && !chiefInboxAdmits(chief, parsed, eta, !queueInbox)) {
-        const replyKinds = queueInbox ? "or kind=result with re in Chief PM's WB_MSG ID format." :
-          "kind=result with re in Chief PM's WB_MSG ID format, or kind=status with the same re format and a valid UTC ETA (YYYY-MM-DDTHH:MMZ).";
-        emitPreToolUse("deny", "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, " +
-          replyKinds + " Record routine status and heartbeats in Ostrom or your own thread.", RULE.chiefInbox);
+      if (mainLoop && !workerContext && toChief && !chiefInboxAdmits(chief, parsed, eta, !queueInbox,
+        roster.mode === "roster" ? rosterChiefLane : undefined)) {
+        if (queueInbox) {
+          emitPreToolUse("deny", denyChiefAdmission(), RULE.chiefInbox);
+        } else {
+          emitPreToolUse("deny", "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, " +
+            "kind=result with re in Chief PM's WB_MSG ID format, or kind=status with the same re format and a valid UTC ETA (YYYY-MM-DDTHH:MMZ). " +
+            "Record routine status and heartbeats in Ostrom or your own thread.", RULE.chiefInbox);
+        }
         return;
       }
       if (queueInbox && !validSendMode(input.mode)) {

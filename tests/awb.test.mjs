@@ -12,7 +12,7 @@ const cli = path.join(root, "bin", "awb.mjs");
 const quote = (word) => "'" + word.replaceAll("'", "'\"'\"'") + "'";
 const scriptCommand = (script) => [process.execPath, script].map(quote).join(" ");
 
-function fixture() {
+function fixture({ orchestration = false } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "awb-test-")));
   const home = path.join(dir, "home");
   fs.mkdirSync(home);
@@ -32,9 +32,14 @@ if (args[0] === 'update') {
   fs.writeFileSync(path.join(skills, 'example-workbench', 'workers.yml'), 'defaults: {timeout_s: 800}\\n');
 } else {
   fs.cpSync(process.env.AWB_TEST_SOURCE, path.join(skills, 'workbench-setup'), { recursive: true });
+  if (process.env.AWB_TEST_ORCHESTRATION === '1') {
+    fs.cpSync(process.env.AWB_TEST_ORCHESTRATION_SOURCE, path.join(skills, 'orchestrate-harnesses'), { recursive: true });
+  }
 }
 `, { mode: 0o755 });
-  return { dir, home, skillsCmd: scriptCommand(skillsCmd), env: { ...process.env, AWB_TEST_HOME: home, AWB_TEST_SOURCE: path.join(root, "skills", "workbench-setup") } };
+  return { dir, home, skillsCmd: scriptCommand(skillsCmd), env: { ...process.env, AWB_TEST_HOME: home,
+    AWB_TEST_SOURCE: path.join(root, "skills", "workbench-setup"),
+    ...(orchestration ? { AWB_TEST_ORCHESTRATION: "1", AWB_TEST_ORCHESTRATION_SOURCE: path.join(root, "skills", "orchestrate-harnesses") } : {}) } };
 }
 
 function writePersonalWorkers(home) {
@@ -328,6 +333,7 @@ test("setup skips personal refresh when the skill is absent, then applies and re
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(skillsCalls(f.home).map(([command]) => command), ["add"]);
   assert.match(result.stdout, /^\d+ ok$/m);
+  assert.equal(fs.existsSync(path.join(f.home, ".agents", "skills", "orchestrate-harnesses")), false);
   assert.equal(fs.readFileSync(path.join(f.home, ".agents", "skills", "skills-home"), "utf8"), f.home);
   for (const command of ["awb", "agent-workbench"]) fs.accessSync(localBin(f.home, command), fs.constants.X_OK);
   const localSetup = runLauncher(localBin(f.home, "awb"), ["setup"], { encoding: "utf8", env: f.env });
@@ -653,7 +659,7 @@ test("skills failure stops setup and preserves its exit code", (t) => {
 });
 
 test("status forwards to the installed workbench command", (t) => {
-  const f = fixture();
+  const f = fixture({ orchestration: true });
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
   const result = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], f.env);
   assert.equal(result.status, 0, result.stderr);

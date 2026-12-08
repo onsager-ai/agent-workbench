@@ -13,6 +13,7 @@ import { Worker } from "node:worker_threads";
 
 import { windows, writeNodeTool } from "./fixtures/executables.mjs";
 import { workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
+import { rosterStatus } from "../skills/workbench-setup/scripts/roster-sync.mjs";
 
 const sampleMessageRef = (threadSuffix, ordinal) => [threadSuffix, ordinal].join(":");
 
@@ -179,6 +180,250 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     bundle = workerBundle(WORKERS, [overlay]);
     fs.writeFileSync(workers, JSON.stringify(bundle));
   }
+
+  function configureRosterMode(lanes) {
+    const root = path.join(directory, "state", "agent-workbench");
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(path.join(root, "identity-mode.json"), JSON.stringify({ mode: "roster" }));
+    fs.writeFileSync(path.join(root, "roster.json"), JSON.stringify({
+      schema: "ostrom-roster/v1", generation: 1, as_of: "2026-12-08T00:00:00Z", generated_at: "2026-12-08T00:00:00Z", lanes,
+    }));
+    return root;
+  }
+
+  test("roster mode requires exact environment and top-level lineage for Manager send targets", () => {
+    const manager = "roster-manager";
+    const caller = "roster-child";
+    const env = { ...t3Env(caller), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+      AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
+    configureRosterMode([{ id: "manager-lane", name: "Manager", state: "active", role: "lane", host: "logical-host",
+      env: "env-1", thread: manager, harness: "claude", previous_threads: [], paths: [], repos: [] }]);
+    mapT3Sessions(env.T3CODE_HOME, caller, { relationshipToParent: "subagent", parentThreadId: "parent" }, [], "claudeAgent");
+    const sendCall = (environmentId) => {
+      const payload = { hook_event_name: "PreToolUse", session_id: "child-session", tool_name: "mcp__t3-code__t3_thread_send",
+        tool_input: { threadId: manager, environmentId, mode: "auto", message: "Checking in." } };
+      const result = run(JSON.stringify(payload), { env, args: ["--workers", workers, "--host", "claude"] });
+      if (environmentId === "env-other") {
+        assert.equal(result.stdout, "", "an environment mismatch is an allow outcome");
+        return { permissionDecision: "allow" };
+      }
+      return JSON.parse(result.stdout).hookSpecificOutput;
+    };
+    assert.match(sendCall("env-1").permissionDecisionReason, /Retry with mode: "queue"/);
+    assert.equal(sendCall("env-other").permissionDecision ?? "allow", "allow");
+  });
+
+  test("unusable explicit roster snapshots preserve queued legacy Chief denial across harnesses", () => {
+    const chief = "configured-legacy-chief";
+    const cases = [
+      ["claude-native", "claude", "claudeAgent"],
+      ["claude-deferred", "claude", "claudeAgent"],
+      ["codex", "codex", "codex"],
+      ["antigravity", "antigravity", "antigravity"],
+    ];
+    for (const state of ["missing", "invalid"]) {
+      let firstDenial;
+      for (const [name, host, driver] of cases) {
+        const manager = `identity-${state}-${name}`;
+        const selectedHome = path.join(directory, `selected-${state}-${name}`);
+        const stateHome = path.join(selectedHome, ".local/state");
+        const identityDirectory = path.join(stateHome, "agent-workbench");
+        fs.mkdirSync(identityDirectory, { recursive: true });
+        fs.writeFileSync(path.join(identityDirectory, "identity-mode.json"), JSON.stringify({ mode: "roster" }));
+        if (state === "invalid") fs.writeFileSync(path.join(identityDirectory, "roster.json"), "{ invalid snapshot");
+        configureChief({ environment: "env-1", thread: chief }, [manager]);
+        const env = { ...t3Env(manager), NODE_OPTIONS: "--disable-warning=ExperimentalWarning", AGENT_WORKBENCH_STATE_HOME: stateHome };
+        mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null },
+          host === "codex" ? [`session-${manager}`] : [], driver);
+        if (host === "codex") {
+          const file = path.join(stateHome, "agent-workbench", "codex-managers.json");
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.writeFileSync(file, JSON.stringify({ sessions: [`session-${manager}`], threads: [manager] }));
+        } else if (host === "antigravity") {
+          const file = path.join(stateHome, "agent-workbench", "antigravity-managers.json");
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.writeFileSync(file, JSON.stringify({ threads: [manager] }));
+        }
+        for (const [environmentId, mode, message] of [
+          ["env-1", "queue", "Routine update."],
+          ["env-1", "auto", "Routine update."],
+          ["env-1", "queue", "Please decide.\n\n-- WB_MSG kind=decision-request re=previous"],
+          ["env-other", "queue", "Routine update."],
+        ]) {
+          const input = { threadId: chief, environmentId, mode, message };
+          const event = host === "antigravity" ? { toolCall: { name: "mcp_t3-code_t3_thread_send", args: input } } : {
+            hook_event_name: "PreToolUse", session_id: host === "codex" ? `session-${manager}` : manager,
+            ...(name === "claude-deferred" ? { agent_id: null } : {}),
+            tool_name: name === "claude-deferred" ? "mcp__t3_code_direct__t3_thread_send" : "mcp__t3_code__t3_thread_send",
+            tool_input: input,
+          };
+          const result = run(JSON.stringify(event), { env, args: ["--workers", workers, "--host", host] });
+          if (environmentId === "env-other") {
+            if (host === "antigravity") assert.deepEqual(JSON.parse(result.stdout), { decision: "allow" }, `${state}/${name}: unrelated environment must be explicitly allowed`);
+            else assert.equal(result.stdout, "", `${state}/${name}: unrelated environment must be explicitly allowed`);
+            continue;
+          }
+          const output = JSON.parse(result.stdout);
+          const reason = host === "antigravity" ? output.reason : output.hookSpecificOutput.permissionDecisionReason;
+          const decision = host === "antigravity" ? output.decision : output.hookSpecificOutput.permissionDecision;
+          assert.equal(decision, "deny", `${state}/${name}/${mode}/${message}`);
+          assert.match(reason, /^Chief PM requires a final WB_MSG footer/, `${state}/${name}: ${reason}`);
+          if (firstDenial === undefined) firstDenial = reason;
+          else assert.equal(reason, firstDenial, `${state}/${name} must retain the Chief PM admission denial as the first denial`);
+        }
+      }
+    }
+  });
+
+  test("invalid identity mode status and hook both select legacy policy from the selected state directory", () => {
+    const selectedHome = path.join(directory, "selected-invalid-mode-home");
+    const stateHome = path.join(selectedHome, ".local/state");
+    const identityDirectory = path.join(stateHome, "agent-workbench");
+    fs.mkdirSync(identityDirectory, { recursive: true });
+    fs.writeFileSync(path.join(identityDirectory, "identity-mode.json"), "{ invalid JSON");
+    const status = rosterStatus(selectedHome);
+    assert.equal(status.identity_mode, "legacy");
+    assert.equal(status.identity_mode_state, "invalid");
+    assert.match(status.identity_mode_error, /JSON|read|regular file/i);
+
+    const manager = "selected-state-legacy-manager";
+    const chief = "selected-state-legacy-chief";
+    configureChief({ environment: "env-1", thread: chief }, [manager]);
+    const env = { ...t3Env(manager), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+      AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const event = { hook_event_name: "PreToolUse", session_id: manager, tool_name: "mcp__t3_code__t3_thread_send",
+      tool_input: { threadId: chief, environmentId: "env-1", mode: "queue", message: "Routine update." } };
+    const output = invoke(JSON.stringify(event), env);
+    assert.equal(output.permissionDecision, "deny");
+    assert.match(output.permissionDecisionReason, /^Chief PM requires a final WB_MSG footer/);
+  });
+
+  test("hook roster state follows AGENT_WORKBENCH_STATE_HOME before XDG_STATE_HOME", () => {
+    const chief = "state-root-chief";
+    configureChief({ environment: "env-1", thread: chief }, []);
+    for (const [name, env] of [
+      ["agent", { AGENT_WORKBENCH_STATE_HOME: path.join(directory, "agent-state"), XDG_STATE_HOME: path.join(directory, "xdg-state") }],
+      ["xdg", { AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: path.join(directory, "xdg-only") }],
+      ["relative-xdg", { AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: path.relative(process.cwd(), path.join(directory, "relative-xdg")) }],
+      ["root-already-selected", { AGENT_WORKBENCH_STATE_HOME: path.join(directory, "already", "agent-workbench"), XDG_STATE_HOME: "" }],
+      ["home", { AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: "", HOME: path.join(directory, "home-fallback"),
+        USERPROFILE: path.join(directory, "home-fallback") }],
+    ]) {
+      const selected = env.AGENT_WORKBENCH_STATE_HOME || env.XDG_STATE_HOME;
+      const resolved = selected || path.join(env.HOME, ".local/state");
+      const selectedDir = path.join(resolved, "agent-workbench");
+      fs.mkdirSync(selectedDir, { recursive: true });
+      fs.writeFileSync(path.join(selectedDir, "identity-mode.json"), JSON.stringify({ mode: "roster" }));
+      if (name === "agent") {
+        const xdgDir = path.join(env.XDG_STATE_HOME, "agent-workbench");
+        fs.mkdirSync(xdgDir, { recursive: true });
+        fs.writeFileSync(path.join(xdgDir, "identity-mode.json"), JSON.stringify({ mode: "legacy" }));
+      }
+      const manager = `state-root-${name}-manager`;
+      const event = { hook_event_name: "PreToolUse", session_id: manager, tool_name: "mcp__t3_code__t3_thread_send",
+        tool_input: { threadId: chief, environmentId: "env-1", mode: "queue",
+          message: "Please decide.\n\n-- WB_MSG kind=decision-request re=previous" } };
+      const output = invoke(JSON.stringify(event), { ...t3Env(manager), ...env, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" });
+      assert.equal(output.permissionDecision, "deny", `${name} selected roster mode`);
+      assert.match(output.permissionDecisionReason, /^Chief PM requires a final WB_MSG footer/);
+    }
+  });
+
+  test("installed hook reads identity modes without Setup installed", () => {
+    const home = path.join(directory, "hook-only-home");
+    const skill = path.join(home, ".agents/skills/orchestrate-harnesses");
+    fs.mkdirSync(path.dirname(skill), { recursive: true });
+    fs.cpSync(path.join(ROOT, "skills/orchestrate-harnesses"), skill, { recursive: true });
+    assert.equal(fs.existsSync(path.join(home, ".agents/skills/workbench-setup")), false);
+    const chief = "hook-only-chief";
+    const manager = "hook-only-manager";
+    configureChief({ environment: "env-1", thread: chief }, [manager]);
+    const managerEnv = t3Env(manager);
+    mapT3Sessions(managerEnv.T3CODE_HOME, manager, { relationshipToParent: null }, [], "claudeAgent");
+    const stateDirectory = path.join(home, ".local/state/agent-workbench");
+    fs.mkdirSync(stateDirectory, { recursive: true });
+    for (const mode of ["legacy", "shadow", "roster"]) {
+      fs.writeFileSync(path.join(stateDirectory, "identity-mode.json"), JSON.stringify({ mode }));
+      if (mode === "roster") {
+        fs.writeFileSync(path.join(stateDirectory, "roster.json"), JSON.stringify({ schema: "ostrom-roster/v1", generation: 1,
+          as_of: "2026-12-08T00:00:00Z", generated_at: "2026-12-08T00:00:00Z", lanes: [
+            { id: "chief", name: "Chief", state: "active", role: "chief_pm", host: "logical-host", env: "env-1",
+              thread: chief, harness: "claude", previous_threads: [], paths: [], repos: [] },
+            { id: "manager", name: "Manager", state: "active", role: "lane", host: "logical-host", env: "env-1",
+              thread: manager, harness: "claude", previous_threads: [], paths: [], repos: [] },
+          ] }));
+      } else if (mode === "shadow") {
+        fs.writeFileSync(path.join(stateDirectory, "roster.json"), JSON.stringify({ schema: "ostrom-roster/v1", generation: 1,
+          as_of: "2026-12-08T00:00:00Z", generated_at: "2026-12-08T00:00:00Z", lanes: [
+            { id: "chief", name: "Chief", state: "active", role: "chief_pm", host: "logical-host", env: "env-1",
+              thread: chief, harness: "claude", previous_threads: [], paths: [], repos: [] },
+            { id: "manager", name: "Manager", state: "active", role: "lane", host: "logical-host", env: "env-1",
+              thread: manager, harness: "claude", previous_threads: [], paths: [], repos: [] },
+          ] }));
+      } else fs.rmSync(path.join(stateDirectory, "roster.json"), { force: true });
+      const env = { ...managerEnv, HOME: home, AGENT_WORKBENCH_STATE_HOME: path.join(home, ".local/state"),
+        NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+      const event = { hook_event_name: "PreToolUse", session_id: manager, tool_name: "mcp__t3_code__t3_thread_send",
+        tool_input: { threadId: chief, environmentId: "env-1", mode: "queue", message: "Routine update." } };
+      const result = run(JSON.stringify(event), { env, hook: path.join(skill, "scripts/policy-hook"), args: ["--workers", workers, "--host", "claude"] });
+      const decision = JSON.parse(result.stdout).hookSpecificOutput;
+      assert.equal(decision.permissionDecision, "deny", `${mode} mode without Setup`);
+      assert.match(decision.permissionDecisionReason, /^Chief PM requires a final WB_MSG footer/);
+      if (mode === "shadow") {
+        const shadow = fs.readFileSync(path.join(stateDirectory, "roster-shadow.jsonl"), "utf8");
+        assert.match(shadow, /"unavailable":true|"agreement":false|"agreement":true/);
+      }
+    }
+  });
+
+  test("roster Manager send checks preserve lineage across Claude, Codex, and Antigravity", () => {
+    for (const [host, driver] of [["claude", "claudeAgent"], ["codex", "codex"], ["antigravity", "antigravity"]]) {
+      const manager = `roster-${host}-manager`;
+      const caller = `roster-${host}-child`;
+      const env = { ...t3Env(caller), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+        AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
+      configureRosterMode([{ id: `lane-${host}`, name: host, state: "active", role: "lane", host: "logical-host",
+        env: "env-1", thread: manager, harness: host, previous_threads: [], paths: [], repos: [] }]);
+      mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, [], driver);
+      mapT3Sessions(env.T3CODE_HOME, caller, { relationshipToParent: "subagent", parentThreadId: manager },
+        host === "codex" ? ["roster-worker-session"] : [], driver);
+      const sendInput = { threadId: manager, environmentId: "env-1", mode: "auto", message: "Checking in." };
+      const event = host === "antigravity" ? { toolCall: { name: "mcp_t3-code_t3_thread_send", args: sendInput } } : {
+        hook_event_name: "PreToolUse", session_id: host === "codex" ? "roster-worker-session" : "worker-session",
+        tool_name: "mcp__t3_code__t3_thread_send", tool_input: sendInput,
+      };
+      const result = run(JSON.stringify(event), { env, args: ["--workers", workers, "--host", host] });
+      const output = JSON.parse(result.stdout);
+      const reason = host === "antigravity" ? output.reason : output.hookSpecificOutput.permissionDecisionReason;
+      assert.match(reason, /Worker sends to a Manager must use mode: "queue"/, host);
+    }
+  });
+
+  test("roster Chief correlation accepts a previous owner only within 30 days", () => {
+    const chief = "chief-current";
+    const previous = "chief-old";
+    const env = { ...t3Env(chief), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+      AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
+    const daysAgo = (days) => new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+    const makeRoster = (movedAt) => [{ id: "chief-of-staff", name: "Chief", state: "active", role: "chief_pm",
+      host: "logical-host", env: "env-1", thread: chief, harness: "claude",
+      previous_threads: [{ env: "env-old", thread: previous, moved_at: movedAt }], paths: [], repos: [] }];
+    configureChief({ environment: "env-1", thread: "legacy-chief" }, []);
+    const root = configureRosterMode(makeRoster(daysAgo(5)));
+    mapT3Sessions(env.T3CODE_HOME, chief, { relationshipToParent: null }, [], "claudeAgent");
+    const call = () => {
+      const payload = { hook_event_name: "PreToolUse", session_id: "chief-session", tool_name: "mcp__t3-code__t3_thread_send",
+        tool_input: { threadId: chief, environmentId: "env-1", mode: "auto",
+          message: `Done.\n\n-- WB_MSG kind=result id=chief01:1 re=${previous.slice(-8)}:42` } };
+      return run(JSON.stringify(payload), { env, args: ["--workers", workers, "--host", "claude"] });
+    };
+    const current = JSON.parse(call().stdout).hookSpecificOutput;
+    assert.notEqual(current.permissionDecision, "deny");
+    fs.writeFileSync(path.join(root, "roster.json"), JSON.stringify({
+      schema: "ostrom-roster/v1", generation: 2, as_of: "2026-12-08T00:00:00Z", generated_at: "2026-12-08T00:00:00Z", lanes: makeRoster(daysAgo(31)),
+    }));
+    assert.match(JSON.parse(call().stdout).hookSpecificOutput.permissionDecisionReason, /Chief PM requires/);
+  });
 
   function mapT3Sessions(home, thread, lineage, sessions, driver, ownerNodeId = null) {
     const file = path.join(home, "userdata/statev2.sqlite");
