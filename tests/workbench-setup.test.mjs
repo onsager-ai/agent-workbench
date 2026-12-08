@@ -1362,6 +1362,35 @@ describe("workbench setup", () => {
     assert.deepEqual(f.snapshot(), snapshot);
   });
 
+  test("install preserves retired skill copies with line-ending edits or added empty directories", () => {
+    const f = new Fixture();
+    f.nativeLock();
+    const content = "---\nname: retired\ndescription: fixture\n---\npristine\n";
+    const hash = crypto.createHash("sha256").update("SKILL.md\0" + Buffer.byteLength(content) + "\0" + content).digest("hex");
+    let script = fs.readFileSync(f.script, "utf8");
+    script = script.replace("24414d23c4dd200e8075a4dd3e7de42bdc68ccac82a3c4b46de8cb793eda1cec", hash);
+    script = script.replace("99d6b31441c6e25a1a3492674a78ced3ef1a49a1b184a79793a5d90c260e6588", hash);
+    fs.writeFileSync(f.script, script);
+    const lockPath = path.join(f.home, ".agents/.skill-lock.json");
+    const lock = f.json(lockPath);
+    for (const name of ["review-storybook", "app-build-publish"]) {
+      lock.skills[name] = { source: "onsager-ai/agent-workbench", sourceType: "github", skillPath: `skills/${name}/SKILL.md` };
+    }
+    fs.writeFileSync(lockPath, JSON.stringify(lock));
+    const lineEdited = path.join(f.home, ".agents/skills/review-storybook");
+    const dirEdited = path.join(f.home, ".agents/skills/app-build-publish");
+    f.write(path.join(lineEdited, "SKILL.md"), content.replaceAll("\n", "\r\n"));
+    f.write(path.join(dirEdited, "SKILL.md"), content);
+    fs.mkdirSync(path.join(dirEdited, "user-empty-directory"));
+
+    f.run("install");
+    assert.equal(fs.existsSync(path.join(lineEdited, "SKILL.md")), true);
+    assert.equal(fs.existsSync(path.join(dirEdited, "SKILL.md")), true);
+    assert.equal(fs.existsSync(path.join(dirEdited, "user-empty-directory")), true);
+    assert.ok(f.json(lockPath).skills["review-storybook"]);
+    assert.ok(f.json(lockPath).skills["app-build-publish"]);
+  });
+
   test("update retires pristine skills before Native Skills update and repeats safely", () => {
     const f = new Fixture();
     f.nativeLock();

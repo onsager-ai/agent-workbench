@@ -757,14 +757,12 @@ function retiredSkillDigest(directory) {
       const file = path.join(current, entry.name);
       if (entry.isSymbolicLink()) return false;
       if (entry.isDirectory()) {
+        if (fs.readdirSync(file).length === 0) return false;
         if (!collect(file, `${prefix}${entry.name}/`)) return false;
       } else if (entry.isFile()) {
         const info = fs.lstatSync(file);
         if (info.size > LIMIT || (total += info.size) > LIMIT) return false;
-        let content = fs.readFileSync(file);
-        if (!content.includes(0) && content.includes(Buffer.from("\r\n"))) {
-          content = Buffer.from(content.toString("latin1").replaceAll("\r\n", "\n"), "latin1");
-        }
+        const content = fs.readFileSync(file);
         files.push([Buffer.from(`${prefix}${entry.name}`), content]);
       } else return false;
     }
@@ -2934,32 +2932,32 @@ export class Setup {
     if (!this.isRealHome && !command) throw new Conflict("alternate --home requires --skills-cmd; real-user npx was not invoked; rerun with --skills-cmd COMMAND");
     const lockFile = this.nativeLockPath();
     if (!present(lockFile)) throw new Conflict("native skills lock is missing; install global skills first, then rerun awb update");
-    let names;
-    let native;
     const personalName = this.personalName;
-    try {
-      native = JSON.parse(utf8(read(lockFile)));
-      const skills = native.skills;
-      if (native.version !== 3 || !isDict(skills)) throw new TypeError("unsupported lock");
-      names = Object.entries(skills).filter(([name, item]) => {
-        if (!isDict(item)) throw new TypeError("invalid skill entry");
-        return name === personalName || (item.source === SOURCE && item.sourceType === "github");
-      }).map(([name]) => name).sort();
-      if (!names.includes("workbench-setup") || names.some((name) => !name || name.startsWith("-") || name.includes("/"))) {
-        throw new TypeError("setup ownership is missing or names are invalid");
-      }
-    } catch {
-      throw new Conflict("unsupported native skills lock or missing repository ownership; restore a supported native skills lock, then rerun awb update");
-    }
-    // Skills removed upstream and already deleted locally would make the native update warn every run.
-    const stale = names.filter((name) => !Object.hasOwn(RETIRED_PUBLIC_SKILLS, name) && name !== "workbench-setup" && name !== personalName &&
-      !present(path.join(this.home, ".agents/skills", name)));
     const args = command ? shellSplit(command) : ["npx", "--yes", NATIVE_SKILLS];
     if (!args.length) throw new Conflict("empty skills command; provide an executable command with --skills-cmd");
     this.withLock(() => {
       this.preflight({ config: false });
+      let names;
+      let native;
+      try {
+        native = JSON.parse(utf8(read(lockFile)));
+        const skills = native.skills;
+        if (native.version !== 3 || !isDict(skills)) throw new TypeError("unsupported lock");
+        names = Object.entries(skills).filter(([name, item]) => {
+          if (!isDict(item)) throw new TypeError("invalid skill entry");
+          return name === personalName || (item.source === SOURCE && item.sourceType === "github");
+        }).map(([name]) => name).sort();
+        if (!names.includes("workbench-setup") || names.some((name) => !name || name.startsWith("-") || name.includes("/"))) {
+          throw new TypeError("setup ownership is missing or names are invalid");
+        }
+      } catch {
+        throw new Conflict("unsupported native skills lock or missing repository ownership; restore a supported native skills lock, then rerun awb update");
+      }
       this.retirePublicSkills(native);
       names = names.filter((name) => !Object.hasOwn(RETIRED_PUBLIC_SKILLS, name));
+      // Skills removed upstream and already deleted locally would make the native update warn every run.
+      const stale = names.filter((name) => !Object.hasOwn(RETIRED_PUBLIC_SKILLS, name) && name !== "workbench-setup" && name !== personalName &&
+        !present(path.join(this.home, ".agents/skills", name)));
       if (stale.length) {
         for (const name of stale) delete native.skills[name];
         const temporary = `${lockFile}.${process.pid}.tmp`;
