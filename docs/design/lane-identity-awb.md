@@ -19,17 +19,19 @@ This is the AWB portion of the migration only. It covers roster sync, install an
 
 ## Proposed roster lifecycle
 
-`awb sync` fetches the published `ostrom-roster/v1` snapshot and validates the entire document before writing any generated file. It writes `~/.local/state/agent-workbench/roster.json` as mode `0600` using a temporary file in the same directory followed by atomic rename. A failed fetch, parse, schema check, or derived-file validation leaves the last good roster and enrolment files intact and returns a failure status. The roster is generated data and must not be hand-edited.
+`awb sync` fetches `/v1/roster/snapshot` and validates the complete `ostrom-roster/v1` snapshot and its derived outputs before publishing any of them. It writes `~/.local/state/agent-workbench/roster.json` as mode `0600` using a temporary file in the same directory followed by atomic rename. The generated file identifies itself as managed by AWB. AWB preserves the last good roster and enrolment files if transport, validation, or publication fails.
 
 The provisional snapshot contains top-level `as_of`, `generated_at`, and `generation` values plus lane records with `id`, `name`, `state`, `role`, `host`, `env`, `thread`, `harness`, `previous_threads`, `paths`, and `repos`. This is a field inventory, not a finalized JSON schema; unresolved details are listed below.
 
-Validation must reject an unsupported schema, missing required top-level or lane fields, invalid field types, malformed timestamps or generation values, duplicate lane IDs, and invalid lane records. It must validate all lanes before publishing any result. Exact enum values, nullability, host identifiers, and generation semantics remain open questions below; validation must follow the final contract rather than guess those values.
+Reject unsupported schemas, invalid records, duplicate lane IDs, and an `(env, thread)` pair that owns more than one active lane. The snapshot service is expected to guarantee that uniqueness. Validate against the final wire contract before publishing any output.
 
-On successful sync, derive both `codex-managers.json` and `antigravity-managers.json` from lane records using the current host and the record's `harness`. The files must be written only after the snapshot and each derived output pass validation. Derivation must not enroll lanes assigned to another host or harness. `awb status` should report whether a roster is missing, invalid, or more than 24 hours stale according to the agreed timestamp rule. A failed sync preserves the last good data; a missing or corrupt roster is reported and is never silently replaced with partial data.
+The service is expected to produce a snapshot of a few kilobytes once per generation. AWB stores the accepted ETag and sends it as `If-None-Match`. A `304 Not Modified` is a successful sync only when it confirms a usable local snapshot. Successful sync, including that case, records a local `synced_at`. `awb status` warns when the last success was more than 24 hours ago or the last attempt failed, and reports a missing or invalid local roster. An unchanged `as_of` can describe the current generation for days. The hook evaluates neither timestamps nor freshness.
 
-`awb install` performs sync as part of installation, and `awb update` inherits it through its fresh install process. A sync failure must not truncate an existing roster. Install/update must report the failure and preserve the last good roster; whether a first-time install may finish with no roster is an open contract question because Chief checks require fail-closed behavior after cut-over. A lane move is performed by the roster owner; after the move, the move procedure runs `awb sync` on each host as its final AWB step and reports each host's accepted generation. It does not edit policy by display name or thread literal.
+Derive `codex-managers.json` and `antigravity-managers.json` for the local host from active lanes and their `harness` values. Parked and inactive lanes may appear in the roster without being enrolled. Validate both generated outputs before publication. During `legacy` and `shadow`, keep the effective legacy enrolment inputs available for the live policy decision. Changing which enrolment inputs govern authority is part of promotion to `roster`.
 
-The hook reads only the local roster. It performs no network I/O to the roster service, so routine sends do not depend on that service being available. If the snapshot is missing or unusable after the eventual cut-over, Chief-specific authorization checks fail closed: no sender is assumed to be Chief. Other sends continue through the existing policy checks.
+`awb install` invokes sync, and `awb update` inherits it through its fresh install process. Show sync failures and preserve the last good copy. First-time install can finish without a roster in `legacy` or `shadow`, where legacy authorizes calls. The lane-move procedure runs `awb sync` on each host as its final AWB step and reports each host's accepted generation.
+
+The hook uses only the local file for roster data. In `roster` mode, a missing or unusable roster fails Chief checks closed. Routine sends continue through the existing policy checks.
 
 ## Hook identity and Chief checks
 
@@ -42,41 +44,46 @@ Resolve caller role from lineage before considering lane ownership:
 
 Apply the same order to Claude, Codex, and Antigravity paths, including Claude's native and deferred send envelopes. Preserve the current first denial when more than one rule could reject a send. In particular, a deferred wrapper must not bypass Worker send-mode checks, inbox routine-message checks, or Chief admission checks.
 
-Resolve policy references to lane IDs through the snapshot at evaluation time. During the compatibility period, a literal thread reference remains accepted. Log every disagreement between the legacy literal result and the roster-derived result in shadow mode; do not let the shadow result change the live decision.
+Resolve policy references to lane IDs through the snapshot at evaluation time. In `roster` mode, thread literals remain accepted until the final migration step. Literal compatibility never supplies Chief authority when the local roster is unusable.
 
 For Chief-directed messages, match the explicit top-level target environment and thread against the current Chief owner. Correlate `WB_MSG re=` with the current owner's message-reference prefix or an eligible previous owner recorded in the roster within 30 days. A previous owner qualifies only for reference correlation; it is not a current Manager. Keep the existing allowed message kinds, footer requirements, ETA rules, and denial ordering. Routine messages continue to follow existing routing rules.
 
 ## Shadow rollout, promotion, and rollback
 
-1. After the roster endpoint is live, run the proposed AWB resolver in shadow mode while all live policy decisions continue to use the existing literal-based behavior. Shadow mode records each disagreement, its time, lane, generation, legacy result, roster result, and final live result in local state; it does not include message bodies.
-2. Observe for at least 48 hours. Review the disagreement log and the existing hook denial records. Promotion evidence must include the observation window, snapshot generations seen, expected and unexpected disagreements, their disposition, and confirmation that the acceptance cases below pass in GitHub-hosted CI.
-3. No production activation or deployment is allowed until the endpoint is live and at least 48 hours of shadow evidence have been reviewed. Promote only after every disagreement is explained. If the endpoint is not live, the window is incomplete, or evidence is unresolved, keep legacy behavior. This design does not authorize activation or deployment.
-4. Keep rollback reversible: restore legacy resolution as the live decision source, retain the last good roster for diagnosis, and leave normal send checks in place. A sync failure alone never removes or overwrites the last good snapshot.
+Keep one setting in AWB state and report it in `awb status`:
+
+| Mode | Policy decision |
+| --- | --- |
+| `legacy` (default) | The existing decision applies. Sync may write a roster. The hook skips roster evaluation. |
+| `shadow` | Evaluate both inputs and record the comparison. The legacy decision applies. |
+| `roster` | The roster decision applies. Accept thread literals through step 7 of the migration. |
+
+After the endpoint is live, enable `shadow` for at least 48 hours. Count each comparison as an agreement or disagreement, grouped by lane and roster generation. Record each disagreement with its timestamp and the legacy, roster, and live outcomes. Leave message bodies out of the records. Report unavailable comparisons separately so an absent or unusable roster cannot appear as agreement.
+
+The evidence for promotion includes the observation window, number of decisions compared, agreements and disagreements per lane and generation, and the disposition of each disagreement. During the window, rehearse an authorized move of a low-risk lane using `ostrom lane move`, with no repository file edits. Check that each host accepts the new generation after sync and that shadow captures the expected change in owner resolution while legacy still decides. The rehearsal is proposed here and needs its own move authorization.
+
+Promotion to `roster` requires a valid local roster, a completed comparison window, passing hosted CI for the acceptance cases below, review at the architecture gate, and Chief of Staff approval for activation. Roll back by setting the mode to `legacy` or `shadow`. Keep the roster and generated files on disk.
 
 ## Acceptance cases for the implementation PR
 
-- Valid snapshot is fully validated, stored as mode `0600`, atomically renamed, and used to generate host- and harness-matched Codex and Antigravity enrolment files.
-- Invalid, truncated, unsupported, or partially invalid snapshot changes none of the last-good generated files. A failed network request has the same preservation behavior.
-- Install and update invoke sync at the specified lifecycle point; sync errors are visible. Running the lane-move procedure syncs each host and reports its generation.
-- Hook execution performs no roster network request. Missing or corrupt local data does not block unrelated routine sends; after cut-over it fails Chief-specific checks closed.
+- Validate and publish a complete snapshot as mode `0600` by atomic rename. Generate enrolments from active lanes matching the local host and harness. Reject duplicate active ownership for the same `(env, thread)`.
+- Preserve the last-good generated files on fetch, validation, or publication failure. On a `304` with a valid local copy, record successful sync without replacing the roster. Show stale sync time and failed attempts in `awb status`.
+- Verify install and update invoke sync, and the lane-move rehearsal reports every host's generation. First-time install can finish without a roster in `legacy` or `shadow`.
+- Verify the hook makes no roster network request and performs no freshness check. Promotion to `roster` rejects missing or corrupt local data. If the roster becomes unusable while `roster` is active, Chief checks fail closed and unrelated routine policy checks continue.
 - A child T3 thread is classified as Worker even when native worker metadata is absent. A top-level exact owner match is Manager; a title, display-name, old-owner, or wrong-environment match is not.
 - Cover Claude native and deferred send envelopes, Codex and Antigravity, and cases with both native and T3 Worker signals. Assert the first denial reason when multiple rules match so parity is preserved.
 - Current-owner and eligible 30-day previous-owner `re=` references pass correlation. Unrelated, malformed, expired, and not-final references fail under the existing Chief rules.
-- During shadow mode, every legacy/roster disagreement is recorded and the live decision remains legacy. After rollback, legacy decisions resume while the roster remains available for diagnosis.
+- In `legacy`, skip roster evaluation. In `shadow`, count agreements and disagreements per lane and generation while legacy decides. In `roster`, apply roster results and exercise literal compatibility. Return to `legacy` or `shadow` without deleting the roster.
 
 ## Contract questions for the roster owners
 
-Resolve these before implementation; they are intentionally not assigned guessed semantics here:
+Confirm these details against the reviewed snapshot contract before implementation:
 
-- What are the exact types, required/optional status, and allowed values for `state`, `role`, `host`, `env`, `harness`, `paths`, and `repos`? Which fields may be null?
-- Is `generation` a monotonically increasing integer or an opaque token? What exact time format and timezone apply to `as_of` and `generated_at`?
-- The hook is offline. Does “24 hours stale” mean current time minus snapshot `as_of`, with `awb status` checking the endpoint during sync, or a different comparison? How should clock skew be handled?
-- What is the exact shape and timestamp representation of `previous_threads`, and how does it identify the 30-day eligibility boundary?
-- How should snapshots represent Codex native session enrolments? The proposed lane record includes a T3 thread, while the current Codex file can also contain native session IDs.
-- Should inactive or parked lanes be emitted into generated enrolment files, or only currently active Manager lanes? What state value defines eligibility?
-- Can one thread own multiple lanes or use more than one harness on the same host? If not, which uniqueness rules does the endpoint guarantee?
-- Which endpoint authentication, response-size, timeout, and cache-control requirements apply to `awb sync`?
+- What are the required fields, field types, enum values, and nullability, including the state value for active enrolment and the host identifier used by sync?
+- What are the generation and timestamp formats? How does `previous_threads` encode previous owners and their move times for the 30-day reference window?
+- Do Codex enrolments still require native session IDs? If so, confirm their optional per-lane field and when it is populated.
+- Confirm transport authentication, request limits, and conditional request semantics from the final endpoint contract.
 
 ## Not included
 
-This AWB design does not migrate policy files or schedules to lane IDs, edit downstream consumers, change signing-key bindings, remove literal compatibility, or perform a first real lane move. Those belong to later migration steps with their own reviews and rollout evidence.
+This AWB design leaves downstream policy files and schedules, signing-key bindings, and the removal of literal compatibility to later migration steps. The low-risk shadow rehearsal is separate from the final acceptance move.
