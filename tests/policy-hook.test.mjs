@@ -1292,6 +1292,29 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.match(authoredInvalid.additionalContext, /valid UTC timestamp/);
   });
 
+  test("plan ETA is preserved from its footer and missing or invalid footer ETAs warn without blocking delivery", () => {
+    const env = t3Env();
+    const valid = send("I will deliver it.\n\n-- WB_MSG kind=plan eta=2026-12-09T14:30Z", env);
+    assert.match(valid.updatedInput.message, /kind=plan sent=\S+ id=\S+ re=none eta=2026-12-09T14:30Z$/);
+    assert.equal(valid.additionalContext, undefined);
+
+    for (const [message, warning] of [
+      ["I will deliver it.\n\n-- WB_MSG kind=plan", /kind=plan needs eta=/],
+      ["I will deliver it.\n\n-- WB_MSG kind=plan eta=2026-02-30T14:30Z", /missing, invalid, or ambiguous/],
+      ["I will deliver it by 2026-12-09T14:30Z.\n\n-- WB_MSG kind=plan", /kind=plan needs eta=/],
+    ]) {
+      const result = send(message, env);
+      assert.ok(result.updatedInput, "invalid plan ETA must not block delivery");
+      assert.equal(result.additionalContext.match(/WB_MSG/g)?.length, 1);
+      assert.match(result.additionalContext, warning);
+    }
+
+    const completed = send("Delivered on 2026-12-09T14:30Z.\n\n-- WB_MSG kind=result re=task:1", env);
+    assert.equal(completed.additionalContext, undefined);
+    const legacy = send("Old update.\n\n-- WB_MSG kind=status", env);
+    assert.equal(legacy.additionalContext, undefined);
+  });
+
   test("thread send without footer or identity is unchanged", () => {
     const env = t3Env();
     assert.equal(send("Plain task text.", env), null);
