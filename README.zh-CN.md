@@ -9,7 +9,7 @@
 
 # Agent Workbench
 
-Claude Code 和 Codex 这类 AI 编程工具就像工厂，里面有 AI 工人帮你写代码。Agent Workbench 给工厂加上一套工作规程，告诉跟你对话的 AI 怎么拆任务、怎么派活、干完怎么验收。
+Claude Code 和 Codex 这类 AI 编程工具就像工厂。帮你写代码的 AI 工人都在这些工具里运行。Agent Workbench 给工厂加上一套工作规程，告诉跟你对话的 AI 怎么拆任务、怎么派活、干完怎么验收。
 
 用下面这一行命令，就能把规则装进 Claude Code 或 Codex。
 

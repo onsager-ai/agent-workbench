@@ -9,7 +9,7 @@ English | [简体中文](README.zh-CN.md)
 
 # Agent Workbench
 
-Think of AI coding tools like Claude Code or Codex as factories where AI workers write code. Agent Workbench gives your main chat a foreman’s playbook and work rules for splitting up a job, assigning it to workers, and checking their results.
+Think of AI coding tools like Claude Code or Codex as factories. They run the AI workers that write your code. Agent Workbench gives your main chat a foreman’s playbook and work rules for splitting up a job, assigning it to workers, and checking their results.
 
 Install those rules into Claude Code or Codex with one command.
 
