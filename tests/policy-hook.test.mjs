@@ -751,6 +751,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     "ostrom checkpoint list --lane awb",
     `ostrom checkpoint show ${["chk", "a0000007"].join("_")} --json`,
   ];
+  const checkpointOwnerLine = "Tolmap: smoother zoom on phones, speed not yet verified.";
+  const checkpointWithComma = `ostrom checkpoint add --owner-line '${checkpointOwnerLine}'`;
   const rejectedCheckpointCommands = [
     "ostrom checkpoint list && pwd",
     "ostrom checkpoint list | cat",
@@ -3716,6 +3718,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       for (const command of checkpointCommands) {
         assert.deepEqual(run(command), { decision: "allow" }, command);
       }
+      assert.equal(run(checkpointWithComma).decision, windows ? "deny" : "allow");
       for (const command of rejectedCheckpointCommands) {
         const result = run(command);
         assert.equal(result.decision, "deny", command);
@@ -4241,6 +4244,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     for (const command of [...checkpointCommands, "echo 'ostrom checkpoint list'"]) {
       assert.equal(call("checkpoint-literal", command), null, command);
     }
+    assert.equal(call("checkpoint-literal", checkpointWithComma)?.permissionDecision, windows ? "deny" : undefined);
     browserPrompt("checkpoint-compounds", "Manager work approval: https://example.test/approval");
     for (const command of rejectedCheckpointCommands) {
       const denied = call("checkpoint-compounds", command);
@@ -4283,6 +4287,18 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const nonShell = browserCall("escalation-options", "Read", { command: escalationJson });
     assert.equal(nonShell.permissionDecision, "deny");
     assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
+  });
+
+  test("the POSIX checkpoint literal reaches the local executable as one owner-line argument", { skip: windows }, () => {
+    fs.writeFileSync(path.join(directory, "ostrom"), "#!/bin/sh\nprintf '%s\\n' \"$@\"\n", { mode: 0o755 });
+    const shells = ["/bin/sh", "/bin/bash"];
+    if (process.platform === "darwin") shells.push("/bin/zsh");
+    for (const shell of shells) {
+      const args = execFileSync(shell, ["-c", checkpointWithComma], {
+        cwd: directory, env: { PATH: directory }, encoding: "utf8",
+      });
+      assert.equal(args, `checkpoint\nadd\n--owner-line\n${checkpointOwnerLine}\n`, shell);
+    }
   });
 
   test("Claude shell exceptions require a current Manager turn and exclude a T3 delegate without native Worker markers", () => {
@@ -4864,6 +4880,53 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint");
     });
 
+    test("Codex widens only the separate owner-line value on a default POSIX checkpoint add", () => {
+      enrol("manager");
+      const run = (cmd, runtime = {}, details) => tool("manager", "exec_command", { cmd, ...runtime }, details);
+      function deny(command, runtime, details) {
+        assert.equal(run(command, runtime, details).permissionDecision, "deny", command);
+        assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint", command);
+      }
+
+      prompt("manager");
+      if (windows) deny(checkpointWithComma);
+      else {
+        assert.equal(run(checkpointWithComma), null);
+        assert.equal(run(`ostrom checkpoint add --kind=status --owner-line '${checkpointOwnerLine}' --summary 'Weekly status'`), null);
+        assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 2);
+        deny(checkpointWithComma, {}, { turn_id: "another-turn" });
+        deny(checkpointWithComma, {}, { agent_id: "worker" });
+      }
+
+      prompt("manager", APPROVED);
+      for (const command of [
+        `${checkpointWithComma} && pwd`,
+        `${checkpointWithComma} | cat`,
+        `${checkpointWithComma} > out.txt`,
+        `${checkpointWithComma}\n`,
+        `${checkpointWithComma}tail`,
+        "ostrom checkpoint add --owner-line'Tolmap, weekly'",
+        "ostrom checkpoint add --owner-line='Tolmap, weekly'",
+        "ostrom checkpoint add --owner-line Tolmap,weekly",
+        'ostrom checkpoint add --owner-line "Tolmap, weekly"',
+        "ostrom checkpoint add --owner-line 'Tolmap{,weekly}'",
+        "ostrom checkpoint add --owner-line {Tolmap,weekly}",
+        "ostrom checkpoint add --owner-line 'Tolmap, ''weekly'",
+        String.raw`ostrom checkpoint add --owner-line 'Tolmap, it\'s weekly'`,
+        "ostrom checkpoint add --owner-line $'Tolmap, weekly'",
+        "ostrom checkpoint add --owner-line 'Tolmap,\nweekly'",
+        `${checkpointWithComma} --owner-line second`,
+        `ostrom checkpoint add --owner-line=first --owner-line '${checkpointOwnerLine}'`,
+        `${checkpointWithComma} --summary 'Tolmap, weekly'`,
+        "ostrom checkpoint add --summary 'Tolmap, weekly' --owner-line Status",
+        "ostrom checkpoint add --owner-line-file 'Tolmap, weekly'",
+        "ostrom checkpoint list --owner-line 'Tolmap, weekly'",
+      ]) deny(command);
+      deny(checkpointWithComma, { shell: "/bin/bash" });
+      deny(checkpointWithComma, { login: false });
+      deny(checkpointWithComma, { command: "pwd" });
+    });
+
     test("Codex PowerShell and Windows exec_command allow only literal Manager checkpoints", () => {
       enrol("manager");
       for (const [name, key] of [["PowerShell", "command"], ["exec_command", "cmd"]]) {
@@ -4888,6 +4951,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         }
         if (nativeWindows) {
           prompt("manager");
+          const ownerLineWithoutComma = checkpointWithComma.replace(",", "");
+          assert.equal(shell(ownerLineWithoutComma), null);
+          assert.equal(shell(checkpointWithComma).permissionDecision, "deny");
+          assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint");
+          assert.equal(tool("manager", name, { [key]: checkpointWithComma, shell: "/bin/bash" }).permissionDecision, "deny");
+          assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint");
           assert.equal(shell("ostrom status").permissionDecision, "deny");
           assert.equal(denialEntries().at(-1).rule, "codex-shell-approval");
         }
