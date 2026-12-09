@@ -5,7 +5,21 @@ import { isAlias, isMap, isScalar, isSeq, LineCounter, parseDocument } from "../
 
 const NO_FOLLOW = fs.constants.O_NOFOLLOW;
 const supportsNoFollow = Number.isInteger(NO_FOLLOW) && NO_FOLLOW !== 0;
+const inheritanceKeys = new Set(["extends", "include", "includes"]);
 const decisions = new Set(["allow", "ask", "deny"]);
+const gitWorktreeOverrides = new Set([
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_CEILING_DIRECTORIES",
+  "GIT_COMMON_DIR",
+  "GIT_CONFIG_COUNT",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_DIR",
+  "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+  "GIT_IMPLICIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_WORK_TREE",
+]);
 
 export class RepositoryConfigError extends Error {
   constructor(file, message, { position, cause } = {}) {
@@ -103,17 +117,26 @@ function validate(file, document, lines) {
 }
 
 function canonicalWorktreeRoot(root) {
-  const result = spawnSync("git", ["-C", root, "rev-parse", "--show-toplevel"], { encoding: "utf8", windowsHide: true });
-  if (result.error || result.status !== 0) {
+  const env = Object.fromEntries(Object.entries(process.env)
+    .filter(([name]) => !gitWorktreeOverrides.has(name.toUpperCase())));
+  const result = spawnSync("git", ["-C", root, "rev-parse", "--show-toplevel"], {
+    encoding: "utf8", windowsHide: true, env,
+  });
+  const reportedRoot = result.stdout?.replace(process.platform === "win32" ? /\r?\n$/ : /\n$/, "");
+  if (result.error || result.status !== 0 || !reportedRoot) {
     throw new RepositoryConfigError(root, "repositoryRoot must name a Git worktree", { cause: result.error });
   }
-  const actual = path.normalize(path.resolve(result.stdout.trim()));
-  const expected = path.normalize(root);
-  const samePath = process.platform === "win32" ? actual.toLowerCase() === expected.toLowerCase() : actual === expected;
+  let actual;
+  try {
+    actual = fs.realpathSync.native(reportedRoot);
+  } catch (cause) {
+    throw new RepositoryConfigError(root, "could not resolve the canonical Git worktree root", { cause });
+  }
+  const samePath = process.platform === "win32" ? actual.toLowerCase() === root.toLowerCase() : actual === root;
   if (!samePath) throw new RepositoryConfigError(root, "repositoryRoot must be the canonical Git worktree root");
 }
 
-function parseConfigDocument(source, file) {
+function parseV04ConfigDocument(source, file) {
   const lines = new LineCounter();
   let document;
   try {
@@ -139,7 +162,7 @@ export function loadRepositoryConfigV04WithDocument(repositoryRoot) {
   if (typeof repositoryRoot !== "string" || repositoryRoot.length === 0) throw new TypeError("repositoryRoot must be an explicit path");
   let root;
   try {
-    root = fs.realpathSync(path.resolve(repositoryRoot));
+    root = fs.realpathSync.native(path.resolve(repositoryRoot));
   } catch (cause) {
     throw new RepositoryConfigError(path.resolve(repositoryRoot), "repositoryRoot must name an existing Git worktree directory", { cause });
   }
@@ -162,7 +185,7 @@ export function loadRepositoryConfigV04WithDocument(repositoryRoot) {
   let descriptor;
   let source;
   try {
-    descriptor = fs.openSync(file, fs.constants.O_RDONLY | NO_FOLLOW);
+    descriptor = fs.openSync(file, fs.constants.O_RDONLY | NO_FOLLOW | fs.constants.O_NONBLOCK);
     const entry = fs.fstatSync(descriptor);
     if (!entry.isFile()) throw new RepositoryConfigError(file, "repository config must be a regular file");
     source = fs.readFileSync(descriptor, "utf8");
@@ -174,59 +197,41 @@ export function loadRepositoryConfigV04WithDocument(repositoryRoot) {
   } finally {
     if (descriptor !== undefined) fs.closeSync(descriptor);
   }
-  return { file, ...parseConfigDocument(source, file) };
+  return { file, ...parseV04ConfigDocument(source, file) };
 }
 
-// v0.3 demo resolver compatibility: it accepts an explicitly supplied directory,
-// not necessarily a Git root, and returns the loose configuration it historically read.
-export function loadRepositoryConfig(repositoryRoot) {
-  const loaded = loadRepositoryConfigWithDocument(repositoryRoot);
-  return loaded ? { file: loaded.file, config: loaded.config } : null;
-}
-
-export function loadRepositoryConfigWithDocument(repositoryRoot) {
-  if (typeof repositoryRoot !== "string" || repositoryRoot.length === 0) throw new TypeError("repositoryRoot must be an explicit path");
-  const root = path.resolve(repositoryRoot);
-  try {
-    if (!fs.statSync(root).isDirectory()) throw new RepositoryConfigError(root, "repositoryRoot must name an existing directory");
-  } catch (cause) {
-    if (cause instanceof RepositoryConfigError) throw cause;
-    throw new RepositoryConfigError(root, "repositoryRoot must name an existing directory", { cause });
-  }
-  const file = path.join(root, ".awb.yml");
-  let entry;
-  try {
-    entry = fs.lstatSync(file);
-  } catch (cause) {
-    if (cause.code === "ENOENT") return null;
-    throw new RepositoryConfigError(file, `could not inspect repository config: ${cause.message}`, { cause });
-  }
-  if (entry.isSymbolicLink()) throw new RepositoryConfigError(file, "repository config must not be a symbolic link");
-  if (!entry.isFile()) throw new RepositoryConfigError(file, "repository config must be a regular file");
-  let source;
-  try {
-    source = fs.readFileSync(file, "utf8");
-  } catch (cause) {
-    throw new RepositoryConfigError(file, `could not read repository config: ${cause.message}`, { cause });
-  }
-  return { file, ...parseLegacyConfigDocument(source, file) };
-}
-
-function parseLegacyConfigDocument(source, file) {
+function parseConfigDocument(source, file) {
   const lines = new LineCounter();
-  const document = parseDocument(source, { lineCounter: lines, prettyErrors: false });
+  let document;
+  try {
+    document = parseDocument(source, { lineCounter: lines, prettyErrors: false });
+  } catch (cause) {
+    throw new RepositoryConfigError(file, `could not parse YAML: ${cause.message}`, { cause });
+  }
+
   const syntaxError = document.errors[0];
-  if (syntaxError) fail(file, lines, syntaxError.message, { range: [syntaxError.pos[0]] }, syntaxError);
-  const root = document.contents;
-  const position = lines.linePos(root?.range[0] ?? 0);
-  if (!isMap(root)) throw new RepositoryConfigError(file, "configuration must be a mapping", { position });
-  const inheritance = new Set(["extends", "include", "includes"]);
-  for (const { key } of root.items) {
+  if (syntaxError) {
+    throw new RepositoryConfigError(file, syntaxError.message, {
+      position: lines.linePos(syntaxError.pos[0]),
+      cause: syntaxError,
+    });
+  }
+
+  const mapping = document.contents;
+  const position = lines.linePos(mapping?.range[0] ?? 0);
+  if (!isMap(mapping)) {
+    throw new RepositoryConfigError(file, "configuration must be a mapping", { position });
+  }
+
+  for (const { key } of mapping.items) {
     const resolvedKey = isAlias(key) ? key.resolve(document) : key;
-    if (isScalar(resolvedKey) && inheritance.has(resolvedKey.value)) {
-      throw new RepositoryConfigError(file, `${resolvedKey.value} is not supported in repository configuration`, { position: lines.linePos(key.range[0]) });
+    if (isScalar(resolvedKey) && inheritanceKeys.has(resolvedKey.value)) {
+      throw new RepositoryConfigError(file, `${resolvedKey.value} is not supported in repository configuration`, {
+        position: lines.linePos(key.range[0]),
+      });
     }
   }
+
   let config;
   try {
     config = document.toJS();
@@ -236,8 +241,62 @@ function parseLegacyConfigDocument(source, file) {
   if (config === null || typeof config !== "object" || Object.getPrototypeOf(config) !== Object.prototype) {
     throw new RepositoryConfigError(file, "configuration must be a mapping", { position });
   }
-  for (const key of inheritance) {
-    if (Object.hasOwn(config, key)) throw new RepositoryConfigError(file, `${key} is not supported in repository configuration`, { position });
+
+  // YAML merges can add keys without a corresponding key node in this mapping.
+  for (const key of inheritanceKeys) {
+    if (Object.hasOwn(config, key)) {
+      throw new RepositoryConfigError(file, `${key} is not supported in repository configuration`, { position });
+    }
   }
   return { config, document, lines };
+}
+
+/** Load the explicit repository root's optional .awb.yml. */
+export function loadRepositoryConfig(repositoryRoot) {
+  const loaded = loadRepositoryConfigWithDocument(repositoryRoot);
+  if (!loaded) return null;
+  return { file: loaded.file, config: loaded.config };
+}
+
+/** Internal companion for consumers that need exact YAML source positions. */
+export function loadRepositoryConfigWithDocument(repositoryRoot) {
+  if (typeof repositoryRoot !== "string" || repositoryRoot.length === 0) {
+    throw new TypeError("repositoryRoot must be an explicit path");
+  }
+  const root = path.resolve(repositoryRoot);
+  let rootStat;
+  try {
+    rootStat = fs.statSync(root);
+  } catch (cause) {
+    const message = cause.code === "ENOENT" || cause.code === "ENOTDIR"
+      ? "repositoryRoot must name an existing directory"
+      : `could not stat repository root: ${cause.message}`;
+    throw new RepositoryConfigError(root, message, { cause });
+  }
+  if (!rootStat.isDirectory()) {
+    throw new RepositoryConfigError(root, "repositoryRoot must name an existing directory");
+  }
+
+  const file = path.join(root, ".awb.yml");
+  let entry;
+  try {
+    entry = fs.lstatSync(file);
+  } catch (cause) {
+    if (cause.code === "ENOENT") return null;
+    throw new RepositoryConfigError(file, `could not inspect repository config: ${cause.message}`, { cause });
+  }
+  if (entry.isSymbolicLink()) {
+    throw new RepositoryConfigError(file, "repository config must not be a symbolic link");
+  }
+  if (!entry.isFile()) {
+    throw new RepositoryConfigError(file, "repository config must be a regular file");
+  }
+
+  let source;
+  try {
+    source = fs.readFileSync(file, "utf8");
+  } catch (cause) {
+    throw new RepositoryConfigError(file, `could not read repository config: ${cause.message}`, { cause });
+  }
+  return { file, ...parseConfigDocument(source, file) };
 }
