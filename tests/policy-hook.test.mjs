@@ -2440,6 +2440,73 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     ]);
   });
 
+  test("inbox.send observes local typed denials only after direct and deferred legacy allows", () => {
+    const home = path.join(directory, "inbox-home");
+    const installed = path.join(home, ".agents", "skills");
+    fs.mkdirSync(installed, { recursive: true });
+    for (const skill of ["workbench-setup", "orchestrate-harnesses"]) {
+      fs.cpSync(path.join(ROOT, "skills", skill), path.join(installed, skill), { recursive: true });
+    }
+    const override = path.join(home, ".config", "agent-workbench", "workers.yml");
+    fs.mkdirSync(path.dirname(override), { recursive: true });
+    fs.writeFileSync(override, [
+      "policy:", "  rules:", "    - id: local-chief-alert", "      action: inbox.send",
+      "      when:", "        toChief: true", "        messageKind: alert", "      decide: deny",
+      "      reason: Local typed rule denies this alert.", "",
+    ].join("\n"));
+
+    const activeBundle = structuredClone(bundle);
+    activeBundle.base.policy.chief_pm = { environment: "env-1", thread: "chief-thread" };
+    activeBundle.base.policy.inbox_intake = { coordinator: { environment: "env-1", thread: "coordinator-thread" } };
+    fs.writeFileSync(workers, JSON.stringify(activeBundle));
+    const stateHome = path.join(directory, "inbox-state");
+    const env = {
+      ...t3Env("inbox-worker"), HOME: home, AGENT_WORKBENCH_STATE_HOME: stateHome,
+      XDG_CONFIG_HOME: "", NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+    };
+    const hook = path.join(installed, "orchestrate-harnesses", "scripts", "policy-hook");
+    const alert = { threadId: "chief-thread", environmentId: "env-1", mode: "queue",
+      message: "Please review this alert.\n\n-- WB_MSG kind=alert" };
+    const send = (tool_name, tool_input) => {
+      const result = run(JSON.stringify({ hook_event_name: "PreToolUse", session_id: "inbox-session",
+        agent_id: "native-worker", tool_name, tool_input }), {
+        hook, env, args: ["--workers", workers, "--host", "claude"],
+      });
+      return result.stdout ? JSON.parse(result.stdout).hookSpecificOutput : null;
+    };
+    const direct = send("mcp__t3_code_direct__t3_thread_send", alert);
+    assert.notEqual(direct?.permissionDecision, "deny");
+    assert.ok(direct?.updatedInput);
+
+    const deferred = send("mcp__t3_code__tool_call", { name: "t3_thread_send", arguments: alert });
+    assert.notEqual(deferred?.permissionDecision, "deny");
+    assert.ok(deferred?.updatedInput);
+
+    const date = new Date().toISOString().slice(0, 10);
+    const audit = path.join(stateHome, "agent-workbench", "denials", \`\${date}.jsonl\`);
+    const entries = () => fs.existsSync(audit)
+      ? fs.readFileSync(audit, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
+    assert.deepEqual(entries().map(({ rule, decision, origin, scope }) => ({ rule, decision, origin, scope })), [
+      { rule: "local-chief-alert", decision: "would-deny", origin: "local", scope: "user" },
+      { rule: "local-chief-alert", decision: "would-deny", origin: "local", scope: "user" },
+    ]);
+    assert.deepEqual(Object.keys(entries()[0]).sort(), ["decision", "host", "origin", "rule", "scope", "time"]);
+    assert.doesNotMatch(JSON.stringify(entries()), /Please review|alert|chief-thread|Local typed rule|inbox-home/);
+
+    const beforeLegacyDeny = entries().length;
+    const legacyDeny = send("mcp__t3_code__t3_thread_send", {
+      ...alert, message: "Routine update.\n\n-- WB_MSG kind=status",
+    });
+    assert.equal(legacyDeny.permissionDecision, "deny");
+    assert.equal(entries().length, beforeLegacyDeny);
+
+    fs.writeFileSync(override, "policy: [malformed\n");
+    const malformedSource = send("mcp__t3_code__t3_thread_send", alert);
+    assert.notEqual(malformedSource?.permissionDecision, "deny");
+    assert.ok(malformedSource?.updatedInput);
+    assert.equal(entries().length, beforeLegacyDeny);
+  });
+
   test("invalid repository observation leaves the worker dispatch decision unchanged", () => {
     const repository = path.join(directory, "repository");
     fs.mkdirSync(repository);
