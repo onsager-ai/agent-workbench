@@ -1,0 +1,255 @@
+:root {
+  --awb-canvas: #fff;
+  --awb-surface: #fafafa;
+  --awb-popover: #fff;
+  --awb-code: #f6f8fa;
+  --awb-hover: #f4f6f9;
+  --awb-line: #e5e7eb;
+  --awb-ink: #0f172a;
+  --awb-muted: #52525b;
+  --awb-accent: #174f9e;
+  --awb-active: rgb(23 79 158 / 8%);
+  --awb-info: #24663f;
+  --awb-info-bg: #f4faf6;
+  --awb-info-line: #d9e9df;
+  --awb-warning: #845012;
+  --awb-warning-bg: #fdf8ef;
+  --awb-warning-line: #eddfc9;
+  --awb-scrim: rgb(15 23 42 / 43%);
+  --awb-shadow: 0 14px 40px rgb(15 23 42 / 14%);
+  --awb-segment-track: rgb(0 0 0 / 4.5%);
+
+  --ifm-font-family-base: var(--onsager-font-sans);
+  --ifm-font-family-monospace: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace;
+  --ifm-font-size-base: 100%;
+  --ifm-line-height-base: 1.6;
+  --ifm-navbar-height: 62px;
+  /* Infima uses this width for both the drawer and its sliding panels. */
+  --ifm-navbar-sidebar-width: min(336px, calc(100vw - 36px));
+  --ifm-background-color: var(--awb-canvas);
+  --ifm-navbar-background-color: var(--awb-surface);
+  --ifm-font-color-base: var(--awb-ink);
+  --ifm-color-primary: var(--awb-accent);
+  --ifm-menu-color: var(--awb-muted);
+  --ifm-menu-color-background-active: var(--awb-active);
+  --ifm-menu-color-background-hover: var(--awb-hover);
+  --ifm-toc-border-color: var(--awb-line);
+  --ifm-toc-link-color: var(--awb-muted);
+  --ifm-code-background: var(--awb-code);
+  --ifm-code-font-size: .9375rem;
+  --doc-sidebar-width: 244px;
+}
+
+:root[data-theme="dark"] {
+  --ifm-background-color: var(--awb-canvas);
+  --ifm-navbar-background-color: var(--awb-surface);
+  --ifm-font-color-base: var(--awb-ink);
+  --ifm-color-primary: var(--awb-accent);
+}
+
+:root[data-theme="dark"] {
+  --awb-canvas: #0b0d11;
+  --awb-surface: #12151c;
+  --awb-popover: #12151c;
+  --awb-code: #12151c;
+  --awb-hover: #181c26;
+  --awb-line: #232836;
+  --awb-ink: #f1f5f9;
+  --awb-muted: #94a3b8;
+  --awb-accent: #8ab4ff;
+  --awb-active: rgb(138 180 255 / 12%);
+  --awb-info: #8bd3a8;
+  --awb-info-bg: #101c17;
+  --awb-info-line: #254035;
+  --awb-warning: #f0c07e;
+  --awb-warning-bg: #211a12;
+  --awb-warning-line: #3c2e20;
+  --awb-scrim: rgb(0 0 0 / 66%);
+  --awb-shadow: 0 14px 40px rgb(0 0 0 / 36%);
+  --awb-segment-track: rgb(255 255 255 / 6%);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    --awb-canvas: #0b0d11;
+    --awb-surface: #12151c;
+    --awb-popover: #12151c;
+    --awb-code: #12151c;
+    --awb-hover: #181c26;
+    --awb-line: #232836;
+    --awb-ink: #f1f5f9;
+    --awb-muted: #94a3b8;
+    --awb-accent: #8ab4ff;
+    --awb-active: rgb(138 180 255 / 12%);
+    --awb-info: #8bd3a8;
+    --awb-info-bg: #101c17;
+    --awb-info-line: #254035;
+    --awb-warning: #f0c07e;
+    --awb-warning-bg: #211a12;
+    --awb-warning-line: #3c2e20;
+    --awb-scrim: rgb(0 0 0 / 66%);
+    --awb-shadow: 0 14px 40px rgb(0 0 0 / 36%);
+    --awb-segment-track: rgb(255 255 255 / 6%);
+  }
+}
+
+html[lang="zh-CN"] { --ifm-line-height-base: var(--onsager-line-height-body-zh); }
+button, input { font: inherit; }
+:focus-visible { outline: 2px solid var(--onsager-focus); outline-offset: 2px; }
+
+.theme-doc-markdown { overflow-wrap: anywhere; }
+.theme-doc-markdown header h1 {
+  --ifm-h1-font-size: clamp(2rem, 4vw, 2.75rem);
+  letter-spacing: -.035em;
+}
+
+.theme-doc-sidebar-container { background: var(--awb-surface); }
+/* Keep Docusaurus's fixed-width sidebar within the bordered aside. */
+.theme-doc-sidebar-container > div > div { max-width: 100%; }
+.theme-doc-sidebar-menu, .table-of-contents, .breadcrumbs__link, .theme-doc-footer, .pagination-nav__sublabel {
+  font-size: .9375rem;
+}
+
+.theme-doc-markdown h2 { font-size: clamp(1.375rem, 3vw, 1.625rem); }
+.theme-doc-markdown pre { --prism-background-color: var(--awb-code) !important; }
+.theme-doc-markdown pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.theme-doc-markdown table { display: table; width: 100%; }
+.theme-doc-markdown th, .theme-doc-markdown td { text-align: start; }
+.tabs { flex-wrap: wrap; font-size: .9375rem; }
+
+.theme-admonition {
+  border: 1px solid var(--awb-info-line);
+  border-inline-start: 2px solid var(--awb-info);
+  border-radius: 7px;
+  color: var(--awb-ink);
+  background: var(--awb-info-bg);
+  box-shadow: none;
+}
+
+.theme-admonition-caution {
+  border-color: var(--awb-warning-line);
+  border-inline-start-color: var(--awb-warning);
+  background: var(--awb-warning-bg);
+}
+
+.awb-endpoints {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin-block: 12px 26px;
+  font-size: .9375rem;
+}
+
+.awb-prompt {
+  margin-block: 16px 28px;
+  border: 1px solid var(--awb-line);
+  border-radius: 12px;
+  background: var(--awb-surface);
+}
+
+.awb-prompt > header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--awb-line);
+}
+
+.awb-prompt > header strong { margin-inline-end: auto; }
+.awb-prompt-content { padding: 14px; }
+.awb-prompt-content > :last-child { margin-bottom: 0; }
+
+.awb-prompt button, .awb-copy-split :is(button, summary) {
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--awb-surface);
+  color: var(--awb-ink);
+  font-size: .9375rem;
+  cursor: pointer;
+}
+.awb-prompt button { border: 1px solid var(--awb-line); }
+
+.markdown .awb-steps { list-style: none; padding: 0; margin-block: 18px 26px; }
+.awb-steps > li {
+  position: relative;
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr);
+  align-items: start;
+  gap: 14px;
+  margin: 0;
+  padding-block-end: 16px;
+}
+
+.awb-steps > li:not(:last-child)::before {
+  position: absolute;
+  inset: 30px auto 0 14px;
+  border-inline-start: 1px solid var(--awb-line);
+  content: "";
+}
+
+.awb-step-number {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--awb-line);
+  border-radius: 50%;
+  background: var(--awb-surface);
+  color: var(--awb-accent);
+  font-size: .9375rem;
+  font-weight: 700;
+}
+
+.awb-steps strong { display: block; margin-block: 2px 10px; }
+
+.awb-page-actions {
+  float: inline-end;
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px 12px;
+  font-size: .9375rem;
+}
+
+.awb-copy-split {
+  display: inline-flex;
+  border: 1px solid var(--awb-line);
+  border-radius: 8px;
+  background: var(--awb-surface);
+}
+
+.awb-copy-split summary { display: block; border-inline-start: 1px solid var(--awb-line); }
+.awb-copy-split summary::-webkit-details-marker { display: none; }
+
+.awb-copy-options {
+  position: absolute;
+  z-index: var(--onsager-z-popover);
+  inset: calc(100% + 5px) 0 auto auto;
+  display: grid;
+  min-width: max-content;
+  padding: 5px;
+  border: 1px solid var(--awb-line);
+  border-radius: 8px;
+  background: var(--awb-popover);
+  box-shadow: var(--awb-shadow);
+}
+
+.awb-copy-options :is(button, a) {
+  padding: 6px 10px;
+  border-radius: 7px;
+  color: var(--awb-ink);
+  background: transparent;
+  text-align: start;
+}
+
+.awb-copy-split :is(button, summary):hover, .awb-copy-options a:hover, .awb-prompt button:hover {
+  background: var(--awb-hover);
+}
+
+@media (max-width: 720px) {
+  :root { --ifm-navbar-height: 55px; }
+  .awb-page-actions { float: none; justify-content: flex-end; margin-inline-start: 0; }
+}

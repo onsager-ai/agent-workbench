@@ -59,7 +59,7 @@ function findPublicFileViolations(content) {
 
 describe("public layout", () => {
   test("top level contains only the public package paths", () => {
-    const expected = [".github", ".gitignore", "LICENSE", "README.md", "README.zh-CN.md", "bin", "docs", "package.json", "skills", "tests"];
+    const expected = [".github", ".gitignore", "LICENSE", "README.md", "README.zh-CN.md", "bin", "docs", "package.json", "skills", "tests", "website"];
     const actual = fs.readdirSync(ROOT).filter((name) => name !== ".git").sort();
     assert.deepEqual(actual, expected.sort());
   });

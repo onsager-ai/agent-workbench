@@ -1,0 +1,126 @@
+---
+title: 安装与验证
+description: 安装 Agent Workbench 0.3.0，验证钩子状态，并按需回滚配置。
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import {AgentPrompt, EndpointBar, Step, Steps} from '@site/src/components/DocsBlocks';
+
+在 Claude Code 或 Codex 中配置 Agent Workbench。你可以在浏览器里按步骤操作，也可以复制指南到聊天窗口，或直接把 Markdown 地址交给 Agent。
+
+<EndpointBar />
+
+## Agent 安装提示词 {#agent-prompt}
+
+<AgentPrompt title="安装提示词" copyLabel="复制提示词">
+
+检查是否已安装 Node.js 22.20+、Git，以及 Claude Code 或 Codex CLI 是否已安装并登录。Codex 钩子要求 0.141+。在 Windows 上，Codex 使用 Windows PowerShell，Claude 需要支持 exec 形式的钩子。
+
+先告诉我安装会改动主目录里的哪些内容，以及哪些工具会注册钩子。等我确认后运行：
+
+```sh
+npx @onsager/awb@0.3.0 setup
+```
+
+用 awb --version 和 awb status 验证。版本应为 0.3.0，状态应为 setup: applied，相关钩子也应已应用。需要时运行 awb status --json。请让我亲自在 Codex 的 /hooks 中查看并批准钩子，或自己执行 awb trust。使用自定义 Codex 主目录时，请用 /hooks。不要绕过信任检查或自动批准。之后新开一个会话。
+
+如果我要求回滚，按指南中的顺序执行。只移除明确列出的五个 AWB 公开技能。
+
+</AgentPrompt>
+
+## 准备工作 {#prerequisites}
+
+- Linux、macOS 或 Windows，已安装 **Node.js 22.20+** 和 **Git**，并已安装并登录 **Claude Code** 或 **Codex CLI**。
+- Codex 钩子要求 **Codex CLI 0.141+**。
+- 在 Windows 上，Codex 钩子使用 Windows PowerShell，Claude Code 需要支持 exec 形式的钩子。
+
+:::note[运行安装前]
+安装会下载技能，在你的主目录里加上共享工作规则，并为已安装的工具注册钩子。你原有的指令会保留。使用 Codex 时，请你自己在 Codex 中打开 `/hooks`，查看并批准钩子。
+:::
+
+## 安装 v0.3.0 {#install}
+
+<Tabs>
+<TabItem value="npx" label="单次运行（npx）">
+
+```sh
+npx @onsager/awb@0.3.0 setup
+```
+
+</TabItem>
+<TabItem value="npm" label="全局安装（npm）">
+
+```sh
+npm install -g @onsager/awb@0.3.0
+awb setup
+```
+
+按提示配置 PATH。如果已有同名命令占用了 `awb`，请使用 `agent-workbench`。
+
+</TabItem>
+<TabItem value="skills" label="仅安装技能">
+
+```sh
+npx skills add onsager-ai/agent-workbench -g -a codex -a claude-code --skill '*' -y
+```
+
+这个命令只复制技能。如果已经有启动器，之后可运行 `awb install` 来应用共享指令并注册钩子。
+
+</TabItem>
+</Tabs>
+
+`@0.3.0` 固定的是 npm 启动器版本。`setup` 和仅安装技能都会从 GitHub 仓库的默认引用获取技能。
+
+## 验证安装与钩子信任 {#verify}
+
+```sh
+awb --version
+awb status
+awb status --json
+```
+
+版本应为 `0.3.0`，状态应为 `setup: applied`，相关钩子也应已应用。你批准 Codex 钩子后，状态应显示 `trusted`。请新开一个会话加载更改。
+
+:::caution[请亲自批准 Codex 钩子]
+请在 Codex 中用 `/hooks` 查看并批准钩子，也可以自己明确执行 `awb trust`。如果使用自定义 Codex 主目录，请用 `/hooks`。请勿绕过信任检查或自动批准钩子。
+:::
+
+## 回滚与卸载 {#rollback}
+
+<Steps>
+<Step number={1} title="移除可选的 Linux 温度日志记录器">
+
+仅在启用了记录器时执行。温度日志会保留。
+
+```sh
+awb ops thermal uninstall
+```
+
+</Step>
+<Step number={2} title="回滚 AWB 管理的配置">
+
+你的个人指令和编辑会保留。
+
+```sh
+awb uninstall
+```
+
+</Step>
+<Step number={3} title="移除 AWB 的五个公开技能">
+
+```sh
+npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup
+```
+
+</Step>
+<Step number={4} title="卸载全局 npm 包">
+
+仅在全局安装过该 npm 包时执行。
+
+```sh
+npm uninstall -g @onsager/awb
+```
+
+</Step>
+</Steps>
