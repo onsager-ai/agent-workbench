@@ -36,6 +36,7 @@ To register the policy hook for one workspace, run `awb install --antigravity --
 
 Workbench records the exact group it creates, preserves other groups, and never adopts an unowned group, even an identical one. Install and update refresh tracked, unchanged workspace registrations, including legacy registrations. Changed configuration is left in place for manual resolution. Remove only the workspace registration with `awb uninstall --antigravity --workspace PATH`.
 
+The [local GitHub Copilot CLI preview](../../docs/reference.md#local-github-copilot-cli-preview) has a separate, optional user-level hook. It is off by default and has not been tested with a live Copilot CLI. Generate its configuration for inspection before manually adding it to a local Copilot profile.
 
 `awb install` reapplies distributed assets. On Linux with a supported sensor and user systemd, opt in to the thermal logger with `awb ops thermal install`. Run `awb ops thermal uninstall` before removing the skill if you enabled the logger. `awb update` first updates installed skills owned by `onsager-ai/agent-workbench` plus the personal skill configured in [operator.json](../../docs/reference.md#personal-configuration-across-machines) from any source through the native skills lock, then runs freshly distributed setup code. Node.js 22.20+ is the only runtime needed (`npx` distributes and updates the skills). Do not edit the native skills lock yourself.
 

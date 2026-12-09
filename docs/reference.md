@@ -293,6 +293,24 @@ Setup reads the base `policy.context` from `workers.yml`. Claude Code uses `max_
 
 When `manager_window` is set, for a Codex Manager pass `-c model_auto_compact_token_limit=<manager_window>` in the harness launch arguments, for example in T3 Code's Codex provider launch arguments. Workers launched with `codex exec` keep the shared limit. At the configured native threshold, the harness compacts in place in the same thread and the Manager takes no action. The Infra `lane-freshness` job is the sole idle `/compact` sender and follows the [Manager sync eligibility rules](../skills/orchestrate-harnesses/references/manager-sync.md#idle-compaction). Explicit manual owner commands remain available. Existing configured thresholds and restart behavior are unchanged.
 
+## Local GitHub Copilot CLI preview
+
+This opt-in preview is off by default and has not been tested with a live Copilot CLI. It reuses AWB's protected-branch check for Copilot CLI's shell tool. It recognizes the documented camelCase event and the PascalCase `PreToolUse` payload with Claude-style field names. It returns a top-level `permissionDecision: "deny"` for commands the check recognizes and leaves other calls to Copilot's normal permission flow. An invalid shell event exits with an error without printing the event. [GitHub hook reference](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/reference/hooks-reference.md#pretooluse--pretooluse)
+
+Copilot CLI discovers installed AWB skills in `~/.agents/skills/`. Local custom agent profiles can live in `~/.copilot/agents/` or a project's `.github/agents/`. Preview setup adds no agent profiles. [Skill locations](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/concepts/customizations/agent-skills.md#finding-and-storing-skills) · [Custom agents for the CLI](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/how-tos/copilot-cli/customize-copilot/create-custom-agents-for-cli.md)
+
+To inspect the registration after distributing the updated `orchestrate-harnesses` skill, run this in a local terminal.
+
+```sh
+node ~/.agents/skills/orchestrate-harnesses/scripts/policy-hook.mjs --host copilot --print-config
+```
+
+This prints a version 1 hook file with absolute local Node and script paths. To opt in, save it as a new file named `agent-workbench.json` under `~/.copilot/hooks/` (or `$COPILOT_HOME/hooks/` when set) and start a new local CLI session. Leave existing files in place. Remove this file and restart the CLI to opt out. GitHub also loads repository `.github/hooks/*.json` in cloud jobs, so keep this machine-specific registration in the local user directory. [Hook configuration locations and executable hooks](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/reference/hooks-reference.md#hooks-locations)
+
+GitHub documents command failures as denials and timeouts as a return to the normal permission flow. The hook is a policy check on recognized commands. Reviewer routing requires live verification of the native sandbox. The default sandbox makes the working directory writable and permits bypass prompts. Built-in edits check the filesystem policy in software, and remote MCP actions run outside the local filesystem sandbox. [Hook failure behavior](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/reference/hooks-reference.md#exit-codes-for-command-hooks) · [Local sandbox filesystem policy](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/concepts/security-governance-and-network-settings/understanding-local-sandboxing.md) · [Sandbox bypass and managed settings](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/reference/copilot-cli-reference/cli-config-dir-reference.md#configuration-file-settings)
+
+No live Copilot CLI testing has been performed. The planned live-test date is Jan 2, 2027. [Copilot CLI v1.0.123 release](https://github.com/github/copilot-cli/releases/tag/v1.0.123) · [Using local sandboxing](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/how-tos/cloud-and-local-sandboxes/using-local-sandboxing.md)
+
 ## Install and update
 
 Install the CLI, distribute the skills, and apply setup.

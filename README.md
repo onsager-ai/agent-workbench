@@ -106,6 +106,8 @@ Setup writes to your home directory. It installs the skills and launcher, adds s
 
 See the [hook rules and Codex differences](docs/reference.md#profiles-and-worker-ladder).
 
+An opt-in preview for the local GitHub Copilot CLI checks protected-branch shell commands. It is off by default and has not been tested with a live Copilot CLI; see the [preview guide](docs/reference.md#local-github-copilot-cli-preview) for its limits and manual setup.
+
 ## Skills
 
 The skills are published on [skills.sh](https://skills.sh/onsager-ai/agent-workbench). A skills-only install copies the skill files and leaves hooks and global instructions for you to apply. Run `npx @onsager/awb setup` to install the skills and apply both, or run `awb install` if you already have the launcher and skill files.
