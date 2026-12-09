@@ -89,20 +89,38 @@ function validateRepositoryRules(rules) {
 
 // Each layer provides rules and optional, index-aligned { file, line, column }
 // locations. Provenance is keyed by ID, with shadowed entries newest first.
-export function composeRules({ distributed = {}, personal = {}, repository = {} } = {}) {
-  const { rules: distributedRules = [] } = distributed;
-  const { rules: personalRules = [] } = personal;
-  const { rules: repositoryRules = [] } = repository;
-  validateRules(distributedRules);
-  validateRules(personalRules);
-  validateRepositoryRules(repositoryRules);
+export function composeRules(layers = {}) {
+  const layerNames = ["distributed", "personal", "repository"];
+  if (!isRecord(layers) || Reflect.ownKeys(layers).some((key) => !layerNames.includes(key))) {
+    throw new TypeError("rule layers must be a record with only distributed, personal, and repository keys");
+  }
+
+  const entries = layerNames.map((layer) => {
+    const input = Object.hasOwn(layers, layer) ? layers[layer] : {};
+    if (!isRecord(input) || Reflect.ownKeys(input).some((key) => !["rules", "locations"].includes(key))) {
+      throw new TypeError(`${layer} layer must be a record with only rules and locations keys`);
+    }
+    const { rules = [], locations } = input;
+    if (layer === "repository") validateRepositoryRules(rules);
+    else validateRules(rules);
+
+    if (locations !== undefined) {
+      if (!Array.isArray(locations) || locations.length !== rules.length) {
+        throw new TypeError(`${layer} locations must have one entry per rule`);
+      }
+      for (const location of locations) {
+        if (!hasFields(location, ["file", "line", "column"]) || !isNonemptyString(location.file) ||
+            !Number.isSafeInteger(location.line) || location.line < 1 ||
+            !Number.isSafeInteger(location.column) || location.column < 1) {
+          throw new TypeError(`invalid ${layer} rule location: expected file and positive line and column`);
+        }
+      }
+    }
+    return { layer, rules, locations };
+  });
 
   const effective = new Map();
-  for (const [layer, rules, locations] of [
-    ["distributed", distributedRules, distributed.locations],
-    ["personal", personalRules, personal.locations],
-    ["repository", repositoryRules, repository.locations],
-  ]) {
+  for (const { layer, rules, locations } of entries) {
     for (const [index, rule] of rules.entries()) {
       const previous = effective.get(rule.id);
       if (layer === "repository" && !previous) throw new TypeError(`unknown repository rule ID ${rule.id}`);
@@ -117,10 +135,9 @@ export function composeRules({ distributed = {}, personal = {}, repository = {} 
         }
         if (rule.decide === inherited.decide) continue;
       }
-      const { file, line, column } = locations?.[index] ?? {};
       effective.set(rule.id, {
         rule: layer === "repository" ? { ...previous.rule, decide: rule.decide } : rule,
-        origin: { layer, file, line, column },
+        origin: { layer, ...locations?.[index] },
         shadowed: previous
           ? [{ decide: previous.rule.decide, origin: previous.origin }, ...previous.shadowed]
           : [],
@@ -128,7 +145,7 @@ export function composeRules({ distributed = {}, personal = {}, repository = {} 
     }
   }
   return {
-    distributedRules: [...distributedRules],
+    distributedRules: [...entries[0].rules],
     rules: [...effective.values()].map(({ rule }) => rule),
     provenance: Object.fromEntries([...effective].map(([id, { origin, shadowed }]) => [id, { origin, shadowed }])),
   };

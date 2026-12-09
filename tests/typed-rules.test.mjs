@@ -210,6 +210,39 @@ test("composition rejects unsupported or weaker overrides", () => {
   }
 });
 
+test("composition rejects malformed or unrecognized layers", () => {
+  for (const [layers, error] of [
+    [[], /rule layers must be a record/],
+    [{ profiles: {} }, /rule layers must be a record/],
+    [{ repo: {} }, /rule layers must be a record/],
+    [{ distributed: [routine] }, /distributed layer must be a record/],
+    [{ personal: null }, /personal layer must be a record/],
+    [{ repository: { location: [] } }, /repository layer must be a record/],
+  ]) {
+    assert.throws(() => composeRules(layers), error);
+  }
+});
+
+test("composition validates provenance even for equal decisions", () => {
+  const distributed = { rules: [routine] };
+  assert.deepEqual(composeRules({ distributed }).provenance[routine.id].origin, { layer: "distributed" });
+
+  for (const locations of [null, {}, [], [{ file: "personal.yml", line: 2, column: 3 }, {}]]) {
+    assert.throws(() => composeRules({ distributed, personal: { rules: [routine], locations } }),
+      /personal locations must have one entry per rule/);
+  }
+  for (const locations of [
+    Array(1),
+    [{ file: "personal.yml", line: 2, col: 3 }],
+    [{ file: "", line: 2, column: 3 }],
+    [{ file: "personal.yml", line: 0, column: 3 }],
+    [{ file: "personal.yml", line: 2, column: 1.5 }],
+  ]) {
+    assert.throws(() => composeRules({ distributed, personal: { rules: [routine], locations } }),
+      /invalid personal rule location/);
+  }
+});
+
 test("the strictest full match wins and allow always leaves the guard in charge", () => {
   for (const [rules, winner] of [[[routine, ask, allow], routine], [[ask, allow], ask], [[allow], allow]]) {
     const expected = { decision: winner.decide, matches: [{ id: winner.id, reason: winner.reason }] };
