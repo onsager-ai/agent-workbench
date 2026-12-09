@@ -1937,12 +1937,18 @@ function protectedPolicyPaths(workers) {
   };
 }
 
+function protectedPathKey(file) {
+  return windows || process.platform === "darwin" ? file.normalize("NFC").toLowerCase() : file;
+}
+
 function matchProtectedPaths(files) {
-  const paths = files.filter(Boolean).flatMap((file) => [path.resolve(file), resolveJobPath(file)]).filter(Boolean);
+  const paths = files.filter(Boolean).flatMap((file) => [path.resolve(file), resolveJobPath(file)])
+    .filter(Boolean).map(protectedPathKey);
   return (file, cwd, includeAncestor = false) => {
     if (typeof file !== "string" || !file || file.includes("\0")) return false;
     const expanded = expandHome(file);
-    return [path.resolve(cwd, expanded), resolveJobPath(expanded, cwd)].some((target) => target && paths.some((entry) => {
+    const targets = [path.resolve(cwd, expanded), resolveJobPath(expanded, cwd)].filter(Boolean).map(protectedPathKey);
+    return targets.some((target) => paths.some((entry) => {
       if (containsPath(entry, target) || (includeAncestor && containsPath(target, entry))) return true;
       if (!/[*?\[{]/.test(target)) return false;
       // Check a literal glob against protected names without expanding directories.

@@ -3499,14 +3499,16 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         `printf x > ${shellQuote(operator)}`,
         `printf '{}\\n' > ${shellQuote(workers)}`, `tee ${shellQuote(workers)}`, `cp tmp ${shellQuote(workers)}`,
         "rm -rf ~/.local/state/agent-workbench/one-shot-claims/example-once",
-        "rm -rf ~/.local/state/agent-workbench/*",
-        `mv ${shellQuote(state)} old-state`, `cd ${shellQuote(personal)} && sed -i 's/x/y/' workers.yml`,
+        `cd ${shellQuote(personal)} && sed -i 's/x/y/' workers.yml`,
         `cd ${shellQuote(personal)} && printf x > workers.yml`, `cp -t ${shellQuote(personal)} workers.yml`,
         `cd ${shellQuote(personal)} && printf x > workers.d/example.yml`,
         `cd ${shellQuote(personal)} && rm automations.d/*.yml`,
         `mv ${shellQuote(path.join(personal, "workers.d"))} old-fragments`,
         `bash -c ${shellQuote(`rm -rf ${shellQuote(claims)}`)}`,
       ]) assert.match(shell(command).reason, expected, command);
+      for (const command of ["rm -rf ~/.local/state/agent-workbench/*", `mv ${shellQuote(state)} old-state`]) {
+        assert.match(shell(command).reason, /cannot change the AWB exception configuration or claims/, command);
+      }
       for (const command of [`cat ${shellQuote(workers)}`, `cp ${shellQuote(workers)} /tmp/worker-snapshot`,
         `cat ${shellQuote(path.join(personal, "automations.d/example.yml"))}`,
         `touch ${shellQuote(path.join(personal, "workers.docs/example.yml"))}`, "touch notes.md"]) {
@@ -3588,6 +3590,33 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           }
         }
       }
+    });
+
+    test("protected destinations compare case and Unicode spelling by platform", () => {
+      const home = path.join(directory, "home");
+      const config = path.join(directory, "Caf\u00e9");
+      const state = path.join(directory, "xdg-state");
+      const stateDestination = path.join(state, "agent-workbench");
+      fs.mkdirSync(stateDestination, { recursive: true });
+      fs.writeFileSync(path.join(directory, "EXCEPTION-CLAIMS"), "claims");
+      fs.writeFileSync(path.join(directory, "notes.txt"), "notes");
+      const hookEnv = { ...env, HOME: home, USERPROFILE: home, T3CODE_THREAD_ID: writer,
+        XDG_CONFIG_HOME: config, XDG_STATE_HOME: state, AGENT_WORKBENCH_STATE_HOME: "" };
+      const shell = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine, Cwd: directory } }, hookEnv);
+      const exceptionDenial = /cannot change the AWB exception configuration or claims/;
+      const jobDenial = /cannot change the installed one-shot job policy/;
+      const configAlias = path.join(directory, "CAFE\u0301", "AGENT-WORKBENCH", "EXCEPTIONS.YML");
+      const editException = antigravity(edit("write_to_file", configAlias), hookEnv);
+      const jobGlob = shell(`rm -rf ${shellQuote(path.join(home, ".local/state/agent-workbench/ONE-SHOT-CLAIM*"))}`);
+      const copy = shell("cp EXCEPTION-CLAIMS xdg-state/agent-workbench");
+      if (windows || process.platform === "darwin") {
+        assert.match(editException.reason, exceptionDenial);
+        assert.match(jobGlob.reason, jobDenial);
+        assert.match(copy.reason, exceptionDenial);
+      } else {
+        for (const result of [editException, jobGlob, copy]) assert.deepEqual(result, { decision: "allow" });
+      }
+      assert.deepEqual(shell("cp notes.txt xdg-state/agent-workbench"), { decision: "allow" });
     });
 
     test("Manager work approval does not authorize edits to exception files", () => {
