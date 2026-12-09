@@ -349,8 +349,8 @@ test("rejects loosening, unsupported decisions, and raised retry limits at exact
   const file = path.join(root, ".awb.yml");
   const user = userPolicy();
   const cases = [
-    ["version: 1\nrules:\n  - id: synthetic-block\n    decide: ask\n", 4, 13, /loosens user decision deny/],
-    ["version: 1\nrules:\n  - id: synthetic-block\n    decide: allow\n", 4, 13, /loosens user decision deny/],
+    ["version: 1\nrules:\n  - id: synthetic-block\n    decide: ask\n", 4, 13, /decision weaker than the upstream rule$/],
+    ["version: 1\nrules:\n  - id: synthetic-block\n    decide: allow\n", 4, 13, /decision weaker than the upstream rule$/],
     ["version: 1\nrules:\n  - id: synthetic-shell\n    decide: allow\n", 4, 13, /decision weaker than the upstream rule$/],
     ["version: 1\nrules:\n  - id: synthetic-block\n    decide: warn\n", 4, 13, /rule decide must be allow, ask, or deny$/],
     ["version: 1\npolicy:\n  max_auto_rework: 3\n", 3, 20, /cannot exceed/],
@@ -428,7 +428,7 @@ test("repository retry winner carries its reason and invalid mixed config return
   assert.deepEqual(resolved.rules[0].shadowed, { decide: "ask", origin: user.rules[0].origin });
   const before = structuredClone(user);
   fs.writeFileSync(file, "version: 1\nrules:\n  - id: synthetic-shell\n    decide: deny\n  - id: synthetic-block\n    decide: allow\n");
-  assertDiagnostic(file, 6, 13, /loosens user decision deny/, () => resolveRepositoryPolicy(root, user));
+  assertDiagnostic(file, 6, 13, /decision weaker than the upstream rule$/, () => resolveRepositoryPolicy(root, user));
   assert.deepEqual(user, before);
 });
 
