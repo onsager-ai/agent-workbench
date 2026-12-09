@@ -1,0 +1,8 @@
+{
+  "theme.NavBar.navAriaLabel": { "message": "主导航" },
+  "theme.docs.sidebar.closeSidebarButtonAriaLabel": { "message": "关闭文档菜单" },
+  "theme.docs.sidebar.navAriaLabel": { "message": "文档导航" },
+  "theme.TOCCollapsible.toggleButtonLabel": { "message": "本页目录" },
+  "theme.docs.paginator.next": { "message": "下一篇" },
+  "theme.docs.paginator.previous": { "message": "上一篇" }
+}
