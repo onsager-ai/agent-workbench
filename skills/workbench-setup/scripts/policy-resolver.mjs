@@ -39,12 +39,12 @@ export function resolveRepositoryPolicy(repositoryRoot, userLayer) {
   delete policy.shadowed;
   if (!loaded) return { rules, policy };
 
-  for (const { id, decide, origin } of loaded.config.rules) {
+  for (const { id, decide, idOrigin, origin } of loaded.config.rules) {
     const index = ruleIndexes.get(id);
-    if (index === undefined) fail(origin, "unknown rule id");
+    if (index === undefined) fail(idOrigin, "unknown rule id");
     const userRule = userLayer.rules[index];
     if (decisions.get(decide) < decisions.get(userRule.decide)) {
-      fail(origin, `repository decision ${decide} loosens user decision ${userRule.decide}`);
+      fail(origin, "decision weaker than the upstream rule");
     }
     if (decide === userRule.decide) continue;
     rules[index] = {

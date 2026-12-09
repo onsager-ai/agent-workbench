@@ -98,7 +98,11 @@ function validate(file, document, lines) {
       const decidePair = fields.get("decide");
       const decide = decidePair && value(file, lines, decidePair.value, "rule decide");
       if (!decisions.has(decide)) fail(file, lines, "rule decide must be allow, ask, or deny", decidePair?.value ?? item);
-      rules.push({ id, decide, origin: origin(file, lines, decidePair.value) });
+      rules.push({
+        id, decide,
+        idOrigin: origin(file, lines, idPair.value),
+        origin: origin(file, lines, decidePair.value),
+      });
     }
   }
 

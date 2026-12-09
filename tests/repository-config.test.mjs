@@ -41,7 +41,14 @@ test("loads only a canonical worktree root, including a linked worktree", (t) =>
   fs.writeFileSync(file, "version: 1\nrules:\n  - id: demo-worker-dispatch\n    decide: ask\n");
   assert.deepEqual(loadRepositoryConfigV04(root), {
     file,
-    config: { version: 1, rules: [{ id: "demo-worker-dispatch", decide: "ask", origin: { file, line: 4, column: 13 } }] },
+    config: {
+      version: 1,
+      rules: [{
+        id: "demo-worker-dispatch", decide: "ask",
+        idOrigin: { file, line: 3, column: 9 },
+        origin: { file, line: 4, column: 13 },
+      }],
+    },
   });
   assert.throws(() => loadRepositoryConfigV04(child), /canonical Git worktree root/);
   assert.throws(() => loadRepositoryConfigV04(parent), /Git worktree/);
@@ -240,7 +247,11 @@ test("keeps provenance on normalized rule and policy values", (t) => {
     file,
     config: {
       version: 1,
-      rules: [{ id: "demo-worker-dispatch", decide: "deny", origin: { file, line: 4, column: 13 } }],
+      rules: [{
+        id: "demo-worker-dispatch", decide: "deny",
+        idOrigin: { file, line: 3, column: 9 },
+        origin: { file, line: 4, column: 13 },
+      }],
       policy: { max_auto_rework: 1, origin: { file, line: 6, column: 20 } },
     },
   });
@@ -340,7 +351,7 @@ test("rejects loosening, unsupported decisions, and raised retry limits at exact
   const cases = [
     ["version: 1\nrules:\n  - id: synthetic-block\n    decide: ask\n", 4, 13, /loosens user decision deny/],
     ["version: 1\nrules:\n  - id: synthetic-block\n    decide: allow\n", 4, 13, /loosens user decision deny/],
-    ["version: 1\nrules:\n  - id: synthetic-shell\n    decide: allow\n", 4, 13, /loosens user decision ask/],
+    ["version: 1\nrules:\n  - id: synthetic-shell\n    decide: allow\n", 4, 13, /decision weaker than the upstream rule$/],
     ["version: 1\nrules:\n  - id: synthetic-block\n    decide: warn\n", 4, 13, /rule decide must be allow, ask, or deny$/],
     ["version: 1\npolicy:\n  max_auto_rework: 3\n", 3, 20, /cannot exceed/],
   ];
@@ -356,7 +367,7 @@ test("rejects duplicate and unknown rule IDs, matcher changes, and user-only aut
   const user = userPolicy();
   for (const [source, line, column, message] of [
     ["version: 2\n", 1, 10, /version must be 1/],
-    ["version: 1\nrules:\n  - id: missing\n    decide: deny\n", 4, 13, /unknown rule id$/],
+    ["version: 1\nrules:\n  - id: missing\n    decide: deny\n", 3, 9, /unknown rule id$/],
     ["version: 1\nrules:\n  - id: synthetic-shell\n    decide: deny\n  - id: synthetic-shell\n    decide: deny\n", 5, 9, /duplicate rule id$/],
     ["version: 1\nrules:\n  - id: synthetic-shell\n    on: command\n    decide: deny\n", 4, 5, /unknown rule key$/],
     ["version: 1\nrules:\n  - id: synthetic-shell\n    match: {tool: command}\n    decide: deny\n", 4, 5, /unknown rule key$/],

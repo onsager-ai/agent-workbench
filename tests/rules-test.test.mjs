@@ -62,7 +62,7 @@ test("invalid and loosening repository rules fail through the CLI", (t) => {
 
   const loosening = run(repository(t, "version: 1\nrules:\n  - id: demo-worker-dispatch\n    decide: allow\n"));
   assert.equal(loosening.status, 2);
-  assert.match(loosening.stderr, /loosens user decision ask/);
+  assert.match(loosening.stderr, /decision weaker than the upstream rule/);
 });
 
 test("the CLI reports a malformed config location without exposing the YAML source", (t) => {
