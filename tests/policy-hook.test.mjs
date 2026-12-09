@@ -674,6 +674,41 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.match(call(status, { environmentId: "another-env" }).updatedInput.message, /kind=status/);
   });
 
+  test("both configured inboxes refuse Manager results and acknowledgments while admitting approved kinds", () => {
+    const chief = { environment: "env-1", thread: "chief-thread" };
+    const coordinator = { environment: "coordinator-env", thread: "coordinator-thread" };
+    configureChief(chief, ["manager-thread"], { coordinator });
+    const env = t3Env("manager-thread");
+    const call = (target, kind, options = {}, eventOptions = {}) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: "manager-session", tool_name: "mcp__t3-code__t3_thread_send",
+      tool_input: { threadId: target.thread, environmentId: target.environment, mode: "queue",
+        message: kind === null ? "No footer baseline." : `Message.\n\n-- WB_MSG kind=${kind}`, ...options },
+      ...eventOptions,
+    }), env);
+
+    for (const target of [chief, coordinator]) {
+      for (const kind of ["result", "ack"]) {
+        const denied = call(target, kind);
+        assert.equal(denied.permissionDecision, "deny", `${target.thread}: ${kind}`);
+        assert.match(denied.permissionDecisionReason, /ostrom checkpoint add/);
+      }
+      for (const kind of ["decision-request", "blocked", "alert", "review", "decision", "handover"]) {
+        const allowed = call(target, kind);
+        assert.ok(allowed.updatedInput, `${target.thread}: ${kind}`);
+        assert.match(allowed.updatedInput.message, new RegExp(`kind=${kind}`));
+      }
+    }
+    assert.match(call(chief, null).permissionDecisionReason, /in Ostrom or your own thread/);
+    assert.notEqual(call(coordinator, null).permissionDecision, "deny",
+      "coordinator's missing-footer behavior stays unchanged");
+    assert.ok(call(chief, "result", { environmentId: "other-env" }).updatedInput,
+      "environment mismatch leaves the destination outside the inbox rule");
+    assert.ok(call({ environment: "other-env", thread: chief.thread }, "result").updatedInput,
+      "configured thread in another environment is outside the inbox rule");
+    assert.ok(call(chief, "result", {}, { agent_id: "nested-worker" }).updatedInput,
+      "nested Worker result sends retain their existing behavior");
+  });
+
   test("Chief results and ETA replies require the registered WB_MSG ID format without message history", () => {
     const chief = { environment: "chief-env", thread: "chief-thread-a0000001" };
     const env = t3Env("manager-thread");

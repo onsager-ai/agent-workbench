@@ -435,7 +435,7 @@ async function routineIntakeDenial(rules, intakeEnabled, kind) {
 
 function chiefInboxAdmits(chief, parsed, eta, allowCorrelatedStatus) {
   const footer = parsed?.final ? parsed.fields : undefined;
-  if (["decision-request", "blocked", "alert"].includes(footer?.kind)) return true;
+  if (["decision-request", "blocked", "alert", "review", "decision", "handover"].includes(footer?.kind)) return true;
   const prefix = footerIdPrefix(chief.thread);
   const correlated = footer?.re?.startsWith(prefix) && /^[1-9]\d*$/.test(footer.re.slice(prefix.length));
   return correlated && (footer.kind === "result" || (allowCorrelatedStatus && footer.kind === "status" && eta));
@@ -2926,6 +2926,7 @@ async function main() {
       let intakeRules;
       let chief;
       let toChief = false;
+      let toInbox = false;
       const identity = t3Identity();
       const parsed = readFooter(input?.message);
       if (wrappedSend || /^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send$/.test(normalizedTool)) {
@@ -2942,7 +2943,8 @@ async function main() {
         const environment = explicitSendEnvironment(input) || identity?.[0];
         toChief = targetsInbox(chief, target, environment);
         const coordinator = policy.inbox_intake?.coordinator;
-        queueInbox = Boolean(coordinator && (toChief || targetsInbox(coordinator, target, environment)));
+        toInbox = Boolean(coordinator && targetsInbox(coordinator, target, environment));
+        queueInbox = Boolean(coordinator && (toChief || toInbox));
         if (sendingWorker && target && input.mode !== "queue" &&
             (queueInbox || isManagerSendTarget(workers, event, input, target, caller))) {
           role = "worker";
@@ -2953,6 +2955,10 @@ async function main() {
       }
       const sender = queueInbox && identity ? [identity[0], caller?.threadId ?? identity[1]] : identity;
       const { eta, advisory } = resolveEta(input?.message, parsed, sender);
+      if (mainLoop && !workerContext && queueInbox && parsed?.final && ["result", "ack"].includes(parsed.fields.kind)) {
+        emitPreToolUse("deny", "Record routine results and acknowledgments with `ostrom checkpoint add`.", RULE.chiefInbox);
+        return;
+      }
       const routineDenial = await routineIntakeDenial(intakeRules, queueInbox, parsed?.fields.kind);
       if (routineDenial) {
         emitPreToolUse("deny", routineDenial.reason, routineDenial.id);
