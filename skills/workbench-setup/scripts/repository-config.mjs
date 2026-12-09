@@ -1,8 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
-import { isAlias, isMap, isScalar, LineCounter, parseDocument } from "../vendor/yaml/index.js";
+import { spawnSync } from "node:child_process";
+import { isAlias, isMap, isScalar, isSeq, LineCounter, parseDocument } from "../vendor/yaml/index.js";
 
-const inheritanceKeys = new Set(["extends", "include", "includes"]);
+const NO_FOLLOW = fs.constants.O_NOFOLLOW;
+const supportsNoFollow = Number.isInteger(NO_FOLLOW) && NO_FOLLOW !== 0;
+const decisions = new Set(["allow", "ask", "deny"]);
 
 export class RepositoryConfigError extends Error {
   constructor(file, message, { position, cause } = {}) {
@@ -17,82 +20,131 @@ export class RepositoryConfigError extends Error {
   }
 }
 
+function fail(file, lines, message, node, cause) {
+  const position = node?.range ? lines.linePos(node.range[0]) : undefined;
+  throw new RepositoryConfigError(file, message, { position, cause });
+}
+
+function mapEntries(file, lines, node, label) {
+  if (isAlias(node) || !isMap(node) || (node.tag && node.tag !== "tag:yaml.org,2002:map")) {
+    fail(file, lines, `${label} must be a mapping`, node);
+  }
+  const entries = new Map();
+  for (const pair of node.items) {
+    if (!isScalar(pair.key) || typeof pair.key.value !== "string") fail(file, lines, `${label} keys must be strings`, pair.key);
+    if (entries.has(pair.key.value)) fail(file, lines, `duplicate key ${pair.key.value}`, pair.key);
+    if (!pair.value || (isScalar(pair.value) && pair.value.value === null)) fail(file, lines, `${pair.key.value} must have a value`, pair.key);
+    entries.set(pair.key.value, pair);
+  }
+  return entries;
+}
+
+function ensureKeys(file, lines, entries, allowed, label) {
+  for (const [name, pair] of entries) {
+    if (name === "extends" || name === "include" || name === "includes") fail(file, lines, `${name} is not supported`, pair.key);
+    if (name === "exceptions") fail(file, lines, "exceptions are not supported in repository configuration", pair.key);
+    if (!allowed.has(name)) fail(file, lines, `unknown ${label} key ${name}`, pair.key);
+  }
+}
+
+function value(file, lines, node, label) {
+  if (!node || isAlias(node) || !isScalar(node) || node.value === null ||
+      (node.tag && !node.tag.startsWith("tag:yaml.org,2002:"))) fail(file, lines, `${label} must be a scalar`, node);
+  return node.value;
+}
+
+function origin(file, lines, node) {
+  const position = lines.linePos(node.range[0]);
+  return { file, line: position.line, column: position.col };
+}
+
+function validate(file, document, lines) {
+  const root = mapEntries(file, lines, document.contents, "configuration");
+  ensureKeys(file, lines, root, new Set(["version", "rules", "policy"]), "configuration");
+  const version = root.get("version");
+  const versionValue = version && value(file, lines, version.value, "version");
+  if (!Number.isSafeInteger(versionValue) || versionValue !== 1) fail(file, lines, "version must be 1", version?.value ?? document.contents);
+
+  const rules = [];
+  const seen = new Set();
+  const rulesPair = root.get("rules");
+  if (rulesPair) {
+    if (!isSeq(rulesPair.value) || (rulesPair.value.tag && rulesPair.value.tag !== "tag:yaml.org,2002:seq")) {
+      fail(file, lines, "rules must be a sequence", rulesPair.value);
+    }
+    for (const item of rulesPair.value.items) {
+      const fields = mapEntries(file, lines, item, "rule");
+      ensureKeys(file, lines, fields, new Set(["id", "decide"]), "rule");
+      const idPair = fields.get("id");
+      const id = idPair && value(file, lines, idPair.value, "rule id");
+      if (typeof id !== "string" || !id.trim()) fail(file, lines, "rule id must be a nonempty string", idPair?.value ?? item);
+      if (seen.has(id)) fail(file, lines, `duplicate rule id ${id}`, idPair.value);
+      seen.add(id);
+      const decidePair = fields.get("decide");
+      const decide = decidePair && value(file, lines, decidePair.value, "decision");
+      if (!decisions.has(decide)) fail(file, lines, `unsupported decision ${String(decide)}`, decidePair?.value ?? item);
+      rules.push({ id, decide, origin: origin(file, lines, decidePair.value) });
+    }
+  }
+
+  let policy;
+  const policyPair = root.get("policy");
+  if (policyPair) {
+    const fields = mapEntries(file, lines, policyPair.value, "policy");
+    ensureKeys(file, lines, fields, new Set(["max_auto_rework"]), "policy");
+    const limitPair = fields.get("max_auto_rework");
+    if (limitPair) {
+      const limit = value(file, lines, limitPair.value, "policy.max_auto_rework");
+      if (!Number.isSafeInteger(limit) || limit < 0) fail(file, lines, "policy.max_auto_rework must be a nonnegative integer", limitPair.value);
+      policy = { max_auto_rework: limit, origin: origin(file, lines, limitPair.value) };
+    } else policy = {};
+  }
+  return { version: 1, rules, ...(policy === undefined ? {} : { policy }) };
+}
+
+function canonicalWorktreeRoot(root) {
+  const result = spawnSync("git", ["-C", root, "rev-parse", "--show-toplevel"], { encoding: "utf8", windowsHide: true });
+  if (result.error || result.status !== 0) {
+    throw new RepositoryConfigError(root, "repositoryRoot must name a Git worktree", { cause: result.error });
+  }
+  const actual = path.normalize(path.resolve(result.stdout.trim()));
+  const expected = path.normalize(root);
+  const samePath = process.platform === "win32" ? actual.toLowerCase() === expected.toLowerCase() : actual === expected;
+  if (!samePath) throw new RepositoryConfigError(root, "repositoryRoot must be the canonical Git worktree root");
+}
+
 function parseConfigDocument(source, file) {
   const lines = new LineCounter();
   let document;
   try {
-    document = parseDocument(source, { lineCounter: lines, prettyErrors: false });
+    document = parseDocument(source, { lineCounter: lines, prettyErrors: false, uniqueKeys: true });
   } catch (cause) {
     throw new RepositoryConfigError(file, `could not parse YAML: ${cause.message}`, { cause });
   }
-
   const syntaxError = document.errors[0];
-  if (syntaxError) {
-    throw new RepositoryConfigError(file, syntaxError.message, {
-      position: lines.linePos(syntaxError.pos[0]),
-      cause: syntaxError,
-    });
-  }
-
-  const mapping = document.contents;
-  const position = lines.linePos(mapping?.range[0] ?? 0);
-  if (!isMap(mapping)) {
-    throw new RepositoryConfigError(file, "configuration must be a mapping", { position });
-  }
-
-  for (const { key } of mapping.items) {
-    const resolvedKey = isAlias(key) ? key.resolve(document) : key;
-    if (isScalar(resolvedKey) && inheritanceKeys.has(resolvedKey.value)) {
-      throw new RepositoryConfigError(file, `${resolvedKey.value} is not supported in repository configuration`, {
-        position: lines.linePos(key.range[0]),
-      });
-    }
-  }
-
-  let config;
-  try {
-    config = document.toJS();
-  } catch (cause) {
-    throw new RepositoryConfigError(file, `could not convert YAML: ${cause.message}`, { position, cause });
-  }
-  if (config === null || typeof config !== "object" || Object.getPrototypeOf(config) !== Object.prototype) {
-    throw new RepositoryConfigError(file, "configuration must be a mapping", { position });
-  }
-
-  // YAML merges can add keys without a corresponding key node in this mapping.
-  for (const key of inheritanceKeys) {
-    if (Object.hasOwn(config, key)) {
-      throw new RepositoryConfigError(file, `${key} is not supported in repository configuration`, { position });
-    }
-  }
+  if (syntaxError) fail(file, lines, syntaxError.message, { range: [syntaxError.pos[0]] }, syntaxError);
+  const config = validate(file, document, lines);
   return { config, document, lines };
 }
 
-/** Load the explicit repository root's optional .awb.yml. */
-export function loadRepositoryConfig(repositoryRoot) {
-  const loaded = loadRepositoryConfigWithDocument(repositoryRoot);
+/** Load normalized v0.4 repository entries from an explicitly supplied canonical Git worktree root. */
+export function loadRepositoryConfigV04(repositoryRoot) {
+  const loaded = loadRepositoryConfigV04WithDocument(repositoryRoot);
   if (!loaded) return null;
   return { file: loaded.file, config: loaded.config };
 }
 
-/** Internal companion for consumers that need exact YAML source positions. */
-export function loadRepositoryConfigWithDocument(repositoryRoot) {
-  if (typeof repositoryRoot !== "string" || repositoryRoot.length === 0) {
-    throw new TypeError("repositoryRoot must be an explicit path");
-  }
-  const root = path.resolve(repositoryRoot);
-  let rootStat;
+/** Internal v0.4 companion for consumers that need YAML nodes and exact source positions. */
+export function loadRepositoryConfigV04WithDocument(repositoryRoot) {
+  if (typeof repositoryRoot !== "string" || repositoryRoot.length === 0) throw new TypeError("repositoryRoot must be an explicit path");
+  let root;
   try {
-    rootStat = fs.statSync(root);
+    root = fs.realpathSync(path.resolve(repositoryRoot));
   } catch (cause) {
-    const message = cause.code === "ENOENT" || cause.code === "ENOTDIR"
-      ? "repositoryRoot must name an existing directory"
-      : `could not stat repository root: ${cause.message}`;
-    throw new RepositoryConfigError(root, message, { cause });
+    throw new RepositoryConfigError(path.resolve(repositoryRoot), "repositoryRoot must name an existing Git worktree directory", { cause });
   }
-  if (!rootStat.isDirectory()) {
-    throw new RepositoryConfigError(root, "repositoryRoot must name an existing directory");
-  }
+  if (!fs.statSync(root).isDirectory()) throw new RepositoryConfigError(root, "repositoryRoot must name an existing Git worktree directory");
+  canonicalWorktreeRoot(root);
 
   const file = path.join(root, ".awb.yml");
   let entry;
@@ -102,18 +154,90 @@ export function loadRepositoryConfigWithDocument(repositoryRoot) {
     if (cause.code === "ENOENT") return null;
     throw new RepositoryConfigError(file, `could not inspect repository config: ${cause.message}`, { cause });
   }
-  if (entry.isSymbolicLink()) {
-    throw new RepositoryConfigError(file, "repository config must not be a symbolic link");
+  if (entry.isSymbolicLink()) throw new RepositoryConfigError(file, "repository config must not be a symbolic link");
+  if (!entry.isFile()) throw new RepositoryConfigError(file, "repository config must be a regular file");
+  if (!supportsNoFollow) {
+    throw new RepositoryConfigError(file, "this platform cannot guarantee opening the repository config without following symbolic links");
   }
-  if (!entry.isFile()) {
-    throw new RepositoryConfigError(file, "repository config must be a regular file");
+  let descriptor;
+  let source;
+  try {
+    descriptor = fs.openSync(file, fs.constants.O_RDONLY | NO_FOLLOW);
+    const entry = fs.fstatSync(descriptor);
+    if (!entry.isFile()) throw new RepositoryConfigError(file, "repository config must be a regular file");
+    source = fs.readFileSync(descriptor, "utf8");
+  } catch (cause) {
+    if (cause instanceof RepositoryConfigError) throw cause;
+    if (cause.code === "ENOENT") return null;
+    if (cause.code === "ELOOP") throw new RepositoryConfigError(file, "repository config must not be a symbolic link", { cause });
+    throw new RepositoryConfigError(file, `could not open repository config: ${cause.message}`, { cause });
+  } finally {
+    if (descriptor !== undefined) fs.closeSync(descriptor);
   }
+  return { file, ...parseConfigDocument(source, file) };
+}
 
+// v0.3 demo resolver compatibility: it accepts an explicitly supplied directory,
+// not necessarily a Git root, and returns the loose configuration it historically read.
+export function loadRepositoryConfig(repositoryRoot) {
+  const loaded = loadRepositoryConfigWithDocument(repositoryRoot);
+  return loaded ? { file: loaded.file, config: loaded.config } : null;
+}
+
+export function loadRepositoryConfigWithDocument(repositoryRoot) {
+  if (typeof repositoryRoot !== "string" || repositoryRoot.length === 0) throw new TypeError("repositoryRoot must be an explicit path");
+  const root = path.resolve(repositoryRoot);
+  try {
+    if (!fs.statSync(root).isDirectory()) throw new RepositoryConfigError(root, "repositoryRoot must name an existing directory");
+  } catch (cause) {
+    if (cause instanceof RepositoryConfigError) throw cause;
+    throw new RepositoryConfigError(root, "repositoryRoot must name an existing directory", { cause });
+  }
+  const file = path.join(root, ".awb.yml");
+  let entry;
+  try {
+    entry = fs.lstatSync(file);
+  } catch (cause) {
+    if (cause.code === "ENOENT") return null;
+    throw new RepositoryConfigError(file, `could not inspect repository config: ${cause.message}`, { cause });
+  }
+  if (entry.isSymbolicLink()) throw new RepositoryConfigError(file, "repository config must not be a symbolic link");
+  if (!entry.isFile()) throw new RepositoryConfigError(file, "repository config must be a regular file");
   let source;
   try {
     source = fs.readFileSync(file, "utf8");
   } catch (cause) {
     throw new RepositoryConfigError(file, `could not read repository config: ${cause.message}`, { cause });
   }
-  return { file, ...parseConfigDocument(source, file) };
+  return { file, ...parseLegacyConfigDocument(source, file) };
+}
+
+function parseLegacyConfigDocument(source, file) {
+  const lines = new LineCounter();
+  const document = parseDocument(source, { lineCounter: lines, prettyErrors: false });
+  const syntaxError = document.errors[0];
+  if (syntaxError) fail(file, lines, syntaxError.message, { range: [syntaxError.pos[0]] }, syntaxError);
+  const root = document.contents;
+  const position = lines.linePos(root?.range[0] ?? 0);
+  if (!isMap(root)) throw new RepositoryConfigError(file, "configuration must be a mapping", { position });
+  const inheritance = new Set(["extends", "include", "includes"]);
+  for (const { key } of root.items) {
+    const resolvedKey = isAlias(key) ? key.resolve(document) : key;
+    if (isScalar(resolvedKey) && inheritance.has(resolvedKey.value)) {
+      throw new RepositoryConfigError(file, `${resolvedKey.value} is not supported in repository configuration`, { position: lines.linePos(key.range[0]) });
+    }
+  }
+  let config;
+  try {
+    config = document.toJS();
+  } catch (cause) {
+    throw new RepositoryConfigError(file, `could not convert YAML: ${cause.message}`, { position, cause });
+  }
+  if (config === null || typeof config !== "object" || Object.getPrototypeOf(config) !== Object.prototype) {
+    throw new RepositoryConfigError(file, "configuration must be a mapping", { position });
+  }
+  for (const key of inheritance) {
+    if (Object.hasOwn(config, key)) throw new RepositoryConfigError(file, `${key} is not supported in repository configuration`, { position });
+  }
+  return { config, document, lines };
 }
