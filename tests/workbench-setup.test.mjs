@@ -2628,7 +2628,11 @@ process.stdout.write(${JSON.stringify(stdout)});
       { type: "webhook" }, { ...once.schedule, everyMs: 60000 },
     ]) {
       configure([{ ...interval, schedule }]);
-      assert.throws(() => setup.workersBundle(), /policy\.schedules|everyMs/, JSON.stringify(schedule));
+      if (schedule.everyMs === 60000.5) {
+        assert.throws(() => setup.workersBundle(), /everyMs must be an integer/, JSON.stringify(schedule));
+      } else {
+        assert.throws(() => setup.workersBundle(), /policy\.schedules|everyMs/, JSON.stringify(schedule));
+      }
     }
     for (const runAt of [undefined, 42, "", "not a date", "2027-01-15", "2027-01-15T09:00:00",
       "2027-02-29T09:00:00Z", "2027-01-15T24:00:00Z", "2027-01-15T09:00:00+24:00", "2027-01-15T09:00:00Z\n"]) {

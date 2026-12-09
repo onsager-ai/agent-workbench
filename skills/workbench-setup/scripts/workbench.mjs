@@ -128,7 +128,7 @@ const INTEGER_KEYS = new Set(["version", "timeout_s", "max_auto_rework", "everyM
 
 // Parse like PyYAML's safe_load: YAML 1.1, repeated keys keep the last value, keys must be strings
 // (YAML 1.1 reads `no`, `on` and `null` as non-strings), and floats are not accepted in integer fields.
-function parseWorkersDocument(text, lineCounter) {
+function parseWorkersDocument(text, lineCounter, { allowFractionalEveryMs = false } = {}) {
   const document = parseDocument(text, { version: "1.1", uniqueKeys: false, intAsBigInt: true,
     lineCounter, prettyErrors: !lineCounter });
   if (document.errors.length) throw document.errors[0];
@@ -138,7 +138,9 @@ function parseWorkersDocument(text, lineCounter) {
       if (isScalar(pair.key) && typeof pair.key.value !== "string") {
         throw new Error(`mapping keys must be strings: ${pair.key.value}`);
       }
-      if (isScalar(pair.key) && INTEGER_KEYS.has(pair.key.value) && isScalar(pair.value) && typeof pair.value.value === "number") {
+      if (isScalar(pair.key) && INTEGER_KEYS.has(pair.key.value) &&
+          !(allowFractionalEveryMs && pair.key.value === "everyMs") &&
+          isScalar(pair.value) && typeof pair.value.value === "number") {
         throw new Error(`${pair.key.value} must be an integer`);
       }
     },
@@ -190,12 +192,12 @@ function workerYamlValue(document, node, key) {
   return found;
 }
 
-function readWorkerRuleSource(file) {
+function readWorkerRuleSource(file, { allowFractionalEveryMs = false } = {}) {
   const lines = new LineCounter();
   let config;
   let document;
   try {
-    ({ config, document } = parseWorkersDocument(utf8(read(file)), lines));
+    ({ config, document } = parseWorkersDocument(utf8(read(file)), lines, { allowFractionalEveryMs }));
   } catch (error) {
     const position = error.pos ? lines.linePos(error.pos[0]) : undefined;
     throw new RepositoryConfigError(file, "invalid Worker YAML", { position });
@@ -213,6 +215,7 @@ function readWorkerRuleSource(file) {
   }
   const sequence = resolveAlias(document, rulesNode);
   const locations = rules.map((_, index) => {
+    // An aliased rule's source is its use site, not the aliased anchor definition.
     const { line, col } = lines.linePos(sequence.items[index].range[0]);
     return { file, line, column: col };
   });
@@ -530,6 +533,9 @@ function validateWorkerShape(config, { profile = false, allowRules = false } = {
         }
         if (schedule?.type === "interval") {
           keys(schedule, ["type", "everyMs"], `${where}.schedule`);
+          if (!Number.isInteger(schedule.everyMs)) {
+            throw new Conflict(`${where}.schedule.everyMs must be an integer; correct it in workers.yml`);
+          }
           if (!Number.isSafeInteger(schedule.everyMs) || schedule.everyMs < 60000) {
             throw new Conflict(`${where}.schedule.everyMs must be a safe integer of at least 60000; correct it in workers.yml`);
           }
@@ -765,7 +771,8 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
     }
     return config;
   };
-  const localSource = localOverride && present(localOverride) ? readWorkerRuleSource(localOverride) : null;
+  const localSource = localOverride && present(localOverride)
+    ? readWorkerRuleSource(localOverride, { allowFractionalEveryMs: true }) : null;
   const distributedSource = localSource?.layer.rules.length ? readWorkerRuleSource(distributed) : null;
   if (distributedSource) composeSourceRules({ distributed: distributedSource.layer, personal: localSource.layer });
   // Only the designated local override may declare dry-run rules. Keep its other settings.
@@ -1445,7 +1452,7 @@ export class Setup {
     if (!present(this.models)) throw new Conflict("missing workers.yml; distribute orchestrate-harnesses first");
     return {
       distributed: readWorkerRuleSource(this.models).layer,
-      ...(present(this.override) && { personal: readWorkerRuleSource(this.override).layer }),
+      ...(present(this.override) && { personal: readWorkerRuleSource(this.override, { allowFractionalEveryMs: true }).layer }),
     };
   }
 

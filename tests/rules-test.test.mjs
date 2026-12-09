@@ -151,7 +151,7 @@ test("the typed CLI traces effective YAML occurrences through all three layers",
     "Rule: chief-inbox",
     "Rationale: Local triage",
     `Origin: repository ${path.join(repo.directory, ".awb.yml")}:4:13`,
-    `Shadowed: ask from personal ${repo.override}:6:11`,
+    `Shadowed: ask from personal ${repo.override}:6:22`,
     `Shadowed: allow from distributed ${repo.distributed}:${row}:7`,
     "Dry run only: this result does not authorize or enforce an action.",
   ]);
