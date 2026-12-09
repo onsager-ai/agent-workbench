@@ -1,0 +1,8 @@
+{
+  "extends": "@docusaurus/tsconfig",
+  "compilerOptions": {
+    "baseUrl": ".",
+    "types": ["node", "react", "@docusaurus/theme-classic"]
+  },
+  "include": ["*.ts", "src/**/*.ts", "src/**/*.tsx"]
+}
