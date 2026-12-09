@@ -20,7 +20,7 @@ Check Node.js 22.20+, Git, and that Claude Code or Codex CLI is installed and si
 Before setup, tell me what changes in my home directory and which tools get hooks. Wait for my approval, then run:
 
 ```sh
-npx @onsager/awb@0.3.0 setup
+npx @onsager/awb@0.3.1 setup
 ```
 
 Verify with awb --version and awb status. Expect 0.3.0, setup: applied, and the relevant hooks applied. Use awb status --json if needed. Ask me to review and approve Codex hooks with /hooks or explicitly run awb trust myself. Use /hooks with a custom Codex home. Never auto-approve or bypass trust. Open a new session.
@@ -45,7 +45,7 @@ Setup downloads skills, adds shared work rules in your home directory, and regis
 <TabItem value="npx" label="One-shot (npx)">
 
 ```sh
-npx @onsager/awb@0.3.0 setup
+npx @onsager/awb@0.3.1 setup
 ```
 
 </TabItem>

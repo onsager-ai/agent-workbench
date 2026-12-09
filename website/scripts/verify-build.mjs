@@ -46,7 +46,7 @@ for (const locale of locales) {
   }
 
   const install = nonempty(prefix + '/docs/install.md');
-  assert.ok(install.includes('npx @onsager/awb@0.3.0 setup'));
+  assert.ok(install.includes('npx @onsager/awb@0.3.1 setup'));
   assert.ok(install.includes('npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup'));
 }
 

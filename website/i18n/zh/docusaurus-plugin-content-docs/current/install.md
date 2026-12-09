@@ -20,7 +20,7 @@ import {AgentPrompt, EndpointBar, Step, Steps} from '@site/src/components/DocsBl
 先告诉我安装会改动主目录里的哪些内容，以及哪些工具会注册钩子。等我确认后运行：
 
 ```sh
-npx @onsager/awb@0.3.0 setup
+npx @onsager/awb@0.3.1 setup
 ```
 
 用 awb --version 和 awb status 验证。版本应为 0.3.0，状态应为 setup: applied，相关钩子也应已应用。需要时运行 awb status --json。请让我亲自在 Codex 的 /hooks 中查看并批准钩子，或自己执行 awb trust。使用自定义 Codex 主目录时，请用 /hooks。不要绕过信任检查或自动批准。之后新开一个会话。
@@ -45,7 +45,7 @@ npx @onsager/awb@0.3.0 setup
 <TabItem value="npx" label="单次运行（npx）">
 
 ```sh
-npx @onsager/awb@0.3.0 setup
+npx @onsager/awb@0.3.1 setup
 ```
 
 </TabItem>
