@@ -2390,6 +2390,17 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.ok(fs.readFileSync(f.agent("standard-backup"), "utf8").includes('model: "gateway/fallback"\n'));
   });
 
+  test("OpenRouter Claude Code preset routes both Worker tiers to DeepSeek V4.1 Flash", () => {
+    const preset = path.join(ROOT, "docs/examples/workers/openrouter-claude-code.yml");
+    const resolved = workerBundle(preset).profiles.neutral;
+    assert.equal(resolved.tiers.fast.model, "deepseek/deepseek-v4.1-flash-1017");
+    assert.equal(resolved.tiers.standard.model, "deepseek/deepseek-v4.1-flash-1017");
+    assert.deepEqual(resolved.ladder.map(({ level, tiers }) => [level, tiers]), [["L1", ["fast"]], ["L2", ["standard"]]]);
+    const setup = fs.readFileSync(path.join(ROOT, "docs/worker-provider-setup.md"), "utf8");
+    assert.match(setup, /CLAUDE_CODE_MAX_OUTPUT_TOKENS=4096/);
+    assert.match(setup, /claude --model deepseek\/deepseek-v4\.1-flash-1017/);
+  });
+
   test("catalog validation skips when magpie is absent", () => {
     const f = new Fixture();
     f.installOrchestration();

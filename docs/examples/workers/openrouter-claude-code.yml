@@ -7,8 +7,9 @@ tiers:
   sonnet: null
   sonnet-review: null
   opus: null
-  fast: {harness: claude, model: deepseek/deepseek-v4-flash-0731}
-  standard: {harness: claude, model: deepseek/deepseek-v4-pro-0813}
+  # Match the Claude Code launch setting CLAUDE_CODE_MAX_OUTPUT_TOKENS=4096.
+  fast: {harness: claude, model: deepseek/deepseek-v4.1-flash-1017}
+  standard: {harness: claude, model: deepseek/deepseek-v4.1-flash-1017}
 ladder:
   - {level: L1, tiers: [fast]}
   - {level: L2, tiers: [standard], start_for: [spike, research, architecture]}

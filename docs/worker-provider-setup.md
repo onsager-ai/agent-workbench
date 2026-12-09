@@ -29,10 +29,15 @@ ANTHROPIC_BASE_URL=https://openrouter.ai/api \
 ANTHROPIC_AUTH_TOKEN="$OPENROUTER_API_KEY" \
 ANTHROPIC_API_KEY= \
 CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1 \
-claude
+CLAUDE_CODE_MAX_OUTPUT_TOKENS=4096 \
+claude --model deepseek/deepseek-v4.1-flash-1017
 ```
 
-The environment configures Claude Code's parent session and its connection to OpenRouter. Choose the parent model in Claude Code's `/model` picker, or set its class with a Claude Code model variable such as `ANTHROPIC_DEFAULT_SONNET_MODEL` or `ANTHROPIC_DEFAULT_OPUS_MODEL`. The preset configures generated Worker agents: `deepseek/deepseek-v4-flash-0731` for L1 and `deepseek/deepseek-v4-pro-0813` for L2. Both immutable model records list tool support: [Flash 0731](https://github.com/OpenRouterTeam/terraform-provider-openrouter/blob/7ba79d7a1c373ceb47a0a3ca7a136dd716326d87/internal/acceptance/testdata/guardrail_models.json#L405-L406) and [Pro 0813](https://github.com/OpenRouterTeam/terraform-provider-openrouter/blob/7ba79d7a1c373ceb47a0a3ca7a136dd716326d87/internal/acceptance/testdata/guardrail_models.json#L244-L245). Check the [live Flash](https://openrouter.ai/deepseek/deepseek-v4-flash-0731) and [live Pro](https://openrouter.ai/deepseek/deepseek-v4-pro-0813) pages for current availability and pricing. The OpenRouter catalog checked on 2026-12-08 UTC listed both IDs with tool support; Flash was cheaper. A global `CLAUDE_CODE_SUBAGENT_MODEL` can override generated agent models, so clear it when you want AWB's `fast`/`standard` routing to apply.
+The launch command selects the same model for Claude Code's parent session and its generated Workers. `--model` accepts the model ID; Claude Code documents [`CLAUDE_CODE_MAX_OUTPUT_TOKENS`](https://code.claude.com/docs/en/model-config#environment-variables) as the output token limit. The preset routes both L1 fast and L2 standard to `deepseek/deepseek-v4.1-flash-1017`. No immutable vendor record for this exact catalog entry was found during this update; see the live [OpenRouter model page](https://openrouter.ai/deepseek/deepseek-v4.1-flash-1017) for availability, capabilities, and listed pricing. OpenRouter catalog pricing varies; the listed endpoint range observed for Run #3c was $0.0046 to $0.0826. Claude Code may apply fallback pricing when it does not recognize a model ID, so `--max-budget-usd` can stop at a misleading estimate and is not a reliable provider-spend cap. For example, Run #3c estimated $0.6307 at the CLI versus $0.0046 at listed catalog rates, about 137× on that comparison. This is not a universal multiplier or an invoice; the invoice was unavailable and listed prices vary.
+
+Run #3c used Claude Code 2.1.339 through an Anthropic-compatible forwarding proxy, with the same requested model in the Manager and both generated tiers. The Manager and L1 fast Workers exercised live; L2 standard was not exercised. A Worker produced 6/6 passing tests. The largest observed output was 3,766 tokens with the 4,096 setting; the raw request cap was not independently observed. This existing run evidence does not guarantee provider behavior or billing.
+
+A global `CLAUDE_CODE_SUBAGENT_MODEL` can override generated agent models, so clear it when you want AWB's `fast`/`standard` routing to apply.
 
 ## Use DeepSeek API in Claude Code
 
