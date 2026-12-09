@@ -3533,6 +3533,53 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(shell(`cd ${shellQuote(personal)} && rm automations.d/*.yml`).reason, expected);
     });
 
+    test("Workers can read exception files but cannot write the effective configuration or claims", () => {
+      const home = path.join(directory, "home");
+      const customConfig = path.join(directory, "xdg-config");
+      const customState = path.join(directory, "xdg-state");
+      const overrideState = path.join(directory, "awb-state");
+      const workerEnv = { ...env, HOME: home, USERPROFILE: home, T3CODE_THREAD_ID: writer };
+      const expected = /cannot change the AWB exception configuration or claims/;
+      for (const [config, state, override, configRoot, stateRoot] of [
+        ["", "", "", path.join(home, ".config"), path.join(home, ".local", "state")],
+        [customConfig, customState, "", customConfig, customState],
+        [customConfig, customState, overrideState, customConfig, overrideState],
+      ]) {
+        const hookEnv = { ...workerEnv, XDG_CONFIG_HOME: config, XDG_STATE_HOME: state, AGENT_WORKBENCH_STATE_HOME: override };
+        const exceptions = path.join(configRoot, "agent-workbench", "exceptions.yml");
+        const claims = path.join(stateRoot, "agent-workbench", "exception-claims");
+        const claim = path.join(claims, "v1", "sample", "1");
+        const shell = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine, Cwd: home } }, hookEnv);
+        for (const command of [
+          `printf x > ${shellQuote(exceptions)}`, `mkdir -p ${shellQuote(claim)}`, `rm -rf ${shellQuote(claims)}`,
+        ]) assert.match(shell(command).reason, expected, command);
+        for (const target of [exceptions, claim]) {
+          assert.match(antigravity(edit("write_to_file", target), hookEnv).reason, expected, target);
+        }
+        assert.deepEqual(shell(`cat ${shellQuote(exceptions)}`), { decision: "allow" });
+        assert.deepEqual(shell(`ls ${shellQuote(claims)}`), { decision: "allow" });
+        assert.deepEqual(shell("touch exceptions.yml"), { decision: "allow" });
+        assert.deepEqual(shell(`touch ${shellQuote(claims + "-notes")}`), { decision: "allow" });
+        if (override) {
+          assert.deepEqual(shell(`mkdir -p ${shellQuote(path.join(customState, "agent-workbench", "exception-claims"))}`),
+            { decision: "allow" });
+        }
+      }
+    });
+
+    test("Manager work approval does not authorize edits to exception files", () => {
+      const config = path.join(directory, "xdg-config");
+      const managerEnv = { ...env, XDG_CONFIG_HOME: config };
+      const exceptions = path.join(config, "agent-workbench", "exceptions.yml");
+      const expected = /cannot change the AWB exception configuration or claims/;
+      const approved = { lastUserInput: approval };
+      assert.match(antigravity(edit("write_to_file", exceptions), managerEnv, approved).reason, expected);
+      const run = { name: "run_command", args: { CommandLine: `tee ${shellQuote(exceptions)}` } };
+      assert.match(antigravity(run, managerEnv, approved).reason, expected);
+      assert.deepEqual(antigravity(edit("write_to_file", path.join(path.dirname(exceptions), "workers.yml")),
+        managerEnv, approved), { decision: "allow" });
+    });
+
     test("a hook configured for another home protects that home's bootstrap, policies, and claims", () => {
       const selected = path.join(directory, "selected");
       const state = path.join(selected, ".local/state/agent-workbench");
@@ -3541,7 +3588,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       fs.writeFileSync(selectedWorkers, JSON.stringify(bundle));
       const hookEnv = { ...process.env, ...env, T3CODE_THREAD_ID: writer,
         HOME: path.join(directory, "login-home"), USERPROFILE: path.join(directory, "login-home"),
-        XDG_CONFIG_HOME: path.join(directory, "xdg-config"),
+        XDG_CONFIG_HOME: path.join(directory, "xdg-config"), XDG_STATE_HOME: "", AGENT_WORKBENCH_STATE_HOME: "",
       };
       for (const target of [selectedWorkers, path.join(state, "one-shot-claims/example"),
         path.join(selected, ".config/agent-workbench/operator.json"),
@@ -3551,6 +3598,16 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           env: hookEnv, args: ["--workers", selectedWorkers, "--host", "antigravity"],
         });
         assert.match(JSON.parse(result.stdout).reason, /cannot change the installed one-shot job policy/, target);
+      }
+      for (const target of [path.join(selected, ".config/agent-workbench/exceptions.yml"),
+        path.join(state, "exception-claims/v1/sample/1")]) {
+        const command = `*** Begin Patch\n*** Add File: ${target}\n+content\n*** End Patch`;
+        const result = run(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "apply_patch",
+          session_id: "worker-patch", tool_input: { command } }), {
+          env: hookEnv, args: ["--host", "codex", "--workers", selectedWorkers],
+        });
+        assert.match(JSON.parse(result.stdout).hookSpecificOutput.permissionDecisionReason,
+          /cannot change the AWB exception configuration or claims/, target);
       }
     });
 
@@ -4944,6 +5001,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const url = shellQuote(`https://example.invalid/bucket/${SHARE_ID}?X-Amz-Signature=fixture`);
       assert.match(runShare(`awb share get ${SHARE_ID} --out ${shellQuote(protectedFile)}`).permissionDecisionReason,
         /cannot change the installed one-shot job policy/);
+      const exceptions = path.join(directory, ".config/agent-workbench/exceptions.yml");
+      assert.match(runShare(`awb share get ${SHARE_ID} --out ${shellQuote(exceptions)}`).permissionDecisionReason,
+        /cannot change the AWB exception configuration or claims/);
       assert.match(runShare(`agent-workbench share get ${url}`, protectedCwd).permissionDecisionReason, /require .*staging/);
       assert.equal(runShare(`awb share get ${SHARE_ID}`), null);
       assert.equal(runShare(`awb share get ${SHARE_ID} --out ${shellQuote(path.join(staging, "received.pdf"))}`, protectedCwd), null);
