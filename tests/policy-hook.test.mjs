@@ -4827,8 +4827,18 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.equal(bash("manager", command), null, command);
         assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 1);
       }
+      prompt("manager");
+      const ownerLine = "ostrom checkpoint add --owner-line 'Workbench preserves review approvals.' --summary 'Weekly status'";
+      assert.equal(bash("manager", ownerLine), null, ownerLine);
+      assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 1);
       prompt("manager", APPROVED);
-      for (const command of ["ostrom 2>/dev/null checkpoint list", 'echo "$(echo "$(ostrom checkpoint list)")"']) {
+      for (const command of [
+        "ostrom 2>/dev/null checkpoint list",
+        'echo "$(echo "$(ostrom checkpoint list)")"',
+        "ostrom checkpoint add --owner-line 'Workbench preserves review approvals.' --summary 'Weekly status' && pwd",
+        'ostrom checkpoint add --owner-line "$OWNER" --summary "Weekly status"',
+        'ostrom checkpoint add --owner-line "$(printf owner)" --summary "Weekly status"',
+      ]) {
         const denied = bash("manager", command);
         assert.equal(denied.permissionDecision, "deny", command);
         assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint", command);
