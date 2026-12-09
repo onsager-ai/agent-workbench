@@ -116,9 +116,13 @@ const ask = { ...routine, id: "confirm-routine", decide: "ask", reason: "Confirm
 const allow = { ...routine, id: "allow-routine", decide: "allow", reason: "No additional restriction." };
 const routineFacts = { intakeEnabled: true, messageKind: "status" };
 
+function locatedRules(file, rules) {
+  return { rules, locations: rules.map((_, index) => ({ file, line: index + 1, column: 1 })) };
+}
+
 test("distributed-only composition preserves evaluation and guard effects", () => {
   const rules = [allow, ask, queue, workerSchedule];
-  const composed = composeRules({ distributed: { rules } });
+  const composed = composeRules({ distributed: locatedRules("base.yml", rules) });
   assert.deepEqual(composed.distributedRules, rules);
   assert.deepEqual(composed.rules, rules);
   for (const [action, facts] of [
@@ -179,17 +183,19 @@ test("composition accepts equivalent conditions and retains all replaced origins
 
 test("equal decisions preserve the inherited rule and origin", () => {
   const composed = composeRules({
-    distributed: { rules: [routine] },
-    personal: { rules: [{ ...routine, reason: "Different rationale." }] },
-    repository: { rules: [{ id: routine.id, decide: routine.decide }] },
+    distributed: locatedRules("base.yml", [routine]),
+    personal: locatedRules("personal.yml", [{ ...routine, reason: "Different rationale." }]),
+    repository: locatedRules(".awb.yml", [{ id: routine.id, decide: routine.decide }]),
   });
   assert.deepEqual(composed.rules, [routine]);
-  assert.equal(composed.provenance[routine.id].origin.layer, "distributed");
+  assert.deepEqual(composed.provenance[routine.id].origin, {
+    layer: "distributed", file: "base.yml", line: 1, column: 1,
+  });
   assert.deepEqual(composed.provenance[routine.id].shadowed, []);
 });
 
 test("composition rejects unsupported or weaker overrides", () => {
-  const distributed = { rules: [ask] };
+  const distributed = locatedRules("base.yml", [ask]);
   const tightened = { ...ask, decide: "deny" };
   for (const [rule, error] of [
     [{ ...ask, decide: "allow" }, /cannot weaken/],
@@ -197,7 +203,7 @@ test("composition rejects unsupported or weaker overrides", () => {
     [{ ...workerSchedule, id: ask.id }, /preserve its action and conditions/],
     [{ ...ask, origin: {} }, /invalid rule/],
   ]) {
-    assert.throws(() => composeRules({ distributed, personal: { rules: [rule] } }), error);
+    assert.throws(() => composeRules({ distributed, personal: locatedRules("personal.yml", [rule]) }), error);
   }
   for (const [rules, error] of [
     [[{ id: ask.id, decide: "ask" }], /cannot weaken deny to ask/],
@@ -206,7 +212,11 @@ test("composition rejects unsupported or weaker overrides", () => {
     [[{ id: ask.id, decide: "deny", reason: "extra" }], /invalid repository rule/],
     [[{ id: ask.id, decide: "deny" }, { id: ask.id, decide: "deny" }], /duplicate repository rule ID/],
   ]) {
-    assert.throws(() => composeRules({ distributed, personal: { rules: [tightened] }, repository: { rules } }), error);
+    assert.throws(() => composeRules({
+      distributed,
+      personal: locatedRules("personal.yml", [tightened]),
+      repository: locatedRules(".awb.yml", rules),
+    }), error);
   }
 });
 
@@ -224,10 +234,13 @@ test("composition rejects malformed or unrecognized layers", () => {
 });
 
 test("composition validates provenance even for equal decisions", () => {
-  const distributed = { rules: [routine] };
-  assert.deepEqual(composeRules({ distributed }).provenance[routine.id].origin, { layer: "distributed" });
+  const distributed = locatedRules("base.yml", [routine]);
+  assert.throws(() => composeRules({ distributed: { rules: [routine] } }),
+    /distributed locations must have one entry per rule/);
+  assert.throws(() => composeRules({ distributed, repository: { rules: [{ id: routine.id, decide: "deny" }] } }),
+    /repository locations must have one entry per rule/);
 
-  for (const locations of [null, {}, [], [{ file: "personal.yml", line: 2, column: 3 }, {}]]) {
+  for (const locations of [undefined, null, {}, [], [{ file: "personal.yml", line: 2, column: 3 }, {}]]) {
     assert.throws(() => composeRules({ distributed, personal: { rules: [routine], locations } }),
       /personal locations must have one entry per rule/);
   }

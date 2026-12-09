@@ -87,8 +87,8 @@ function validateRepositoryRules(rules) {
   }
 }
 
-// Each layer provides rules and optional, index-aligned { file, line, column }
-// locations. Provenance is keyed by ID, with shadowed entries newest first.
+// Each rule needs an index-aligned { file, line, column } location.
+// Provenance is keyed by ID, with shadowed entries newest first.
 export function composeRules(layers = {}) {
   const layerNames = ["distributed", "personal", "repository"];
   if (!isRecord(layers) || Reflect.ownKeys(layers).some((key) => !layerNames.includes(key))) {
@@ -100,20 +100,18 @@ export function composeRules(layers = {}) {
     if (!isRecord(input) || Reflect.ownKeys(input).some((key) => !["rules", "locations"].includes(key))) {
       throw new TypeError(`${layer} layer must be a record with only rules and locations keys`);
     }
-    const { rules = [], locations } = input;
+    const { rules = [], locations = [] } = input;
     if (layer === "repository") validateRepositoryRules(rules);
     else validateRules(rules);
 
-    if (locations !== undefined) {
-      if (!Array.isArray(locations) || locations.length !== rules.length) {
-        throw new TypeError(`${layer} locations must have one entry per rule`);
-      }
-      for (const location of locations) {
-        if (!hasFields(location, ["file", "line", "column"]) || !isNonemptyString(location.file) ||
-            !Number.isSafeInteger(location.line) || location.line < 1 ||
-            !Number.isSafeInteger(location.column) || location.column < 1) {
-          throw new TypeError(`invalid ${layer} rule location: expected file and positive line and column`);
-        }
+    if (!Array.isArray(locations) || locations.length !== rules.length) {
+      throw new TypeError(`${layer} locations must have one entry per rule`);
+    }
+    for (const location of locations) {
+      if (!hasFields(location, ["file", "line", "column"]) || !isNonemptyString(location.file) ||
+          !Number.isSafeInteger(location.line) || location.line < 1 ||
+          !Number.isSafeInteger(location.column) || location.column < 1) {
+        throw new TypeError(`invalid ${layer} rule location: expected file and positive line and column`);
       }
     }
     return { layer, rules, locations };
@@ -137,7 +135,7 @@ export function composeRules(layers = {}) {
       }
       effective.set(rule.id, {
         rule: layer === "repository" ? { ...previous.rule, decide: rule.decide } : rule,
-        origin: { layer, ...locations?.[index] },
+        origin: { layer, ...locations[index] },
         shadowed: previous
           ? [{ decide: previous.rule.decide, origin: previous.origin }, ...previous.shadowed]
           : [],
