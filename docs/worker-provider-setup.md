@@ -29,10 +29,19 @@ ANTHROPIC_BASE_URL=https://openrouter.ai/api \
 ANTHROPIC_AUTH_TOKEN="$OPENROUTER_API_KEY" \
 ANTHROPIC_API_KEY= \
 CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1 \
-claude
+CLAUDE_CODE_MAX_OUTPUT_TOKENS=4096 \
+claude --model deepseek/deepseek-v4.1-flash-1017
 ```
 
-The environment configures Claude Code's parent session and its connection to OpenRouter. Choose the parent model in Claude Code's `/model` picker, or set its class with a Claude Code model variable such as `ANTHROPIC_DEFAULT_SONNET_MODEL` or `ANTHROPIC_DEFAULT_OPUS_MODEL`. The preset configures generated Worker agents: `deepseek/deepseek-v4-flash-0731` for L1 and `deepseek/deepseek-v4-pro-0813` for L2. Both immutable model records list tool support: [Flash 0731](https://github.com/OpenRouterTeam/terraform-provider-openrouter/blob/7ba79d7a1c373ceb47a0a3ca7a136dd716326d87/internal/acceptance/testdata/guardrail_models.json#L405-L406) and [Pro 0813](https://github.com/OpenRouterTeam/terraform-provider-openrouter/blob/7ba79d7a1c373ceb47a0a3ca7a136dd716326d87/internal/acceptance/testdata/guardrail_models.json#L244-L245). Check the [live Flash](https://openrouter.ai/deepseek/deepseek-v4-flash-0731) and [live Pro](https://openrouter.ai/deepseek/deepseek-v4-pro-0813) pages for current availability and pricing. The OpenRouter catalog checked on 2026-12-08 UTC listed both IDs with tool support; Flash was cheaper. A global `CLAUDE_CODE_SUBAGENT_MODEL` can override generated agent models, so clear it when you want AWB's `fast`/`standard` routing to apply.
+The launch command selects the parent model and sets Claude Code’s output limit to 4,096 tokens. The preset routes both L1 `fast` and L2 `standard` Workers to the same model. [Claude Code model configuration](https://code.claude.com/docs/en/model-config#environment-variables) · [OpenRouter model and pricing](https://openrouter.ai/deepseek/deepseek-v4.1-flash-1017)
+
+In an end-to-end run through an Anthropic-compatible forwarding proxy, the Manager delegated to two L1 Workers. The resulting commit passed all six tests, and the largest response was 3,766 tokens. The preset test checks the generated L2 agent configuration.
+
+Claude Code can fall back to its own rates for unknown model IDs. In the successful run, Claude Code estimated $0.6307. At listed OpenRouter rates, the same usage was estimated at $0.0046–$0.0826, depending on the routed endpoint. The upstream bill was unavailable.
+
+The `--max-budget-usd` limit uses Claude Code’s estimate. It can stop a run early or overshoot during a single streaming response. In an earlier run, the estimate reached $0.93 with a $0.45 limit. Use provider-side controls to limit actual spend.
+
+A global `CLAUDE_CODE_SUBAGENT_MODEL` can override generated agent models, so clear it when you want AWB's `fast`/`standard` routing to apply.
 
 ## Use DeepSeek API in Claude Code
 
