@@ -11,7 +11,7 @@ const matches = (value, pattern) => typeof value === "string" && value === value
 const safeId = (value) => matches(value, /^[a-z0-9][a-z0-9-]{0,63}$/) && !/^(?:aux|con|nul|prn|com[1-9]|lpt[1-9])$/.test(value);
 const hostLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 const utcTime = /^(\d{4}-\d\d-\d\d)[Tt](\d\d:\d\d:\d\d)(?:\.(\d+))?(?:[Zz]|\+00:00)$/;
-const githubApproval = /^https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/(?:pull|issues)\/[1-9][0-9]*(?:#(?:issuecomment|pullrequestreview)-[1-9][0-9]*)?$/;
+const githubApproval = /^https:\/\/github\.com\/(?!\.{1,2}\/)[A-Za-z0-9._-]+\/(?!\.{1,2}\/)[A-Za-z0-9._-]+\/(?:pull|issues)\/[1-9][0-9]*(?:#(?:issuecomment|pullrequestreview)-[1-9][0-9]*)?$/;
 const t3Approval = /^t3-thread:\/\/v2\/(?:[A-Za-z0-9._:-]|%[0-9A-Fa-f]{2})+\/(?:[A-Za-z0-9._:-]|%[0-9A-Fa-f]{2})+$/;
 
 // UTC leap-second dates published by the IERS (Bulletin C).

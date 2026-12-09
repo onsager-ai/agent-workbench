@@ -33,6 +33,7 @@ test("exception reader validates local inputs before evaluating scope and expiry
 
   for (const approval of [
     "https://github.com/Example_org/project.name-1/issues/42",
+    "https://github.com/example/.github/pull/42",
     "https://github.com/example/project/pull/42",
     "https://github.com/example/project/pull/42#pullrequestreview-123",
     "t3-thread://v2/test%3Aenvironment/mcp%3alaunch%3Atest",
@@ -57,6 +58,10 @@ test("exception reader validates local inputs before evaluating scope and expiry
     { approval: "https://forge.example.org/example/project/pull/42" },
     { approval: "http://github.com/example/project/pull/42" },
     { approval: "https://user@github.com/example/project/pull/42" },
+    { approval: "https://github.com/./project/pull/42" },
+    { approval: "https://github.com/../project/pull/42" },
+    { approval: "https://github.com/example/./issues/42" },
+    { approval: "https://github.com/example/../issues/42" },
     { approval: "https://github.com/example/proj%2Gect/pull/42" },
     { approval: "https://github.com/example/project/pull/42/files" },
     { approval: "https://github.com/example/project/pull/42?tab=files" },
