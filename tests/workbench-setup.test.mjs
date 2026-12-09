@@ -2152,6 +2152,11 @@ process.exitCode = ${exit};
     assert.doesNotMatch(text, /pullrequestreview/);
     assert.equal(fs.readFileSync(file, "utf8"), JSON.stringify({ version: 1, exceptions }));
     assert.deepEqual(fs.readdirSync(path.join(claims, "exhausted")), ["1"]);
+
+    f.write(f.overridePath, JSON.stringify({ policy: { manager_threads: ["example-pending"] } }));
+    const pending = json();
+    assert.equal(pending.resolved_workers, "outdated (run awb install to regenerate)");
+    assert.deepEqual(pending.policy_exceptions, rows);
   });
 
   test("human status totals past-day denials and shows breakdown only when verbose", () => {

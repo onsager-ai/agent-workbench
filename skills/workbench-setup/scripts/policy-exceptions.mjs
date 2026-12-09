@@ -10,8 +10,14 @@ const record = (value) => value !== null && typeof value === "object" && Object.
 const matches = (value, pattern) => typeof value === "string" && value === value.trim() && pattern.test(value);
 const safeId = (value) => matches(value, /^[a-z0-9][a-z0-9-]{0,63}$/) && !/^(?:aux|con|nul|prn|com[1-9]|lpt[1-9])$/.test(value);
 const hostLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
-const approvalLink = /^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9-]*\/(?!\.{1,2}\/)[A-Za-z0-9_.-]+\/(?:(?:pull|issues)\/[1-9]\d*#issuecomment-[1-9]\d*|pull\/[1-9]\d*#pullrequestreview-[1-9]\d*)$/;
 const utcTime = /^(\d{4}-\d\d-\d\d)[Tt](\d\d:\d\d:\d\d)(?:\.(\d+))?(?:[Zz]|\+00:00)$/;
+
+function isApprovalLink(value) {
+  if (!matches(value, /^(?:https|t3-thread):\/\/[^\s\x00-\x1f\x7f\\]+$/)) return false;
+  const url = URL.parse(value);
+  return Boolean(url?.hostname && url.pathname.length > 1 &&
+    !url.username && !url.password && url.href === value);
+}
 
 function expiryTime(value) {
   if (!matches(value, utcTime)) return NaN;
@@ -111,7 +117,7 @@ export function readPolicyExceptions(file, { rules, stateDirectory, host, thread
         (Object.hasOwn(entry, "thread") && !matches(scopeThread, /^[^\s\x00-\x1f\x7f]+$/))) {
       return invalid("invalid host or thread scope");
     }
-    if (!matches(approval, approvalLink)) return invalid("invalid approval link");
+    if (!isApprovalLink(approval)) return invalid("invalid approval link");
     if (typeof uses !== "bigint" || uses <= 0n || uses > BigInt(Number.MAX_SAFE_INTEGER)) {
       return invalid("uses must be a positive safe integer");
     }

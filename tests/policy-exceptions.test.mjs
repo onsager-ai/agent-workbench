@@ -28,6 +28,14 @@ test("exception reader validates local inputs before evaluating scope and expiry
   assert.equal(status({ thread: "other" }), "scope-mismatched");
   assert.equal(fs.existsSync(stateDirectory), false);
 
+  for (const approval of [
+    "https://forge.example.org/group/project/merge_requests/42#note_123",
+    "t3-thread://v2/test-environment/mcp%3Alaunch%3Atest",
+  ]) {
+    write([{ ...common, approval }]);
+    assert.equal(status(), "active", approval);
+  }
+
   for (const fields of [
     { id: "../elsewhere" }, { id: "nul" }, { rule: "missing-rule" }, { host: "*" },
     { thread: "" }, { thread: "a b" }, { thread: null },
@@ -36,8 +44,11 @@ test("exception reader validates local inputs before evaluating scope and expiry
     { expires_at: "2026-12-01T24:00:00Z" }, { expires_at: "2026-12-01T00:00:00" },
     { expires_at: "2026-12-01T01:00:00+01:00" }, { expires_at: "2026-12-01T00:00:00-00:00" },
     { approval: "https://github.com@example.org/example/project/pull/42#issuecomment-123" },
-    { approval: "https://github.com/example/project/pull/42" },
-    { approval: "https://github.com/example/project/pull/42?x=1#issuecomment-123" },
+    { approval: "https://forge.example.org/" },
+    { approval: "https://forge.example.org/project/../reviews/42" },
+    { approval: "https://forge.example.org/reviews/4 2" },
+    { approval: "t3-thread://v2" },
+    { approval: "http://forge.example.org/reviews/42" },
   ]) {
     write([{ ...common, ...fields }]);
     assert.equal(status(), "invalid", JSON.stringify(fields));

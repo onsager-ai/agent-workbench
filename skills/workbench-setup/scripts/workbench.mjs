@@ -2649,8 +2649,18 @@ export class Setup {
     catch (error) { codexHookStatus = { error: error.message }; }
     const latestRelease = json || internalSetup ? null : latestPublishedRelease();
     const { commit: rulesCommit, drift: rulesDrift } = this.policyRulesStatus(state, currentWorkers);
+    let installedRules = [];
+    if (state.workers_hash && !workersDrift && currentWorkers) {
+      try {
+        const rules = rulesFromPolicy(JSON.parse(utf8(currentWorkers)).base);
+        validateRules(rules);
+        installedRules = rules;
+      } catch {
+        // Missing or invalid installed policy leaves no rule eligible for an exception.
+      }
+    }
     const exceptions = readPolicyExceptions(path.join(path.dirname(this.override), "exceptions.yml"), {
-      rules: bundle && workersStatus === "applied" ? rulesFromPolicy(bundle.base) : [],
+      rules: installedRules,
       stateDirectory: policyStateDirectory(this.home),
       host: os.hostname(),
     });
