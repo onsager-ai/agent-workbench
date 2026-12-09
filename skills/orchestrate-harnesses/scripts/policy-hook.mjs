@@ -1553,8 +1553,8 @@ function openAuditFile(file) {
   return fs.openSync(file, O_WRONLY | O_APPEND | O_CREAT | (windows ? 0 : O_NOFOLLOW), 0o600);
 }
 
-function policyStateDirectory(home = os.homedir()) {
-  const root = process.env.AGENT_WORKBENCH_STATE_HOME || process.env.XDG_STATE_HOME || path.join(home, ".local", "state");
+function policyStateDirectory() {
+  const root = process.env.AGENT_WORKBENCH_STATE_HOME || process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
   return path.join(root, "agent-workbench");
 }
 
@@ -1903,7 +1903,7 @@ function protectedPolicyPaths(workers) {
   const selectedHome = installedWorkers && path.resolve(path.dirname(installedWorkers), "../../..");
   const home = selectedHome && path.relative(path.join(selectedHome, statePath, "workers.json"), installedWorkers) === ""
     ? selectedHome : realHome;
-  const xdg = path.relative(home, realHome) === "" && process.env.XDG_CONFIG_HOME;
+  const xdg = process.env.XDG_CONFIG_HOME;
   const defaultConfig = path.join(home, ".config", "agent-workbench");
   const customConfig = xdg && path.isAbsolute(xdg) ? path.join(xdg, "agent-workbench") : null;
   const installed = path.join(home, statePath);
@@ -1925,10 +1925,14 @@ function protectedPolicyPaths(workers) {
     jobs: matchProtectedPaths([workers, path.join(installed, "workers.json"), path.join(installed, "one-shot-claims"),
       path.join(skills, "orchestrate-harnesses/workers.yml"), ...personalPaths,
       path.join(defaultConfig, "operator.json"), path.join(defaultConfig, "workers.yml"),
-      customConfig && path.join(customConfig, "workers.yml")]),
+      path.relative(home, realHome) === "" && customConfig && path.join(customConfig, "workers.yml")]),
     exceptions: matchProtectedPaths([
-      path.join(customConfig ?? defaultConfig, "exceptions.yml"),
-      path.join(policyStateDirectory(home), "exception-claims"),
+      path.join(defaultConfig, "exceptions.yml"),
+      customConfig && path.join(customConfig, "exceptions.yml"),
+      path.join(installed, "exception-claims"),
+      ...[process.env.XDG_STATE_HOME, process.env.AGENT_WORKBENCH_STATE_HOME]
+        .filter((root) => root && path.isAbsolute(root))
+        .map((root) => path.join(root, "agent-workbench", "exception-claims")),
     ]),
   };
 }
@@ -1951,7 +1955,23 @@ function matchProtectedPaths(files) {
 }
 
 const FILE_MUTATIONS = new Set(["chmod", "chown", "chgrp", "mkdir", "mv", "rm", "rmdir", "tee", "touch", "truncate", "unlink"]);
-function shellWritesProtectedPath(command, cwd, isProtected, nativeWindows = false) {
+function literalFileCopyDestination(args, cwd) {
+  if (args.length !== 2 || args.some((arg) => arg.startsWith("-") || /[*?\[\]{}$\x60%\r\n]/.test(arg))) return null;
+  const [source, directory] = args.map((arg) => {
+    const file = expandHome(arg);
+    return path.isAbsolute(file) ? file : cwd + path.sep + file;
+  });
+  try {
+    if (fs.statSync(source).isFile() && fs.statSync(directory).isDirectory()) {
+      return directory + path.sep + path.basename(source);
+    }
+  } catch {
+    // Keep the directory-level check if the actual destination cannot be determined.
+  }
+  return null;
+}
+
+function shellWritesProtectedPath(command, cwd, isProtected, nativeWindows = false, exactCopy = false) {
   try {
     const directories = new Set([cwd]);
     for (const words of shellCommands(command, nativeWindows)) {
@@ -1965,7 +1985,7 @@ function shellWritesProtectedPath(command, cwd, isProtected, nativeWindows = fal
         directories.add(cwd);
       }
       const body = literalShellBody(statement);
-      if (body && shellWritesProtectedPath(body, here, isProtected)) return true;
+      if (body && shellWritesProtectedPath(body, here, isProtected, false, exactCopy)) return true;
       if (["cp", "install", "ln"].includes(name)) {
         const directoryFlag = args.findIndex((arg) => /^(?:-t|--target-directory)(?:=|$)/.test(arg));
         let destination = args.at(-1);
@@ -1973,7 +1993,10 @@ function shellWritesProtectedPath(command, cwd, isProtected, nativeWindows = fal
           const equals = args[directoryFlag].indexOf("=");
           destination = equals === -1 ? args[directoryFlag + 1] : args[directoryFlag].slice(equals + 1);
         }
-        if (isProtected(destination, here, true)) return true;
+        if (isProtected(destination, here, true)) {
+          const copy = exactCopy && name === "cp" ? literalFileCopyDestination(args, here) : null;
+          if (!copy || isProtected(copy, here, true)) return true;
+        }
       } else if (FILE_MUTATIONS.has(name) || (name === "sed" && args.some((arg) => /^(-i|--in-place)/.test(arg)))) {
         if (args.some((file) => !file.startsWith("-") && isProtected(file, here, ["mv", "rm", "rmdir"].includes(name)))) return true;
       }
@@ -2706,7 +2729,7 @@ async function main() {
         ? patchPaths(typeof args === "string" ? args : shellInput.command)?.some((file) => matches(file, callCwd))
         : isEdit ? [shellInput.file_path, shellInput.notebook_path, shellInput.TargetFile, shellInput.Path, shellInput.path]
           .some((file) => matches(file, callCwd, true))
-          : shellTool && shellWritesProtectedPath(shellCommand, callCwd, matches, nativeWindowsShell);
+          : shellTool && shellWritesProtectedPath(shellCommand, callCwd, matches, nativeWindowsShell, kind === "exceptions");
     };
     if (writesProtectedPath("exceptions")) {
       emitPreToolUse("deny", EXCEPTION_WRITE_REASON, RULE.exceptionState);

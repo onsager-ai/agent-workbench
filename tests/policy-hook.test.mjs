@@ -3533,17 +3533,24 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(shell(`cd ${shellQuote(personal)} && rm automations.d/*.yml`).reason, expected);
     });
 
-    test("Workers can read exception files but cannot write the effective configuration or claims", () => {
+    test("Workers can read exception files but cannot write any known exception or claims path", () => {
       const home = path.join(directory, "home");
       const customConfig = path.join(directory, "xdg-config");
       const customState = path.join(directory, "xdg-state");
       const overrideState = path.join(directory, "awb-state");
+      const notes = path.join(home, "notes.txt");
+      const redirectedState = path.join(customState, "agent-workbench");
+      const redirectedClaims = path.join(redirectedState, "exception-claims");
+      fs.mkdirSync(home, { recursive: true });
+      fs.mkdirSync(redirectedClaims, { recursive: true });
+      fs.writeFileSync(notes, "notes");
       const workerEnv = { ...env, HOME: home, USERPROFILE: home, T3CODE_THREAD_ID: writer };
       const expected = /cannot change the AWB exception configuration or claims/;
       for (const [config, state, override, configRoot, stateRoot] of [
         ["", "", "", path.join(home, ".config"), path.join(home, ".local", "state")],
         [customConfig, customState, "", customConfig, customState],
         [customConfig, customState, overrideState, customConfig, overrideState],
+        ["relative-config", "relative-state", "relative-awb-state", path.join(home, ".config"), path.join(home, ".local", "state")],
       ]) {
         const hookEnv = { ...workerEnv, XDG_CONFIG_HOME: config, XDG_STATE_HOME: state, AGENT_WORKBENCH_STATE_HOME: override };
         const exceptions = path.join(configRoot, "agent-workbench", "exceptions.yml");
@@ -3560,9 +3567,25 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.deepEqual(shell(`ls ${shellQuote(claims)}`), { decision: "allow" });
         assert.deepEqual(shell("touch exceptions.yml"), { decision: "allow" });
         assert.deepEqual(shell(`touch ${shellQuote(claims + "-notes")}`), { decision: "allow" });
-        if (override) {
-          assert.deepEqual(shell(`mkdir -p ${shellQuote(path.join(customState, "agent-workbench", "exception-claims"))}`),
-            { decision: "allow" });
+        if (state === customState) {
+          assert.deepEqual(shell(`cp ${shellQuote(notes)} ${shellQuote(redirectedState)}`), { decision: "allow" });
+          assert.match(shell(`cp ${shellQuote(notes)} ${shellQuote(redirectedClaims)}`).reason, expected);
+        }
+        const candidates = [
+          path.join(home, ".config", "agent-workbench", "exceptions.yml"),
+          path.join(home, ".local", "state", "agent-workbench", "exception-claims"),
+          path.isAbsolute(config) && path.join(config, "agent-workbench", "exceptions.yml"),
+          ...[state, override].filter((root) => path.isAbsolute(root))
+            .map((root) => path.join(root, "agent-workbench", "exception-claims")),
+        ].filter(Boolean);
+        for (const target of candidates) {
+          assert.match(shell(`touch ${shellQuote(target)}`).reason, expected, target);
+        }
+        if (state === "relative-state") {
+          for (const target of ["relative-config/agent-workbench/exceptions.yml",
+            "relative-state/agent-workbench/exception-claims", "relative-awb-state/agent-workbench/exception-claims"]) {
+            assert.deepEqual(shell(`touch ${shellQuote(path.join(home, target))}`), { decision: "allow" });
+          }
         }
       }
     });
