@@ -12,16 +12,29 @@ const safeId = (value) => matches(value, /^[a-z0-9][a-z0-9-]{0,63}$/) && !/^(?:a
 const hostLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 const utcTime = /^(\d{4}-\d\d-\d\d)[Tt](\d\d:\d\d:\d\d)(?:\.(\d+))?(?:[Zz]|\+00:00)$/;
 
+// UTC leap-second dates published by the IERS (Bulletin C).
+const leapSecondDates = new Set([
+  "1972-06-30", "1972-12-31", "1973-12-31", "1974-12-31", "1975-12-31", "1976-12-31", "1977-12-31",
+  "1978-12-31", "1979-12-31", "1981-06-30", "1982-06-30", "1983-06-30", "1985-06-30", "1987-12-31",
+  "1989-12-31", "1990-12-31", "1992-06-30", "1993-06-30", "1994-06-30", "1995-12-31", "1997-06-30",
+  "1998-12-31", "2005-12-31", "2008-12-31", "2012-06-30", "2015-06-30", "2016-12-31",
+]);
+
 function isApprovalLink(value) {
   if (!matches(value, /^(?:https|t3-thread):\/\/[^\s\x00-\x1f\x7f\\]+$/)) return false;
   const url = URL.parse(value);
-  return Boolean(url?.hostname && url.pathname.length > 1 &&
-    !url.username && !url.password && url.href === value);
+  if (!url?.hostname || url.pathname.length <= 1 || url.username || url.password || url.href !== value) return false;
+  if (url.protocol === "https:") return true;
+  return url.host === "v2" && /^\/[^/]+\/[^/]+$/.test(url.pathname);
 }
 
 function expiryTime(value) {
   if (!matches(value, utcTime)) return NaN;
   const [, date, time, fraction = ""] = utcTime.exec(value);
+  if (time === "23:59:60" && leapSecondDates.has(date)) {
+    // Date's clock skips the leap second. Midnight is the first tick after it.
+    return Date.parse(`${date}T23:59:59Z`) + 1000;
+  }
   const wholeSecond = `${date}T${time}.000Z`;
   const seconds = Date.parse(wholeSecond);
   if (!Number.isFinite(seconds) || new Date(seconds).toISOString() !== wholeSecond) return NaN;

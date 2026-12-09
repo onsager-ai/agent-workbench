@@ -31,10 +31,16 @@ test("exception reader validates local inputs before evaluating scope and expiry
   for (const approval of [
     "https://forge.example.org/group/project/merge_requests/42#note_123",
     "t3-thread://v2/test-environment/mcp%3Alaunch%3Atest",
+    "t3-thread://v2/test-environment/mcp:launch:test",
   ]) {
     write([{ ...common, approval }]);
     assert.equal(status(), "active", approval);
   }
+
+  write([{ ...common, expires_at: "2016-12-31T23:59:60.5+00:00" }]);
+  const midnight = Date.parse("2017-01-01T00:00:00Z");
+  assert.equal(status({ now: midnight - 1 }), "active");
+  assert.equal(status({ now: midnight }), "expired");
 
   for (const fields of [
     { id: "../elsewhere" }, { id: "nul" }, { rule: "missing-rule" }, { host: "*" },
@@ -48,6 +54,10 @@ test("exception reader validates local inputs before evaluating scope and expiry
     { approval: "https://forge.example.org/project/../reviews/42" },
     { approval: "https://forge.example.org/reviews/4 2" },
     { approval: "t3-thread://v2" },
+    { approval: "t3-thread://v2/no-thread" },
+    { approval: "t3-thread://v2/environment/" },
+    { expires_at: "2017-12-31T23:59:60Z" },
+    { expires_at: "2016-12-31T12:59:60Z" },
     { approval: "http://forge.example.org/reviews/42" },
   ]) {
     write([{ ...common, ...fields }]);
