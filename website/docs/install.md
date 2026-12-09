@@ -1,6 +1,6 @@
 ---
 title: Install and verify
-description: Install Agent Workbench 0.3.0, verify hook status, and roll back the managed setup.
+description: Install Agent Workbench 0.3.1, verify hook status, and roll back the managed setup.
 ---
 
 import Tabs from '@theme/Tabs';
@@ -23,7 +23,7 @@ Before setup, tell me what changes in my home directory and which tools get hook
 npx @onsager/awb@0.3.1 setup
 ```
 
-Verify with awb --version and awb status. Expect 0.3.0, setup: applied, and the relevant hooks applied. Use awb status --json if needed. Ask me to review and approve Codex hooks with /hooks or explicitly run awb trust myself. Use /hooks with a custom Codex home. Never auto-approve or bypass trust. Open a new session.
+Verify with awb --version and awb status. Expect 0.3.1, setup: applied, and the relevant hooks applied. Use awb status --json if needed. Ask me to review and approve Codex hooks with /hooks or explicitly run awb trust myself. Use /hooks with a custom Codex home. Never auto-approve or bypass trust. Open a new session.
 
 If I request rollback, follow the guide’s rollback steps in order. Remove only the five named public AWB skills.
 
@@ -39,7 +39,7 @@ If I request rollback, follow the guide’s rollback steps in order. Remove only
 Setup downloads skills, adds shared work rules in your home directory, and registers hooks for installed tools. Your existing instructions stay in place. If you use Codex, open `/hooks` yourself to review and approve the hooks.
 :::
 
-## Install v0.3.0 {#install}
+## Install v0.3.1 {#install}
 
 <Tabs>
 <TabItem value="npx" label="One-shot (npx)">
@@ -52,7 +52,7 @@ npx @onsager/awb@0.3.1 setup
 <TabItem value="npm" label="Global (npm)">
 
 ```sh
-npm install -g @onsager/awb@0.3.0
+npm install -g @onsager/awb@0.3.1
 awb setup
 ```
 
@@ -70,7 +70,7 @@ This copies the skills. Run `awb install` later if you already have the launcher
 </TabItem>
 </Tabs>
 
-`@0.3.0` pins the npm launcher. Both `setup` and skills-only installation fetch skills from the GitHub repository’s default ref.
+`@0.3.1` pins the npm launcher. Both `setup` and skills-only installation fetch skills from the GitHub repository’s default ref.
 
 ## Verify and review hook trust {#verify}
 
@@ -80,7 +80,7 @@ awb status
 awb status --json
 ```
 
-Expect `0.3.0` and `setup: applied`, with relevant hooks applied. Codex should show `trusted` after human approval. Open a new session to pick up changes.
+Expect `0.3.1` and `setup: applied`, with relevant hooks applied. Codex should show `trusted` after human approval. Open a new session to pick up changes.
 
 :::caution[Codex hook approval stays with you]
 Review and approve hooks yourself in Codex with `/hooks` or explicitly run `awb trust`. Use `/hooks` with a custom Codex home. Never bypass or auto-approve hook trust.
