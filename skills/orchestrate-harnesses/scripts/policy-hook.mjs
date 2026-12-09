@@ -1633,7 +1633,7 @@ async function observeWorkerDispatch(host, event, tool) {
     const { evaluateActionAtRepository } = await import("../../workbench-setup/scripts/rules-test.mjs");
     const result = evaluateActionAtRepository(repositoryRoot, "worker.dispatch");
     if (!result.matched || result.rule.decide !== "deny") return;
-    const origin = result.rule.origin?.file === path.join(repositoryRoot, ".awb.yml") ? "repository" : "user";
+    const origin = result.rule.shadowed ? "repository" : "user";
     appendWouldDeny(host, result.rule.id, origin);
   } catch {
     // Observation is best-effort and cannot affect the tool decision.

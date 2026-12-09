@@ -2316,6 +2316,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   test("worker.dispatch observes repository would-deny without changing enforcement in the installed layout", () => {
     const repository = path.join(directory, "repository");
     fs.mkdirSync(repository);
+    execFileSync("git", ["-C", repository, "init", "--quiet"]);
     fs.writeFileSync(path.join(repository, ".awb.yml"),
       "version: 1\nrules:\n  - id: demo-worker-dispatch\n    decide: deny\n");
     const installed = path.join(directory, "home", ".agents", "skills");
@@ -2370,6 +2371,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   test("invalid repository observation leaves the worker dispatch decision unchanged", () => {
     const repository = path.join(directory, "repository");
     fs.mkdirSync(repository);
+    execFileSync("git", ["-C", repository, "init", "--quiet"]);
     fs.writeFileSync(path.join(repository, ".awb.yml"), "version: 1\nrules: not-a-sequence\n");
     const stateHome = path.join(directory, "state");
     const output = invoke(JSON.stringify({

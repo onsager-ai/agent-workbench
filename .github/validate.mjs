@@ -92,6 +92,7 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
   fs.writeFileSync(override, JSON.stringify({ policy: { chief_pm: chief, inbox_intake: { coordinator } } }));
   const awb = (...args) => run(process.execPath, [path.resolve(entry), ...args], { cwd: project, env });
   awb("install");
+  run("git", ["init", "--quiet"], { cwd: project, env });
   assert.match(awb("rules", "test", "--action", "worker.dispatch", "--fixture", "demo", "--repo", project), /Decision: ask/);
   const status = JSON.parse(awb("status", "--json"));
   assert.equal(status.hooks[".*"], "applied");

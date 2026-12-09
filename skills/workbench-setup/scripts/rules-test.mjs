@@ -8,7 +8,7 @@ optional .awb.yml at the supplied repository root. This is a dry run only.
 Options:
   --action <name>   One exact harness-neutral action name
   --fixture demo    Use the built-in trusted demonstration user layer
-  --repo <path>     Repository root containing the optional .awb.yml`;
+  --repo <path>     Git worktree root containing the optional .awb.yml`;
 
 const userLayer = Object.freeze({
   rules: Object.freeze([Object.freeze({
