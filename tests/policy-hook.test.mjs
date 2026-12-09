@@ -4852,11 +4852,11 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const count = () => JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count;
       assert.equal(bash("manager", checkpoint), null);
       assert.equal(count(), 0);
-      for (let i = 0; i < 5; i++) assert.equal(bash("manager", "git status"), null);
+      for (let i = 0; i < 5; i++) assert.equal(bash("manager", "pwd"), null);
       assert.equal(count(), 5);
       assert.equal(bash("manager", checkpoint), null);
       assert.equal(count(), 5);
-      assert.match(bash("manager", "git status").permissionDecisionReason, /sixth counted work call/);
+      assert.match(bash("manager", "pwd").permissionDecisionReason, /sixth counted work call/);
       assert.equal(count(), 6);
       assert.equal(bash("manager", checkpoint), null);
       assert.equal(count(), 6);
@@ -4867,7 +4867,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       }
       for (const command of checkpointCommands.slice(1)) {
         prompt("manager");
-        for (let i = 0; i < 5; i++) assert.equal(bash("manager", "git status"), null);
+        for (let i = 0; i < 5; i++) assert.equal(bash("manager", "pwd"), null);
         assert.match(bash("manager", command).permissionDecisionReason, /sixth counted work call/);
         assert.equal(count(), 6);
       }
@@ -4917,7 +4917,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       else {
         assert.equal(run(checkpointWithComma), null);
         assert.equal(run(`ostrom checkpoint add --kind=status --owner-line '${checkpointOwnerLine}' --summary 'Weekly status'`), null);
-        assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 2);
+        assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 0);
         deny(checkpointWithComma, {}, { turn_id: "another-turn" });
         deny(checkpointWithComma, {}, { agent_id: "worker" });
       }
