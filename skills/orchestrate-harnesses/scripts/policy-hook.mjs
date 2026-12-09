@@ -2253,6 +2253,12 @@ const MANAGER_LITERAL_CHAR = String.raw`[\p{L}\p{M}\p{N}_./:+=-]`;
 const MANAGER_LITERAL_WORD = String.raw`(?:${MANAGER_LITERAL_CHAR}+|'(?:${MANAGER_LITERAL_CHAR}| )*')`;
 const CHECKPOINT_LITERAL_ARG = String.raw`(?:--json|--(?:lane|kind|summary|owner-line|evidence|ref|since|limit)(?:=${MANAGER_LITERAL_CHAR}+)?|(?!'?--)${MANAGER_LITERAL_WORD})`;
 const CHECKPOINT_LITERAL = new RegExp(String.raw`^[ \t]*ostrom[ \t]+checkpoint[ \t]+(?:add|list|show)(?:[ \t]+${CHECKPOINT_LITERAL_ARG})*[ \t]*(?![\s\S])`, "u");
+// The comma form must have exactly one owner flag and one separate quoted value.
+const CHECKPOINT_OTHER_ARG = String.raw`(?!--owner-line(?=[= \t]|$))${CHECKPOINT_LITERAL_ARG}`;
+const OWNER_LINE_WITH_COMMA = String.raw`'(?!--)(?:${MANAGER_LITERAL_CHAR}| )*,(?:${MANAGER_LITERAL_CHAR}|[ ,])*'`;
+const CHECKPOINT_WITH_OWNER_COMMA = new RegExp(
+  String.raw`^[ \t]*ostrom[ \t]+checkpoint[ \t]+add(?:[ \t]+${CHECKPOINT_OTHER_ARG})*` +
+  String.raw`[ \t]+--owner-line[ \t]+${OWNER_LINE_WITH_COMMA}(?:[ \t]+${CHECKPOINT_OTHER_ARG})*[ \t]*(?![\s\S])`, "u");
 const ESCALATION_JSON_LITERAL = new RegExp(String.raw`^[ \t]*awb[ \t]+escalate[ \t]+--json(?:[ \t]+${MANAGER_LITERAL_WORD})*[ \t]*(?![\s\S])`, "u");
 const ESCALATION_HELP_OR_SEND = /[ \t]'?(?:-h[^ \t']*|--(?:help|send))(?=[= \t']|$)/;
 
@@ -2616,7 +2622,9 @@ async function main() {
     const command = agy && !powerShell ? shellInput.CommandLine
       : codex && tool === "exec_command" ? shellInput.command ?? shellInput.cmd : shellInput.command;
     const shellCommand = typeof command === "string" ? command : "";
-    const checkpoint = shellTool && CHECKPOINT_LITERAL.test(shellCommand);
+    const checkpoint = shellTool && (CHECKPOINT_LITERAL.test(shellCommand) ||
+      (!windows && !nativeWindowsShell && shellInput.shell === undefined && shellInput.login === undefined &&
+        CHECKPOINT_WITH_OWNER_COMMA.test(shellCommand)));
     const escalationJson = isShell && ESCALATION_JSON_LITERAL.test(shellCommand) && !ESCALATION_HELP_OR_SEND.test(shellCommand);
     const conflictingCommands = codex && tool === "exec_command" && shellInput.command != null &&
       shellInput.cmd != null && shellInput.command !== shellInput.cmd;

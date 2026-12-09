@@ -131,7 +131,9 @@ The [WB_MSG footer contract](../skills/orchestrate-harnesses/references/manager-
 
 The hook covers the matched T3 send tools, including the Codex direct alias once its new hook is trusted. It does not cover human messages, attachment sends, or changes to already queued messages.
 
-Enrolled Managers can run standalone `ostrom checkpoint add|list|show` commands with literal arguments and default runtime settings. A shipped checkpoint add uses Ostrom's required `--owner-line`; for example, pass a multiword value as a single-quoted literal: `--owner-line 'Workbench preserves review approvals.'`. The hook accepts the existing literal character set (`letters`, `marks`, `numbers`, `_./:+=-`) and spaces inside single quotes only; shell expansion and punctuation outside that set are not allowed. See [Ostrom draft #1115](https://github.com/onsager-ai/ostrom/pull/1115) for the public source of the new field.
+Enrolled Managers can run standalone `ostrom checkpoint add|list|show` commands with literal arguments and default runtime settings. Words use letters, marks, numbers, and `_./:+=-`. Single quotes also allow spaces, as in `--owner-line 'Workbench preserves review approvals.'`.
+
+On the default POSIX shell, `ostrom checkpoint add` can also use commas inside the one single-quoted value immediately after a separate `--owner-line` flag. For example, use `--owner-line 'Tolmap: smoother zoom on phones, speed not yet verified.'`. This form requires exactly one `--owner-line` flag and default shell and login settings. All other arguments and Windows shells use the original literal character set. AWB's hosted tests cover hook admission and shell argument parsing. Verification that the same line reaches the checkpoint store depends on Ostrom's hosted CLI-to-store fixture. [Ostrom #1115](https://github.com/onsager-ai/ostrom/pull/1115)
 
 Base `policy.inbox_intake` is off when absent or `false`. Set `policy.inbox_intake: {coordinator: {environment: example-env, thread: example-coordinator}}` in the base private `workers.yml` to enable it alongside a distinct `policy.chief_pm` address. The setting belongs in the base policy.
 
