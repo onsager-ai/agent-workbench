@@ -1983,17 +1983,20 @@ process.exitCode = ${exit};
     assert.deepEqual(status(), [firstCommit, "match"]);
   });
 
-  test("policy rules cannot be supplied by Worker overlays, fragments, or profiles", () => {
+  test("policy rules cannot be supplied by a personal skill, fragments, or profiles", () => {
     const f = new Fixture();
     f.installOrchestration();
     const personal = f.personalFile("workers.yml");
     const setup = new Setup(f.home);
     const config = JSON.stringify({ policy: { rules: [] } });
-    for (const file of [f.overridePath, personal, f.personalFile("workers.d/rules.yml")]) {
+    for (const file of [personal, f.personalFile("workers.d/rules.yml")]) {
       f.write(file, config);
       assert.throws(() => setup.workersBundle(), /policy\.rules belongs in the distributed base|unknown keys in fragment policy: rules/);
       fs.unlinkSync(file);
     }
+    f.write(f.overridePath, JSON.stringify({ profiles: { codex: { policy: { rules: [] } } } }));
+    assert.throws(() => setup.workersBundle(), /policy\.rules belongs in the distributed base/);
+    fs.unlinkSync(f.overridePath);
     const base = fs.readFileSync(setup.models, "utf8");
     f.write(setup.models, base.replace(/^profiles:$/m, "profiles:\n  example: {policy: {rules: []}}"));
     assert.throws(() => setup.workersBundle(), /policy\.rules belongs in the distributed base/);
@@ -2624,7 +2627,7 @@ process.stdout.write(${JSON.stringify(stdout)});
       assert.throws(() => setup.workersBundle(), /policy\.schedules/, JSON.stringify(value));
     }
     for (const schedule of [
-      { type: "interval" }, { type: "interval", everyMs: 59999 }, { type: "interval", everyMs: 60000.5 },
+      { type: "interval" }, { type: "interval", everyMs: 59999 },
       { type: "interval", everyMs: "60000" }, { ...interval.schedule, timeOfDay: "09:00" },
       { type: "fixed_time" }, { ...fixed.schedule, timeOfDay: "24:00" },
       { ...fixed.schedule, weekdays: [7] }, { ...fixed.schedule, weekdays: "weekdays" },
@@ -2632,6 +2635,17 @@ process.stdout.write(${JSON.stringify(stdout)});
     ]) {
       configure([{ ...interval, schedule }]);
       assert.throws(() => setup.workersBundle(), /policy\.schedules|everyMs/, JSON.stringify(schedule));
+    }
+    for (const everyMs of ["60000.5", "60000.0"]) {
+      f.write(f.overridePath, `policy:
+  schedules:
+    - name: Hourly check
+      thread: thread-1
+      schedule:
+        type: interval
+        everyMs: ${everyMs}
+`);
+      assert.throws(() => setup.workersBundle(), /everyMs must be an integer/, everyMs);
     }
     for (const runAt of [undefined, 42, "", "not a date", "2027-01-15", "2027-01-15T09:00:00",
       "2027-02-29T09:00:00Z", "2027-01-15T24:00:00Z", "2027-01-15T09:00:00+24:00", "2027-01-15T09:00:00Z\n"]) {

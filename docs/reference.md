@@ -31,6 +31,8 @@ Model IDs, efforts, timeouts, optional monetary caps, rework policy, and context
 
 Worker configuration is YAML loaded with the vendored `yaml` package without `npm install` or network access. Put partial overrides in `~/.config/agent-workbench/workers.yml` (or the absolute `$XDG_CONFIG_HOME` equivalent). Mappings merge, lists replace, and null tiers are deleted. Run `awb workers --cwd PATH` to inspect the selected profile and resolved configuration, then `awb install` to apply agent and hook changes.
 
+Use `awb rules test --action <name> --repo <root> [--facts <json-object>] [--show-origin]` to dry-run typed policy rules and inspect their sources. See [typed rule dry run](v0.3-policy-contract.md#typed-rule-dry-run).
+
 A tier with `provider` uses T3 `delegate_task` only. Set `target.providerInstanceId` to the tier's `provider`, `target.model` to its exact `model`, and `target.options` to its `options` map. `harness` is optional for these tiers and does not select their route. No native agent or CLI route is generated. Provider tiers are not valid for top-level thread launch or model configuration. The hook checks the provider and exact model, not whether `target.options` matches the tier. Supply the provider instance ID explicitly; `driverKind` alone does not select a tier. Other providers keep the existing lookup.
 
 `access` defaults to `write`. The `isolation` list defaults to `[shared, worktree]` for write tiers and `[shared]` for read-only tiers. A read-only tier cannot list `worktree`. Shared is the default when a dispatch omits `isolation`. `stamp`, if set, must be nonblank and adds text to the Worker brief; read-only tiers get a default no-changes line if `stamp` is unset.

@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cli = path.join(root, "bin", "awb.mjs");
+const orchestra = path.join(root, "skills", "orchestrate-harnesses");
+const inboxFacts = '{"intakeEnabled":true,"messageKind":"status"}';
 
 function repository(t, config) {
   const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "awb-rules-test-")));
@@ -22,6 +24,23 @@ function repository(t, config) {
 
 function run({ directory, home }, action = "worker.dispatch") {
   return spawnSync(process.execPath, [cli, "--home", home, "rules", "test", "--action", action, "--fixture", "demo", "--repo", directory], { encoding: "utf8" });
+}
+
+function installedRepository(t, config) {
+  const repo = repository(t, config);
+  const installed = path.join(repo.home, ".agents", "skills", "orchestrate-harnesses");
+  fs.cpSync(orchestra, installed, { recursive: true });
+  const override = path.join(repo.home, ".config", "agent-workbench", "workers.yml");
+  fs.mkdirSync(path.dirname(override), { recursive: true });
+  return { ...repo, distributed: path.join(installed, "workers.yml"), override };
+}
+
+function awb(home, ...args) {
+  return spawnSync(process.execPath, [cli, "--home", home, ...args], { encoding: "utf8" });
+}
+
+function typed(repo, ...options) {
+  return awb(repo.home, "rules", "test", "--action", "inbox.send", "--repo", repo.directory, ...options);
 }
 
 test("the CLI reports the original demo decision without facts", (t) => {
@@ -72,4 +91,140 @@ test("the CLI reports a malformed config location without exposing the YAML sour
   const file = path.join(repo.directory, ".awb.yml");
   assert.equal(result.stderr.split(/\r?\n/, 1)[0], `awb rules test: ${file}:2:9: invalid YAML`);
   assert.doesNotMatch(result.stderr, /AWBPROBE/);
+});
+
+test("the typed CLI uses installed distributed rules and shows origins on request", (t) => {
+  const repo = installedRepository(t);
+  const result = typed(repo, "--facts", inboxFacts);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Decision: deny\r?\nEffect: deny/);
+  assert.match(result.stdout, /Rule: chief-inbox\r?\nRationale: Record routine status/);
+  assert.doesNotMatch(result.stdout, /Origin:|Shadowed:/);
+
+  const withOrigin = typed(repo, "--facts", inboxFacts, "--show-origin");
+  assert.equal(withOrigin.status, 0, withOrigin.stderr);
+  const row = fs.readFileSync(repo.distributed, "utf8").split("\n").findIndex((line) => line.includes("- id: chief-inbox")) + 1;
+  assert.ok(withOrigin.stdout.includes(`Origin: distributed ${repo.distributed}:${row}:7`), withOrigin.stdout);
+  assert.doesNotMatch(withOrigin.stdout, /Shadowed:/);
+});
+
+test("the typed CLI validates facts and reports missing facts separately from the decision", (t) => {
+  const repo = installedRepository(t);
+  const result = typed(repo);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Decision: allow\r?\nEffect: unenforced\r?\nEffect reason: Required facts are unavailable/);
+  for (const [facts, error] of [
+    ["{bad-json-marker", /--facts must contain a JSON object/],
+    ["[]", /facts must be a record/],
+    ['{"intakeEnabled":"true"}', /invalid value for fact intakeEnabled/],
+    ['{"scheduleOperation":"create"}', /unknown fact scheduleOperation/],
+  ]) {
+    const invalid = typed(repo, "--facts", facts);
+    assert.equal(invalid.status, 2, invalid.stdout + invalid.stderr);
+    assert.match(invalid.stderr, error);
+    assert.doesNotMatch(invalid.stderr, /bad-json-marker/);
+  }
+});
+
+test("the typed CLI traces effective YAML occurrences through all three layers", (t) => {
+  const repo = installedRepository(t, "version: 1\nrules:\n  - id: chief-inbox\n    decide: deny\n");
+  const distributed = fs.readFileSync(repo.distributed, "utf8").replace("decide: deny", "decide: allow");
+  fs.writeFileSync(repo.distributed, distributed);
+  fs.writeFileSync(repo.override, [
+    "policy: {rules: invalid-earlier-policy}",
+    "policy: &personal",
+    "  rules: invalid-earlier-list",
+    "  'rules':",
+    "    - &chief {id: chief-inbox, action: inbox.send, when: {intakeEnabled: yes, messageKind: [ack, progress, eta, status]}, decide: ask, reason: Local triage}",
+    "  rules: &effective [*chief]",
+    "  rules: *effective",
+    "policy: {!!str <<: *personal}",
+    "",
+  ].join("\r\n"));
+  const result = typed(repo, "--facts", inboxFacts, "--show-origin");
+  assert.equal(result.status, 0, result.stderr);
+  const row = distributed.split("\n").findIndex((line) => line.includes("- id: chief-inbox")) + 1;
+  assert.deepEqual(result.stdout.trimEnd().split(/\r?\n/), [
+    "Action: inbox.send",
+    "Decision: deny",
+    "Effect: deny",
+    "Rule: chief-inbox",
+    "Rationale: Local triage",
+    `Origin: repository ${path.join(repo.directory, ".awb.yml")}:4:13`,
+    `Shadowed: ask from personal ${repo.override}:6:22`,
+    `Shadowed: allow from distributed ${repo.distributed}:${row}:7`,
+    "Dry run only: this result does not authorize or enforce an action.",
+  ]);
+  fs.unlinkSync(path.join(repo.directory, ".awb.yml"));
+  const ask = typed(repo, "--facts", inboxFacts);
+  assert.equal(ask.status, 0, ask.stderr);
+  assert.match(ask.stdout, /Decision: ask\r?\nEffect: unenforced\r?\nEffect reason: Human prompt delivery is unproven/);
+  assert.doesNotMatch(ask.stdout, /Origin:|Shadowed:/);
+});
+
+test("typed repository errors point to the offending scalar and redact supplied content", (t) => {
+  const repo = installedRepository(t);
+  const file = path.join(repo.directory, ".awb.yml");
+  for (const [source, diagnostic] of [
+    ["version: 1\nrules:\n  - id: private-repository-marker\n    decide: deny\n", "3:9: unknown rule id"],
+    ["version: 1\nrules:\n  - id: chief-inbox\n    decide: ask\n", "4:13: decision weaker than the upstream rule"],
+    ['version: 1\nrules: "\\Uprivate-repository-marker"\n', "2:9: invalid YAML"],
+  ]) {
+    fs.writeFileSync(file, source);
+    const result = typed(repo);
+    assert.equal(result.status, 2);
+    assert.equal(result.stderr.split(/\r?\n/, 1)[0], `awb rules test: ${file}:${diagnostic}`);
+    assert.doesNotMatch(result.stderr, /private-repository-marker|chief-inbox/);
+  }
+});
+
+test("install and status validate local rules while compiling distributed rules and the rest of the override", (t) => {
+  const repo = installedRepository(t);
+  const localRule = { id: "local-schedule", action: "schedule.write", when: { senderRole: "worker" }, decide: "deny", reason: "Local schedule policy" };
+  const local = JSON.stringify({ policy: { rules: [localRule], max_auto_rework: 1 }, profiles: { codex: { defaults: { timeout_s: 300 } } } });
+  fs.writeFileSync(repo.override, local);
+  const install = awb(repo.home, "install");
+  assert.equal(install.status, 0, install.stdout + install.stderr);
+  const compiledPath = path.join(repo.home, ".local", "state", "agent-workbench", "workers.json");
+  const compiledBytes = fs.readFileSync(compiledPath, "utf8");
+  const compiled = JSON.parse(compiledBytes);
+  assert.deepEqual(compiled.base.policy.rules.map(({ id }) => id), ["chief-inbox"]);
+  assert.deepEqual(compiled.profiles.codex.policy.rules, compiled.base.policy.rules);
+  assert.equal(compiled.base.policy.max_auto_rework, 1);
+  assert.equal(compiled.profiles.codex.defaults.timeout_s, 300);
+  assert.equal(fs.readFileSync(repo.override, "utf8"), local);
+
+  const exception = { host: os.hostname(), uses: 1, expires_at: new Date(Date.now() + 3600000).toISOString(),
+    approval: "https://github.com/example/project/pull/42" };
+  fs.writeFileSync(path.join(path.dirname(repo.override), "exceptions.yml"), JSON.stringify({ version: 1, exceptions: [
+    { ...exception, id: "distributed-rule", rule: "chief-inbox" },
+    { ...exception, id: "local-rule", rule: "local-schedule" },
+  ] }));
+  const applied = awb(repo.home, "status", "--json");
+  assert.equal(applied.status, 0, applied.stdout + applied.stderr);
+  const report = JSON.parse(applied.stdout);
+  assert.equal(report.resolved_workers, "applied");
+  assert.deepEqual(report.policy_exceptions.map(({ id, status }) => [id, status]), [
+    ["local-rule", "invalid"], ["distributed-rule", "active"],
+  ]);
+
+  const dryRun = awb(repo.home, "rules", "test", "--action", "schedule.write", "--repo", repo.directory,
+    "--facts", '{"senderRole":"worker"}', "--show-origin");
+  assert.equal(dryRun.status, 0, dryRun.stderr);
+  assert.match(dryRun.stdout, /Rule: local-schedule\r?\nRationale: Local schedule policy/);
+  assert.ok(dryRun.stdout.includes(`Origin: personal ${repo.override}:1:21`), dryRun.stdout);
+
+  for (const [rules, issue] of [
+    [[{ ...localRule, id: "private-local-marker", decide: "invalid" }], /invalid Worker policy\.rules/],
+    [[{ ...compiled.base.policy.rules[0], decide: "ask" }], /decision weaker than the upstream rule/],
+  ]) {
+    fs.writeFileSync(repo.override, JSON.stringify({ policy: { rules } }));
+    const rejected = awb(repo.home, "install");
+    assert.equal(rejected.status, 1);
+    assert.match(rejected.stderr, issue);
+    const status = awb(repo.home, "status", "--json");
+    assert.match(JSON.parse(status.stdout).resolved_workers, issue);
+    assert.doesNotMatch(rejected.stderr + status.stdout + status.stderr, /private-local-marker/);
+    assert.equal(fs.readFileSync(compiledPath, "utf8"), compiledBytes);
+  }
 });
