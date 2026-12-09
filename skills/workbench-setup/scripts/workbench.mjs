@@ -20,6 +20,7 @@ import { CLAUDE_T3_SEND_MATCHER } from "./claude-hook-matchers.mjs";
 import { runDecide } from "./decide.mjs";
 import { runTriageReport, triageHelp } from "./prompt-triage.mjs";
 import { validateRules } from "./typed-rules.mjs";
+import { readPolicyExceptions } from "./policy-exceptions.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
@@ -157,13 +158,17 @@ function rulesFromPolicy(config) {
   return config.policy && has(config.policy, "rules") ? config.policy.rules : [];
 }
 
+function policyStateDirectory(home = os.homedir()) {
+  const root = process.env.AGENT_WORKBENCH_STATE_HOME || process.env.XDG_STATE_HOME;
+  return root ? path.join(root, "agent-workbench") : workbenchStateDir(home);
+}
+
 function recentDenialSummary(now = Date.now()) {
   const day = 24 * 60 * 60 * 1000;
   const cutoff = now - day;
   const today = new Date(now).toISOString().slice(0, 10);
   const yesterday = new Date(now - day).toISOString().slice(0, 10);
-  const root = process.env.AGENT_WORKBENCH_STATE_HOME || process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
-  const directory = path.join(root, "agent-workbench", "denials");
+  const directory = path.join(policyStateDirectory(), "denials");
   const groups = new Map();
   const lanes = new Map();
   let unlabeled = 0;
@@ -231,7 +236,7 @@ function recentDenialSummary(now = Date.now()) {
       const time = typeof entry?.time === "string" ? Date.parse(entry.time) : NaN;
       if (!Number.isFinite(time)) { incomplete = true; continue; }
       if (time < cutoff || time > now) continue;
-      if (entry?.decision === "would-deny") continue;
+      if (entry?.decision === "would-deny" || entry?.decision === "exception-used") continue;
       if (!isDict(entry) || typeof entry.rule !== "string" || !entry.rule.trim() || typeof entry.host !== "string" || !entry.host.trim()) {
         incomplete = true;
         continue;
@@ -2644,6 +2649,11 @@ export class Setup {
     catch (error) { codexHookStatus = { error: error.message }; }
     const latestRelease = json || internalSetup ? null : latestPublishedRelease();
     const { commit: rulesCommit, drift: rulesDrift } = this.policyRulesStatus(state, currentWorkers);
+    const exceptions = readPolicyExceptions(path.join(path.dirname(this.override), "exceptions.yml"), {
+      rules: bundle && workersStatus === "applied" ? rulesFromPolicy(bundle.base) : [],
+      stateDirectory: policyStateDirectory(this.home),
+      host: os.hostname(),
+    });
     const report = {
       installed_version: state.version, available_version: VERSION,
       installed_release: state.release ?? null, available_release: RELEASE,
@@ -2654,6 +2664,7 @@ export class Setup {
       resolved_workers: workersStatus,
       policy_rules_commit: rulesCommit,
       policy_rules_drift: rulesDrift,
+      ...(exceptions === undefined ? {} : { policy_exceptions: exceptions }),
       personal_package: { present: present(this.personal), applied_files: state.personal_files,
         ...(personalError ? { error: personalError } : {}) },
       personal: { commit: state.personal?.commit ?? null, manifest_sha256: state.personal?.manifest_sha256 ?? null, local_match: null },
@@ -2768,6 +2779,13 @@ export class Setup {
       for (const row of rows) {
         if (!verbose && row.state === "ok") continue;
         console.log(`${row.state}  ${row.name}: ${row.detail}${row.action ? `; ${row.action}` : ""}`);
+      }
+      for (const exception of report.policy_exceptions ?? []) {
+        const name = exception.id ?? (exception.entry ? `entry ${exception.entry}` : "exceptions.yml");
+        const detail = exception.reason ??
+          `rule ${JSON.stringify(exception.rule)}, host ${exception.host}${exception.thread === undefined ? "" : `, thread ${JSON.stringify(exception.thread)}`}, ` +
+          `${exception.remaining_uses} uses remaining, expires ${exception.expires_at}`;
+        console.log(`Policy exception ${name}: ${exception.status} (${detail})`);
       }
       const recent = recentDenialSummary();
       if (recent.total || recent.incomplete) {

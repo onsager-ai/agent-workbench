@@ -2104,6 +2104,56 @@ process.exitCode = ${exit};
     }
   });
 
+  test("status uses the same local exception states and ordering in text and JSON", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const stateRoot = path.join(f.temporary, "exception-state");
+    const stateEnv = { AGENT_WORKBENCH_STATE_HOME: stateRoot };
+    const json = () => JSON.parse(f.run("status", [], true, stateEnv).stdout);
+    const human = () => {
+      const result = spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status"], {
+        encoding: "utf8", env: { ...process.env, XDG_CONFIG_HOME: "", ...stateEnv },
+      });
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      return result.stdout;
+    };
+    assert.equal(Object.hasOwn(json(), "policy_exceptions"), false);
+    assert.doesNotMatch(human(), /Policy exception/);
+
+    const expires_at = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    const common = { rule: "chief-inbox", host: os.hostname(), uses: 1, expires_at,
+      approval: "https://github.com/example/project/pull/42#pullrequestreview-123" };
+    const exceptions = [
+      { ...common, id: "active" },
+      { ...common, id: "exhausted" },
+      { ...common, id: "host-scope", host: "other-host.invalid" },
+      { ...common, id: "thread-scope", thread: "mcp:launch:example" },
+      { ...common, id: "expired", host: "other-host.invalid", expires_at: "2020-01-01T00:00:00Z" },
+      { ...common, id: "broken-claims", expires_at: "2020-01-01T00:00:00Z" },
+      { ...common, id: "bad-uses", uses: 0 },
+    ];
+    const file = path.join(path.dirname(f.overridePath), "exceptions.yml");
+    f.write(file, JSON.stringify({ version: 1, exceptions }));
+    const claims = path.join(stateRoot, "agent-workbench", "exception-claims", "v1");
+    fs.mkdirSync(path.join(claims, "exhausted", "1"), { recursive: true });
+    f.write(path.join(claims, "broken-claims"), "");
+    const expected = [
+      ["broken-claims", "invalid"], ["bad-uses", "invalid"], ["expired", "expired"],
+      ["host-scope", "scope-mismatched"], ["thread-scope", "scope-mismatched"],
+      ["exhausted", "exhausted"], ["active", "active"],
+    ];
+    const rows = json().policy_exceptions;
+    assert.deepEqual(rows.map(({ id, status }) => [id, status]), expected);
+    assert.equal(rows.at(-2).remaining_uses, 0);
+    assert.equal(rows.at(-1).remaining_uses, 1);
+    const text = human();
+    assert.deepEqual([...text.matchAll(/^Policy exception ([a-z-]+): ([a-z-]+)/gm)].map(([, id, status]) => [id, status]), expected);
+    assert.doesNotMatch(text, /pullrequestreview/);
+    assert.equal(fs.readFileSync(file, "utf8"), JSON.stringify({ version: 1, exceptions }));
+    assert.deepEqual(fs.readdirSync(path.join(claims, "exhausted")), ["1"]);
+  });
+
   test("human status totals past-day denials and shows breakdown only when verbose", () => {
     const f = new Fixture();
     f.run("install");
@@ -2114,6 +2164,8 @@ process.exitCode = ${exit};
       { time: new Date(now - 23 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "protect-main", lane: "lane-one", reason: "private reason", transcript: "private transcript" },
       { time: new Date(now - 2 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "protect-main", lane: "lane-two" },
       { time: new Date(now - 60 * 60 * 1000).toISOString(), host: "claude", rule: "protect-main", config: "private config" },
+      { time: new Date(now - 60 * 1000).toISOString(), host: "codex", rule: "waived-rule", decision: "exception-used", origin: "user", scope: "host" },
+      { time: new Date(now - 60 * 1000).toISOString(), host: "codex", rule: "observed-rule", decision: "would-deny", origin: "repository", scope: "repository" },
       { time: new Date(now - 25 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "too-old" },
       { time: new Date(now + 60 * 1000).toISOString(), host: "codex", rule: "future" },
     ];
@@ -2136,7 +2188,7 @@ process.exitCode = ${exit};
     assert.match(verbose.stdout, /lane lane-one: 1 denial/);
     assert.match(verbose.stdout, /lane lane-two: 1 denial/);
     assert.match(verbose.stdout, /unlabeled lane: 1 denial/);
-    assert.doesNotMatch(verbose.stdout, /too-old|future|private reason|private transcript|private config/);
+    assert.doesNotMatch(verbose.stdout, /too-old|future|waived-rule|observed-rule|private reason|private transcript|private config/);
     const json = JSON.parse(f.run("status", [], true, { AGENT_WORKBENCH_STATE_HOME: stateRoot }).stdout);
     assert.equal(Object.hasOwn(json, "recent_denials"), false);
   });
