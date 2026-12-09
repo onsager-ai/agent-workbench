@@ -118,11 +118,12 @@ function normalizeLayers(layers) {
     "rule layers must be a record with only distributed, personal, and repository keys");
 
   return layerNames.map((layer) => {
-    const input = Object.hasOwn(inputLayers, layer)
-      ? normalizeRecord(inputLayers[layer], ["rules", "locations"],
-        `${layer} layer must be a record with only rules and locations keys`)
-      : {};
-    const { rules: inputRules = [], locations: inputLocations = [] } = input;
+    if (!Object.hasOwn(inputLayers, layer)) return { layer, rules: [], locations: [] };
+    const layerFields = ["rules", "locations"];
+    const input = normalizeRecord(inputLayers[layer], layerFields,
+      `${layer} layer must be a record with only rules and locations keys`);
+    if (!hasFields(input, layerFields)) throw new TypeError(`${layer} layer requires both rules and locations arrays`);
+    const { rules: inputRules, locations: inputLocations } = input;
     const fields = layer === "repository" ? ["id", "decide"] : ["id", "action", "when", "decide", "reason"];
     const ruleLabel = layer === "repository" ? "repository rule" : "rule";
     const rules = normalizeList(inputRules, `${ruleLabel}s must be a list`).map((inputRule, index) => {
@@ -159,10 +160,17 @@ function normalizeLayers(layers) {
   });
 }
 
+function freezeComposedResult(value) {
+  for (const child of Object.values(value)) {
+    if (child !== null && typeof child === "object") freezeComposedResult(child);
+  }
+  return Object.freeze(value);
+}
+
 // Each rule needs an index-aligned { file, line, column } location.
 // Provenance is keyed by ID, with shadowed entries newest first.
 export function composeRules(layers = {}) {
-  const entries = normalizeLayers(layers);
+  const entries = structuredClone(normalizeLayers(layers));
   const effective = new Map();
   for (const { layer, rules, locations } of entries) {
     for (const [index, rule] of rules.entries()) {
@@ -188,11 +196,11 @@ export function composeRules(layers = {}) {
       });
     }
   }
-  return {
-    distributedRules: [...entries[0].rules],
+  return freezeComposedResult({
+    distributedRules: structuredClone(entries[0].rules),
     rules: [...effective.values()].map(({ rule }) => rule),
     provenance: Object.fromEntries([...effective].map(([id, { origin, shadowed }]) => [id, { origin, shadowed }])),
-  };
+  });
 }
 
 // Omit unavailable facts. Return all full matches at the winning strictness,
