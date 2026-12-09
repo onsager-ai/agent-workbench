@@ -2659,9 +2659,11 @@ export class Setup {
         // Missing or invalid installed policy leaves no rule eligible for an exception.
       }
     }
+    const exceptionStateRoot = [process.env.AGENT_WORKBENCH_STATE_HOME, process.env.XDG_STATE_HOME]
+      .find((root) => root && path.isAbsolute(root));
     const exceptions = readPolicyExceptions(path.join(path.dirname(this.override), "exceptions.yml"), {
       rules: installedRules,
-      stateDirectory: policyStateDirectory(this.home),
+      stateDirectory: exceptionStateRoot ? path.join(exceptionStateRoot, "agent-workbench") : workbenchStateDir(this.home),
       host: os.hostname(),
     });
     const report = {

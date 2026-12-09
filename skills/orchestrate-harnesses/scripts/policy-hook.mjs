@@ -25,6 +25,7 @@ const POLLING = "Blocking GitHub waits are disabled. Use watch_pull_request for 
   "for status or logs (see orchestrate-harnesses' GitHub API budget section).";
 const SLEEP_LOOP = "Sleep loops are disabled. Use t3_background_wait or Monitor.";
 const CI_DOWNLOAD = "Artifact downloads write files. Send this step to the branch Worker.";
+const EXCEPTION_WRITE_REASON = "Agent tools cannot change the AWB exception configuration or claims.";
 const ONE_SHOT_CALL = /^[ \t]*agent-workbench[ \t]+ops[ \t]+run-once[ \t]+([a-z][a-z0-9-]{0,63})[ \t]*(?![\s\S])/;
 const ONE_SHOT_LAUNCHERS = new Set(["agent-workbench", "awb", "workbench.mjs", "workbench.py", "awb.mjs"]);
 const ONE_SHOT_MENTION = /\b(?:agent-workbench|awb|workbench\.(?:mjs|py))\b[\s\S]*\brun-once\b/;
@@ -41,6 +42,7 @@ const RULE = {
   readOnlyWorker: "read-only-worker", workerSecret: "worker-secret", prWatchTarget: "pr-watch-target", workerAutomation: "worker-automation",
   workerEnvironmentLink: "worker-environment-link",
   unknownAutomation: "unknown-automation", oneShotJob: "one-shot-job", oneShotState: "one-shot-state", policyError: "policy-error",
+  exceptionState: "exception-state",
   chiefInbox: "chief-inbox", workerSendMode: "worker-send-mode",
   deferredSendInput: "deferred-send-input",
   antigravityAskQuestion: "antigravity-ask-question",
@@ -1894,14 +1896,16 @@ function resolveJobPath(file, cwd = process.cwd()) {
   }
 }
 
-function protectedJobPath(workers) {
+function protectedPolicyPaths(workers) {
   const realHome = path.resolve(os.homedir());
   const statePath = path.join(".local", "state", "agent-workbench");
   const installedWorkers = workers && path.resolve(workers);
   const selectedHome = installedWorkers && path.resolve(path.dirname(installedWorkers), "../../..");
   const home = selectedHome && path.relative(path.join(selectedHome, statePath, "workers.json"), installedWorkers) === ""
     ? selectedHome : realHome;
-  const config = path.relative(home, realHome) === "" && process.env.XDG_CONFIG_HOME;
+  const xdg = process.env.XDG_CONFIG_HOME;
+  const defaultConfig = path.join(home, ".config", "agent-workbench");
+  const customConfig = xdg && path.isAbsolute(xdg) ? path.join(xdg, "agent-workbench") : null;
   const installed = path.join(home, statePath);
   const skills = path.join(home, ".agents/skills");
   let personalPaths;
@@ -1917,16 +1921,34 @@ function protectedJobPath(workers) {
       .flatMap(({ name }) => ["workers.yml", "workers.d", "automations.yml", "automations.d"]
         .map((file) => path.join(skills, name, file)));
   }
-  const paths = [workers, path.join(installed, "workers.json"), path.join(installed, "one-shot-claims"),
-    path.join(skills, "orchestrate-harnesses/workers.yml"), ...personalPaths,
-    path.join(home, ".config/agent-workbench/operator.json"),
-    path.join(home, ".config/agent-workbench/workers.yml"),
-    config && path.isAbsolute(config) ? path.join(config, "agent-workbench/workers.yml") : null,
-  ].filter(Boolean).flatMap((file) => [path.resolve(file), resolveJobPath(file)]).filter(Boolean);
+  return {
+    jobs: matchProtectedPaths([workers, path.join(installed, "workers.json"), path.join(installed, "one-shot-claims"),
+      path.join(skills, "orchestrate-harnesses/workers.yml"), ...personalPaths,
+      path.join(defaultConfig, "operator.json"), path.join(defaultConfig, "workers.yml"),
+      path.relative(home, realHome) === "" && customConfig && path.join(customConfig, "workers.yml")]),
+    exceptions: matchProtectedPaths([
+      path.join(defaultConfig, "exceptions.yml"),
+      customConfig && path.join(customConfig, "exceptions.yml"),
+      path.join(installed, "exception-claims"),
+      ...[process.env.XDG_STATE_HOME, process.env.AGENT_WORKBENCH_STATE_HOME]
+        .filter((root) => root && path.isAbsolute(root))
+        .map((root) => path.join(root, "agent-workbench", "exception-claims")),
+    ]),
+  };
+}
+
+function protectedPathKey(file) {
+  return windows || process.platform === "darwin" ? file.normalize("NFC").toLowerCase() : file;
+}
+
+function matchProtectedPaths(files) {
+  const paths = files.filter(Boolean).flatMap((file) => [path.resolve(file), resolveJobPath(file)])
+    .filter(Boolean).map(protectedPathKey);
   return (file, cwd, includeAncestor = false) => {
     if (typeof file !== "string" || !file || file.includes("\0")) return false;
     const expanded = expandHome(file);
-    return [path.resolve(cwd, expanded), resolveJobPath(expanded, cwd)].some((target) => target && paths.some((entry) => {
+    const targets = [path.resolve(cwd, expanded), resolveJobPath(expanded, cwd)].filter(Boolean).map(protectedPathKey);
+    return targets.some((target) => paths.some((entry) => {
       if (containsPath(entry, target) || (includeAncestor && containsPath(target, entry))) return true;
       if (!/[*?\[{]/.test(target)) return false;
       // Check a literal glob against protected names without expanding directories.
@@ -1939,7 +1961,23 @@ function protectedJobPath(workers) {
 }
 
 const FILE_MUTATIONS = new Set(["chmod", "chown", "chgrp", "mkdir", "mv", "rm", "rmdir", "tee", "touch", "truncate", "unlink"]);
-function shellWritesJobPath(command, cwd, isProtected, nativeWindows = false) {
+function literalFileCopyDestination(args, cwd) {
+  if (args.length !== 2 || args.some((arg) => arg.startsWith("-") || /[*?\[\]{}$\x60%\r\n]/.test(arg))) return null;
+  const [source, directory] = args.map((arg) => {
+    const file = expandHome(arg);
+    return path.isAbsolute(file) ? file : cwd + path.sep + file;
+  });
+  try {
+    if (fs.statSync(source).isFile() && fs.statSync(directory).isDirectory()) {
+      return directory + path.sep + path.basename(source);
+    }
+  } catch {
+    // Keep the directory-level check if the actual destination cannot be determined.
+  }
+  return null;
+}
+
+function shellWritesProtectedPath(command, cwd, isProtected, nativeWindows = false, exactCopy = false) {
   try {
     const directories = new Set([cwd]);
     for (const words of shellCommands(command, nativeWindows)) {
@@ -1953,7 +1991,7 @@ function shellWritesJobPath(command, cwd, isProtected, nativeWindows = false) {
         directories.add(cwd);
       }
       const body = literalShellBody(statement);
-      if (body && shellWritesJobPath(body, here, isProtected)) return true;
+      if (body && shellWritesProtectedPath(body, here, isProtected, false, exactCopy)) return true;
       if (["cp", "install", "ln"].includes(name)) {
         const directoryFlag = args.findIndex((arg) => /^(?:-t|--target-directory)(?:=|$)/.test(arg));
         let destination = args.at(-1);
@@ -1961,7 +1999,10 @@ function shellWritesJobPath(command, cwd, isProtected, nativeWindows = false) {
           const equals = args[directoryFlag].indexOf("=");
           destination = equals === -1 ? args[directoryFlag + 1] : args[directoryFlag].slice(equals + 1);
         }
-        if (isProtected(destination, here, true)) return true;
+        if (isProtected(destination, here, true)) {
+          const copy = exactCopy && name === "cp" ? literalFileCopyDestination(args, here) : null;
+          if (!copy || isProtected(copy, here, true)) return true;
+        }
       } else if (FILE_MUTATIONS.has(name) || (name === "sed" && args.some((arg) => /^(-i|--in-place)/.test(arg)))) {
         if (args.some((file) => !file.startsWith("-") && isProtected(file, here, ["mv", "rm", "rmdir"].includes(name)))) return true;
       }
@@ -2173,7 +2214,9 @@ function sharePathDenial({ operation, source, destination }, cwd, manager, worke
     const id = defaultGet ? shareId(source) : undefined;
     if (defaultGet && !id) return invalidPath;
     const filename = defaultGet ? path.join(shareDownloadRoot(home, manager), id) : path.resolve(workingDirectory, destination);
-    if (protectedJobPath(workers)(filename, workingDirectory)) {
+    const { jobs, exceptions } = protectedPolicyPaths(workers);
+    if (exceptions(filename, workingDirectory)) return [EXCEPTION_WRITE_REASON, RULE.exceptionState];
+    if (jobs(filename, workingDirectory)) {
       return ["Share downloads cannot change the installed one-shot job policy, registry, or claims.", RULE.oneShotState];
     }
     const root = defaultGet ? path.dirname(filename) : shareDownloadRoot(home);
@@ -2685,14 +2728,20 @@ async function main() {
       emitPreToolUse("deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker);
       return;
     }
-    let jobPathMatcher;
-    const isJobPath = (...values) => (jobPathMatcher ??= protectedJobPath(workers))(...values);
-    const protectedWrite = isPatch
-      ? patchPaths(typeof args === "string" ? args : shellInput.command)?.some((file) => isJobPath(file, callCwd))
-      : isEdit ? [shellInput.file_path, shellInput.notebook_path, shellInput.TargetFile, shellInput.Path, shellInput.path]
-        .some((file) => isJobPath(file, callCwd, true))
-        : shellTool && shellWritesJobPath(shellCommand, callCwd, isJobPath, nativeWindowsShell);
-    if (protectedWrite && (workerContext || !mainLoop ||
+    let protectedPaths;
+    const writesProtectedPath = (kind) => {
+      const matches = (...values) => (protectedPaths ??= protectedPolicyPaths(workers))[kind](...values);
+      return isPatch
+        ? patchPaths(typeof args === "string" ? args : shellInput.command)?.some((file) => matches(file, callCwd))
+        : isEdit ? [shellInput.file_path, shellInput.notebook_path, shellInput.TargetFile, shellInput.Path, shellInput.path]
+          .some((file) => matches(file, callCwd, true))
+          : shellTool && shellWritesProtectedPath(shellCommand, callCwd, matches, nativeWindowsShell, kind === "exceptions");
+    };
+    if (writesProtectedPath("exceptions")) {
+      emitPreToolUse("deny", EXCEPTION_WRITE_REASON, RULE.exceptionState);
+      return;
+    }
+    if (writesProtectedPath("jobs") && (workerContext || !mainLoop ||
         (agyThread ?? await t3Thread(process.env.T3CODE_THREAD_ID?.trim()))?.relationship === "subagent")) {
       emitPreToolUse("deny", "Workers cannot change the installed one-shot job policy, registry, or claims.", RULE.oneShotState);
       return;
