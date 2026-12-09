@@ -256,6 +256,96 @@ test("composition validates provenance even for equal decisions", () => {
   }
 });
 
+test("composition rejects hidden fields that would disappear when copying rules and locations", () => {
+  const hidden = (record, field) => Object.defineProperty(record, field, { enumerable: false });
+  const location = { file: "base.yml", line: 4, column: 7 };
+  const withoutReason = { ...routine };
+  delete withoutReason.reason;
+  for (const [rule, origin, error] of [
+    [routine, hidden({ ...location }, "column"), /invalid distributed rule location/],
+    [hidden({ ...routine }, "reason"), location, /invalid rule/],
+    [withoutReason, location, /invalid rule/],
+    [{ ...routine, reason: " " }, location, /invalid rule/],
+    [{ ...routine, when: hidden({ ...routine.when }, "intakeEnabled") }, location, /nonempty mapping/],
+    [{ ...routine, when: { messageKind: hidden(["status"], "0") } }, location, /invalid condition value/],
+  ]) {
+    assert.throws(() => composeRules({ distributed: { rules: [rule], locations: [origin] } }), error);
+  }
+});
+
+test("composition rejects invalid facts and malformed choice lists", () => {
+  for (const [when, error] of [
+    [{ scheduleOperation: "create" }, /unknown condition fact/],
+    [{ messageKind: ["unknown"] }, /invalid condition value/],
+    [{ messageKind: Array(1) }, /invalid condition value/],
+    [{ messageKind: Object.assign(Array(1), { extra: "status" }) }, /invalid condition value/],
+  ]) {
+    assert.throws(() => composeRules({
+      distributed: locatedRules("base.yml", [{ ...routine, when }]),
+    }), error);
+  }
+});
+
+test("composition rejects accessors without invoking them", () => {
+  const accessor = (record, field) => Object.defineProperty(record, field, {
+    enumerable: true,
+    get() { assert.fail(`read accessor ${field}`); },
+  });
+  const distributed = locatedRules("base.yml", [ask]);
+  const repository = locatedRules(".awb.yml", [{ id: ask.id, decide: "deny" }]);
+  for (const [layers, error] of [
+    [accessor({ distributed }, "distributed"), /rule layers must be a record/],
+    [{ distributed: accessor({ ...distributed }, "rules") }, /distributed layer must be a record/],
+    [{ distributed: accessor({ ...distributed }, "locations") }, /distributed layer must be a record/],
+    [{ distributed: { ...distributed, rules: accessor([ask], "0") } }, /rules must be a list/],
+    [{ distributed: locatedRules("base.yml", [accessor({ ...ask }, "reason")]) }, /invalid rule/],
+    [{ distributed: locatedRules("base.yml", [accessor({ ...ask }, "when")]) }, /invalid rule/],
+    [{ distributed: locatedRules("base.yml", [{ ...ask, when: accessor({ ...ask.when }, "intakeEnabled") }]) },
+      /nonempty mapping/],
+    [{ distributed: locatedRules("base.yml", [{ ...ask, when: { messageKind: accessor(["status"], "0") } }]) },
+      /invalid condition value/],
+    [{ distributed: { ...distributed, locations: accessor([...distributed.locations], "0") } },
+      /invalid distributed rule location/],
+    [{ distributed: { ...distributed, locations: [accessor({ ...distributed.locations[0] }, "column")] } },
+      /invalid distributed rule location/],
+    [{ distributed, repository: { ...repository, rules: [accessor({ ...repository.rules[0] }, "decide")] } },
+      /invalid repository rule/],
+  ]) {
+    assert.throws(() => composeRules(layers), error);
+  }
+});
+
+test("composition and evaluation use the captured data rather than reading foreign properties", () => {
+  const descriptorsOnly = (value) => new Proxy(value, {
+    get(_, key) { assert.fail(`read foreign property ${String(key)}`); },
+  });
+  const choices = ["status"];
+  const when = { intakeEnabled: true, messageKind: descriptorsOnly(choices) };
+  const rule = { ...ask, when: descriptorsOnly(when) };
+  const location = { file: "base.yml", line: 4, column: 7 };
+  const distributed = descriptorsOnly({
+    rules: descriptorsOnly([descriptorsOnly(rule)]),
+    locations: descriptorsOnly([descriptorsOnly(location)]),
+  });
+  const composed = composeRules(descriptorsOnly({ distributed }));
+  choices[0] = "eta";
+  when.intakeEnabled = false;
+  rule.reason = "Changed after composition.";
+  location.column = 99;
+
+  const original = { ...ask, when: { intakeEnabled: true, messageKind: ["status"] } };
+  assert.deepEqual(composed.distributedRules, [original]);
+  assert.deepEqual(composed.rules, [original]);
+  assert.deepEqual(evaluateRules(composed.rules, send, routineFacts), {
+    decision: "ask",
+    matches: [{ id: ask.id, reason: ask.reason }],
+  });
+  assert.deepEqual(composed.provenance[ask.id], {
+    origin: { layer: "distributed", file: "base.yml", line: 4, column: 7 },
+    shadowed: [],
+  });
+});
+
 test("the strictest full match wins and allow always leaves the guard in charge", () => {
   for (const [rules, winner] of [[[routine, ask, allow], routine], [[ask, allow], ask], [[allow], allow]]) {
     const expected = { decision: winner.decide, matches: [{ id: winner.id, reason: winner.reason }] };

@@ -87,36 +87,82 @@ function validateRepositoryRules(rules) {
   }
 }
 
-// Each rule needs an index-aligned { file, line, column } location.
-// Provenance is keyed by ID, with shadowed entries newest first.
-export function composeRules(layers = {}) {
-  const layerNames = ["distributed", "personal", "repository"];
-  if (!isRecord(layers) || Reflect.ownKeys(layers).some((key) => !layerNames.includes(key))) {
-    throw new TypeError("rule layers must be a record with only distributed, personal, and repository keys");
-  }
+function dataValue(descriptor, error) {
+  if (!descriptor?.enumerable || !Object.hasOwn(descriptor, "value")) throw new TypeError(error);
+  return descriptor.value;
+}
 
-  const entries = layerNames.map((layer) => {
-    const input = Object.hasOwn(layers, layer) ? layers[layer] : {};
-    if (!isRecord(input) || Reflect.ownKeys(input).some((key) => !["rules", "locations"].includes(key))) {
-      throw new TypeError(`${layer} layer must be a record with only rules and locations keys`);
-    }
-    const { rules = [], locations = [] } = input;
+function normalizeRecord(value, fields, error) {
+  if (!isRecord(value)) throw new TypeError(error);
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  return Object.fromEntries(Reflect.ownKeys(descriptors).map((key) => {
+    if (fields && !fields.includes(key)) throw new TypeError(error);
+    return [key, dataValue(descriptors[key], error)];
+  }));
+}
+
+function normalizeList(value, error, entryError = error) {
+  if (!Array.isArray(value)) throw new TypeError(error);
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  // Array length is intrinsic and non-enumerable. Every other key must be a list entry.
+  const length = descriptors.length?.value;
+  if (length !== Reflect.ownKeys(descriptors).length - 1) throw new TypeError(entryError);
+  return Array.from({ length }, (_, index) =>
+    dataValue(Object.getOwnPropertyDescriptor(descriptors, index)?.value, entryError));
+}
+
+function normalizeLayers(layers) {
+  // Read foreign properties through descriptors once. Validation and composition use the captured data.
+  const layerNames = ["distributed", "personal", "repository"];
+  const inputLayers = normalizeRecord(layers, layerNames,
+    "rule layers must be a record with only distributed, personal, and repository keys");
+
+  return layerNames.map((layer) => {
+    const input = Object.hasOwn(inputLayers, layer)
+      ? normalizeRecord(inputLayers[layer], ["rules", "locations"],
+        `${layer} layer must be a record with only rules and locations keys`)
+      : {};
+    const { rules: inputRules = [], locations: inputLocations = [] } = input;
+    const fields = layer === "repository" ? ["id", "decide"] : ["id", "action", "when", "decide", "reason"];
+    const ruleLabel = layer === "repository" ? "repository rule" : "rule";
+    const rules = normalizeList(inputRules, `${ruleLabel}s must be a list`).map((inputRule, index) => {
+      const rule = normalizeRecord(inputRule, fields,
+        `invalid ${ruleLabel} at index ${index}: expected ${fields.join(", ")}`);
+      if (layer !== "repository" && Object.hasOwn(rule, "when")) {
+        rule.when = normalizeRecord(rule.when, null, `invalid ${ruleLabel} when: expected a nonempty mapping`);
+        for (const fact of Reflect.ownKeys(rule.when)) {
+          if (Array.isArray(rule.when[fact])) {
+            rule.when[fact] = normalizeList(rule.when[fact],
+              `invalid condition value for ${String(fact)}`);
+          }
+        }
+      }
+      return rule;
+    });
     if (layer === "repository") validateRepositoryRules(rules);
     else validateRules(rules);
 
-    if (!Array.isArray(locations) || locations.length !== rules.length) {
-      throw new TypeError(`${layer} locations must have one entry per rule`);
-    }
-    for (const location of locations) {
+    const locationsError = `${layer} locations must have one entry per rule`;
+    const locationError = `invalid ${layer} rule location: expected file and positive line and column`;
+    const locationList = normalizeList(inputLocations, locationsError, locationError);
+    if (locationList.length !== rules.length) throw new TypeError(locationsError);
+    const locations = locationList.map((inputLocation) => {
+      const location = normalizeRecord(inputLocation, ["file", "line", "column"], locationError);
       if (!hasFields(location, ["file", "line", "column"]) || !isNonemptyString(location.file) ||
           !Number.isSafeInteger(location.line) || location.line < 1 ||
           !Number.isSafeInteger(location.column) || location.column < 1) {
-        throw new TypeError(`invalid ${layer} rule location: expected file and positive line and column`);
+        throw new TypeError(locationError);
       }
-    }
+      return location;
+    });
     return { layer, rules, locations };
   });
+}
 
+// Each rule needs an index-aligned { file, line, column } location.
+// Provenance is keyed by ID, with shadowed entries newest first.
+export function composeRules(layers = {}) {
+  const entries = normalizeLayers(layers);
   const effective = new Map();
   for (const { layer, rules, locations } of entries) {
     for (const [index, rule] of rules.entries()) {
