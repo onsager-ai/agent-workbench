@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { denialLane, denialModel } from "./denial-metadata.mjs";
 import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
@@ -2302,6 +2303,28 @@ function emit(value) {
   process.stdout.write(JSON.stringify(value) + "\n");
 }
 
+function copilotPreToolUse() {
+  try {
+    const event = JSON.parse(fs.readFileSync(0, "utf8"));
+    if (!isDict(event)) throw new TypeError();
+    const claudeFormat = event.hook_event_name === "PreToolUse";
+    const tool = claudeFormat ? event.tool_name : event.toolName;
+    if (typeof tool !== "string" || !tool) throw new TypeError();
+    if (!(claudeFormat ? ["Bash"] : ["bash", "powershell"]).includes(tool)) return;
+
+    const rawArgs = claudeFormat ? event.tool_input : event.toolArgs;
+    const args = typeof rawArgs === "string" ? JSON.parse(rawArgs) : rawArgs;
+    if (!isDict(args) || typeof args.command !== "string" || !args.command.trim() ||
+        typeof event.cwd !== "string" || !event.cwd) throw new TypeError();
+    const reason = protectedBranchGit(args.command, event, tool === "powershell" || (claudeFormat && windows));
+    // No output leaves the tool in Copilot's normal permission flow.
+    if (reason) emit({ permissionDecision: "deny", permissionDecisionReason: reason });
+  } catch {
+    console.error("agent-workbench: Could not evaluate the Copilot preToolUse shell event.");
+    process.exitCode = 2;
+  }
+}
+
 async function shouldBlockQuestion(text, classifier) {
   if (!text) return false;
   if (!classifier) return endsWithUserQuestion(text);
@@ -2339,8 +2362,20 @@ async function shouldBlockQuestion(text, classifier) {
 }
 
 async function main() {
-  const workers = workersArgument(process.argv.slice(2));
-  const host = hostArgument(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const host = hostArgument(argv);
+  if (host === "copilot") {
+    if (argv.includes("--print-config")) {
+      emit({ version: 1, hooks: { preToolUse: [{
+        type: "command",
+        matcher: "bash|powershell",
+        exec: process.execPath,
+        args: [fileURLToPath(import.meta.url), "--host", "copilot"],
+      }] } });
+    } else copilotPreToolUse();
+    return;
+  }
+  const workers = workersArgument(argv);
   const codex = host === "codex";
   const agy = host === "antigravity";
   let event;
