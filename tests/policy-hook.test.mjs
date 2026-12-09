@@ -751,6 +751,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     "ostrom checkpoint list --lane awb",
     `ostrom checkpoint show ${["chk", "a0000007"].join("_")} --json`,
   ];
+  const checkpointOwnerLine = "Tolmap: smoother zoom on phones, speed not yet verified.";
+  const checkpointWithComma = `ostrom checkpoint add --owner-line '${checkpointOwnerLine}'`;
   const rejectedCheckpointCommands = [
     "ostrom checkpoint list && pwd",
     "ostrom checkpoint list | cat",
@@ -3499,14 +3501,16 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         `printf x > ${shellQuote(operator)}`,
         `printf '{}\\n' > ${shellQuote(workers)}`, `tee ${shellQuote(workers)}`, `cp tmp ${shellQuote(workers)}`,
         "rm -rf ~/.local/state/agent-workbench/one-shot-claims/example-once",
-        "rm -rf ~/.local/state/agent-workbench/*",
-        `mv ${shellQuote(state)} old-state`, `cd ${shellQuote(personal)} && sed -i 's/x/y/' workers.yml`,
+        `cd ${shellQuote(personal)} && sed -i 's/x/y/' workers.yml`,
         `cd ${shellQuote(personal)} && printf x > workers.yml`, `cp -t ${shellQuote(personal)} workers.yml`,
         `cd ${shellQuote(personal)} && printf x > workers.d/example.yml`,
         `cd ${shellQuote(personal)} && rm automations.d/*.yml`,
         `mv ${shellQuote(path.join(personal, "workers.d"))} old-fragments`,
         `bash -c ${shellQuote(`rm -rf ${shellQuote(claims)}`)}`,
       ]) assert.match(shell(command).reason, expected, command);
+      for (const command of ["rm -rf ~/.local/state/agent-workbench/*", `mv ${shellQuote(state)} old-state`]) {
+        assert.match(shell(command).reason, /cannot change the AWB exception configuration or claims/, command);
+      }
       for (const command of [`cat ${shellQuote(workers)}`, `cp ${shellQuote(workers)} /tmp/worker-snapshot`,
         `cat ${shellQuote(path.join(personal, "automations.d/example.yml"))}`,
         `touch ${shellQuote(path.join(personal, "workers.docs/example.yml"))}`, "touch notes.md"]) {
@@ -3533,6 +3537,103 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(shell(`cd ${shellQuote(personal)} && rm automations.d/*.yml`).reason, expected);
     });
 
+    test("Workers can read exception files but cannot write any known exception or claims path", () => {
+      const home = path.join(directory, "home");
+      const customConfig = path.join(directory, "xdg-config");
+      const customState = path.join(directory, "xdg-state");
+      const overrideState = path.join(directory, "awb-state");
+      const notes = path.join(home, "notes.txt");
+      const redirectedState = path.join(customState, "agent-workbench");
+      const redirectedClaims = path.join(redirectedState, "exception-claims");
+      fs.mkdirSync(home, { recursive: true });
+      fs.mkdirSync(redirectedClaims, { recursive: true });
+      fs.writeFileSync(notes, "notes");
+      const workerEnv = { ...env, HOME: home, USERPROFILE: home, T3CODE_THREAD_ID: writer };
+      const expected = /cannot change the AWB exception configuration or claims/;
+      for (const [config, state, override, configRoot, stateRoot] of [
+        ["", "", "", path.join(home, ".config"), path.join(home, ".local", "state")],
+        [customConfig, customState, "", customConfig, customState],
+        [customConfig, customState, overrideState, customConfig, overrideState],
+        ["relative-config", "relative-state", "relative-awb-state", path.join(home, ".config"), path.join(home, ".local", "state")],
+      ]) {
+        const hookEnv = { ...workerEnv, XDG_CONFIG_HOME: config, XDG_STATE_HOME: state, AGENT_WORKBENCH_STATE_HOME: override };
+        const exceptions = path.join(configRoot, "agent-workbench", "exceptions.yml");
+        const claims = path.join(stateRoot, "agent-workbench", "exception-claims");
+        const claim = path.join(claims, "v1", "sample", "1");
+        const shell = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine, Cwd: home } }, hookEnv);
+        for (const command of [
+          `printf x > ${shellQuote(exceptions)}`, `mkdir -p ${shellQuote(claim)}`, `rm -rf ${shellQuote(claims)}`,
+        ]) assert.match(shell(command).reason, expected, command);
+        for (const target of [exceptions, claim]) {
+          assert.match(antigravity(edit("write_to_file", target), hookEnv).reason, expected, target);
+        }
+        assert.deepEqual(shell(`cat ${shellQuote(exceptions)}`), { decision: "allow" });
+        assert.deepEqual(shell(`ls ${shellQuote(claims)}`), { decision: "allow" });
+        assert.deepEqual(shell("touch exceptions.yml"), { decision: "allow" });
+        assert.deepEqual(shell(`touch ${shellQuote(claims + "-notes")}`), { decision: "allow" });
+        if (state === customState) {
+          assert.deepEqual(shell(`cp ${shellQuote(notes)} ${shellQuote(redirectedState)}`), { decision: "allow" });
+          assert.match(shell(`cp ${shellQuote(notes)} ${shellQuote(redirectedClaims)}`).reason, expected);
+        }
+        const candidates = [
+          path.join(home, ".config", "agent-workbench", "exceptions.yml"),
+          path.join(home, ".local", "state", "agent-workbench", "exception-claims"),
+          path.isAbsolute(config) && path.join(config, "agent-workbench", "exceptions.yml"),
+          ...[state, override].filter((root) => path.isAbsolute(root))
+            .map((root) => path.join(root, "agent-workbench", "exception-claims")),
+        ].filter(Boolean);
+        for (const target of candidates) {
+          assert.match(shell(`touch ${shellQuote(target)}`).reason, expected, target);
+        }
+        if (state === "relative-state") {
+          for (const target of ["relative-config/agent-workbench/exceptions.yml",
+            "relative-state/agent-workbench/exception-claims", "relative-awb-state/agent-workbench/exception-claims"]) {
+            assert.deepEqual(shell(`touch ${shellQuote(path.join(home, target))}`), { decision: "allow" });
+          }
+        }
+      }
+    });
+
+    test("protected destinations compare case and Unicode spelling by platform", () => {
+      const home = path.join(directory, "home");
+      const config = path.join(directory, "Caf\u00e9");
+      const state = path.join(directory, "xdg-state");
+      const stateDestination = path.join(state, "agent-workbench");
+      fs.mkdirSync(stateDestination, { recursive: true });
+      fs.writeFileSync(path.join(directory, "EXCEPTION-CLAIMS"), "claims");
+      fs.writeFileSync(path.join(directory, "notes.txt"), "notes");
+      const hookEnv = { ...env, HOME: home, USERPROFILE: home, T3CODE_THREAD_ID: writer,
+        XDG_CONFIG_HOME: config, XDG_STATE_HOME: state, AGENT_WORKBENCH_STATE_HOME: "" };
+      const shell = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine, Cwd: directory } }, hookEnv);
+      const exceptionDenial = /cannot change the AWB exception configuration or claims/;
+      const jobDenial = /cannot change the installed one-shot job policy/;
+      const configAlias = path.join(directory, "CAFE\u0301", "AGENT-WORKBENCH", "EXCEPTIONS.YML");
+      const editException = antigravity(edit("write_to_file", configAlias), hookEnv);
+      const jobGlob = shell(`rm -rf ${shellQuote(path.join(home, ".local/state/agent-workbench/ONE-SHOT-CLAIM*"))}`);
+      const copy = shell("cp EXCEPTION-CLAIMS xdg-state/agent-workbench");
+      if (windows || process.platform === "darwin") {
+        assert.match(editException.reason, exceptionDenial);
+        assert.match(jobGlob.reason, jobDenial);
+        assert.match(copy.reason, exceptionDenial);
+      } else {
+        for (const result of [editException, jobGlob, copy]) assert.deepEqual(result, { decision: "allow" });
+      }
+      assert.deepEqual(shell("cp notes.txt xdg-state/agent-workbench"), { decision: "allow" });
+    });
+
+    test("Manager work approval does not authorize edits to exception files", () => {
+      const config = path.join(directory, "xdg-config");
+      const managerEnv = { ...env, XDG_CONFIG_HOME: config };
+      const exceptions = path.join(config, "agent-workbench", "exceptions.yml");
+      const expected = /cannot change the AWB exception configuration or claims/;
+      const approved = { lastUserInput: approval };
+      assert.match(antigravity(edit("write_to_file", exceptions), managerEnv, approved).reason, expected);
+      const run = { name: "run_command", args: { CommandLine: `tee ${shellQuote(exceptions)}` } };
+      assert.match(antigravity(run, managerEnv, approved).reason, expected);
+      assert.deepEqual(antigravity(edit("write_to_file", path.join(path.dirname(exceptions), "workers.yml")),
+        managerEnv, approved), { decision: "allow" });
+    });
+
     test("a hook configured for another home protects that home's bootstrap, policies, and claims", () => {
       const selected = path.join(directory, "selected");
       const state = path.join(selected, ".local/state/agent-workbench");
@@ -3541,7 +3642,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       fs.writeFileSync(selectedWorkers, JSON.stringify(bundle));
       const hookEnv = { ...process.env, ...env, T3CODE_THREAD_ID: writer,
         HOME: path.join(directory, "login-home"), USERPROFILE: path.join(directory, "login-home"),
-        XDG_CONFIG_HOME: path.join(directory, "xdg-config"),
+        XDG_CONFIG_HOME: path.join(directory, "xdg-config"), XDG_STATE_HOME: "", AGENT_WORKBENCH_STATE_HOME: "",
       };
       for (const target of [selectedWorkers, path.join(state, "one-shot-claims/example"),
         path.join(selected, ".config/agent-workbench/operator.json"),
@@ -3551,6 +3652,16 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           env: hookEnv, args: ["--workers", selectedWorkers, "--host", "antigravity"],
         });
         assert.match(JSON.parse(result.stdout).reason, /cannot change the installed one-shot job policy/, target);
+      }
+      for (const target of [path.join(selected, ".config/agent-workbench/exceptions.yml"),
+        path.join(state, "exception-claims/v1/sample/1")]) {
+        const command = `*** Begin Patch\n*** Add File: ${target}\n+content\n*** End Patch`;
+        const result = run(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "apply_patch",
+          session_id: "worker-patch", tool_input: { command } }), {
+          env: hookEnv, args: ["--host", "codex", "--workers", selectedWorkers],
+        });
+        assert.match(JSON.parse(result.stdout).hookSpecificOutput.permissionDecisionReason,
+          /cannot change the AWB exception configuration or claims/, target);
       }
     });
 
@@ -3607,6 +3718,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       for (const command of checkpointCommands) {
         assert.deepEqual(run(command), { decision: "allow" }, command);
       }
+      assert.equal(run(checkpointWithComma).decision, windows ? "deny" : "allow");
       for (const command of rejectedCheckpointCommands) {
         const result = run(command);
         assert.equal(result.decision, "deny", command);
@@ -4132,6 +4244,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     for (const command of [...checkpointCommands, "echo 'ostrom checkpoint list'"]) {
       assert.equal(call("checkpoint-literal", command), null, command);
     }
+    assert.equal(call("checkpoint-literal", checkpointWithComma)?.permissionDecision, windows ? "deny" : undefined);
     browserPrompt("checkpoint-compounds", "Manager work approval: https://example.test/approval");
     for (const command of rejectedCheckpointCommands) {
       const denied = call("checkpoint-compounds", command);
@@ -4174,6 +4287,18 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const nonShell = browserCall("escalation-options", "Read", { command: escalationJson });
     assert.equal(nonShell.permissionDecision, "deny");
     assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
+  });
+
+  test("the POSIX checkpoint literal reaches the local executable as one owner-line argument", { skip: windows }, () => {
+    fs.writeFileSync(path.join(directory, "ostrom"), "#!/bin/sh\nprintf '%s\\n' \"$@\"\n", { mode: 0o755 });
+    const shells = ["/bin/sh", "/bin/bash"];
+    if (process.platform === "darwin") shells.push("/bin/zsh");
+    for (const shell of shells) {
+      const args = execFileSync(shell, ["-c", checkpointWithComma], {
+        cwd: directory, env: { PATH: directory }, encoding: "utf8",
+      });
+      assert.equal(args, `checkpoint\nadd\n--owner-line\n${checkpointOwnerLine}\n`, shell);
+    }
   });
 
   test("Claude shell exceptions require a current Manager turn and exclude a T3 delegate without native Worker markers", () => {
@@ -4311,6 +4436,13 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   });
 
   describe("codex host", () => {
+    const turns = new Map();
+    let nextTurn;
+    beforeEach(() => {
+      turns.clear();
+      nextTurn = 0;
+    });
+
     const codexArgs = () => ["--host", "codex", "--workers", workers];
     const codex = (event, env) => {
       const result = run(JSON.stringify(event), { env, args: codexArgs() });
@@ -4332,7 +4464,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }
 
     const event = (hook_event_name, session_id, details, env) => codex({
-      hook_event_name, session_id, turn_id: "turn-1", ...details,
+      hook_event_name, session_id, turn_id: turns.get(session_id) ?? "turn-1", ...details,
     }, {
       ...process.env,
       AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state"),
@@ -4352,7 +4484,10 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       } });
       return result.stdout ? JSON.parse(result.stdout) : null;
     };
-    const prompt = (session, text = "Plan and delegate.", details) => event("UserPromptSubmit", session, { prompt: text, ...details });
+    const prompt = (session, text = "Plan and delegate.", { turn_id = `fresh-${++nextTurn}`, ...details } = {}) => {
+      turns.set(session, turn_id);
+      return event("UserPromptSubmit", session, { prompt: text, ...details });
+    };
     const tool = (session, tool_name, tool_input = {}, details) => event("PreToolUse", session, { tool_name, tool_input, ...details });
     const bash = (session, command, details) => tool(session, "Bash", { command }, details);
     const patch = (session, details) => tool(session, "apply_patch", {
@@ -4471,7 +4606,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       }
       prompt("other-session", APPROVED);
       assert.ok(!fs.existsSync(stateFile("other-session")));
-      prompt("manager", APPROVED);
+      prompt("manager", APPROVED, { turn_id: "turn-1" });
       assert.deepEqual(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")), {
         worker: false, approved: true, count: 0, turn: "turn-1",
       });
@@ -4485,7 +4620,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       prompt(sessions[0], APPROVED, { agent_type: "worker" });
       assert.ok(!fs.existsSync(stateFile(sessions[0])));
       for (const session of sessions) {
-        prompt(session);
+        prompt(session, undefined, { turn_id: "turn-1" });
         assert.equal(JSON.parse(fs.readFileSync(stateFile(session), "utf8")).turn, "turn-1");
         assert.match(patch(session).permissionDecisionReason, /Manager work approval/);
       }
@@ -4529,7 +4664,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         writeEnrolment({ sessions: [legacy], threads: [thread, invalid] });
         prompt("native-mapped", APPROVED);
         assert.ok(!fs.existsSync(stateFile("native-mapped")), JSON.stringify(invalid));
-        prompt(legacy);
+        prompt(legacy, undefined, { turn_id: "turn-1" });
         assert.equal(JSON.parse(fs.readFileSync(stateFile(legacy), "utf8")).turn, "turn-1");
       }
     });
@@ -4544,7 +4679,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         prompt("native-unmapped", APPROVED);
         assert.ok(!fs.existsSync(stateFile("native-unmapped")));
         assert.equal(patch("native-unmapped"), null);
-        prompt("legacy-manager");
+        prompt("legacy-manager", undefined, { turn_id: "turn-1" });
         assert.equal(JSON.parse(fs.readFileSync(stateFile("legacy-manager"), "utf8")).turn, "turn-1");
       });
     }
@@ -4708,8 +4843,18 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.equal(bash("manager", command), null, command);
         assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 1);
       }
+      prompt("manager");
+      const ownerLine = "ostrom checkpoint add --owner-line 'Workbench preserves review approvals.' --summary 'Weekly status'";
+      assert.equal(bash("manager", ownerLine), null, ownerLine);
+      assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 1);
       prompt("manager", APPROVED);
-      for (const command of ["ostrom 2>/dev/null checkpoint list", 'echo "$(echo "$(ostrom checkpoint list)")"']) {
+      for (const command of [
+        "ostrom 2>/dev/null checkpoint list",
+        'echo "$(echo "$(ostrom checkpoint list)")"',
+        "ostrom checkpoint add --owner-line 'Workbench preserves review approvals.' --summary 'Weekly status' && pwd",
+        'ostrom checkpoint add --owner-line "$OWNER" --summary "Weekly status"',
+        'ostrom checkpoint add --owner-line "$(printf owner)" --summary "Weekly status"',
+      ]) {
         const denied = bash("manager", command);
         assert.equal(denied.permissionDecision, "deny", command);
         assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint", command);
@@ -4733,6 +4878,53 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       prompt("child-session");
       assert.equal(tool("child-session", "exec_command", { cmd: "ostrom checkpoint list" }).permissionDecision, "deny");
       assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint");
+    });
+
+    test("Codex widens only the separate owner-line value on a default POSIX checkpoint add", () => {
+      enrol("manager");
+      const run = (cmd, runtime = {}, details) => tool("manager", "exec_command", { cmd, ...runtime }, details);
+      function deny(command, runtime, details) {
+        assert.equal(run(command, runtime, details).permissionDecision, "deny", command);
+        assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint", command);
+      }
+
+      prompt("manager");
+      if (windows) deny(checkpointWithComma);
+      else {
+        assert.equal(run(checkpointWithComma), null);
+        assert.equal(run(`ostrom checkpoint add --kind=status --owner-line '${checkpointOwnerLine}' --summary 'Weekly status'`), null);
+        assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 2);
+        deny(checkpointWithComma, {}, { turn_id: "another-turn" });
+        deny(checkpointWithComma, {}, { agent_id: "worker" });
+      }
+
+      prompt("manager", APPROVED);
+      for (const command of [
+        `${checkpointWithComma} && pwd`,
+        `${checkpointWithComma} | cat`,
+        `${checkpointWithComma} > out.txt`,
+        `${checkpointWithComma}\n`,
+        `${checkpointWithComma}tail`,
+        "ostrom checkpoint add --owner-line'Tolmap, weekly'",
+        "ostrom checkpoint add --owner-line='Tolmap, weekly'",
+        "ostrom checkpoint add --owner-line Tolmap,weekly",
+        'ostrom checkpoint add --owner-line "Tolmap, weekly"',
+        "ostrom checkpoint add --owner-line 'Tolmap{,weekly}'",
+        "ostrom checkpoint add --owner-line {Tolmap,weekly}",
+        "ostrom checkpoint add --owner-line 'Tolmap, ''weekly'",
+        String.raw`ostrom checkpoint add --owner-line 'Tolmap, it\'s weekly'`,
+        "ostrom checkpoint add --owner-line $'Tolmap, weekly'",
+        "ostrom checkpoint add --owner-line 'Tolmap,\nweekly'",
+        `${checkpointWithComma} --owner-line second`,
+        `ostrom checkpoint add --owner-line=first --owner-line '${checkpointOwnerLine}'`,
+        `${checkpointWithComma} --summary 'Tolmap, weekly'`,
+        "ostrom checkpoint add --summary 'Tolmap, weekly' --owner-line Status",
+        "ostrom checkpoint add --owner-line-file 'Tolmap, weekly'",
+        "ostrom checkpoint list --owner-line 'Tolmap, weekly'",
+      ]) deny(command);
+      deny(checkpointWithComma, { shell: "/bin/bash" });
+      deny(checkpointWithComma, { login: false });
+      deny(checkpointWithComma, { command: "pwd" });
     });
 
     test("Codex PowerShell and Windows exec_command allow only literal Manager checkpoints", () => {
@@ -4759,6 +4951,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         }
         if (nativeWindows) {
           prompt("manager");
+          const ownerLineWithoutComma = checkpointWithComma.replace(",", "");
+          assert.equal(shell(ownerLineWithoutComma), null);
+          assert.equal(shell(checkpointWithComma).permissionDecision, "deny");
+          assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint");
+          assert.equal(tool("manager", name, { [key]: checkpointWithComma, shell: "/bin/bash" }).permissionDecision, "deny");
+          assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint");
           assert.equal(shell("ostrom status").permissionDecision, "deny");
           assert.equal(denialEntries().at(-1).rule, "codex-shell-approval");
         }
@@ -4944,6 +5142,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const url = shellQuote(`https://example.invalid/bucket/${SHARE_ID}?X-Amz-Signature=fixture`);
       assert.match(runShare(`awb share get ${SHARE_ID} --out ${shellQuote(protectedFile)}`).permissionDecisionReason,
         /cannot change the installed one-shot job policy/);
+      const exceptions = path.join(directory, ".config/agent-workbench/exceptions.yml");
+      assert.match(runShare(`awb share get ${SHARE_ID} --out ${shellQuote(exceptions)}`).permissionDecisionReason,
+        /cannot change the AWB exception configuration or claims/);
       assert.match(runShare(`agent-workbench share get ${url}`, protectedCwd).permissionDecisionReason, /require .*staging/);
       assert.equal(runShare(`awb share get ${SHARE_ID}`), null);
       assert.equal(runShare(`awb share get ${SHARE_ID} --out ${shellQuote(path.join(staging, "received.pdf"))}`, protectedCwd), null);
@@ -5175,6 +5376,62 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       enrol();
       assert.equal(patch("approved", { turn_id: "turn-2" }), null);
       assert.equal(bash("approved", "gh run view 123 --log"), null);
+    });
+
+    test("a same-turn Codex completion preserves approval and the bound browser profile", () => {
+      configureBrowser();
+      const session = "approved-completion";
+      const turn = { turn_id: "turn-1" };
+      const open = "mcp__t3_code_direct__preview_open";
+      const bot = { profileId: BOT, reuseExistingTab: false, url: BOT_URL };
+      const state = () => JSON.parse(fs.readFileSync(stateFile(session), "utf8"));
+      enrol(session);
+      prompt(session, `${APPROVED}\n${BROWSER_TASK}`, turn);
+      assert.equal(tool(session, open, bot), null);
+      const original = state();
+      assert.deepEqual(original.browser, [BOT]);
+      assert.equal(original.botProfile, BOT);
+      prompt(session, "Delegated task completed.", turn);
+      assert.equal(patch(session), null);
+      assert.equal(tool(session, "exec_command", { cmd: "git status" }), null);
+      assert.equal(tool(session, open, bot), null);
+
+      prompt(session, `${APPROVED}\nBrowser task: bot-other https://example.test/task`, turn);
+      assert.deepEqual(state(), original);
+
+      prompt(session, "Delegated task completed.", { turn_id: "turn-2" });
+      assert.deepEqual(state(), { worker: false, count: 0, approved: false, turn: "turn-2", botProfile: BOT });
+      assert.match(patch(session).permissionDecisionReason, /Manager work approval/);
+      assert.match(tool(session, open, bot).permissionDecisionReason, /current approved Manager turn/);
+    });
+
+    test("a same-turn Codex submit cannot add approval or reset the work count", () => {
+      const session = "unapproved-completion";
+      const turn = { turn_id: "turn-1" };
+      const state = () => JSON.parse(fs.readFileSync(stateFile(session), "utf8"));
+      enrol(session);
+      prompt(session, "Review the task.", turn);
+      for (let index = 0; index < 4; index++) assert.equal(tool(session, "Read"), null);
+      prompt(session, `${APPROVED}\n${BROWSER_TASK}`, turn);
+      assert.deepEqual(state(), { worker: false, count: 4, approved: false, turn: "turn-1" });
+      assert.match(patch(session).permissionDecisionReason, /Manager work approval/);
+      assert.match(tool(session, "Read").permissionDecisionReason, /sixth counted work call/);
+      prompt(session, "Start the next task.", { turn_id: "turn-2" });
+      assert.equal(tool(session, "Read"), null);
+      assert.equal(state().count, 1);
+    });
+
+    test("Codex approval requires a turn ID on the prompt and the tool call", () => {
+      const session = "missing-turn-id";
+      enrol(session);
+      for (const turn_id of [undefined, ""]) {
+        prompt(session, APPROVED);
+        assert.equal(patch(session), null);
+        assert.match(patch(session, { turn_id }).permissionDecisionReason, /Manager work approval/);
+        event("UserPromptSubmit", session, { prompt: "Delegated task completed.", turn_id });
+        assert.match(patch(session).permissionDecisionReason, /Manager work approval/);
+        assert.match(patch(session, { turn_id }).permissionDecisionReason, /Manager work approval/);
+      }
     });
 
     test("enrolled Codex Managers use the launch and configure rules under both T3 namespaces", () => {

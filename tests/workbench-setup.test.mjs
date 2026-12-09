@@ -2113,7 +2113,7 @@ process.exitCode = ${exit};
     f.run("install");
     const stateRoot = path.join(f.temporary, "exception-state");
     const stateEnv = { AGENT_WORKBENCH_STATE_HOME: stateRoot };
-    const json = () => JSON.parse(f.run("status", [], true, stateEnv).stdout);
+    const json = (state = stateEnv) => JSON.parse(f.run("status", [], true, state).stdout);
     const human = () => {
       const result = spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status"], {
         encoding: "utf8", env: { ...process.env, XDG_CONFIG_HOME: "", ...stateEnv },
@@ -2164,6 +2164,12 @@ process.exitCode = ${exit};
     const pending = json();
     assert.equal(pending.resolved_workers, "outdated (run awb install to regenerate)");
     assert.deepEqual(pending.policy_exceptions, rows);
+
+    assert.deepEqual(json({ AGENT_WORKBENCH_STATE_HOME: "relative-awb-state", XDG_STATE_HOME: stateRoot }).policy_exceptions, rows);
+    const defaultClaim = path.join(f.home, ".local", "state", "agent-workbench", "exception-claims", "v1", "active", "1");
+    fs.mkdirSync(defaultClaim, { recursive: true });
+    const fallback = json({ AGENT_WORKBENCH_STATE_HOME: "relative-awb-state", XDG_STATE_HOME: "relative-state" });
+    assert.equal(fallback.policy_exceptions.find(({ id }) => id === "active").status, "exhausted");
   });
 
   test("human status totals past-day denials and shows breakdown only when verbose", () => {
