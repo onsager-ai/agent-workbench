@@ -1983,17 +1983,20 @@ process.exitCode = ${exit};
     assert.deepEqual(status(), [firstCommit, "match"]);
   });
 
-  test("policy rules cannot be supplied by Worker overlays, fragments, or profiles", () => {
+  test("policy rules cannot be supplied by a personal skill, fragments, or profiles", () => {
     const f = new Fixture();
     f.installOrchestration();
     const personal = f.personalFile("workers.yml");
     const setup = new Setup(f.home);
     const config = JSON.stringify({ policy: { rules: [] } });
-    for (const file of [f.overridePath, personal, f.personalFile("workers.d/rules.yml")]) {
+    for (const file of [personal, f.personalFile("workers.d/rules.yml")]) {
       f.write(file, config);
       assert.throws(() => setup.workersBundle(), /policy\.rules belongs in the distributed base|unknown keys in fragment policy: rules/);
       fs.unlinkSync(file);
     }
+    f.write(f.overridePath, JSON.stringify({ profiles: { codex: { policy: { rules: [] } } } }));
+    assert.throws(() => setup.workersBundle(), /policy\.rules belongs in the distributed base/);
+    fs.unlinkSync(f.overridePath);
     const base = fs.readFileSync(setup.models, "utf8");
     f.write(setup.models, base.replace(/^profiles:$/m, "profiles:\n  example: {policy: {rules: []}}"));
     assert.throws(() => setup.workersBundle(), /policy\.rules belongs in the distributed base/);

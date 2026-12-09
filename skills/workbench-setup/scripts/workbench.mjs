@@ -15,19 +15,21 @@ import { Conflict, homeEnvironment, inspect, isRelativeTo, isSymlink, LIMIT, NAT
 import { runPrune } from "./prune.mjs";
 import { escalateHelp, runEscalate } from "./escalate.mjs";
 import { runShare, shareHelp } from "./share.mjs";
-import { runRulesTest } from "./rules-test.mjs";
+import { composeSourceRules, runRulesTest } from "./rules-test.mjs";
 import { CLAUDE_T3_SEND_MATCHER } from "./claude-hook-matchers.mjs";
 import { runDecide } from "./decide.mjs";
 import { runTriageReport, triageHelp } from "./prompt-triage.mjs";
 import { validateRules } from "./typed-rules.mjs";
 import { readPolicyExceptions } from "./policy-exceptions.mjs";
+import { RepositoryConfigError } from "./repository-config.mjs";
+import { isMergeKey } from "../vendor/yaml/dist/schema/yaml-1.1/merge.js";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
   console.error(`awb: Node 22.20 or newer is required (found ${process.versions.node}).`);
   process.exit(1);
 }
-const { isScalar, parseDocument, visit } = await import("../vendor/yaml/index.js");
+const { isAlias, isMap, isScalar, isSeq, LineCounter, parseDocument, visit } = await import("../vendor/yaml/index.js");
 const { parse: parseToml } = await import("../vendor/smol-toml/index.js");
 
 export const VERSION = "1";
@@ -126,9 +128,11 @@ const INTEGER_KEYS = new Set(["version", "timeout_s", "max_auto_rework", "everyM
 
 // Parse like PyYAML's safe_load: YAML 1.1, repeated keys keep the last value, keys must be strings
 // (YAML 1.1 reads `no`, `on` and `null` as non-strings), and floats are not accepted in integer fields.
-function parseWorkersYaml(text) {
-  const document = parseDocument(text, { version: "1.1", uniqueKeys: false, intAsBigInt: true });
+function parseWorkersDocument(text, lineCounter) {
+  const document = parseDocument(text, { version: "1.1", uniqueKeys: false, intAsBigInt: true,
+    lineCounter, prettyErrors: !lineCounter });
   if (document.errors.length) throw document.errors[0];
+  if (lineCounter) document.options.logLevel = "silent";
   visit(document, {
     Pair(_, pair) {
       if (isScalar(pair.key) && typeof pair.key.value !== "string") {
@@ -145,7 +149,11 @@ function parseWorkersYaml(text) {
     if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, plain(item)]));
     return value;
   };
-  return plain(document.toJS());
+  return { config: plain(document.toJS()), document };
+}
+
+function parseWorkersYaml(text) {
+  return parseWorkersDocument(text).config;
 }
 
 const isDict = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -156,6 +164,59 @@ function rulesFromPolicy(config) {
     throw new TypeError("invalid Worker policy");
   }
   return config.policy && has(config.policy, "rules") ? config.policy.rules : [];
+}
+
+function resolveAlias(document, node) {
+  return isAlias(node) ? node.resolve(document) : node;
+}
+
+// Follow the YAML converter's map order, including repeated keys and merge sources.
+function workerYamlValue(document, node, key) {
+  const map = resolveAlias(document, node);
+  if (!isMap(map)) return undefined;
+  let found;
+  for (const pair of map.items) {
+    if (pair.key?.addToJSMap || isMergeKey({ doc: document }, pair.key)) {
+      if (found !== undefined) continue;
+      const sources = resolveAlias(document, pair.value);
+      for (const source of isSeq(sources) ? sources.items : [sources]) {
+        found = workerYamlValue(document, source, key);
+        if (found !== undefined) break;
+      }
+    } else if (resolveAlias(document, pair.key)?.value === key) {
+      found = pair.value;
+    }
+  }
+  return found;
+}
+
+function readWorkerRuleSource(file) {
+  const lines = new LineCounter();
+  let config;
+  let document;
+  try {
+    ({ config, document } = parseWorkersDocument(utf8(read(file)), lines));
+  } catch (error) {
+    const position = error.pos ? lines.linePos(error.pos[0]) : undefined;
+    throw new RepositoryConfigError(file, "invalid Worker YAML", { position });
+  }
+  const policyNode = workerYamlValue(document, document.contents, "policy");
+  const rulesNode = workerYamlValue(document, policyNode, "rules");
+  let rules;
+  try {
+    rules = rulesFromPolicy(config);
+    validateRules(rules);
+  } catch {
+    const node = rulesNode ?? policyNode ?? document.contents;
+    const position = node?.range ? lines.linePos(node.range[0]) : undefined;
+    throw new RepositoryConfigError(file, "invalid Worker policy.rules", { position });
+  }
+  const sequence = resolveAlias(document, rulesNode);
+  const locations = rules.map((_, index) => {
+    const { line, col } = lines.linePos(sequence.items[index].range[0]);
+    return { file, line, column: col };
+  });
+  return { config, layer: { rules, locations } };
 }
 
 function policyStateDirectory(home = os.homedir()) {
@@ -665,13 +726,14 @@ function personalWorkerConfig(personal, fragments, load) {
   return config;
 }
 
-export function workerBundle(distributed, overlays = [], home = null, { personal, fragments = [] } = {}) {
-  const load = (file, { fragment = false, distributedBase = false } = {}) => {
-    let config;
-    try {
-      config = parseWorkersYaml(read(file).toString("utf8"));
-    } catch (error) {
-      throw new Conflict(`invalid YAML in ${file}: ${error.message}; correct the file and rerun the command`);
+export function workerBundle(distributed, overlays = [], home = null, { personal, fragments = [], localOverride } = {}) {
+  const load = (file, { fragment = false, distributedBase = false, config } = {}) => {
+    if (config === undefined) {
+      try {
+        config = parseWorkersYaml(utf8(read(file)));
+      } catch (error) {
+        throw new Conflict(`invalid YAML in ${file}: ${error.message}; correct the file and rerun the command`);
+      }
     }
     if (fragment) {
       try {
@@ -703,9 +765,15 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
     }
     return config;
   };
-  let config = load(distributed, { distributedBase: true });
+  const localSource = localOverride && present(localOverride) ? readWorkerRuleSource(localOverride) : null;
+  const distributedSource = localSource?.layer.rules.length ? readWorkerRuleSource(distributed) : null;
+  if (distributedSource) composeSourceRules({ distributed: distributedSource.layer, personal: localSource.layer });
+  // Only the designated local override may declare dry-run rules. Keep its other settings.
+  if (localSource?.config.policy) delete localSource.config.policy.rules;
+  let config = load(distributed, { distributedBase: true, config: distributedSource?.config });
   if (personal) config = mergeWorkers(config, personalWorkerConfig(personal, fragments, load));
   for (const overlay of overlays) if (present(overlay)) config = mergeWorkers(config, load(overlay));
+  if (localSource) config = mergeWorkers(config, load(localOverride, { config: localSource.config }));
   if (config.version !== 2) throw new Conflict("workers version must be 2; update workers.yml");
   const base = {};
   for (const key of ["defaults", "tiers", "ladder", "policy", "routing"]) if (has(config, key)) base[key] = config[key];
@@ -1365,15 +1433,28 @@ export class Setup {
     return files;
   }
 
-  workersBundle({ config = true, fragments } = {}) {
+  inspectWorkerRuleSources() {
     inspect(this.models, this.home);
-    if (this.personalWorkers) inspect(this.personalWorkers, this.home);
     if (present(this.override)) {
       inspect(this.override, isRelativeTo(this.override, this.home) ? this.home : path.dirname(this.override));
     }
+  }
+
+  workerRuleLayers() {
+    this.inspectWorkerRuleSources();
+    if (!present(this.models)) throw new Conflict("missing workers.yml; distribute orchestrate-harnesses first");
+    return {
+      distributed: readWorkerRuleSource(this.models).layer,
+      ...(present(this.override) && { personal: readWorkerRuleSource(this.override).layer }),
+    };
+  }
+
+  workersBundle({ config = true, fragments } = {}) {
+    this.inspectWorkerRuleSources();
+    if (this.personalWorkers) inspect(this.personalWorkers, this.home);
     if (!config || !present(this.models)) return null;
-    const bundle = workerBundle(this.models, [this.override], this.home, {
-      personal: this.personalWorkers, fragments: fragments ?? this.personalWorkerFragments(),
+    const bundle = workerBundle(this.models, [], this.home, {
+      localOverride: this.override, personal: this.personalWorkers, fragments: fragments ?? this.personalWorkerFragments(),
     });
     bundle.personalPolicyPaths = this.personal ? [this.personalWorkers, this.personalWorkersDir,
       path.join(this.personal, "automations.yml"), path.join(this.personal, "automations.d")] : [];
@@ -3319,7 +3400,7 @@ export async function main(argv = process.argv.slice(2)) {
         console.error("awb: rules requires the 'test' subcommand");
         return 2;
       }
-      return runRulesTest(testArgs);
+      return runRulesTest(testArgs, () => new Setup(args.home).workerRuleLayers());
     }
     if (args.command === "decide") return await runDecide(args.home);
     if (args.command === "triage") return runTriageReport(args.subcommandArgs, args.home);
