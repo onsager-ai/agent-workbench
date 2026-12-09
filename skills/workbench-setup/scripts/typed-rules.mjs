@@ -64,6 +64,76 @@ export function validateRules(rules) {
   }
 }
 
+function equivalentConditions(left, right) {
+  const conditions = Object.entries(left);
+  return conditions.length === Object.keys(right).length && conditions.every(([fact, value]) => {
+    if (!Object.hasOwn(right, fact)) return false;
+    const leftChoices = new Set(choicesFor(value));
+    const rightChoices = new Set(choicesFor(right[fact]));
+    return leftChoices.size === rightChoices.size && [...leftChoices].every((choice) => rightChoices.has(choice));
+  });
+}
+
+function validateRepositoryRules(rules) {
+  if (!Array.isArray(rules)) throw new TypeError("repository rules must be a list");
+  const ids = new Set();
+  for (const [index, rule] of rules.entries()) {
+    if (!hasFields(rule, ["id", "decide"]) || !isNonemptyString(rule.id)) {
+      throw new TypeError(`invalid repository rule at index ${index}: expected id and decide`);
+    }
+    if (ids.has(rule.id)) throw new TypeError(`duplicate repository rule ID ${rule.id}`);
+    if (!strictness.has(rule.decide)) throw new TypeError(`unknown decision in repository rule ${rule.id}`);
+    ids.add(rule.id);
+  }
+}
+
+// Each layer provides rules and optional, index-aligned { file, line, column }
+// locations. Provenance is keyed by ID, with shadowed entries newest first.
+export function composeRules({ distributed = {}, personal = {}, repository = {} } = {}) {
+  const { rules: distributedRules = [] } = distributed;
+  const { rules: personalRules = [] } = personal;
+  const { rules: repositoryRules = [] } = repository;
+  validateRules(distributedRules);
+  validateRules(personalRules);
+  validateRepositoryRules(repositoryRules);
+
+  const effective = new Map();
+  for (const [layer, rules, locations] of [
+    ["distributed", distributedRules, distributed.locations],
+    ["personal", personalRules, personal.locations],
+    ["repository", repositoryRules, repository.locations],
+  ]) {
+    for (const [index, rule] of rules.entries()) {
+      const previous = effective.get(rule.id);
+      if (layer === "repository" && !previous) throw new TypeError(`unknown repository rule ID ${rule.id}`);
+      if (previous) {
+        const inherited = previous.rule;
+        if (layer === "personal" && (rule.action !== inherited.action ||
+            !equivalentConditions(rule.when, inherited.when))) {
+          throw new TypeError(`personal rule ${rule.id} must preserve its action and conditions`);
+        }
+        if (strictness.get(rule.decide) < strictness.get(inherited.decide)) {
+          throw new TypeError(`${layer} rule ${rule.id} cannot weaken ${inherited.decide} to ${rule.decide}`);
+        }
+        if (rule.decide === inherited.decide) continue;
+      }
+      const { file, line, column } = locations?.[index] ?? {};
+      effective.set(rule.id, {
+        rule: layer === "repository" ? { ...previous.rule, decide: rule.decide } : rule,
+        origin: { layer, file, line, column },
+        shadowed: previous
+          ? [{ decide: previous.rule.decide, origin: previous.origin }, ...previous.shadowed]
+          : [],
+      });
+    }
+  }
+  return {
+    distributedRules: [...distributedRules],
+    rules: [...effective.values()].map(({ rule }) => rule),
+    provenance: Object.fromEntries([...effective].map(([id, { origin, shadowed }]) => [id, { origin, shadowed }])),
+  };
+}
+
 // Omit unavailable facts. Return all full matches at the winning strictness,
 // and report unresolved rows that could have made the decision stricter.
 export function evaluateRules(rules, action, facts = {}) {

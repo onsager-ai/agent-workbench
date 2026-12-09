@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { evaluateRules, ruleEffect, validateRules } from "../skills/workbench-setup/scripts/typed-rules.mjs";
+import { composeRules, evaluateRules, ruleEffect, validateRules } from "../skills/workbench-setup/scripts/typed-rules.mjs";
 
 const send = "inbox.send";
 const schedule = "schedule.write";
@@ -115,6 +115,100 @@ test("invalid definitions and supplied facts are rejected", () => {
 const ask = { ...routine, id: "confirm-routine", decide: "ask", reason: "Confirm this send." };
 const allow = { ...routine, id: "allow-routine", decide: "allow", reason: "No additional restriction." };
 const routineFacts = { intakeEnabled: true, messageKind: "status" };
+
+test("distributed-only composition preserves evaluation and guard effects", () => {
+  const rules = [allow, ask, queue, workerSchedule];
+  const composed = composeRules({ distributed: { rules } });
+  assert.deepEqual(composed.distributedRules, rules);
+  assert.deepEqual(composed.rules, rules);
+  for (const [action, facts] of [
+    [send, { intakeEnabled: false }],
+    [send, { ...routineFacts, toChief: false }],
+    [send, routineFacts],
+    [schedule, { senderRole: "worker", scheduleOperation: "create" }],
+  ]) {
+    const result = evaluateRules(composed.rules, action, facts);
+    const expected = evaluateRules(rules, action, facts);
+    assert.deepEqual(result, expected);
+    assert.deepEqual(ruleEffect(result), ruleEffect(expected));
+  }
+});
+
+test("composition accepts equivalent conditions and retains all replaced origins", () => {
+  const distributed = { file: "base.yml", line: 4, column: 7 };
+  const personal = { file: "personal.yml", line: 9, column: 5 };
+  const repository = { file: ".awb.yml", line: 3, column: 3 };
+  const tightened = {
+    ...allow,
+    when: { messageKind: ["ack", "progress", "eta", "status", "status"], intakeEnabled: [true] },
+    decide: "ask",
+    reason: "Confirm routine updates.",
+  };
+  const personalOnly = { ...ask, id: "personal-only", when: { intakeEnabled: false } };
+  const composed = composeRules({
+    distributed: { rules: [allow], locations: [distributed] },
+    personal: { rules: [tightened, personalOnly], locations: [personal, personal] },
+    repository: {
+      rules: [{ id: allow.id, decide: "deny" }, { id: personalOnly.id, decide: "deny" }],
+      locations: [repository, repository],
+    },
+  });
+
+  assert.deepEqual(composed.distributedRules, [allow]);
+  assert.equal(composed.distributedRules[0].decide, "allow");
+  assert.deepEqual(composed.rules, [{ ...tightened, decide: "deny" }, { ...personalOnly, decide: "deny" }]);
+  assert.deepEqual(composed.provenance, {
+    [allow.id]: {
+      origin: { layer: "repository", ...repository },
+      shadowed: [
+        { decide: "ask", origin: { layer: "personal", ...personal } },
+        { decide: "allow", origin: { layer: "distributed", ...distributed } },
+      ],
+    },
+    [personalOnly.id]: {
+      origin: { layer: "repository", ...repository },
+      shadowed: [{ decide: "ask", origin: { layer: "personal", ...personal } }],
+    },
+  });
+  assert.deepEqual(evaluateRules(composed.rules, send, routineFacts), {
+    decision: "deny",
+    matches: [{ id: allow.id, reason: tightened.reason }],
+  });
+  assert.equal(ruleEffect(evaluateRules(composed.rules, send, { intakeEnabled: true })).effect, "unenforced");
+});
+
+test("equal decisions preserve the inherited rule and origin", () => {
+  const composed = composeRules({
+    distributed: { rules: [routine] },
+    personal: { rules: [{ ...routine, reason: "Different rationale." }] },
+    repository: { rules: [{ id: routine.id, decide: routine.decide }] },
+  });
+  assert.deepEqual(composed.rules, [routine]);
+  assert.equal(composed.provenance[routine.id].origin.layer, "distributed");
+  assert.deepEqual(composed.provenance[routine.id].shadowed, []);
+});
+
+test("composition rejects unsupported or weaker overrides", () => {
+  const distributed = { rules: [ask] };
+  const tightened = { ...ask, decide: "deny" };
+  for (const [rule, error] of [
+    [{ ...ask, decide: "allow" }, /cannot weaken/],
+    [{ ...ask, when: { ...ask.when, messageKind: "status" } }, /preserve its action and conditions/],
+    [{ ...workerSchedule, id: ask.id }, /preserve its action and conditions/],
+    [{ ...ask, origin: {} }, /invalid rule/],
+  ]) {
+    assert.throws(() => composeRules({ distributed, personal: { rules: [rule] } }), error);
+  }
+  for (const [rules, error] of [
+    [[{ id: ask.id, decide: "ask" }], /cannot weaken deny to ask/],
+    [[{ id: "unknown", decide: "deny" }], /unknown repository rule ID/],
+    [[{ id: ask.id, decide: "observe" }], /unknown decision/],
+    [[{ id: ask.id, decide: "deny", reason: "extra" }], /invalid repository rule/],
+    [[{ id: ask.id, decide: "deny" }, { id: ask.id, decide: "deny" }], /duplicate repository rule ID/],
+  ]) {
+    assert.throws(() => composeRules({ distributed, personal: { rules: [tightened] }, repository: { rules } }), error);
+  }
+});
 
 test("the strictest full match wins and allow always leaves the guard in charge", () => {
   for (const [rules, winner] of [[[routine, ask, allow], routine], [[ask, allow], ask], [[allow], allow]]) {
