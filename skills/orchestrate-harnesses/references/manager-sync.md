@@ -30,6 +30,8 @@ For a new native Codex Manager, use `reasoningEffort: medium` in the T3 thread's
 
 - Use `peers.md` or known thread IDs before listing threads. When a listing is needed, pass `projectId`, `statuses`, and a small `limit`; avoid broad `allProjects: true` calls.
 - Read a thread only when its content is needed, with a small `limit` and `runLimit: 1`. Avoid repeated `list_scheduled_tasks` calls.
+- When consuming new items repeatedly from a known thread, make one bounded initial `t3_thread_read`, then keep the same environment, thread and view and set `afterPosition` to the `nextPosition` from the last page fully consumed. If `hasMore` is true, continue with bounded pages before assuming the thread is caught up.
+- For a one-off pre-send check, make a fresh bounded current read. If a change to an item already seen matters, re-read that item.
 - In Codex `functions.exec`, never dump `ALL_TOOLS`; look up one tool name at a time or use a short reference.
 
 If T3 tools are unavailable, use native session messaging where supported and the user for handover. Continue independent authorized local work, but do not claim T3 peers were synchronized. Coordinate ownership before work that depends on a peer's state. Do not change authentication or bypass an unavailable peer surface.
