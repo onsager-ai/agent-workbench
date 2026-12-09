@@ -11,6 +11,8 @@ const matches = (value, pattern) => typeof value === "string" && value === value
 const safeId = (value) => matches(value, /^[a-z0-9][a-z0-9-]{0,63}$/) && !/^(?:aux|con|nul|prn|com[1-9]|lpt[1-9])$/.test(value);
 const hostLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 const utcTime = /^(\d{4}-\d\d-\d\d)[Tt](\d\d:\d\d:\d\d)(?:\.(\d+))?(?:[Zz]|\+00:00)$/;
+const githubApproval = /^https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/(?:pull|issues)\/[1-9][0-9]*(?:#(?:issuecomment|pullrequestreview)-[1-9][0-9]*)?$/;
+const t3Approval = /^t3-thread:\/\/v2\/(?:[A-Za-z0-9._:-]|%[0-9A-Fa-f]{2})+\/(?:[A-Za-z0-9._:-]|%[0-9A-Fa-f]{2})+$/;
 
 // UTC leap-second dates published by the IERS (Bulletin C).
 const leapSecondDates = new Set([
@@ -21,11 +23,7 @@ const leapSecondDates = new Set([
 ]);
 
 function isApprovalLink(value) {
-  if (!matches(value, /^(?:https|t3-thread):\/\/[^\s\x00-\x1f\x7f\\]+$/)) return false;
-  const url = URL.parse(value);
-  if (!url?.hostname || url.pathname.length <= 1 || url.username || url.password || url.href !== value) return false;
-  if (url.protocol === "https:") return true;
-  return url.host === "v2" && /^\/[^/]+\/[^/]+$/.test(url.pathname);
+  return matches(value, githubApproval) || matches(value, t3Approval);
 }
 
 function expiryTime(value) {
@@ -144,10 +142,15 @@ export function readPolicyExceptions(file, { rules, stateDirectory, host, thread
     }
     const remaining = Math.max(0, Number(uses) - claimed);
     let status = "active";
+    let reason;
     if (expiry <= now) status = "expired";
-    else if (scopeHost !== host || (scopeThread !== undefined && scopeThread !== thread)) status = "scope-mismatched";
-    else if (!remaining) status = "exhausted";
-    return { ...location, rule, host: scopeHost, thread: scopeThread, expires_at, remaining_uses: remaining, status };
+    else if (scopeHost !== host) status = "scope-mismatched";
+    else if (scopeThread !== undefined && scopeThread !== thread) {
+      status = "scope-mismatched";
+      if (thread === undefined) reason = "no thread context";
+    } else if (!remaining) status = "exhausted";
+    return { ...location, rule, host: scopeHost, thread: scopeThread, expires_at, remaining_uses: remaining, status,
+      ...(reason ? { reason } : {}) };
   });
   return rows.sort((a, b) => states.indexOf(a.status) - states.indexOf(b.status));
 }

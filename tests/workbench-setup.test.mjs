@@ -2127,7 +2127,7 @@ process.exitCode = ${exit};
     const exceptions = [
       { ...common, id: "active" },
       { ...common, id: "exhausted" },
-      { ...common, id: "host-scope", host: "other-host.invalid" },
+      { ...common, id: "host-scope", host: "other-host.invalid", thread: "mcp:launch:example" },
       { ...common, id: "thread-scope", thread: "mcp:launch:example" },
       { ...common, id: "expired", host: "other-host.invalid", expires_at: "2020-01-01T00:00:00Z" },
       { ...common, id: "broken-claims", expires_at: "2020-01-01T00:00:00Z" },
@@ -2145,10 +2145,14 @@ process.exitCode = ${exit};
     ];
     const rows = json().policy_exceptions;
     assert.deepEqual(rows.map(({ id, status }) => [id, status]), expected);
+    assert.equal(rows.find(({ id }) => id === "host-scope").reason, undefined);
+    assert.equal(rows.find(({ id }) => id === "thread-scope").reason, "no thread context");
     assert.equal(rows.at(-2).remaining_uses, 0);
     assert.equal(rows.at(-1).remaining_uses, 1);
     const text = human();
     assert.deepEqual([...text.matchAll(/^Policy exception ([a-z-]+): ([a-z-]+)/gm)].map(([, id, status]) => [id, status]), expected);
+    assert.match(text, /^Policy exception thread-scope: scope-mismatched \(no thread context\)/m);
+    assert.doesNotMatch(text, /^Policy exception host-scope:.*\(no thread context\)/m);
     assert.doesNotMatch(text, /pullrequestreview/);
     assert.equal(fs.readFileSync(file, "utf8"), JSON.stringify({ version: 1, exceptions }));
     assert.deepEqual(fs.readdirSync(path.join(claims, "exhausted")), ["1"]);

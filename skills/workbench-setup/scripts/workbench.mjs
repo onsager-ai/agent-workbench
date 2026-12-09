@@ -2792,10 +2792,11 @@ export class Setup {
       }
       for (const exception of report.policy_exceptions ?? []) {
         const name = exception.id ?? (exception.entry ? `entry ${exception.entry}` : "exceptions.yml");
-        const detail = exception.reason ??
+        const detail = exception.status === "invalid" ? exception.reason :
           `rule ${JSON.stringify(exception.rule)}, host ${exception.host}${exception.thread === undefined ? "" : `, thread ${JSON.stringify(exception.thread)}`}, ` +
           `${exception.remaining_uses} uses remaining, expires ${exception.expires_at}`;
-        console.log(`Policy exception ${name}: ${exception.status} (${detail})`);
+        const reason = exception.status !== "invalid" && exception.reason ? ` (${exception.reason})` : "";
+        console.log(`Policy exception ${name}: ${exception.status}${reason} (${detail})`);
       }
       const recent = recentDenialSummary();
       if (recent.total || recent.incomplete) {

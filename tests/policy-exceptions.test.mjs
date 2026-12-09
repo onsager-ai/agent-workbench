@@ -25,12 +25,17 @@ test("exception reader validates local inputs before evaluating scope and expiry
   assert.equal(status({ now: now + 1 }), "expired");
   assert.equal(status({ host: "TEST-HOST" }), "scope-mismatched");
   assert.equal(status({ thread: undefined }), "scope-mismatched");
+  assert.equal(read({ thread: undefined })[0].reason, "no thread context");
+  assert.equal(read({ host: "TEST-HOST", thread: undefined })[0].reason, undefined);
   assert.equal(status({ thread: "other" }), "scope-mismatched");
+  assert.equal(read({ thread: "other" })[0].reason, undefined);
   assert.equal(fs.existsSync(stateDirectory), false);
 
   for (const approval of [
-    "https://forge.example.org/group/project/merge_requests/42#note_123",
-    "t3-thread://v2/test-environment/mcp%3Alaunch%3Atest",
+    "https://github.com/Example_org/project.name-1/issues/42",
+    "https://github.com/example/project/pull/42",
+    "https://github.com/example/project/pull/42#pullrequestreview-123",
+    "t3-thread://v2/test%3Aenvironment/mcp%3alaunch%3Atest",
     "t3-thread://v2/test-environment/mcp:launch:test",
   ]) {
     write([{ ...common, approval }]);
@@ -49,16 +54,29 @@ test("exception reader validates local inputs before evaluating scope and expiry
     { expires_at: undefined }, { expires_at: "2026-11-31T00:00:00Z" },
     { expires_at: "2026-12-01T24:00:00Z" }, { expires_at: "2026-12-01T00:00:00" },
     { expires_at: "2026-12-01T01:00:00+01:00" }, { expires_at: "2026-12-01T00:00:00-00:00" },
-    { approval: "https://github.com@example.org/example/project/pull/42#issuecomment-123" },
-    { approval: "https://forge.example.org/" },
-    { approval: "https://forge.example.org/project/../reviews/42" },
-    { approval: "https://forge.example.org/reviews/4 2" },
+    { approval: "https://forge.example.org/example/project/pull/42" },
+    { approval: "http://github.com/example/project/pull/42" },
+    { approval: "https://user@github.com/example/project/pull/42" },
+    { approval: "https://github.com/example/proj%2Gect/pull/42" },
+    { approval: "https://github.com/example/project/pull/42/files" },
+    { approval: "https://github.com/example/project/pull/42?tab=files" },
+    { approval: "https://github.com/example/project/pull/0" },
+    { approval: "https://github.com/example/project/issues/42#issuecomment-0" },
+    { approval: "https://github.com/example/project/issues/42#other-123" },
+    { approval: "https://github.com/example/project/pull/42\n" },
+    { approval: "t3-thread://user@v2/env/thread" },
+    { approval: "t3-thread://v2/env/thread/extra" },
+    { approval: "t3-thread://v2/env/thread?view=activity" },
+    { approval: "t3-thread://v2/env/thread#message" },
+    { approval: "t3-thread://v2/env%2G/thread" },
+    { approval: "t3-thread://v2/env/thread%2" },
+    { approval: "t3-thread://v2/env/thread%" },
     { approval: "t3-thread://v2" },
     { approval: "t3-thread://v2/no-thread" },
+    { approval: "t3-thread://v2//thread" },
     { approval: "t3-thread://v2/environment/" },
     { expires_at: "2017-12-31T23:59:60Z" },
     { expires_at: "2016-12-31T12:59:60Z" },
-    { approval: "http://forge.example.org/reviews/42" },
   ]) {
     write([{ ...common, ...fields }]);
     assert.equal(status(), "invalid", JSON.stringify(fields));
