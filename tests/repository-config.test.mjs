@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
-import { loadRepositoryConfig, loadRepositoryConfigV04, RepositoryConfigError } from "../skills/workbench-setup/scripts/repository-config.mjs";
+import { loadRepositoryConfigV04, RepositoryConfigError } from "../skills/workbench-setup/scripts/repository-config.mjs";
 import { resolveRepositoryPolicy } from "../skills/workbench-setup/scripts/policy-resolver.mjs";
 
 function tempDirectory(t) {
@@ -139,10 +139,15 @@ for (const dangling of [false, true]) {
   });
 }
 
-test("returns an empty result when the optional config is absent", (t) => {
-  const suppliedRoot = tempDirectory(t);
-  worktreeFixture(t, suppliedRoot);
-  assert.equal(loadRepositoryConfigV04(suppliedRoot), null);
+test("ignores nearby configs when the optional root config is absent", (t) => {
+  const parent = fs.realpathSync.native(tempDirectory(t));
+  const child = path.join(parent, "repo", "child");
+  fs.mkdirSync(child, { recursive: true });
+  const root = worktreeFixture(t, path.dirname(child));
+  for (const directory of [parent, child]) {
+    fs.writeFileSync(path.join(directory, ".awb.yml"), "version: 1\n");
+  }
+  assert.equal(loadRepositoryConfigV04(path.join(child, "..")), null);
 });
 
 test("v0.4 opens without blocking and checks that the opened entry is regular on POSIX", { skip: process.platform === "win32" }, (t) => {
@@ -271,172 +276,6 @@ test("v0.4 diagnostics omit source text, unknown keys, values and parser details
   }
 });
 
-test("loads the direct root config and ignores nearby configs even when it is absent", (t) => {
-  const parent = tempDirectory(t);
-  const root = path.join(parent, "repo");
-  const child = path.join(root, "child");
-  const file = path.join(root, ".awb.yml");
-  fs.mkdirSync(child, { recursive: true });
-  fs.writeFileSync(path.join(parent, ".awb.yml"), "extends: rejected-if-read.yml\n");
-  fs.writeFileSync(path.join(child, ".awb.yml"), "extends: rejected-if-read.yml\n");
-  fs.writeFileSync(file, "rules:\n  mode: ask\n");
-
-  const suppliedRoot = path.relative(process.cwd(), child) + path.sep + "..";
-  assert.deepEqual(loadRepositoryConfig(suppliedRoot), { file, config: { rules: { mode: "ask" } } });
-  fs.unlinkSync(file);
-  assert.equal(loadRepositoryConfig(suppliedRoot), null);
-});
-
-test("rejects invalid, missing and non-directory roots", (t) => {
-  for (const invalid of [undefined, "", 42]) {
-    assert.throws(() => loadRepositoryConfig(invalid), { name: "TypeError", message: /explicit path/ });
-  }
-
-  const parent = tempDirectory(t);
-  const missing = path.join(parent, "missing");
-  assert.throws(() => loadRepositoryConfig(missing), (error) => {
-    assert.ok(error instanceof RepositoryConfigError);
-    assert.equal(error.file, missing);
-    assert.match(error.message, /existing directory/);
-    assert.equal(error.cause.code, "ENOENT");
-    return true;
-  });
-  const file = path.join(parent, "regular-file");
-  fs.writeFileSync(file, "");
-  assert.throws(() => loadRepositoryConfig(file), {
-    name: "RepositoryConfigError",
-    file,
-    message: /existing directory/,
-  });
-});
-
-test("rejects a directory at the config path", (t) => {
-  const root = tempDirectory(t);
-  const file = path.join(root, ".awb.yml");
-  fs.mkdirSync(file);
-  assert.throws(() => loadRepositoryConfig(root), {
-    name: "RepositoryConfigError",
-    file,
-    message: /must be a regular file/,
-  });
-});
-
-test("preserves the v0.3 diagnostic and cause for an inaccessible repository root", (t) => {
-  const root = tempDirectory(t);
-  const cause = Object.assign(new Error("permission denied"), { code: "EACCES" });
-  const statSync = fs.statSync;
-  t.mock.method(fs, "statSync", (requested, ...args) => {
-    if (requested === root) throw cause;
-    return statSync(requested, ...args);
-  });
-  assert.throws(() => loadRepositoryConfig(root), {
-    name: "RepositoryConfigError",
-    file: root,
-    message: `${root}: could not stat repository root: permission denied`,
-    cause,
-  });
-});
-
-for (const dangling of [false, true]) {
-  test(`rejects a ${dangling ? "dangling" : "live"} config symlink`, (t) => {
-    const root = tempDirectory(t);
-    const file = path.join(root, ".awb.yml");
-    const target = path.join(root, "target.yml");
-    if (!dangling) fs.writeFileSync(target, "mode: ask\n");
-    try {
-      fs.symlinkSync(target, file, "file");
-    } catch (error) {
-      if (!["EACCES", "EPERM", "ENOSYS", "ENOTSUP", "EOPNOTSUPP"].includes(error.code)) throw error;
-      t.skip(`File symlink creation is unavailable (${error.code})`);
-      return;
-    }
-    assert.throws(() => loadRepositoryConfig(root), {
-      name: "RepositoryConfigError",
-      file,
-      message: /must not be a symbolic link/,
-    });
-  });
-}
-
-test("preserves the config path and original cause when the file disappears before reading", (t) => {
-  const root = tempDirectory(t);
-  const file = path.join(root, ".awb.yml");
-  fs.writeFileSync(file, "mode: ask\n");
-  const cause = Object.assign(new Error("file disappeared"), { code: "ENOENT" });
-  const readFileSync = fs.readFileSync;
-  t.mock.method(fs, "readFileSync", (requested, ...args) => {
-    if (requested === file) throw cause;
-    return readFileSync(requested, ...args);
-  });
-
-  assert.throws(() => loadRepositoryConfig(root), (error) => {
-    assert.ok(error instanceof RepositoryConfigError);
-    assert.equal(error.file, file);
-    assert.equal(error.message, `${file}: could not read repository config: file disappeared`);
-    assert.equal(error.cause, cause);
-    return true;
-  });
-});
-
-test("reports the YAML parser's position for a duplicate key", (t) => {
-  const root = tempDirectory(t);
-  const file = path.join(root, ".awb.yml");
-  fs.writeFileSync(file, "rules:\n  mode: ask\n  mode: deny\n");
-  assertDiagnostic(file, 3, 3, /Map keys must be unique/, () => loadRepositoryConfig(root));
-});
-
-test("reports each inheritance directive at its key even with an empty value", (t) => {
-  const root = tempDirectory(t);
-  const file = path.join(root, ".awb.yml");
-  for (const [key, value] of [["extends", " []"], ["include", ""], ["includes", " {}"]]) {
-    fs.writeFileSync(file, `name: local\nrules: {}\n"${key}":${value}\n`);
-    assertDiagnostic(file, 3, 1, new RegExp(`${key} is not supported`), () => loadRepositoryConfig(root));
-  }
-  fs.writeFileSync(file, "name: &directive extends\nrules: {}\n? *directive\n: []\n");
-  assertDiagnostic(file, 3, 3, /extends is not supported/, () => loadRepositoryConfig(root));
-});
-
-test("rejects inheritance directives added by YAML merges at the mapping position", (t) => {
-  const root = tempDirectory(t);
-  const file = path.join(root, ".awb.yml");
-  fs.writeFileSync(file, "%YAML 1.1\n---\nrules: {}\n<<: { extends: [] }\n");
-  assertDiagnostic(file, 3, 1, /extends is not supported/, () => loadRepositoryConfig(root));
-  fs.writeFileSync(file, "%YAML 1.1\n---\nrules: &defaults { include: null }\n<<: *defaults\n");
-  assertDiagnostic(file, 3, 1, /include is not supported/, () => loadRepositoryConfig(root));
-  fs.writeFileSync(file, "# rules\nrules: &defaults { includes: {} }\n!!merge <<: [{ mode: ask }, *defaults]\n");
-  assertDiagnostic(file, 2, 1, /includes is not supported/, () => loadRepositoryConfig(root));
-});
-
-test("allows ordinary merges and nested keys with directive names", (t) => {
-  const root = tempDirectory(t);
-  const file = path.join(root, ".awb.yml");
-  fs.writeFileSync(file, "!!merge <<: { mode: ask }\nrules: { extends: [], include: null, includes: {} }\n");
-  assert.deepEqual(loadRepositoryConfig(root), {
-    file,
-    config: { mode: "ask", rules: { extends: [], include: null, includes: {} } },
-  });
-});
-
-test("requires a mapping and reports its source position", (t) => {
-  const root = tempDirectory(t);
-  const file = path.join(root, ".awb.yml");
-  fs.writeFileSync(file, "");
-  assertDiagnostic(file, 1, 1, /configuration must be a mapping/, () => loadRepositoryConfig(root));
-  fs.writeFileSync(file, "# rules\n- mode: ask\n");
-  assertDiagnostic(file, 2, 1, /configuration must be a mapping/, () => loadRepositoryConfig(root));
-  fs.writeFileSync(file, "# rules\n!!set { mode: null }\n");
-  assertDiagnostic(file, 2, 7, /configuration must be a mapping/, () => loadRepositoryConfig(root));
-  fs.writeFileSync(file, "{}\n");
-  assert.deepEqual(loadRepositoryConfig(root), { file, config: {} });
-});
-
-test("adds source context to YAML conversion failures", (t) => {
-  const root = tempDirectory(t);
-  const file = path.join(root, ".awb.yml");
-  fs.writeFileSync(file, "mode: *undefined\n");
-  assertDiagnostic(file, 1, 1, /could not convert YAML: Unresolved alias/, () => loadRepositoryConfig(root));
-});
-
 function userPolicy() {
   return {
     rules: [
@@ -448,7 +287,7 @@ function userPolicy() {
 }
 
 test("resolves stricter rules and retry limits with repository and shadowed origins", (t) => {
-  const root = tempDirectory(t);
+  const root = worktreeFixture(t);
   const file = path.join(root, ".awb.yml");
   const user = userPolicy();
   const before = structuredClone(user);
@@ -472,7 +311,7 @@ test("resolves stricter rules and retry limits with repository and shadowed orig
 });
 
 test("equal values are no-ops retaining user origins and a lower retry limit is accepted", (t) => {
-  const root = tempDirectory(t);
+  const root = worktreeFixture(t);
   const file = path.join(root, ".awb.yml");
   const user = userPolicy();
   fs.writeFileSync(file, "version: 1\nrules: [{id: synthetic-shell, decide: ask}]\npolicy: {max_auto_rework: 2}\n");
@@ -485,7 +324,7 @@ test("equal values are no-ops retaining user origins and a lower retry limit is 
 });
 
 test("an absent repository config keeps user values and origins", (t) => {
-  const root = tempDirectory(t);
+  const root = worktreeFixture(t);
   const user = userPolicy();
   const resolved = resolveRepositoryPolicy(root, user);
   assert.equal(resolved.rules[0].decide, "ask");
@@ -495,14 +334,14 @@ test("an absent repository config keeps user values and origins", (t) => {
 });
 
 test("rejects loosening, unsupported decisions, and raised retry limits at exact positions", (t) => {
-  const root = tempDirectory(t);
+  const root = worktreeFixture(t);
   const file = path.join(root, ".awb.yml");
   const user = userPolicy();
   const cases = [
     ["version: 1\nrules:\n  - id: synthetic-block\n    decide: ask\n", 4, 13, /loosens user decision deny/],
     ["version: 1\nrules:\n  - id: synthetic-block\n    decide: allow\n", 4, 13, /loosens user decision deny/],
     ["version: 1\nrules:\n  - id: synthetic-shell\n    decide: allow\n", 4, 13, /loosens user decision ask/],
-    ["version: 1\nrules:\n  - id: synthetic-block\n    decide: warn\n", 4, 13, /unsupported decision warn/],
+    ["version: 1\nrules:\n  - id: synthetic-block\n    decide: warn\n", 4, 13, /rule decide must be allow, ask, or deny$/],
     ["version: 1\npolicy:\n  max_auto_rework: 3\n", 3, 20, /cannot exceed/],
   ];
   for (const [source, line, column, message] of cases) {
@@ -512,19 +351,19 @@ test("rejects loosening, unsupported decisions, and raised retry limits at exact
 });
 
 test("rejects duplicate and unknown rule IDs, matcher changes, and user-only authority keys", (t) => {
-  const root = tempDirectory(t);
+  const root = worktreeFixture(t);
   const file = path.join(root, ".awb.yml");
   const user = userPolicy();
   for (const [source, line, column, message] of [
     ["version: 2\n", 1, 10, /version must be 1/],
-    ["version: 1\nrules:\n  - id: missing\n    decide: deny\n", 3, 9, /unknown rule id missing/],
-    ["version: 1\nrules:\n  - id: synthetic-shell\n    decide: deny\n  - id: synthetic-shell\n    decide: deny\n", 5, 9, /duplicate rule id synthetic-shell/],
-    ["version: 1\nrules:\n  - id: synthetic-shell\n    on: command\n    decide: deny\n", 4, 5, /unknown rule key on/],
-    ["version: 1\nrules:\n  - id: synthetic-shell\n    match: {tool: command}\n    decide: deny\n", 4, 5, /unknown rule key match/],
-    ["version: 1\npolicy:\n  exceptions: []\n", 3, 3, /exceptions are user-only/],
-    ["version: 1\nexceptions: []\n", 2, 1, /exceptions are user-only/],
-    ["version: 1\npolicy:\n  authority: true\n", 3, 3, /unknown policy key authority/],
-    ["version: 1\nrules:\n  - id: synthetic-shell\n    authority: true\n", 4, 5, /unknown rule key authority/],
+    ["version: 1\nrules:\n  - id: missing\n    decide: deny\n", 4, 13, /unknown rule id$/],
+    ["version: 1\nrules:\n  - id: synthetic-shell\n    decide: deny\n  - id: synthetic-shell\n    decide: deny\n", 5, 9, /duplicate rule id$/],
+    ["version: 1\nrules:\n  - id: synthetic-shell\n    on: command\n    decide: deny\n", 4, 5, /unknown rule key$/],
+    ["version: 1\nrules:\n  - id: synthetic-shell\n    match: {tool: command}\n    decide: deny\n", 4, 5, /unknown rule key$/],
+    ["version: 1\npolicy:\n  exceptions: []\n", 3, 3, /exceptions are not supported in repository configuration$/],
+    ["version: 1\nexceptions: []\n", 2, 1, /exceptions are not supported in repository configuration$/],
+    ["version: 1\npolicy:\n  authority: true\n", 3, 3, /unknown policy key$/],
+    ["version: 1\nrules:\n  - id: synthetic-shell\n    authority: true\n", 4, 5, /unknown rule key$/],
   ]) {
     fs.writeFileSync(file, source);
     assertDiagnostic(file, line, column, message, () => resolveRepositoryPolicy(root, user));
@@ -532,11 +371,11 @@ test("rejects duplicate and unknown rule IDs, matcher changes, and user-only aut
 });
 
 test("rejects malformed schema nodes and missing values at their keys", (t) => {
-  const root = tempDirectory(t);
+  const root = worktreeFixture(t);
   const file = path.join(root, ".awb.yml");
   const user = userPolicy();
   for (const [source, line, column, message] of [
-    ["version: 1\npolicy: !!set { max_auto_rework: null }\n", 2, 15, /ordinary mapping/],
+    ["version: 1\npolicy: !!set { max_auto_rework: null }\n", 2, 15, /policy must be a mapping$/],
     ["version: 1\nrules:\n  - id: synthetic-shell\n    decide:\n", 4, 5, /must have a value/],
     ["version: 1\nrules:\n  - id:\n    decide: deny\n", 3, 5, /must have a value/],
     ["version: 1\npolicy:\n  max_auto_rework:\n", 3, 3, /must have a value/],
@@ -548,7 +387,7 @@ test("rejects malformed schema nodes and missing values at their keys", (t) => {
 });
 
 test("repository retry override needs an explicit user retry limit and failures do not mutate the layer", (t) => {
-  const root = tempDirectory(t);
+  const root = worktreeFixture(t);
   const file = path.join(root, ".awb.yml");
   const user = userPolicy();
   delete user.policy.max_auto_rework;
@@ -569,7 +408,7 @@ test("repository retry override needs an explicit user retry limit and failures 
 });
 
 test("repository retry winner carries its reason and invalid mixed config returns no partial result", (t) => {
-  const root = tempDirectory(t);
+  const root = worktreeFixture(t);
   const file = path.join(root, ".awb.yml");
   const user = userPolicy();
   fs.writeFileSync(file, "version: 1\nrules:\n  - id: synthetic-shell\n    decide: deny\npolicy:\n  max_auto_rework: 1\n");
@@ -583,7 +422,7 @@ test("repository retry winner carries its reason and invalid mixed config return
 });
 
 test("repository may tighten allow to ask or deny", (t) => {
-  const root = tempDirectory(t);
+  const root = worktreeFixture(t);
   const file = path.join(root, ".awb.yml");
   const user = userPolicy();
   user.rules[0].decide = "allow";

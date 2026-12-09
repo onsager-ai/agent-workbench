@@ -10,8 +10,10 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cli = path.join(root, "bin", "awb.mjs");
 
 function repository(t, config) {
-  const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "awb-rules-test-")));
+  const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "awb-rules-test-")));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const initialized = spawnSync("git", ["-C", directory, "init", "--quiet"], { encoding: "utf8" });
+  assert.equal(initialized.status, 0, initialized.stderr);
   if (config !== undefined) fs.writeFileSync(path.join(directory, ".awb.yml"), config);
   const home = path.join(directory, "home");
   fs.cpSync(path.join(root, "skills", "workbench-setup"), path.join(home, ".agents", "skills", "workbench-setup"), { recursive: true });
@@ -55,9 +57,19 @@ test("the CLI reports an unmatched exact action", (t) => {
 test("invalid and loosening repository rules fail through the CLI", (t) => {
   const invalid = run(repository(t, "version: 1\nrules:\n  - id: not-in-demo\n    decide: deny\n"));
   assert.equal(invalid.status, 2);
-  assert.match(invalid.stderr, /unknown rule id not-in-demo/);
+  assert.match(invalid.stderr, /unknown rule id\r?\n/);
+  assert.doesNotMatch(invalid.stderr, /not-in-demo/);
 
   const loosening = run(repository(t, "version: 1\nrules:\n  - id: demo-worker-dispatch\n    decide: allow\n"));
   assert.equal(loosening.status, 2);
   assert.match(loosening.stderr, /loosens user decision ask/);
+});
+
+test("the CLI reports a malformed config location without exposing the YAML source", (t) => {
+  const repo = repository(t, 'version: 1\nrules: "\\UAWBPROBE"\n');
+  const result = run(repo);
+  assert.equal(result.status, 2);
+  const file = path.join(repo.directory, ".awb.yml");
+  assert.equal(result.stderr.split(/\r?\n/, 1)[0], `awb rules test: ${file}:2:9: invalid YAML`);
+  assert.doesNotMatch(result.stderr, /AWBPROBE/);
 });
