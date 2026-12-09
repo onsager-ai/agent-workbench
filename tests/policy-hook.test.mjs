@@ -4311,6 +4311,13 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   });
 
   describe("codex host", () => {
+    const turns = new Map();
+    let nextTurn;
+    beforeEach(() => {
+      turns.clear();
+      nextTurn = 0;
+    });
+
     const codexArgs = () => ["--host", "codex", "--workers", workers];
     const codex = (event, env) => {
       const result = run(JSON.stringify(event), { env, args: codexArgs() });
@@ -4332,7 +4339,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }
 
     const event = (hook_event_name, session_id, details, env) => codex({
-      hook_event_name, session_id, turn_id: "turn-1", ...details,
+      hook_event_name, session_id, turn_id: turns.get(session_id) ?? "turn-1", ...details,
     }, {
       ...process.env,
       AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state"),
@@ -4352,7 +4359,10 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       } });
       return result.stdout ? JSON.parse(result.stdout) : null;
     };
-    const prompt = (session, text = "Plan and delegate.", details) => event("UserPromptSubmit", session, { prompt: text, ...details });
+    const prompt = (session, text = "Plan and delegate.", { turn_id = `fresh-${++nextTurn}`, ...details } = {}) => {
+      turns.set(session, turn_id);
+      return event("UserPromptSubmit", session, { prompt: text, ...details });
+    };
     const tool = (session, tool_name, tool_input = {}, details) => event("PreToolUse", session, { tool_name, tool_input, ...details });
     const bash = (session, command, details) => tool(session, "Bash", { command }, details);
     const patch = (session, details) => tool(session, "apply_patch", {
@@ -4471,7 +4481,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       }
       prompt("other-session", APPROVED);
       assert.ok(!fs.existsSync(stateFile("other-session")));
-      prompt("manager", APPROVED);
+      prompt("manager", APPROVED, { turn_id: "turn-1" });
       assert.deepEqual(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")), {
         worker: false, approved: true, count: 0, turn: "turn-1",
       });
@@ -4485,7 +4495,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       prompt(sessions[0], APPROVED, { agent_type: "worker" });
       assert.ok(!fs.existsSync(stateFile(sessions[0])));
       for (const session of sessions) {
-        prompt(session);
+        prompt(session, undefined, { turn_id: "turn-1" });
         assert.equal(JSON.parse(fs.readFileSync(stateFile(session), "utf8")).turn, "turn-1");
         assert.match(patch(session).permissionDecisionReason, /Manager work approval/);
       }
@@ -4529,7 +4539,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         writeEnrolment({ sessions: [legacy], threads: [thread, invalid] });
         prompt("native-mapped", APPROVED);
         assert.ok(!fs.existsSync(stateFile("native-mapped")), JSON.stringify(invalid));
-        prompt(legacy);
+        prompt(legacy, undefined, { turn_id: "turn-1" });
         assert.equal(JSON.parse(fs.readFileSync(stateFile(legacy), "utf8")).turn, "turn-1");
       }
     });
@@ -4544,7 +4554,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         prompt("native-unmapped", APPROVED);
         assert.ok(!fs.existsSync(stateFile("native-unmapped")));
         assert.equal(patch("native-unmapped"), null);
-        prompt("legacy-manager");
+        prompt("legacy-manager", undefined, { turn_id: "turn-1" });
         assert.equal(JSON.parse(fs.readFileSync(stateFile("legacy-manager"), "utf8")).turn, "turn-1");
       });
     }
@@ -5175,6 +5185,62 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       enrol();
       assert.equal(patch("approved", { turn_id: "turn-2" }), null);
       assert.equal(bash("approved", "gh run view 123 --log"), null);
+    });
+
+    test("a same-turn Codex completion preserves approval and the bound browser profile", () => {
+      configureBrowser();
+      const session = "approved-completion";
+      const turn = { turn_id: "turn-1" };
+      const open = "mcp__t3_code_direct__preview_open";
+      const bot = { profileId: BOT, reuseExistingTab: false, url: BOT_URL };
+      const state = () => JSON.parse(fs.readFileSync(stateFile(session), "utf8"));
+      enrol(session);
+      prompt(session, `${APPROVED}\n${BROWSER_TASK}`, turn);
+      assert.equal(tool(session, open, bot), null);
+      const original = state();
+      assert.deepEqual(original.browser, [BOT]);
+      assert.equal(original.botProfile, BOT);
+      prompt(session, "Delegated task completed.", turn);
+      assert.equal(patch(session), null);
+      assert.equal(tool(session, "exec_command", { cmd: "git status" }), null);
+      assert.equal(tool(session, open, bot), null);
+
+      prompt(session, `${APPROVED}\nBrowser task: bot-other https://example.test/task`, turn);
+      assert.deepEqual(state(), original);
+
+      prompt(session, "Delegated task completed.", { turn_id: "turn-2" });
+      assert.deepEqual(state(), { worker: false, count: 0, approved: false, turn: "turn-2", botProfile: BOT });
+      assert.match(patch(session).permissionDecisionReason, /Manager work approval/);
+      assert.match(tool(session, open, bot).permissionDecisionReason, /current approved Manager turn/);
+    });
+
+    test("a same-turn Codex submit cannot add approval or reset the work count", () => {
+      const session = "unapproved-completion";
+      const turn = { turn_id: "turn-1" };
+      const state = () => JSON.parse(fs.readFileSync(stateFile(session), "utf8"));
+      enrol(session);
+      prompt(session, "Review the task.", turn);
+      for (let index = 0; index < 4; index++) assert.equal(tool(session, "Read"), null);
+      prompt(session, `${APPROVED}\n${BROWSER_TASK}`, turn);
+      assert.deepEqual(state(), { worker: false, count: 4, approved: false, turn: "turn-1" });
+      assert.match(patch(session).permissionDecisionReason, /Manager work approval/);
+      assert.match(tool(session, "Read").permissionDecisionReason, /sixth counted work call/);
+      prompt(session, "Start the next task.", { turn_id: "turn-2" });
+      assert.equal(tool(session, "Read"), null);
+      assert.equal(state().count, 1);
+    });
+
+    test("Codex approval requires a turn ID on the prompt and the tool call", () => {
+      const session = "missing-turn-id";
+      enrol(session);
+      for (const turn_id of [undefined, ""]) {
+        prompt(session, APPROVED);
+        assert.equal(patch(session), null);
+        assert.match(patch(session, { turn_id }).permissionDecisionReason, /Manager work approval/);
+        event("UserPromptSubmit", session, { prompt: "Delegated task completed.", turn_id });
+        assert.match(patch(session).permissionDecisionReason, /Manager work approval/);
+        assert.match(patch(session, { turn_id }).permissionDecisionReason, /Manager work approval/);
+      }
     });
 
     test("enrolled Codex Managers use the launch and configure rules under both T3 namespaces", () => {

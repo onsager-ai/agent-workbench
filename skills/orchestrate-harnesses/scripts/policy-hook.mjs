@@ -2477,9 +2477,13 @@ async function main() {
     }
     if (event.hook_event_name === "UserPromptSubmit") {
       if (codexManager || (host === "claude" && event.agent_id == null)) {
+        const nativeTurn = codexManager && typeof event.turn_id === "string" ? event.turn_id || undefined : undefined;
         try {
-          updateManagerState(stateFile, (previous) => resetManagerTurn(previous,
-            typeof event.prompt === "string" ? event.prompt : "", codexManager ? event.turn_id : crypto.randomUUID()));
+          // Codex can submit more input while the same native turn is running.
+          updateManagerState(stateFile, (previous) => nativeTurn && previous.turn === nativeTurn
+            ? previous
+            : resetManagerTurn(previous, typeof event.prompt === "string" ? event.prompt : "",
+              codexManager ? nativeTurn : crypto.randomUUID()));
         } catch {
           // Block the new prompt if old turn grants may still be on disk.
           emit({ decision: "block", reason: "Could not reset the Manager turn state." });
