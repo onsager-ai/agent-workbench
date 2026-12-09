@@ -37,7 +37,9 @@ The launch command selects the parent model and sets Claude Code’s output limi
 
 In an end-to-end run through an Anthropic-compatible forwarding proxy, the Manager delegated to two L1 Workers. The resulting commit passed all six tests, and the largest response was 3,766 tokens. The preset test checks the generated L2 agent configuration.
 
-Claude Code can fall back to its own rates for unknown model IDs. Its `--max-budget-usd` threshold uses that estimate, so it can stop a run early and is unreliable for limiting provider spend. In this run, Claude Code estimated $0.6307, about 137 times the $0.0046 estimate at listed OpenRouter rates. The upstream bill was unavailable.
+Claude Code can fall back to its own rates for unknown model IDs. In the successful run, Claude Code estimated $0.6307. At listed OpenRouter rates, the same usage was estimated at $0.0046–$0.0826, depending on the routed endpoint. The upstream bill was unavailable.
+
+The `--max-budget-usd` limit uses Claude Code’s estimate. It can stop a run early or overshoot during a single streaming response. In an earlier run, the estimate reached $0.93 with a $0.45 limit. Use provider-side controls to limit actual spend.
 
 A global `CLAUDE_CODE_SUBAGENT_MODEL` can override generated agent models, so clear it when you want AWB's `fast`/`standard` routing to apply.
 
