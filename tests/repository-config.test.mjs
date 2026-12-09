@@ -25,19 +25,11 @@ function assertDiagnostic(file, line, column, message, load) {
   });
 }
 
-const supportsNoFollow = Number.isInteger(fs.constants.O_NOFOLLOW) && fs.constants.O_NOFOLLOW !== 0;
-
 function worktreeFixture(t, directory = tempDirectory(t)) {
   const root = fs.realpathSync.native(directory);
   const initialized = spawnSync("git", ["-C", root, "init", "--quiet"], { encoding: "utf8" });
   assert.equal(initialized.status, 0, initialized.stderr);
   return root;
-}
-
-function reportsNoFollowLimit(root) {
-  if (supportsNoFollow) return false;
-  assert.throws(() => loadRepositoryConfigV04(root), /cannot guarantee opening.*without following symbolic links/);
-  return true;
 }
 
 test("loads only a canonical worktree root, including a linked worktree", (t) => {
@@ -47,12 +39,10 @@ test("loads only a canonical worktree root, including a linked worktree", (t) =>
   const root = worktreeFixture(t, path.dirname(child));
   const file = path.join(root, ".awb.yml");
   fs.writeFileSync(file, "version: 1\nrules:\n  - id: demo-worker-dispatch\n    decide: ask\n");
-  if (!reportsNoFollowLimit(root)) {
-    assert.deepEqual(loadRepositoryConfigV04(root), {
-      file,
-      config: { version: 1, rules: [{ id: "demo-worker-dispatch", decide: "ask", origin: { file, line: 4, column: 13 } }] },
-    });
-  }
+  assert.deepEqual(loadRepositoryConfigV04(root), {
+    file,
+    config: { version: 1, rules: [{ id: "demo-worker-dispatch", decide: "ask", origin: { file, line: 4, column: 13 } }] },
+  });
   assert.throws(() => loadRepositoryConfigV04(child), /canonical Git worktree root/);
   assert.throws(() => loadRepositoryConfigV04(parent), /Git worktree/);
 
@@ -66,7 +56,6 @@ test("loads only a canonical worktree root, including a linked worktree", (t) =>
   assert.equal(added.status, 0, added.stderr);
   assert.equal(loadRepositoryConfigV04(linked), null);
   fs.writeFileSync(path.join(linked, ".awb.yml"), "version: 1\n");
-  if (reportsNoFollowLimit(linked)) return;
   assert.deepEqual(loadRepositoryConfigV04(linked), { file: path.join(linked, ".awb.yml"), config: { version: 1, rules: [] } });
 });
 
@@ -138,8 +127,8 @@ for (const dangling of [false, true]) {
     try {
       fs.symlinkSync(target, file, "file");
     } catch (error) {
-      if (!["EACCES", "EPERM", "ENOSYS", "ENOTSUP", "EOPNOTSUPP"].includes(error.code)) throw error;
-      t.skip(`File symlink creation is unavailable (${error.code})`);
+      if (!["EACCES", "EPERM"].includes(error.code)) throw error;
+      t.skip(`The host forbids creating file symlinks (${error.code})`);
       return;
     }
     assert.throws(() => loadRepositoryConfigV04(root), {
@@ -156,7 +145,7 @@ test("returns an empty result when the optional config is absent", (t) => {
   assert.equal(loadRepositoryConfigV04(suppliedRoot), null);
 });
 
-test("v0.4 opens without blocking and checks that the opened entry is regular", { skip: !supportsNoFollow }, (t) => {
+test("v0.4 opens without blocking and checks that the opened entry is regular on POSIX", { skip: process.platform === "win32" }, (t) => {
   const root = worktreeFixture(t);
   const file = path.join(root, ".awb.yml");
   fs.writeFileSync(file, "version: 1\n");
@@ -174,26 +163,64 @@ test("v0.4 opens without blocking and checks that the opened entry is regular", 
   });
 });
 
+test("v0.4 loads exactly 64 KiB and rejects a larger file before reading", (t) => {
+  const root = worktreeFixture(t);
+  const file = path.join(root, ".awb.yml");
+  const limit = 64 * 1024;
+  const source = "version: 1\n#".padEnd(limit, " ");
+  fs.writeFileSync(file, source);
+  assert.deepEqual(loadRepositoryConfigV04(root), { file, config: { version: 1, rules: [] } });
+
+  fs.appendFileSync(file, " ");
+  const read = t.mock.method(fs, "readSync");
+  assert.throws(() => loadRepositoryConfigV04(root), {
+    name: "RepositoryConfigError",
+    file,
+    message: `${file}: repository config exceeds 64 KiB`,
+  });
+  assert.equal(read.mock.callCount(), 0);
+});
+
+test("v0.4 bounds descriptor reads if the file grows after the size check", (t) => {
+  const root = worktreeFixture(t);
+  const file = path.join(root, ".awb.yml");
+  const limit = 64 * 1024;
+  fs.writeFileSync(file, "version: 1\n#");
+  const readSync = fs.readSync;
+  let total = 0;
+  t.mock.method(fs, "readSync", (descriptor, buffer, offset, length, position) => {
+    if (total === 0) fs.appendFileSync(file, " ".repeat(limit));
+    assert.ok(Number.isInteger(descriptor));
+    assert.ok(length <= limit - total);
+    const count = readSync(descriptor, buffer, offset, length, position);
+    total += count;
+    return count;
+  });
+  assert.throws(() => loadRepositoryConfigV04(root), {
+    name: "RepositoryConfigError",
+    file,
+    message: `${file}: repository config exceeds 64 KiB`,
+  });
+  assert.equal(total, limit);
+});
+
 test("reports YAML duplicate-key locations", (t) => {
   const root = worktreeFixture(t);
   const file = path.join(root, ".awb.yml");
   fs.writeFileSync(file, "version: 1\nrules: []\nrules: []\n");
-  if (reportsNoFollowLimit(root)) return;
-  assertDiagnostic(file, 3, 1, /Map keys must be unique/, () => loadRepositoryConfigV04(root));
+  assertDiagnostic(file, 3, 1, /duplicate mapping key$/, () => loadRepositoryConfigV04(root));
 });
 
 test("rejects unknown keys, includes, and exceptions at their source positions", (t) => {
   const root = worktreeFixture(t);
   const file = path.join(root, ".awb.yml");
-  fs.writeFileSync(file, "version: 1\n");
-  if (reportsNoFollowLimit(root)) return;
   for (const [source, line, column, message] of [
     ["version: 1\ninclude: x.yml\n", 2, 1, /include is not supported/],
     ["version: 1\nextends: x.yml\n", 2, 1, /extends is not supported/],
     ["version: 1\nexceptions: []\n", 2, 1, /exceptions are not supported/],
-    ["version: 1\nextra: true\n", 2, 1, /unknown configuration key extra/],
-    ["version: 1\nrules: [{id: x, decide: ask, action: shell}]\n", 2, 30, /unknown rule key action/],
-    ["version: 1\npolicy: {other: 1}\n", 2, 10, /unknown policy key other/],
+    ["version: 1\nextra: true\n", 2, 1, /unknown configuration key$/],
+    ["version: 1\nrules: [{id: x, decide: ask, action: shell}]\n", 2, 30, /unknown rule key$/],
+    ["version: 1\npolicy: {other: 1}\n", 2, 10, /unknown policy key$/],
   ]) {
     fs.writeFileSync(file, source);
     assertDiagnostic(file, line, column, message, () => loadRepositoryConfigV04(root));
@@ -204,7 +231,6 @@ test("keeps provenance on normalized rule and policy values", (t) => {
   const root = worktreeFixture(t);
   const file = path.join(root, ".awb.yml");
   fs.writeFileSync(file, "version: 1\nrules:\n  - id: demo-worker-dispatch\n    decide: deny\npolicy:\n  max_auto_rework: 1\n");
-  if (reportsNoFollowLimit(root)) return;
   assert.deepEqual(loadRepositoryConfigV04(root), {
     file,
     config: {
@@ -219,10 +245,30 @@ test("rejects duplicate rule IDs and invalid versions", (t) => {
   const root = worktreeFixture(t);
   const file = path.join(root, ".awb.yml");
   fs.writeFileSync(file, "version: 1\nrules:\n  - id: x\n    decide: ask\n  - id: x\n    decide: deny\n");
-  if (reportsNoFollowLimit(root)) return;
-  assertDiagnostic(file, 5, 9, /duplicate rule id x/, () => loadRepositoryConfigV04(root));
+  assertDiagnostic(file, 5, 9, /duplicate rule id$/, () => loadRepositoryConfigV04(root));
   fs.writeFileSync(file, "version: 2\n");
   assertDiagnostic(file, 1, 10, /version must be 1/, () => loadRepositoryConfigV04(root));
+});
+
+test("v0.4 diagnostics omit source text, unknown keys, values and parser details", (t) => {
+  const root = worktreeFixture(t);
+  const file = path.join(root, ".awb.yml");
+  for (const [source, message] of [
+    ["version: 1\nprivate-marker:\n", "unknown configuration key"],
+    ["version: 1\nprivate-marker: 1\nprivate-marker: 2\n", "duplicate mapping key"],
+    ["version: 1\nrules: [{id: x, decide: private-marker}]\n", "rule decide must be allow, ask, or deny"],
+    ['version: 1\nrules: "\\qprivate-marker"\n', "invalid YAML"],
+  ]) {
+    fs.writeFileSync(file, source);
+    assert.throws(() => loadRepositoryConfigV04(root), (error) => {
+      assert.ok(error instanceof RepositoryConfigError);
+      assert.equal(error.file, file);
+      assert.ok(error.line > 0 && error.column > 0);
+      assert.equal(error.message, `${file}:${error.line}:${error.column}: ${message}`);
+      assert.equal(error.cause, undefined);
+      return true;
+    });
+  }
 });
 
 test("loads the direct root config and ignores nearby configs even when it is absent", (t) => {

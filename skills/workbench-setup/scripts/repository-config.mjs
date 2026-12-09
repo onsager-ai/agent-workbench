@@ -3,8 +3,10 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { isAlias, isMap, isScalar, isSeq, LineCounter, parseDocument } from "../vendor/yaml/index.js";
 
-const NO_FOLLOW = fs.constants.O_NOFOLLOW;
-const supportsNoFollow = Number.isInteger(NO_FOLLOW) && NO_FOLLOW !== 0;
+const MAX_REPOSITORY_CONFIG_BYTES = 64 * 1024;
+const repositoryConfigOpenFlags = process.platform === "win32"
+  ? fs.constants.O_RDONLY
+  : fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
 const inheritanceKeys = new Set(["extends", "include", "includes"]);
 const decisions = new Set(["allow", "ask", "deny"]);
 const gitWorktreeOverrides = new Set([
@@ -34,9 +36,9 @@ export class RepositoryConfigError extends Error {
   }
 }
 
-function fail(file, lines, message, node, cause) {
+function fail(file, lines, message, node) {
   const position = node?.range ? lines.linePos(node.range[0]) : undefined;
-  throw new RepositoryConfigError(file, message, { position, cause });
+  throw new RepositoryConfigError(file, message, { position });
 }
 
 function mapEntries(file, lines, node, label) {
@@ -46,8 +48,7 @@ function mapEntries(file, lines, node, label) {
   const entries = new Map();
   for (const pair of node.items) {
     if (!isScalar(pair.key) || typeof pair.key.value !== "string") fail(file, lines, `${label} keys must be strings`, pair.key);
-    if (entries.has(pair.key.value)) fail(file, lines, `duplicate key ${pair.key.value}`, pair.key);
-    if (!pair.value || (isScalar(pair.value) && pair.value.value === null)) fail(file, lines, `${pair.key.value} must have a value`, pair.key);
+    if (entries.has(pair.key.value)) fail(file, lines, `duplicate ${label} key`, pair.key);
     entries.set(pair.key.value, pair);
   }
   return entries;
@@ -57,7 +58,8 @@ function ensureKeys(file, lines, entries, allowed, label) {
   for (const [name, pair] of entries) {
     if (name === "extends" || name === "include" || name === "includes") fail(file, lines, `${name} is not supported`, pair.key);
     if (name === "exceptions") fail(file, lines, "exceptions are not supported in repository configuration", pair.key);
-    if (!allowed.has(name)) fail(file, lines, `unknown ${label} key ${name}`, pair.key);
+    if (!allowed.has(name)) fail(file, lines, `unknown ${label} key`, pair.key);
+    if (!pair.value || (isScalar(pair.value) && pair.value.value === null)) fail(file, lines, `${name} must have a value`, pair.key);
   }
 }
 
@@ -92,11 +94,11 @@ function validate(file, document, lines) {
       const idPair = fields.get("id");
       const id = idPair && value(file, lines, idPair.value, "rule id");
       if (typeof id !== "string" || !id.trim()) fail(file, lines, "rule id must be a nonempty string", idPair?.value ?? item);
-      if (seen.has(id)) fail(file, lines, `duplicate rule id ${id}`, idPair.value);
+      if (seen.has(id)) fail(file, lines, "duplicate rule id", idPair.value);
       seen.add(id);
       const decidePair = fields.get("decide");
-      const decide = decidePair && value(file, lines, decidePair.value, "decision");
-      if (!decisions.has(decide)) fail(file, lines, `unsupported decision ${String(decide)}`, decidePair?.value ?? item);
+      const decide = decidePair && value(file, lines, decidePair.value, "rule decide");
+      if (!decisions.has(decide)) fail(file, lines, "rule decide must be allow, ask, or deny", decidePair?.value ?? item);
       rules.push({ id, decide, origin: origin(file, lines, decidePair.value) });
     }
   }
@@ -141,13 +143,36 @@ function parseV04ConfigDocument(source, file) {
   let document;
   try {
     document = parseDocument(source, { lineCounter: lines, prettyErrors: false, uniqueKeys: true });
-  } catch (cause) {
-    throw new RepositoryConfigError(file, `could not parse YAML: ${cause.message}`, { cause });
+  } catch {
+    throw new RepositoryConfigError(file, "invalid YAML");
   }
   const syntaxError = document.errors[0];
-  if (syntaxError) fail(file, lines, syntaxError.message, { range: [syntaxError.pos[0]] }, syntaxError);
+  if (syntaxError) {
+    const message = syntaxError.code === "DUPLICATE_KEY" ? "duplicate mapping key" : "invalid YAML";
+    fail(file, lines, message, { range: [syntaxError.pos[0]] });
+  }
   const config = validate(file, document, lines);
   return { config, document, lines };
+}
+
+function readV04ConfigSource(file, descriptor) {
+  const entry = fs.fstatSync(descriptor);
+  if (!entry.isFile()) throw new RepositoryConfigError(file, "repository config must be a regular file");
+  const tooLarge = "repository config exceeds 64 KiB";
+  if (entry.size > MAX_REPOSITORY_CONFIG_BYTES) throw new RepositoryConfigError(file, tooLarge);
+
+  const bytes = Buffer.allocUnsafe(MAX_REPOSITORY_CONFIG_BYTES);
+  let offset = 0;
+  while (offset < bytes.length) {
+    const count = fs.readSync(descriptor, bytes, offset, bytes.length - offset, null);
+    if (count === 0) break;
+    offset += count;
+  }
+  // Check for growth at the limit without reading an extra byte.
+  if (offset === bytes.length && fs.fstatSync(descriptor).size > bytes.length) {
+    throw new RepositoryConfigError(file, tooLarge);
+  }
+  return bytes.toString("utf8", 0, offset);
 }
 
 /** Load normalized v0.4 repository entries from an explicitly supplied canonical Git worktree root. */
@@ -175,27 +200,28 @@ export function loadRepositoryConfigV04WithDocument(repositoryRoot) {
     entry = fs.lstatSync(file);
   } catch (cause) {
     if (cause.code === "ENOENT") return null;
-    throw new RepositoryConfigError(file, `could not inspect repository config: ${cause.message}`, { cause });
+    throw new RepositoryConfigError(file, "could not inspect repository config");
   }
   if (entry.isSymbolicLink()) throw new RepositoryConfigError(file, "repository config must not be a symbolic link");
   if (!entry.isFile()) throw new RepositoryConfigError(file, "repository config must be a regular file");
-  if (!supportsNoFollow) {
-    throw new RepositoryConfigError(file, "this platform cannot guarantee opening the repository config without following symbolic links");
-  }
   let descriptor;
+  try {
+    descriptor = fs.openSync(file, repositoryConfigOpenFlags);
+  } catch (cause) {
+    if (cause.code === "ENOENT") return null;
+    if (cause.code === "ELOOP") throw new RepositoryConfigError(file, "repository config must not be a symbolic link");
+    throw new RepositoryConfigError(file, "could not open repository config");
+  }
   let source;
   try {
-    descriptor = fs.openSync(file, fs.constants.O_RDONLY | NO_FOLLOW | fs.constants.O_NONBLOCK);
-    const entry = fs.fstatSync(descriptor);
-    if (!entry.isFile()) throw new RepositoryConfigError(file, "repository config must be a regular file");
-    source = fs.readFileSync(descriptor, "utf8");
+    try {
+      source = readV04ConfigSource(file, descriptor);
+    } finally {
+      fs.closeSync(descriptor);
+    }
   } catch (cause) {
     if (cause instanceof RepositoryConfigError) throw cause;
-    if (cause.code === "ENOENT") return null;
-    if (cause.code === "ELOOP") throw new RepositoryConfigError(file, "repository config must not be a symbolic link", { cause });
-    throw new RepositoryConfigError(file, `could not open repository config: ${cause.message}`, { cause });
-  } finally {
-    if (descriptor !== undefined) fs.closeSync(descriptor);
+    throw new RepositoryConfigError(file, "could not read repository config");
   }
   return { file, ...parseV04ConfigDocument(source, file) };
 }
