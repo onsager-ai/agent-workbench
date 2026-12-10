@@ -2487,25 +2487,34 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const audit = path.join(stateHome, "agent-workbench", "denials", date + ".jsonl");
     const entries = () => fs.existsSync(audit)
       ? fs.readFileSync(audit, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
-    assert.deepEqual(entries().map(({ rule, decision, origin, scope }) => ({ rule, decision, origin, scope })), [
+    const wouldDenyEntries = () => entries().filter(({ decision }) => decision === "would-deny");
+    assert.deepEqual(wouldDenyEntries().map(({ rule, decision, origin, scope }) => ({ rule, decision, origin, scope })), [
       { rule: "local-chief-deny", decision: "would-deny", origin: "local", scope: "user" },
       { rule: "local-chief-deny", decision: "would-deny", origin: "local", scope: "user" },
     ]);
-    assert.deepEqual(Object.keys(entries()[0]).sort(), ["decision", "host", "origin", "rule", "scope", "time"]);
-    assert.doesNotMatch(JSON.stringify(entries()), /Please review|alert|chief-thread|Local typed rule|inbox-home/);
+    assert.deepEqual(Object.keys(wouldDenyEntries()[0]).sort(), ["decision", "host", "origin", "rule", "scope", "time"]);
+    assert.doesNotMatch(JSON.stringify(wouldDenyEntries()), /Please review|alert|chief-thread|Local typed rule|inbox-home/);
 
     const beforeLegacyDeny = entries().length;
+    const beforeWouldDeny = wouldDenyEntries();
     const legacyDeny = send("mcp__t3_code__t3_thread_send", {
       ...alert, message: "Routine update.\n\n-- WB_MSG kind=status",
     });
     assert.equal(legacyDeny.permissionDecision, "deny");
-    assert.equal(entries().length, beforeLegacyDeny);
+    const afterLegacyDeny = entries();
+    assert.equal(afterLegacyDeny.length, beforeLegacyDeny + 1);
+    assert.deepEqual(afterLegacyDeny.slice(beforeLegacyDeny).map(({ time, ...row }) => row), [{
+      host: "claude", tool: "mcp__t3_code__t3_thread_send", rule: "chief-inbox",
+      role: "worker", model: null, lane: null,
+    }]);
+    assert.equal(Object.hasOwn(afterLegacyDeny.at(-1), "decision"), false);
+    assert.deepEqual(wouldDenyEntries(), beforeWouldDeny);
 
     fs.writeFileSync(override, "policy: [malformed\n");
     const malformedSource = send("mcp__t3_code__t3_thread_send", alert);
     assert.notEqual(malformedSource?.permissionDecision, "deny");
     assert.ok(malformedSource?.updatedInput);
-    assert.equal(entries().length, beforeLegacyDeny);
+    assert.deepEqual(wouldDenyEntries(), beforeWouldDeny);
   });
 
   test("invalid repository observation leaves the worker dispatch decision unchanged", () => {
