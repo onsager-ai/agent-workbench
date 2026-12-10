@@ -511,6 +511,23 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         if (host !== "antigravity") {
           assert.equal(disposition(send({ ...marked, mode: "queue" }, worker, "PreToolUse", false, workers, routingCoordinator.thread)), "deny");
         }
+        if (host === "codex" || host === "antigravity") {
+          const unenrolled = `unenrolled-${host}`;
+          const unenrolledSession = `session-${unenrolled}`;
+          sessions.set(unenrolled, unenrolledSession);
+          mapT3Sessions(env.T3CODE_HOME, unenrolled, { relationshipToParent: null }, [unenrolledSession], driver);
+          const denied = send({ ...marked, mode: "queue" }, unenrolled, "PreToolUse", false);
+          assert.equal(disposition(denied), "deny", `${host} unenrolled top-level caller`);
+          assert.match(reason(denied), /enrolled Manager main loop/);
+          assert.equal(updates(denied), undefined);
+        }
+        if (host === "claude") {
+          // The native event has no child marker, but T3 records this caller as a delegated child.
+          const markerlessWorker = send({ ...marked, mode: "queue" }, worker, "PreToolUse", false);
+          assert.equal(disposition(markerlessWorker), "deny");
+          assert.match(reason(markerlessWorker), /verified top-level T3 caller/);
+          assert.equal(updates(markerlessWorker), undefined);
+        }
         const coordinatorSend = send(laneInput, routingCoordinator.thread);
         assert.match(nested(updates(coordinatorSend)).message, /-- WB_MSG from=env-1\/routing-coordinator kind=alert/);
         assert.notEqual(disposition(send({ ...laneInput, environmentId: "other-env" })), "deny");

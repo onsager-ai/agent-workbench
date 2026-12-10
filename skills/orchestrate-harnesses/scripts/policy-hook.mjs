@@ -3050,7 +3050,7 @@ async function main() {
         chief = policy.chief_pm;
         const environment = explicitSendEnvironment(input) || identity?.[0];
         toChief = targetsInbox(chief, target, environment);
-        if (routing && chief?.thread === target && (toChief || !environment)) {
+        if (routing && toChief) {
           let chiefRouting;
           try {
             chiefRouting = validateChiefRouting(routing);
@@ -3063,24 +3063,26 @@ async function main() {
               ? codexThread ?? await t3Thread(event.session_id, { sessionDriver: "codex" })
               : await t3Thread(event.session_id, { sessionDriver: "claudeAgent" });
             const nativeTopLevel = topLevelT3Thread(nativeCaller);
-            if (event.agent_id != null || event.agent_type != null || nativeCaller?.relationship === "subagent" ||
-                caller?.relationship === "subagent" || (thread && !nativeTopLevel)) {
+            if (event.agent_id != null || event.agent_type != null ||
+                nativeCaller?.relationship === "subagent" || caller?.relationship === "subagent" || !nativeTopLevel) {
               emitPreToolUse("deny", "Direct Chief PM routing requires a verified top-level T3 caller. Send through the Coordinator.", RULE.chiefRouting);
               return;
             }
-            if (mainLoop) {
-              if (!toChief || !enrolledSend || workerContext || !identity || !nativeTopLevel ||
-                  nativeCaller.threadId !== caller?.threadId) {
-                emitPreToolUse("deny", "Could not verify the enrolled T3 sender and Chief PM address. Send through the Coordinator.", RULE.chiefRouting);
-                return;
-              }
-              const allowed = chiefRouting.senders.some((address) => targetsInbox(address, nativeCaller.threadId, identity[0]));
-              auditFailover = !allowed && chiefRouting.audit && Boolean(chiefFailoverReason(input.message)) &&
-                ["decision-request", "blocked", "alert"].includes(parsed?.fields.kind);
-              if (!allowed && !auditFailover) {
-                emitPreToolUse("deny", "Send this message through the Coordinator. Direct Chief PM delivery requires a configured sender or explicit audited failover.", RULE.chiefRouting);
-                return;
-              }
+            if (!mainLoop || workerContext) {
+              emitPreToolUse("deny", "Direct Chief PM routing requires an enrolled Manager main loop. Send through the Coordinator.", RULE.chiefRouting);
+              return;
+            }
+            if (!enrolledSend || !identity || identity[1] !== nativeCaller.threadId ||
+                nativeCaller.threadId !== caller?.threadId) {
+              emitPreToolUse("deny", "Could not verify the enrolled T3 sender and Chief PM address. Send through the Coordinator.", RULE.chiefRouting);
+              return;
+            }
+            const allowed = chiefRouting.senders.some((address) => targetsInbox(address, nativeCaller.threadId, identity[0]));
+            auditFailover = !allowed && chiefRouting.audit && Boolean(chiefFailoverReason(input.message)) &&
+              ["decision-request", "blocked", "alert"].includes(parsed?.fields.kind);
+            if (!allowed && !auditFailover) {
+              emitPreToolUse("deny", "Send this message through the Coordinator. Direct Chief PM delivery requires a configured sender or explicit audited failover.", RULE.chiefRouting);
+              return;
             }
           }
         }
@@ -3158,8 +3160,9 @@ async function main() {
       }
       if (updated && auditFailover) {
         try {
+          const lane = denialLane(event.cwd, os.homedir());
           appendPolicyEvent({ time: new Date().toISOString(), host, rule: RULE.chiefFailover,
-            decision: "exception-used", origin: "user", scope: "host" });
+            decision: "exception-used", origin: "user", scope: "host", ...(lane && { lane }) });
         } catch {
           emitPreToolUse("deny", "Could not record the Chief PM failover audit event. Send through the Coordinator.", RULE.chiefFailover);
           return;
