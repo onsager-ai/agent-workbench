@@ -2474,6 +2474,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       });
       return result.stdout ? JSON.parse(result.stdout).hookSpecificOutput : null;
     };
+    assert.equal(send("mcp__t3_code_direct__t3_thread_send", null), null);
     const direct = send("mcp__t3_code_direct__t3_thread_send", alert);
     assert.notEqual(direct?.permissionDecision, "deny");
     assert.ok(direct?.updatedInput);

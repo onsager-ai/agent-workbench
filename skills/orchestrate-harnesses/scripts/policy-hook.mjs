@@ -3043,7 +3043,7 @@ async function main() {
               .includes(parsed.fields.kind) ? parsed.fields.kind : "other",
           }),
           ...(senderRole && { senderRole }),
-          ...(typeof input.mode === "string" && validSendMode(input.mode) && { sendMode: input.mode }),
+          ...(typeof input?.mode === "string" && validSendMode(input.mode) && { sendMode: input.mode }),
         };
         await observeInboxSend(host, facts);
       }
