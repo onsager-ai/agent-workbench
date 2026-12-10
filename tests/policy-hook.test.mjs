@@ -1121,26 +1121,38 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   const shellReads = ["git status --short", "git show HEAD", "git log -1", "cat notes.md", "grep text notes.md", "gh pr view 1"];
   const shellWrites = ["touch notes.md", "git commit -m change", "echo change > notes.md",
     "rm.exe notes.md", "mv.exe old.md new.md", "cp.exe old.md new.md", "npm.exe install", "gh.exe api repos/o/r"];
-  const goalCommand = `ostrom-goal set lane --statement 'Use ; && | $(literal) as text' --plan '{\n  "goal":"read"\n}'`;
+  const goalCommand = "ostrom-goal set lane --statement 'Use ; && | $(literal) as text' --metric count --target 1 " +
+    "--plan '{\n  \"goal\":\"read\"\n}'";
   const ostromBookkeepingCommands = [
     "ostrom checkpoint add --kind status --summary 'Weekly status is ready'",
     "ostrom lane checkin --silent-hours 24 --limit 20",
     "ostrom goal set lane --statement 'Weekly goal' --metric count --target 1 --plan '{\"goal\":\"read\"}'",
     "ostrom goal complete lane --current 1",
-    "ostrom wait list --lane awb --limit 10",
+    "ostrom wait list --limit 10 --json",
     "ostrom decision create --title 'Review needed' --authority owner --category policy --urgency normal " +
       "--recommendation 'Review the change' --requested-by awb --evidence '{\"pr\":1}'",
     goalCommand,
     "ostrom-goal complete lane --week 2026-12-07 --current 1",
   ];
   const windowsOstromBookkeepingCommands = [
-    'ostrom checkpoint add --kind status --summary "Weekly status"',
+    "ostrom checkpoint add --kind status --summary 'Weekly status'",
     "ostrom lane checkin --include-parked --limit 20",
     "ostrom goal set awb --statement 'Weekly goal' --metric count --target 1 --current 0",
     "ostrom goal complete awb --current 1",
     "ostrom wait list --limit 10 --json",
     'ostrom decision create --title "Review needed" --authority owner --category policy --urgency normal ' +
-      "--recommendation 'Review the change' --requested-by awb",
+      '--recommendation "Review --socket usage in the CLI" --requested-by awb',
+  ];
+  const adjacentOstromCommands = [
+    "ostrom checkpoint list",
+    "ostrom decision answer 1 --status approved --answer yes",
+    "ostrom goal get lane",
+    "ostrom decision list",
+    "ostrom wait list --lane awb --limit 10",
+    "ostrom wait list '--db' other.sqlite",
+    'ostrom wait list "--socket=other.sock"',
+    "ostrom wait list -x",
+    "ostrom checkpoint add --kind status -x",
   ];
   const compoundGoalCommands = ["ostrom-goal complete lane; pwd", "ostrom-goal complete lane && pwd",
     "ostrom-goal complete lane | cat", "pwd; ostrom-goal complete lane", "ostrom-goal complete lane >out",
@@ -3965,20 +3977,24 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     test("Antigravity Managers can record named Ostrom bookkeeping at the call limit", () => {
       const run = (command, promptText) => antigravity(
         { name: "run_command", args: { CommandLine: command } }, env, { lastUserInput: promptText });
+      const threadHash = createHash("sha256").update(manager).digest("hex");
+      const state = path.join(path.dirname(enrolment), "manager-turns", `antigravity-${threadHash}.json`);
       const commands = windows ? windowsOstromBookkeepingCommands : ostromBookkeepingCommands;
       for (const [index, command] of commands.entries()) {
         const turn = `Ostrom bookkeeping ${index}.`;
         for (let count = 0; count < 8; count++) assert.deepEqual(run("pwd", turn), { decision: "allow" });
         assert.deepEqual(run(command, turn), { decision: "allow" }, command);
+        assert.equal(JSON.parse(fs.readFileSync(state, "utf8")).count, 8, command);
         assert.match(run("pwd", turn).reason, /ninth counted work call/);
       }
-      const adjacent = ["ostrom checkpoint list", "ostrom decision answer 1 --status approved --answer yes",
-        "ostrom goal get lane", "ostrom decision list", "ostrom wait list --lane awb --limit 10"];
-      for (const [index, command] of adjacent.entries()) {
-        const turn = `Adjacent Ostrom command boundary ${index}.`;
-        for (let count = 0; count < 8; count++) assert.deepEqual(run("pwd", turn), { decision: "allow" });
-        const denied = run(command, turn);
-        assert.equal(denied.decision, "deny", command);
+      const turn = "Adjacent Ostrom command boundary.";
+      for (let count = 0; count < 8; count++) assert.deepEqual(run("pwd", turn), { decision: "allow" });
+      for (const command of adjacentOstromCommands) {
+        assert.equal(run(command, turn).decision, "deny", command);
+      }
+      if (windows) {
+        const ambiguous = "ostrom decision create --recommendation 'Use --socket=other.sock here'";
+        assert.equal(run(ambiguous, turn).decision, "deny", ambiguous);
       }
     });
 
@@ -4472,24 +4488,25 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     for (const [index, command] of compoundGoalCommands.entries()) {
       assert.equal(browserCall(`goal-compound-${index}`, "Bash", { command }).permissionDecision, "deny", command);
     }
-    const commands = windows ? windowsOstromBookkeepingCommands : ostromBookkeepingCommands;
-    const shell = windows ? "PowerShell" : "Bash";
-    for (const [index, command] of commands.entries()) {
-      const session = `ostrom-bookkeeping-${index}`;
-      browserPrompt(session, "Record lane bookkeeping.");
-      const call = (text) => browserCall(session, shell, { command: text });
-      for (let count = 0; count < 5; count++) assert.equal(call("pwd"), null);
-      assert.equal(call(command), null, command);
-      assert.match(call("pwd").permissionDecisionReason, /sixth counted work call/);
-    }
-    const adjacent = ["ostrom checkpoint list", "ostrom decision answer 1 --status approved --answer yes",
-      "ostrom goal get lane", "ostrom decision list", "ostrom wait list --lane awb --limit 10"];
-    for (const [index, command] of adjacent.entries()) {
-      const session = `ostrom-boundary-${index}`;
+    for (const shell of windows ? ["Bash", "PowerShell"] : ["Bash"]) {
+      const commands = shell === "PowerShell" ? windowsOstromBookkeepingCommands : ostromBookkeepingCommands;
+      for (const [index, command] of commands.entries()) {
+        const session = `ostrom-bookkeeping-${shell}-${index}`;
+        browserPrompt(session, "Record lane bookkeeping.");
+        const call = (text) => browserCall(session, shell, { command: text });
+        const state = path.join(directory, "state", "agent-workbench", "manager-turns", `${session}.json`);
+        for (let count = 0; count < 5; count++) assert.equal(call("pwd"), null);
+        assert.equal(call(command), null, command);
+        assert.equal(JSON.parse(fs.readFileSync(state, "utf8")).count, 5, command);
+        assert.match(call("pwd").permissionDecisionReason, /sixth counted work call/);
+      }
+      const session = `ostrom-boundary-${shell}`;
       browserPrompt(session, "Check an adjacent Ostrom command.");
       const call = (text) => browserCall(session, shell, { command: text });
       for (let count = 0; count < 5; count++) assert.equal(call("pwd"), null);
-      assert.equal(call(command).permissionDecision, "deny", command);
+      for (const command of adjacentOstromCommands) {
+        assert.equal(call(command).permissionDecision, "deny", command);
+      }
     }
   });
 
@@ -4577,7 +4594,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }
     assert.equal(call(child, checkpoint).permissionDecision, "deny");
     assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint");
-    for (let index = 0; index < 4; index++) assert.equal(call(child, "pwd"), null);
+    for (let index = 0; index < 5; index++) assert.equal(call(child, "pwd"), null);
     assert.equal(call(child, escalationJson).permissionDecision, "deny");
     assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
     assert.equal(call(manager, escalationJson), null);
@@ -5550,31 +5567,29 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     test("enrolled Codex Managers can record named Ostrom bookkeeping at the call limit", () => {
       enrol("manager");
       let nextPrompt = 0;
-      const shellCalls = windows
-        ? [
-          (command) => tool("manager", "exec_command", { cmd: command }),
-          (command) => tool("manager", "PowerShell", { command }),
-        ]
-        : [(command) => bash("manager", command)];
-      const commands = windows ? windowsOstromBookkeepingCommands : ostromBookkeepingCommands;
-      for (const command of windows ? [] : compoundGoalCommands) {
+      const shellCalls = [
+        [(command) => bash("manager", command), ostromBookkeepingCommands],
+        [(cmd) => tool("manager", "exec_command", { cmd }),
+          windows ? windowsOstromBookkeepingCommands : ostromBookkeepingCommands],
+      ];
+      if (windows) {
+        shellCalls.push([(command) => tool("manager", "PowerShell", { command }), windowsOstromBookkeepingCommands]);
+      }
+      for (const command of compoundGoalCommands) {
         prompt("manager", `Review compound goal ${nextPrompt++}.`);
         assert.match(bash("manager", command).permissionDecisionReason, /Manager work approval/, command);
       }
-      for (const command of commands) {
-        for (const shellCall of shellCalls) {
+      for (const [shellCall, commands] of shellCalls) {
+        for (const command of commands) {
           prompt("manager", `Record Ostrom bookkeeping ${nextPrompt++}.`);
           for (let count = 0; count < 5; count++) assert.equal(shellCall("pwd"), null);
           assert.equal(shellCall(command), null, command);
           assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 5, command);
           assert.match(shellCall("pwd").permissionDecisionReason, /sixth counted work call/);
         }
-      }
-      for (const shellCall of shellCalls) {
         prompt("manager", "Adjacent Ostrom command boundary.");
         for (let count = 0; count < 5; count++) assert.equal(shellCall("pwd"), null);
-        for (const command of ["ostrom checkpoint list", "ostrom decision answer 1 --status approved --answer yes",
-          "ostrom goal get lane", "ostrom decision list", "ostrom wait list --lane awb --limit 10"]) {
+        for (const command of adjacentOstromCommands) {
           assert.equal(shellCall(command).permissionDecision, "deny", command);
         }
       }
