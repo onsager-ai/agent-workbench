@@ -847,20 +847,20 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       ["mcp__t3_code_direct__t3_thread_send", (input) => input],
       ["mcp__t3_code__tool_call", (input) => ({ name: "t3_thread_send", arguments: input })],
     ]) {
-      const call = (actor, target, kind) => invoke(JSON.stringify({
-        hook_event_name: "PreToolUse", session_id: `${actor}-session`, tool_name,
+      const call = (actor, target, kind, turn) => invoke(JSON.stringify({
+        hook_event_name: "PreToolUse", session_id: `${actor}-${turn}-session`, tool_name,
         tool_input: wrap({ threadId: target.thread, mode: "queue",
           message: `Result.\n\n-- WB_MSG kind=${kind} re=${sampleMessageRef("a0000001", "1")}` }),
       }), { ...env, T3CODE_THREAD_ID: actor, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" });
-      for (const intake of [undefined, { coordinator }]) {
+      for (const [intakeName, intake] of [["chief-only", undefined], ["both-inboxes", { coordinator }]]) {
         configureChief(chief, [manager], intake);
         for (const target of intake ? [chief, coordinator] : [chief]) {
           for (const kind of ["result", "ack"]) {
-            const denied = call(manager, target, kind);
+            const denied = call(manager, target, kind, `${tool_name}-${intakeName}`);
             assert.equal(denied.permissionDecision, "deny", tool_name);
             assert.match(denied.permissionDecisionReason, /ostrom checkpoint add/);
           }
-          const { updatedInput } = call(child, target, "result");
+          const { updatedInput } = call(child, target, "result", `${tool_name}-${intakeName}`);
           assert.match((updatedInput.arguments ?? updatedInput).message,
             new RegExp(`kind=result .*re=${sampleMessageRef("a0000001", "1")}$`));
         }
