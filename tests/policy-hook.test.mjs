@@ -2450,7 +2450,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const override = path.join(home, ".config", "agent-workbench", "workers.yml");
     fs.mkdirSync(path.dirname(override), { recursive: true });
     fs.writeFileSync(override, [
-      "policy:", "  rules:", "    - id: local-chief-alert", "      action: inbox.send",
+      "policy:", "  rules:", "    - id: local-chief-deny", "      action: inbox.send",
       "      when:", "        toChief: true", "        messageKind: alert", "      decide: deny",
       "      reason: Local typed rule denies this alert.", "",
     ].join("\n"));
@@ -2488,8 +2488,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const entries = () => fs.existsSync(audit)
       ? fs.readFileSync(audit, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
     assert.deepEqual(entries().map(({ rule, decision, origin, scope }) => ({ rule, decision, origin, scope })), [
-      { rule: "local-chief-alert", decision: "would-deny", origin: "local", scope: "user" },
-      { rule: "local-chief-alert", decision: "would-deny", origin: "local", scope: "user" },
+      { rule: "local-chief-deny", decision: "would-deny", origin: "local", scope: "user" },
+      { rule: "local-chief-deny", decision: "would-deny", origin: "local", scope: "user" },
     ]);
     assert.deepEqual(Object.keys(entries()[0]).sort(), ["decision", "host", "origin", "rule", "scope", "time"]);
     assert.doesNotMatch(JSON.stringify(entries()), /Please review|alert|chief-thread|Local typed rule|inbox-home/);
