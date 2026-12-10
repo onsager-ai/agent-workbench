@@ -110,10 +110,25 @@ const FOOTER = /(?<![^\n])-- WB_MSG\b[^\n]*/g;
 const ENROLLED_FOOTER = /(?<![^\n])[ \t]*-- WB_MSG\b[^\n]*/g;
 const FOOTER_FIELD = /\s(kind|id|re)=(\S+)/g;
 const FOOTER_ETA = /\seta=(\S*)/g;
-const WB_MSG_KINDS = new Set([
-  "request", "result", "decision", "plan", "status", "alert", "task", "decision-request", "blocked",
-  "review", "review-request", "eta", "progress", "ack",
+const WB_MSG_KINDS = new Map([
+  ["request", {}],
+  ["result", { chief: "correlated", managerCheckpoint: true }],
+  ["plan", {}],
+  ["status", { chief: "correlated-eta", routineIntake: true }],
+  ["decision-request", { chief: "direct" }],
+  ["blocked", { chief: "direct" }],
+  ["alert", { chief: "direct" }],
+  ["task", {}],
+  ["review", { chief: "direct" }],
+  ["decision", { chief: "direct" }],
+  ["review-request", {}],
+  ["handover", { chief: "direct" }],
+  ["eta", { routineIntake: true }],
+  ["progress", { routineIntake: true }],
+  ["ack", { routineIntake: true, managerCheckpoint: true }],
 ]);
+const CHIEF_DIRECT_KINDS = [...WB_MSG_KINDS].filter(([, policy]) => policy.chief === "direct")
+  .map(([kind]) => `kind=${kind}`).join(", ");
 // WB_MSG IDs use up to eight characters from the native thread ID, as in prompt triage.
 const WB_MSG_ID = /^[A-Za-z0-9_:-]{1,8}:[1-9]\d{0,15}$/;
 const DEFERRED_T3_CALL = /^mcp__t3[-_]code__tool_call$/;
@@ -459,7 +474,7 @@ async function routineIntakeDenial(rules, intakeEnabled, kind) {
       // A partial skill install or invalid compiled row still uses the legacy guard.
     }
   }
-  if (["status", "eta", "progress", "ack"].includes(kind)) {
+  if (WB_MSG_KINDS.get(kind)?.routineIntake) {
     return {
       id: RULE.chiefInbox,
       reason: "Record routine status, ETAs, progress, and acknowledgments in your Ostrom lane record.",
@@ -469,10 +484,11 @@ async function routineIntakeDenial(rules, intakeEnabled, kind) {
 
 function chiefInboxAdmits(chief, parsed, eta, allowCorrelatedStatus) {
   const footer = parsed?.final ? parsed.fields : undefined;
-  if (["decision-request", "blocked", "alert", "review", "decision", "handover"].includes(footer?.kind)) return true;
+  const admission = WB_MSG_KINDS.get(footer?.kind)?.chief;
+  if (admission === "direct") return true;
   const prefix = footerIdPrefix(chief.thread);
   const correlated = footer?.re?.startsWith(prefix) && /^[1-9]\d*$/.test(footer.re.slice(prefix.length));
-  return correlated && (footer.kind === "result" || (allowCorrelatedStatus && footer.kind === "status" && eta));
+  return correlated && (admission === "correlated" || (admission === "correlated-eta" && allowCorrelatedStatus && eta));
 }
 
 function isManagerSendTarget(workers, event, input, targetThread, caller) {
@@ -2889,7 +2905,10 @@ async function main() {
     const workLimit = agy ? 8 : 5;
     const wrappedSend = deferredSend(tool, args, agy);
     const nativeSend = wrappedSend || /^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send$/.test(normalizedTool);
-    const enrolledSend = Boolean(nativeSend && (agyManager || codexManager));
+    const claudeCaller = nativeSend && host === "claude" ? await t3Thread(thread) : undefined;
+    const claudeManagerSend = mainLoop && !workerContext && event.agent_id == null && event.agent_type == null &&
+      topLevelT3Thread(claudeCaller);
+    const enrolledSend = Boolean(nativeSend && (agyManager || codexManager || claudeManagerSend));
     const validWrappedSend = wrappedSend && validDeferredSend(wrappedSend.input, enrolledSend);
     if (!decision && mainLoop && !managerState.worker && !workApproved() && typeof tool === "string" &&
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd(), host) &&
@@ -2965,11 +2984,11 @@ async function main() {
       const identity = t3Identity();
       const parsed = readFooter(input?.message, enrolledSend);
       if (nativeSend) {
-        caller = agyThread ?? codexThread;
+        caller = agyThread ?? codexThread ?? claudeCaller;
         if (codex && (sessionEnrolled || !codexTopLevel)) {
           caller = await t3Thread(event.session_id, { sessionDriver: "codex" });
         }
-        if (!agy && (!codex || !mainLoop || workerContext)) caller ??= await t3Thread(thread);
+        if (!agy && host !== "claude" && (!codex || !mainLoop || workerContext)) caller ??= await t3Thread(thread);
         const sendingWorker = !mainLoop || workerContext || caller?.relationship === "subagent";
         target = typeof input?.threadId === "string" ? input.threadId.trim() : "";
         const policy = readInboxPolicy(workers);
@@ -2987,7 +3006,7 @@ async function main() {
             'or cancel an open question. Retry with mode: "queue".', RULE.workerSendMode);
           return;
         }
-        if (!sendingWorker && (toChief || toInbox) && parsed?.final && ["result", "ack"].includes(parsed.fields.kind)) {
+        if (!sendingWorker && (toChief || toInbox) && parsed?.final && WB_MSG_KINDS.get(parsed.fields.kind)?.managerCheckpoint) {
           emitPreToolUse("deny", "Record routine results and acknowledgments with `ostrom checkpoint add`.", RULE.chiefInbox);
           return;
         }
@@ -3011,7 +3030,7 @@ async function main() {
       if (mainLoop && !workerContext && toChief && !chiefInboxAdmits(chief, parsed, eta, !queueInbox)) {
         const replyKinds = queueInbox ? "or kind=result with re in Chief PM's WB_MSG ID format." :
           "kind=result with re in Chief PM's WB_MSG ID format, or kind=status with the same re format and a valid UTC ETA (YYYY-MM-DDTHH:MMZ).";
-        emitPreToolUse("deny", "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, " +
+        emitPreToolUse("deny", `Chief PM requires a final WB_MSG footer with ${CHIEF_DIRECT_KINDS}, ` +
           replyKinds + " Record routine status and heartbeats in Ostrom or your own thread.", RULE.chiefInbox);
         return;
       }

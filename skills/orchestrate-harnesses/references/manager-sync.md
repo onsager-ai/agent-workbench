@@ -57,7 +57,9 @@ Put the footer last, after a blank line, so T3 shows the readable text first.
 
 The `WB_MSG` envelope belongs only in `t3_thread_send` message bodies. Replies in your own thread stay plain and short, answer first, and contain no footer, `re=` or `id=` lines, or pasted envelopes.
 
-Every `t3_thread_send` by a Manager enrolled in Codex or Antigravity needs exactly one final footer, regardless of the destination. Use one `kind` from `request`, `result`, `decision`, `plan`, `status`, `alert`, `task`, `decision-request`, `blocked`, `review`, `review-request`, `eta`, `progress`, or `ack`. Include one `re`, using `none` or a WB_MSG ID with a sender suffix of up to eight characters and a positive decimal sequence. Existing inbox rules also apply.
+Every `t3_thread_send` by an enrolled Codex or Antigravity Manager or a Claude Manager running in a top-level T3 thread needs exactly one final footer, regardless of the destination. Use one `kind` from `request`, `result`, `decision`, `plan`, `status`, `alert`, `task`, `decision-request`, `blocked`, `review`, `review-request`, `handover`, `eta`, `progress`, or `ack`. Include one `re`, using `none` or a WB_MSG ID with a sender suffix of up to eight characters and a positive decimal sequence. Existing inbox rules also apply.
+
+For Claude, AWB applies send validation after native T3 caller lookup confirms a top-level Manager. An unresolved Claude caller follows legacy send behavior. If AWB identifies a Codex or Antigravity caller as enrolled and cannot resolve its native sender, AWB refuses the send.
 
 - When AWB footer stamping is active, leave `from`, `sent` and `id` out of the authored footer; AWB adds them to the delivered message. Without AWB footer stamping, write the full footer. Read `threadId` from `$T3CODE_THREAD_ID` and `environmentId` from `$T3CODE_HOME/userdata/environment-id` (default `~/.t3`). Native messages without an AWB footer keep their native behavior.
 - `sent` is the UTC send time to the minute, such as `sent=2026-11-25T05:40Z`, so a reader can tell how long a queued message waited. Footers without `sent` remain valid.

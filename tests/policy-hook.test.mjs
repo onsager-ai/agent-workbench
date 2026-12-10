@@ -255,7 +255,6 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       if (host !== "antigravity") call([undefined, undefined], manager, "UserPromptSubmit");
       const direct = (input) => [prefix + "t3_thread_send", input];
       const dispatch = (input, name = " t3_thread_send ") => [prefix + "tool_call", { name, arguments: input }];
-      const enrolled = host !== "claude";
       const updates = (result) => result.overwrite ?? result.updatedInput;
       const disposition = (result) => result.decision ?? result.permissionDecision;
       const reason = (result) => result.reason ?? result.permissionDecisionReason;
@@ -269,7 +268,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.match(fields.message, new RegExp(`^Finished.\\n\\n-- WB_MSG from=env-1/${thread} kind=review sent=\\S+ id=${thread.slice(-8)}:[1-9]\\d* re=${referral} eta=2026-12-04T13:15Z$`));
         return fields.message;
       };
-      const receipt = (message) => enrolled ? { clientRequestId: / id=(\S+)/.exec(message)[1] } : {};
+      const receipt = (message) => ({ clientRequestId: / id=(\S+)/.exec(message)[1] });
       const directUpdate = updates(call(direct(input)));
       stamped(directUpdate, manager);
       assert.deepEqual(directUpdate, {
@@ -334,7 +333,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       };
       const allTransports = [directTransport, ...transports];
 
-      if (enrolled) {
+      {
         const arbitrary = { ...input, threadId: "unregistered-target", environmentId: "other-environment" };
         const launchThread = host === "codex" ? "stale-launch-thread" : manager;
         const directAlias = {
@@ -387,11 +386,11 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const routineReason = "Record routine status, ETAs, progress, and acknowledgments in your Ostrom lane record.";
       const workerModeReason = 'Worker sends to a Manager must use mode: "queue" so they never steer a Manager turn ' +
         'or cancel an open question. Retry with mode: "queue".';
-      const admissionReason = "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, or kind=result with re in Chief PM's WB_MSG ID format. Record routine status and heartbeats in Ostrom or your own thread.";
+      const admissionReason = "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, kind=review, kind=decision, kind=handover, or kind=result with re in Chief PM's WB_MSG ID format. Record routine status and heartbeats in Ostrom or your own thread.";
       const snapshot = (result) => JSON.parse(JSON.stringify({ ...result,
         rule: disposition(result) === "deny" ? denialEntries(env.AGENT_WORKBENCH_STATE_HOME).at(-1)?.rule : undefined,
       }, (key, value) => key === "message" ? value.replace(/ sent=\S+ id=\S+/g, " sent=<time> id=<stamp>") :
-        key === "clientRequestId" && enrolled ? "<stamp>" : value));
+        key === "clientRequestId" ? "<stamp>" : value));
 
       configureChief(sendChief, [manager], { coordinator });
       const witness = structuredClone(bundle);
@@ -417,16 +416,15 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
             rule: "chief-inbox",
           }))),
           { args: { ...input, mode: "queue", message: `${routineStatus}\nFurther details.` },
-            expectedReason: enrolled ? "Add exactly one final WB_MSG footer after the message body." : routineReason,
-            rule: enrolled ? "wb-msg-footer" : "chief-inbox" },
+            expectedReason: "Add exactly one final WB_MSG footer after the message body.", rule: "wb-msg-footer" },
           { args: { ...input, message: routineStatus }, actor: worker, nativeWorker: host !== "claude",
             expectedReason: workerModeReason, rule: "worker-send-mode" },
           { args: { ...input, mode: "queue", message: routineStatus },
             actor: host === "claude" ? worker : manager, nativeWorker: false, expectedReason: routineReason, rule: "chief-inbox" },
           { args: { ...input, mode: "queue", message: prose },
             actor: host === "claude" ? worker : manager, nativeWorker: false,
-            expectedReason: enrolled ? "Add exactly one final WB_MSG footer after the message body." : admissionReason,
-            rule: enrolled ? "wb-msg-footer" : "chief-inbox" },
+            expectedReason: host === "claude" ? admissionReason : "Add exactly one final WB_MSG footer after the message body.",
+            rule: host === "claude" ? "chief-inbox" : "wb-msg-footer" },
           ...[input, toCoordinator].map((target) => ({ args: { ...target, environmentId: "other-env", message: routineStatus },
             mode: "steer" })),
           { args: input, mode: "queue" },
@@ -546,9 +544,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           for (const args of [input, toCoordinator]) {
             const routine = call(wrap({ ...args, mode: "queue", message }));
             assert.equal(disposition(routine), "deny");
-            assert.match(reason(routine), message === acknowledgment ? /ostrom checkpoint add/ :
-              enrolled && message.split("\n").filter(Boolean).length > 2
-              ? /exactly one final WB_MSG footer/ : /in your Ostrom lane record/);
+            const expectedReason = message.split("\n").filter(Boolean).length > 2
+              ? /exactly one final WB_MSG footer/ : /in your Ostrom lane record/;
+            assert.match(reason(routine), message === acknowledgment ? /ostrom checkpoint add/ : expectedReason);
             assert.equal(updates(routine), undefined);
           }
         }
@@ -570,13 +568,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.equal(updates(invalidMode), undefined);
 
         const unfooted = call(wrap({ ...toCoordinator, message: prose }));
-        if (enrolled) assert.match(reason(unfooted), /exactly one final WB_MSG footer/);
-        else assert.deepEqual(updates(unfooted), expected({ ...toCoordinator, mode: "queue", message: prose }));
+        assert.match(reason(unfooted), /exactly one final WB_MSG footer/);
 
         for (const message of [prose, request]) {
           const blocked = call(wrap({ ...input, mode: "queue", message }));
           assert.equal(disposition(blocked), "deny");
-          assert.match(reason(blocked), enrolled && message === prose ? /exactly one final WB_MSG footer/ : /Chief PM requires/);
+          assert.match(reason(blocked), message === prose ? /exactly one final WB_MSG footer/ : /Chief PM requires/);
           assert.doesNotMatch(reason(blocked), /kind=status/);
           assert.equal(updates(blocked), undefined);
         }
@@ -637,8 +634,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const enrolledCoordinator = { ...toCoordinator, environmentId: "other-env", message: prose };
       assert.match(reason(call(dispatch(enrolledCoordinator), worker)), /Retry with mode: "queue"/);
       const defaultRequest = call(dispatch({ ...toCoordinator, message: prose }));
-      if (enrolled) assert.match(reason(defaultRequest), /exactly one final WB_MSG footer/);
-      else assert.match(updates(defaultRequest).arguments.message, /kind=request/);
+      assert.match(reason(defaultRequest), /exactly one final WB_MSG footer/);
 
       const counter = counterPath(worker);
       fs.writeFileSync(counter, "invalid counter\n");
@@ -680,6 +676,68 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(reason(overLimit), /counted work call/);
     });
   }
+
+  test("Claude direct alias requires native Manager lineage and no Worker context to enforce the footer", () => {
+    const manager = "alias-manager";
+    const child = "alias-child";
+    const env = { ...t3Env(manager), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, [], "claudeAgent");
+    mapT3Sessions(env.T3CODE_HOME, child, { relationshipToParent: "subagent", parentThreadId: manager }, [], "claudeAgent");
+    const call = (message, thread = manager, event = {}) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: "alias-manager-session", tool_name: "mcp__t3_code_direct__t3_thread_send",
+      tool_input: { threadId: "unregistered-peer", clientRequestId: "authored-request", message }, ...event,
+    }), { ...env, T3CODE_THREAD_ID: thread });
+    const prose = "Handoff complete.";
+    const legacyMessage = prose + "\n\n-- WB_MSG kind=handover";
+    assert.match(call(legacyMessage).permissionDecisionReason, /requires re=none/);
+    const reference = sampleMessageRef("prior", 3);
+    const id = sampleMessageRef(manager.slice(-8), 1);
+    const { updatedInput } = call(legacyMessage + " re=" + reference);
+    assert.equal(updatedInput.clientRequestId, id);
+    assert.match(updatedInput.message, new RegExp(`from=env-1/${manager} kind=handover sent=\\S+ id=${id} re=${reference}$`));
+
+    const workerSession = "alias-brief-worker";
+    invoke(JSON.stringify({
+      hook_event_name: "UserPromptSubmit", session_id: workerSession, prompt: "Role: Worker\nFinish the handoff.",
+    }), env);
+    for (const [thread, event] of [
+      [manager, { session_id: "alias-native-agent", agent_id: "native-agent" }],
+      [manager, { session_id: "alias-native-type", agent_type: "sonnet" }],
+      [manager, { session_id: workerSession }],
+      [child, { session_id: "alias-t3-child" }],
+      ["unmapped", { session_id: "alias-unmapped" }],
+      ["", { session_id: "alias-standalone" }],
+    ]) {
+      assert.equal(call(prose, thread, event), null, event.session_id);
+      if (!thread) continue;
+      const legacy = call(legacyMessage, thread, event).updatedInput;
+      assert.equal(legacy.clientRequestId, "authored-request", event.session_id);
+      assert.match(legacy.message, /kind=handover .*re=none$/);
+    }
+  });
+
+  test("The enrolled footer defines kinds used in both Chief admission decisions", () => {
+    const manager = "catalog-manager";
+    const env = { ...t3Env(manager), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, [], "claudeAgent");
+    configureChief(sendChief, [sendPeer]);
+    const call = (kind, threadId, fields = "re=none") => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: "catalog-session", tool_name: "mcp__t3_code__t3_thread_send",
+      tool_input: { threadId, message: `Message.\n\n-- WB_MSG kind=${kind} ${fields}` },
+    }), env);
+    const denied = call("request", sendChief.thread);
+    assert.equal(denied.permissionDecision, "deny");
+    for (const kind of ["decision-request", "blocked", "alert", "review", "decision", "handover"]) {
+      assert.match(call(kind, sendChief.thread).updatedInput.message, new RegExp(`kind=${kind} `));
+      assert.match(denied.permissionDecisionReason, new RegExp(`kind=${kind}(?:,|$)`));
+    }
+    const reply = "re=" + sampleMessageRef(sendChief.thread.slice(-8), 4);
+    assert.match(call("result", sendChief.thread, reply).permissionDecisionReason, /ostrom checkpoint add/);
+    assert.ok(call("status", sendChief.thread, reply + " eta=2026-12-04T14:00Z").updatedInput);
+    for (const kind of ["review", "decision", "handover"]) {
+      assert.match(call(kind, sendPeer).updatedInput.message, new RegExp(`kind=${kind} `));
+    }
+  });
 
   test("Claude Worker sends to configured Managers and a T3 parent require queue mode", () => {
     const env = { ...t3Env("claude-child"), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
@@ -777,31 +835,35 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       "nested Worker result sends retain their existing behavior");
   });
 
-  test("Chief routing uses native T3 lineage for direct and deferred results with or without a coordinator", () => {
+  test("Inbox routing uses native T3 lineage for direct and deferred results", () => {
     const chief = { environment: "env-1", thread: "chief-thread-a0000001" };
     const manager = "manager-thread";
     const child = "claude-child";
     const env = t3Env(manager);
     const coordinator = { environment: "env-1", thread: "coordinator-thread" };
+    mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, [], "claude");
     mapT3Sessions(env.T3CODE_HOME, child, { relationshipToParent: "subagent", parentThreadId: chief.thread }, [], "claude");
     for (const [tool_name, wrap] of [
       ["mcp__t3_code_direct__t3_thread_send", (input) => input],
       ["mcp__t3_code__tool_call", (input) => ({ name: "t3_thread_send", arguments: input })],
     ]) {
-      const call = (actor, kind) => invoke(JSON.stringify({
+      const call = (actor, target, kind) => invoke(JSON.stringify({
         hook_event_name: "PreToolUse", session_id: `${actor}-session`, tool_name,
-        tool_input: wrap({ threadId: chief.thread, mode: "queue",
+        tool_input: wrap({ threadId: target.thread, mode: "queue",
           message: `Result.\n\n-- WB_MSG kind=${kind} re=${sampleMessageRef("a0000001", "1")}` }),
       }), { ...env, T3CODE_THREAD_ID: actor, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" });
       for (const intake of [undefined, { coordinator }]) {
         configureChief(chief, [manager], intake);
-        for (const kind of ["result", "ack"]) {
-          const denied = call(manager, kind);
-          assert.equal(denied.permissionDecision, "deny", tool_name);
-          assert.match(denied.permissionDecisionReason, /ostrom checkpoint add/);
+        for (const target of intake ? [chief, coordinator] : [chief]) {
+          for (const kind of ["result", "ack"]) {
+            const denied = call(manager, target, kind);
+            assert.equal(denied.permissionDecision, "deny", tool_name);
+            assert.match(denied.permissionDecisionReason, /ostrom checkpoint add/);
+          }
+          const { updatedInput } = call(child, target, "result");
+          assert.match((updatedInput.arguments ?? updatedInput).message,
+            new RegExp(`kind=result .*re=${sampleMessageRef("a0000001", "1")}$`));
         }
-        const { updatedInput } = call(child, "result");
-        assert.match((updatedInput.arguments ?? updatedInput).message, new RegExp(`kind=result .*re=${sampleMessageRef("a0000001", "1")}$`));
       }
     }
   });
@@ -1385,9 +1447,11 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const result = JSON.parse(stdout).hookSpecificOutput;
       const sent = result.updatedInput.message.match(/ sent=(\S+) /)?.[1];
       assert.ok(Number.isFinite(Date.parse(sent)));
+      const id = sampleMessageRef(thread.slice(-8), index + 1);
       assert.deepEqual(result.updatedInput, {
         ...toolInput,
-        message: `Done.\n\n-- WB_MSG from=env-1/${thread} kind=result sent=${sent} id=${thread.slice(-8)}:${index + 1} re=previous:1\n`,
+        message: `Done.\n\n-- WB_MSG from=env-1/${thread} kind=result sent=${sent} id=${id} re=previous:1\n`,
+        ...(harness === "claude" && { clientRequestId: id }),
       });
       assert.equal(result.permissionDecision, undefined);
     }
