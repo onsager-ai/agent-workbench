@@ -846,6 +846,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const manager = "manager-thread";
     const child = "claude-child";
     const env = t3Env(manager);
+    let sessionOrdinal = 0;
     const noTool = path.join(directory, "no-tool");
     const toolDir = path.join(directory, "with-tool");
     fs.mkdirSync(noTool);
@@ -860,7 +861,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       ["mcp__t3_code__tool_call", (input) => ({ name: "t3_thread_send", arguments: input })],
     ]) {
       const call = (actor, target, commandPath, fields = "kind=result re=none", environment = env) => invoke(JSON.stringify({
-        hook_event_name: "PreToolUse", session_id: `${actor}-session`, tool_name,
+        hook_event_name: "PreToolUse", session_id: `${actor}-session-${++sessionOrdinal}`, tool_name,
         tool_input: wrap({ threadId: target.thread, environmentId: target.environment, mode: "queue",
           message: `Result.\n\n-- WB_MSG ${fields}` }),
       }), { ...environment, PATH: commandPath, PATHEXT: ".CMD", T3CODE_THREAD_ID: actor,
