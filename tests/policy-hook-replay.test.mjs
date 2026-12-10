@@ -6,8 +6,8 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-const cli = fileURLToPath(new URL("../scripts/replay-policy-hook.mjs", import.meta.url));
-const child = fileURLToPath(new URL("../scripts/replay-policy-hook-child.mjs", import.meta.url));
+const cli = fileURLToPath(new URL("./helpers/replay-policy-hook.mjs", import.meta.url));
+const child = fileURLToPath(new URL("./helpers/replay-policy-hook-child.mjs", import.meta.url));
 const skills = fileURLToPath(new URL("../skills/", import.meta.url));
 const windows = process.platform === "win32";
 const fixture = (command) => ({

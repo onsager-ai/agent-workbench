@@ -3,7 +3,7 @@
 Run one synthetic fixture at a time from a trusted checkout on POSIX with Node.js 22.20 or newer.
 
 ```sh
-node scripts/replay-policy-hook.mjs < fixture.json
+node tests/helpers/replay-policy-hook.mjs < fixture.json
 ```
 
 ```json

@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
+import { workerBundle } from "../../skills/workbench-setup/scripts/workbench.mjs";
 
 const script = (relative) => fileURLToPath(new URL(relative, import.meta.url));
 const maxFixtureBytes = 256 * 1024;
@@ -70,7 +70,7 @@ function run(fixture, root) {
   const workers = path.join(state, "workers.json");
   fs.mkdirSync(workspace);
   fs.mkdirSync(state, { recursive: true });
-  const bundle = workerBundle(script("../skills/orchestrate-harnesses/workers.yml"), [], home);
+  const bundle = workerBundle(script("../../skills/orchestrate-harnesses/workers.yml"), [], home);
   fs.writeFileSync(workers, JSON.stringify(bundle));
   if (context.role === "manager") {
     const turns = path.join(state, "manager-turns");
@@ -90,7 +90,7 @@ function run(fixture, root) {
   }
   const payload = { hook_event_name, tool_name, tool_input, session_id, agent_id, agent_type, model, turn_id, cwd: workspace };
   const child = script("./replay-policy-hook-child.mjs");
-  const source = script("../skills/");
+  const source = script("../../skills/");
   const result = spawnSync(process.execPath, [
     "--permission", `--allow-fs-read=${root}`, `--allow-fs-write=${state}`,
     `--allow-fs-read=${child}`, `--allow-fs-read=${source}`, child, "--host", context.host, "--workers", workers,

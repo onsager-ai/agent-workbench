@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { runPolicyHook } from "../skills/orchestrate-harnesses/scripts/policy-hook.mjs";
+import { runPolicyHook } from "../../skills/orchestrate-harnesses/scripts/policy-hook.mjs";
 
 const root = path.dirname(process.cwd());
 if (!process.permission || process.permission.has("child") ||
