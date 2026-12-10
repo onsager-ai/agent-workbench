@@ -118,6 +118,11 @@ test("invalid input fails without a usable envelope", (t) => {
     [[...blocker, "--environment", "env-other"], /--environment/],
     [[...blocker, "--t3-cmd", "other-command"], /--t3-cmd/],
     [[...blocker, "--to", "other"], /--to must be chief/],
+    [[...blocker, "--reason", "Unavailable"], /--reason requires --failover/],
+    [[...blocker, "--failover", "--reason", "Unavailable"], /--failover requires --to chief/],
+    [[...blocker, "--to", "chief", "--failover"], /--failover requires --to chief/],
+    [[...blocker, "--to", "chief", "--failover", "--reason", "  "], /single-line --reason/],
+    [[...blocker, "--to", "chief", "--failover", "--reason", "line\nbreak"], /single-line --reason/],
   ];
   for (const control of ["\t", "\n", "\u0085"]) {
     cases.push(
@@ -142,9 +147,8 @@ test("only the selected route from installed base policy is accepted", (t) => {
   const args = ["--kind", "blocker", ...summary, "--json"];
   const policy = { chief_pm: chiefPolicy, inbox_intake: intakePolicy };
   for (const [config, flags, error] of [
-    [{ policy, base: {}, profiles: { sample: { policy } } }, [], /policy\.inbox_intake\.coordinator/],
+    [{ policy, base: {}, profiles: { sample: { policy } } }, [], /policy\.chief_pm/],
     [{ policy, base: {}, profiles: { sample: { policy } } }, ["--to=chief"], /policy\.chief_pm/],
-    [{ base: { policy: { ...policy, inbox_intake: false } } }, [], /policy\.inbox_intake\.coordinator/],
     [{ base: { policy: { ...policy, inbox_intake: { coordinator: { environment: coordinator.environmentId } } } } },
       [], /policy\.inbox_intake\.coordinator/],
     [{ base: { policy: { inbox_intake: intakePolicy } } }, ["--to=chief"], /policy\.chief_pm/],
@@ -156,14 +160,27 @@ test("only the selected route from installed base policy is accepted", (t) => {
     assert.equal(result.stdout, "");
     assert.match(result.stderr, error);
   }
-  fs.writeFileSync(workers, JSON.stringify({ base: { policy: { chief_pm: chiefPolicy, inbox_intake: false } } }));
-  const chiefOnly = run(...args, "--to=chief");
-  assert.equal(chiefOnly.status, 0, chiefOnly.stderr);
-  assert.deepEqual(JSON.parse(chiefOnly.stdout).target, target);
+  for (const inbox_intake of [undefined, false]) {
+    fs.writeFileSync(workers, JSON.stringify({ base: { policy: { chief_pm: chiefPolicy, inbox_intake } } }));
+    const chiefOnly = run(...args);
+    assert.equal(chiefOnly.status, 0, chiefOnly.stderr);
+    assert.deepEqual(JSON.parse(chiefOnly.stdout).target, target);
+  }
   fs.rmSync(workers);
   const missing = run(...args);
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /cannot read installed workers\.json/);
+});
+
+test("explicit failover keeps the reason and a final footer in the Chief message", (t) => {
+  const { run } = fixture(t);
+  const result = run("--json", "--kind", "blocker", ...summary, "--to", "chief",
+    "--failover", "--reason", "  Coordinator unavailable  ");
+  assert.equal(result.status, 0, result.stderr);
+  const envelope = JSON.parse(result.stdout);
+  assert.deepEqual(envelope.target, target);
+  assert.match(envelope.message, /^AWB Chief failover: Coordinator unavailable\n\nEscalation/);
+  assert.match(envelope.message, /\n-- WB_MSG .* kind=blocked .* re=none$/);
 });
 
 const sendGuidance = /--send is no longer supported.*awb escalate --json.*MCP t3_thread_send/;

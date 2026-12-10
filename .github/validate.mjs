@@ -382,6 +382,7 @@ if (check === "tests") {
       const files = tarball.files.map((item) => item.path).sort();
       const expected = [
         "LICENSE", "README.md", "README.zh-CN.md", "bin/awb.mjs", "bin/prune.mjs", "package.json",
+        "skills/orchestrate-harnesses/scripts/chief-routing.mjs",
         "skills/workbench-setup/scripts/cli.mjs",
         "skills/workbench-setup/scripts/escalate.mjs",
         "skills/workbench-setup/scripts/decide.mjs",

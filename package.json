@@ -17,6 +17,7 @@
   "files": [
     "bin/awb.mjs",
     "bin/prune.mjs",
+    "skills/orchestrate-harnesses/scripts/chief-routing.mjs",
     "skills/workbench-setup/scripts/cli.mjs",
     "skills/workbench-setup/scripts/escalate.mjs",
     "skills/workbench-setup/scripts/decide.mjs",

@@ -1833,6 +1833,17 @@ describe("workbench setup", () => {
     assert.throws(() => load({ policy: { inbox_intake: { coordinator: { ...intake.coordinator, thread: "two words" } } } }), /exact nonblank/);
     assert.throws(() => load({ policy: { inbox_intake: { coordinator: { ...intake.coordinator, thread: "-flag" } } } }), /exact nonblank/);
     assert.throws(() => load({ profiles: { example: { policy: { inbox_intake: false } } } }), /belongs in the base policy/);
+    const routing = { chief: { allowed_senders: [intake.coordinator] }, failover: { audit: true } };
+    assert.deepEqual(load({ policy: { chief_pm: chief }, routing }).base.routing, routing);
+    assert.deepEqual(load({ routing: { chief: ["haiku"] } }).base.routing.chief, ["haiku"]);
+    assert.throws(() => load({ routing }), /routing.chief requires policy.chief_pm/);
+    assert.throws(() => load({ profiles: { example: { routing } } }), /belongs in base routing/);
+    for (const allowed_senders of [[intake.coordinator, intake.coordinator], [{ ...intake.coordinator, thread: "a b" }],
+      [{ ...intake.coordinator, thread: "a".repeat(257) }],
+      Array.from({ length: 33 }, (_, index) => ({ environment: "env", thread: `caller-${index}` }))]) {
+      assert.throws(() => load({ policy: { chief_pm: chief }, routing: { chief: { allowed_senders } } }), /allowed_senders/);
+    }
+    assert.throws(() => load({ policy: { chief_pm: chief }, routing: { ...routing, failover: { audit: "true" } } }), /failover.audit/);
   });
 
   test("install compiles the distributed base rules and reports unavailable release provenance", () => {

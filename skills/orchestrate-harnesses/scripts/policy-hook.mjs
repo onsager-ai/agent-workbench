@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import { chiefFailoverReason, validateChiefRouting } from "./chief-routing.mjs";
 import { denialLane, denialModel } from "./denial-metadata.mjs";
 import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
@@ -43,7 +44,7 @@ const RULE = {
   workerEnvironmentLink: "worker-environment-link",
   unknownAutomation: "unknown-automation", oneShotJob: "one-shot-job", oneShotState: "one-shot-state", policyError: "policy-error",
   exceptionState: "exception-state",
-  chiefInbox: "chief-inbox", workerSendMode: "worker-send-mode",
+  chiefInbox: "chief-inbox", chiefRouting: "chief-routing", chiefFailover: "chief-routing-failover", workerSendMode: "worker-send-mode",
   deferredSendInput: "deferred-send-input", wbMsgFooter: "wb-msg-footer",
   antigravityAskQuestion: "antigravity-ask-question",
   ostromConnect: "ostrom-connect",
@@ -452,9 +453,9 @@ function validDeferredSend(input, enrolled) {
     (enrolled || clientRequestId == null || (nonblank(clientRequestId) && clientRequestId.trim().length <= 256 && clientRequestId.isWellFormed()));
 }
 
-function readInboxPolicy(workers) {
+function readInboxConfig(workers) {
   if (!workers) return {};
-  try { return JSON.parse(fs.readFileSync(workers, "utf8")).base.policy ?? {}; } catch { return {}; }
+  try { return JSON.parse(fs.readFileSync(workers, "utf8")).base ?? {}; } catch { return {}; }
 }
 
 function targetsInbox(inbox, thread, environment) {
@@ -1608,6 +1609,17 @@ function policyStateDirectory() {
   return path.join(root, "agent-workbench");
 }
 
+function appendPolicyEvent(entry) {
+  const directory = path.join(policyStateDirectory(), "denials");
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const fd = openAuditFile(path.join(directory, `${entry.time.slice(0, 10)}.jsonl`));
+  try {
+    fs.writeFileSync(fd, JSON.stringify(entry) + "\n");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 async function promptTriageContext(workers, thread, prompt) {
   if (!workers || typeof thread !== "string" || !/^\S+$/.test(thread)) return;
   let policy;
@@ -1643,15 +1655,7 @@ function appendDenial(host, tool, rule, role, { cwd, rawModel, workers, event })
     }
     const lane = denialLane(cwd, os.homedir());
     const time = new Date().toISOString();
-    const directory = path.join(policyStateDirectory(), "denials");
-    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const entry = { time, host, tool: typeof tool === "string" ? tool : "unknown", rule, role, model, lane };
-    const fd = openAuditFile(path.join(directory, `${time.slice(0, 10)}.jsonl`));
-    try {
-      fs.writeFileSync(fd, JSON.stringify(entry) + "\n");
-    } finally {
-      fs.closeSync(fd);
-    }
+    appendPolicyEvent({ time, host, tool: typeof tool === "string" ? tool : "unknown", rule, role, model, lane });
   } catch {
     // A logging failure must never affect a tool decision.
   }
@@ -1660,15 +1664,7 @@ function appendDenial(host, tool, rule, role, { cwd, rawModel, workers, event })
 function appendWouldDeny(host, rule, origin) {
   try {
     const time = new Date().toISOString();
-    const directory = path.join(policyStateDirectory(), "denials");
-    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const entry = { time, host, rule, decision: "would-deny", origin, scope: "repository" };
-    const fd = openAuditFile(path.join(directory, `${time.slice(0, 10)}.jsonl`));
-    try {
-      fs.writeFileSync(fd, JSON.stringify(entry) + "\n");
-    } finally {
-      fs.closeSync(fd);
-    }
+    appendPolicyEvent({ time, host, rule, decision: "would-deny", origin, scope: "repository" });
   } catch {
     // Observation is best-effort and cannot affect the tool decision.
   }
@@ -2152,7 +2148,7 @@ function isOneShotGithubRead(command) {
 // A skills-only update can leave an older CLI installed that still sends messages.
 const WORKBENCH_GLOBAL_VALUE_OPTIONS = new Set(["--home", "--skills-cmd", "--cwd", "--workspace"]);
 const WORKBENCH_GLOBAL_BOOLEAN_OPTIONS = new Set(["--json", "--antigravity", "--help", "-h"]);
-const ESCALATION_VALUE_OPTIONS = new Set(["--kind", "--summary", "--option", "--deadline", "--lane", "--source-thread", "--re", "--home", "--to"]);
+const ESCALATION_VALUE_OPTIONS = new Set(["--kind", "--summary", "--option", "--deadline", "--lane", "--source-thread", "--re", "--home", "--to", "--reason"]);
 
 function hasEscalationSend(args) {
   let index = 0;
@@ -3038,6 +3034,7 @@ async function main() {
       let intakeRules;
       let chief;
       let toChief = false;
+      let auditFailover = false;
       const identity = t3Identity();
       const parsed = readFooter(input?.message, enrolledSend);
       if (nativeSend) {
@@ -3048,11 +3045,45 @@ async function main() {
         if (!agy && host !== "claude" && (!codex || !mainLoop || workerContext)) caller ??= await t3Thread(thread);
         const sendingWorker = !mainLoop || workerContext || caller?.relationship === "subagent";
         target = typeof input?.threadId === "string" ? input.threadId.trim() : "";
-        const policy = readInboxPolicy(workers);
+        const { policy = {}, routing } = readInboxConfig(workers);
         intakeRules = policy.rules;
         chief = policy.chief_pm;
         const environment = explicitSendEnvironment(input) || identity?.[0];
         toChief = targetsInbox(chief, target, environment);
+        if (routing && chief?.thread === target && (toChief || !environment)) {
+          let chiefRouting;
+          try {
+            chiefRouting = validateChiefRouting(routing);
+          } catch {
+            emitPreToolUse("deny", "Invalid installed Chief PM routing. Correct workers.yml and rerun awb install.", RULE.chiefRouting);
+            return;
+          }
+          if (chiefRouting) {
+            const nativeCaller = agy ? agyThread : codex
+              ? codexThread ?? await t3Thread(event.session_id, { sessionDriver: "codex" })
+              : await t3Thread(event.session_id, { sessionDriver: "claudeAgent" });
+            const nativeTopLevel = topLevelT3Thread(nativeCaller);
+            if (event.agent_id != null || event.agent_type != null || nativeCaller?.relationship === "subagent" ||
+                caller?.relationship === "subagent" || (thread && !nativeTopLevel)) {
+              emitPreToolUse("deny", "Direct Chief PM routing requires a verified top-level T3 caller. Send through the Coordinator.", RULE.chiefRouting);
+              return;
+            }
+            if (mainLoop) {
+              if (!toChief || !enrolledSend || workerContext || !identity || !nativeTopLevel ||
+                  nativeCaller.threadId !== caller?.threadId) {
+                emitPreToolUse("deny", "Could not verify the enrolled T3 sender and Chief PM address. Send through the Coordinator.", RULE.chiefRouting);
+                return;
+              }
+              const allowed = chiefRouting.senders.some((address) => targetsInbox(address, nativeCaller.threadId, identity[0]));
+              auditFailover = !allowed && chiefRouting.audit && Boolean(chiefFailoverReason(input.message)) &&
+                ["decision-request", "blocked", "alert"].includes(parsed?.fields.kind);
+              if (!allowed && !auditFailover) {
+                emitPreToolUse("deny", "Send this message through the Coordinator. Direct Chief PM delivery requires a configured sender or explicit audited failover.", RULE.chiefRouting);
+                return;
+              }
+            }
+          }
+        }
         const coordinator = policy.inbox_intake?.coordinator;
         const toInbox = Boolean(coordinator && targetsInbox(coordinator, target, environment));
         queueInbox = Boolean(coordinator && (toChief || toInbox));
@@ -3123,6 +3154,15 @@ async function main() {
               ? t3Thread(event.session_id, { sessionDriver: "claudeAgent" })
               : caller,
           });
+        }
+      }
+      if (updated && auditFailover) {
+        try {
+          appendPolicyEvent({ time: new Date().toISOString(), host, rule: RULE.chiefFailover,
+            decision: "exception-used", origin: "user", scope: "host" });
+        } catch {
+          emitPreToolUse("deny", "Could not record the Chief PM failover audit event. Send through the Coordinator.", RULE.chiefFailover);
+          return;
         }
       }
       if (updated && wrappedSend) {
