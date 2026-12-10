@@ -550,7 +550,10 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           assert.equal(disposition(unresolved), "deny");
           assert.match(reason(unresolved), /Could not verify the Chief PM destination environment/);
           assert.equal(updates(unresolved), undefined);
-          assert.notEqual(disposition(call(wrap({ ...marked, environmentId: "other-env" }))), "deny");
+          const differentDestination = call(wrap({ ...marked, environmentId: "other-env" }));
+          assert.equal(disposition(differentDestination), "deny");
+          assert.match(reason(differentDestination), /native T3 sender identity/);
+          assert.equal(updates(differentDestination), undefined);
         }
         assert.equal(auditRows().length, count);
       } finally {
