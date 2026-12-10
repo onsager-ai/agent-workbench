@@ -19,14 +19,14 @@ Give each adapter its own pull request, an Opus review, and an independent Duhem
 1. **GitHub Copilot CLI.** Limit v1 to the local CLI. Verify skills under `~/.agents/skills/`, `.github/hooks` with Claude-compatible `preToolUse` and `permissionDecision`, and the local sandbox. Account explicitly for hook timeouts falling through to native permissions. The opt-in preview merged with live CLI verification pending. [Preview and approval receipt](https://github.com/onsager-ai/agent-workbench/pull/367#pullrequestreview-6255216881)
 2. **OpenCode v2.** Use a TypeScript plugin bridge for `execute.before` and `execute.after` that invokes `policy-hook.mjs`. Verify that reviewers cannot write before claiming read-only review. Scope the adapter to v2. [Issue #220](https://github.com/onsager-ai/agent-workbench/issues/220)
 3. **Grok Build 2.0 Worker.** Verify one hook path and use it for the adapter. The approved choices are the CLI with `failClosed: true` or the T3 SDK with user or managed hooks. Restricted SDK runs drop project hooks.
-4. **Qwen Code.** Verify JSON shell hooks, the Linux read-only sandbox, and headless Workers using API keys. Document the API-key requirement for automated Workers because coding-plan keys restrict automated calls.
+4. **Qwen Code.** Verify JSON shell hooks, the Linux read-only sandbox, and headless Workers using API keys. Document the API-key requirement for automated Workers.
 5. **DeepSeek Harness Worker.** Verify whether enabled hook bridges fail closed. Strict policy support depends on a fail-closed result. Any adapter release also requires an Opus review and Duhem acceptance pass.
 
-Kimi Code CLI and Pi are reserves. Kiro and CodeBuddy stay on watch. Standalone Antigravity CLI role resolution waits for demand outside T3.
+Kimi Code CLI and Pi are reserves. Kiro stays on watch. Standalone Antigravity CLI role resolution waits for demand outside T3.
 
 ## December 14 weekly forecasts
 
-The December 14 weekly plan recorded these uncalibrated estimates on December 8. Each time is UTC. Acceptance depends on the evidence above.
+The December 14 Ostrom weekly plan recorded these uncalibrated estimates on December 8. Its Copilot live verification and OpenCode forecast steps are undated in that weekly plan. Each time below is UTC and is a conditional forecast, not authorization to skip or reorder the sequence approved by decision 3097. Acceptance depends on the evidence above.
 
 | Forecast | Deliverable |
 | --- | --- |
