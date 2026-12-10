@@ -5,4 +5,4 @@ if (major < 22 || (major === 22 && minor < 20)) {
   console.error(`agent-workbench: Node 22.20 or newer is required (found ${process.versions.node}).`);
   process.exit(1);
 }
-import("./policy-hook.mjs");
+import("./policy-hook.mjs").then(({ runPolicyHook }) => runPolicyHook());
