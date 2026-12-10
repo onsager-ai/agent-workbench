@@ -141,7 +141,11 @@ Base `policy.inbox_intake` is off when absent or `false`. Set `policy.inbox_inta
 
 When intake is enabled, the hook denies `WB_MSG` kinds `status`, `eta`, `progress`, and `ack` at both configured addresses and directs the sender to their Ostrom lane record. This also applies to correlated `status` replies with a valid ETA. The hook uses the same parsed kind it would stamp. Accepted native MCP sends to either inbox use `mode: queue` through the direct tool and the deferred forms supported by Claude Code, Codex, and Antigravity. Workers must explicitly use `mode: queue` at either inbox and at existing Manager targets. A Worker queue send that already qualified for delivery without a footer keeps its original message. The sender chooses the destination, including the Chief PM for escalations.
 
-Set `policy.manager_result_checkpoint: ostrom` in the base private `workers.yml` and rerun `awb install` to direct enrolled Manager results for either inbox to `ostrom checkpoint add` when `ostrom` resolves on the native hook's `PATH`. Omit the setting or set it to `false` to use the inbox. On a host without Ostrom, the hook also uses the inbox, stamps the result, and provides a short hint. Use `re=none` for a standalone result or the original message ID for a reply. `awb install` and `awb status` warn when a configured inbox rule references a tool missing from their `PATH`.
+The inbox result rule requires a native enrolled Manager with a verified T3 sender identity and a valid final `WB_MSG` footer. Use `re=none` for a standalone result or the original message ID for a reply.
+
+Set `policy.manager_result_checkpoint: ostrom` in the base private `workers.yml` and rerun `awb install` to direct results for either inbox to `ostrom checkpoint add` when the executable resolves on the native hook's `PATH`. Omit the setting or set it to `false` to use the inbox. On a host without Ostrom, the hook also uses the inbox, stamps the result, and provides a short hint.
+
+`awb install` and `awb status` report advisory warnings when a configured inbox rule references a tool missing from their own `PATH`. The hook checks the native sender's `PATH` at send time.
 
 Managers never contact the owner directly. From Claude Code, Codex, or Antigravity, use `awb escalate --json` to prepare owner-level decisions, blockers, and alerts and MCP `t3_thread_send` to deliver them to `policy.chief_pm`.
 
