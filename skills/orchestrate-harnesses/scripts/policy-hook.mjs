@@ -2305,13 +2305,34 @@ const WINDOWS_READS = new Set([...LOCAL_READS, "get-content", "get-childitem", "
 const MANAGER_LITERAL_CHAR = String.raw`[\p{L}\p{M}\p{N}_./:+=-]`;
 const MANAGER_LITERAL_WORD = String.raw`(?:${MANAGER_LITERAL_CHAR}+|'(?:${MANAGER_LITERAL_CHAR}| )*')`;
 const CHECKPOINT_LITERAL_ARG = String.raw`(?:--json|--(?:lane|kind|summary|owner-line|evidence|ref|since|limit)(?:=${MANAGER_LITERAL_CHAR}+)?|(?!'?--)${MANAGER_LITERAL_WORD})`;
-const CHECKPOINT_LITERAL = new RegExp(String.raw`^[ \t]*ostrom[ \t]+checkpoint[ \t]+(?:add|list|show)(?:[ \t]+${CHECKPOINT_LITERAL_ARG})*[ \t]*(?![\s\S])`, "u");
+const CHECKPOINT_READ = new RegExp(String.raw`^[ \t]*ostrom[ \t]+checkpoint[ \t]+(?:list|show)(?:[ \t]+${CHECKPOINT_LITERAL_ARG})*[ \t]*(?![\s\S])`, "u");
+
+function checkpointValue(quotedChar = String.raw`(?:${MANAGER_LITERAL_CHAR}| )`, doubleQuoted = false) {
+  const quoted = String.raw`'${quotedChar}*'` + (doubleQuoted ? String.raw`|"${quotedChar}*"` : "");
+  return String.raw`(?:=${MANAGER_LITERAL_CHAR}+|[ \t]+(?!['"]?--)(?:${MANAGER_LITERAL_CHAR}+|${quoted}))`;
+}
+
+const CHECKPOINT_ADD_PREFIX = String.raw`^[ \t]*ostrom[ \t]+checkpoint[ \t]+add`;
+const CHECKPOINT_ADD_SUFFIX = String.raw`[ \t]*(?![\s\S])`;
+const CHECKPOINT_ADD_COMMON = String.raw`(?:[ \t]+(?:--json|--(?:lane|kind|evidence|ref)${checkpointValue()}))`;
+const CHECKPOINT_ADD_LITERAL = new RegExp(CHECKPOINT_ADD_PREFIX +
+  String.raw`(?:${CHECKPOINT_ADD_COMMON}|[ \t]+--(?:summary|owner-line)${checkpointValue()})*` + CHECKPOINT_ADD_SUFFIX, "u");
+
+// Commas and parentheses are literal inside a quoted summary. Keep every
+// unquoted word and the other flags within the original character set.
+const POSIX_SUMMARY_CHAR = String.raw`(?:${MANAGER_LITERAL_CHAR}|[ ,()])`;
+const POSIX_SUMMARY_VALUE = checkpointValue(POSIX_SUMMARY_CHAR, true);
+const POSIX_OWNER_VALUE = checkpointValue(undefined, true);
+const CHECKPOINT_POSIX_ARG = String.raw`(?:${CHECKPOINT_ADD_COMMON}|[ \t]+--summary${POSIX_SUMMARY_VALUE})`;
+const CHECKPOINT_ADD_POSIX = new RegExp(CHECKPOINT_ADD_PREFIX +
+  String.raw`(?:${CHECKPOINT_POSIX_ARG}|[ \t]+--owner-line${POSIX_OWNER_VALUE})*` + CHECKPOINT_ADD_SUFFIX, "u");
 // The comma form must have exactly one owner flag and one separate quoted value.
-const CHECKPOINT_OTHER_ARG = String.raw`(?!--owner-line(?=[= \t]|$))${CHECKPOINT_LITERAL_ARG}`;
 const OWNER_LINE_WITH_COMMA = String.raw`'(?!--)(?:${MANAGER_LITERAL_CHAR}| )*,(?:${MANAGER_LITERAL_CHAR}|[ ,])*'`;
-const CHECKPOINT_WITH_OWNER_COMMA = new RegExp(
-  String.raw`^[ \t]*ostrom[ \t]+checkpoint[ \t]+add(?:[ \t]+${CHECKPOINT_OTHER_ARG})*` +
-  String.raw`[ \t]+--owner-line[ \t]+${OWNER_LINE_WITH_COMMA}(?:[ \t]+${CHECKPOINT_OTHER_ARG})*[ \t]*(?![\s\S])`, "u");
+const CHECKPOINT_WITH_OWNER_COMMA = new RegExp(CHECKPOINT_ADD_PREFIX +
+  String.raw`${CHECKPOINT_POSIX_ARG}*[ \t]+--owner-line[ \t]+${OWNER_LINE_WITH_COMMA}${CHECKPOINT_POSIX_ARG}*` +
+  CHECKPOINT_ADD_SUFFIX, "u");
+const CHECKPOINT_LITERAL_REASON = "Use a standalone Ostrom checkpoint command with literal arguments and default runtime settings. " +
+  "For status, run `ostrom checkpoint add --kind status --summary 'Short status update' --owner-line 'Short owner update'`.";
 
 const OSTROM_BOOKKEEPING_FLAGS = new Map([
   ["checkpoint add", new Set(["--json", "--lane", "--kind", "--summary", "--owner-line", "--evidence", "--ref"])],
@@ -2730,9 +2751,10 @@ async function main() {
     const command = agy && !powerShell ? shellInput.CommandLine
       : codex && tool === "exec_command" ? shellInput.command ?? shellInput.cmd : shellInput.command;
     const shellCommand = typeof command === "string" ? command : "";
-    const checkpoint = shellTool && (CHECKPOINT_LITERAL.test(shellCommand) ||
-      (!windows && !nativeWindowsShell && shellInput.shell === undefined && shellInput.login === undefined &&
-        CHECKPOINT_WITH_OWNER_COMMA.test(shellCommand)));
+    const defaultPosix = !windows && !nativeWindowsShell && shellInput.shell === undefined && shellInput.login === undefined;
+    const checkpoint = shellTool && (CHECKPOINT_READ.test(shellCommand) || (defaultPosix
+      ? CHECKPOINT_ADD_POSIX.test(shellCommand) || CHECKPOINT_WITH_OWNER_COMMA.test(shellCommand)
+      : CHECKPOINT_ADD_LITERAL.test(shellCommand)));
     const escalationJson = isShell && ESCALATION_JSON_LITERAL.test(shellCommand) && !ESCALATION_HELP_OR_SEND.test(shellCommand);
     const windowsBookkeepingShell = nativeWindowsShell || (windows && agy && tool === "run_command");
     const ostromBookkeepingCandidate = shellTool && shellInput.shell === undefined && shellInput.login === undefined &&
@@ -2754,7 +2776,7 @@ async function main() {
         (conflictingCommands && typeof shellInput.cmd === "string" && CHECKPOINT_ADDRESS.test(shellInput.cmd))) {
       const connect = ostromConnectReason(shellCommand, nativeWindowsShell);
       if (connect) emitPreToolUse("deny", connect, RULE.ostromConnect);
-      else emitPreToolUse("deny", "Use a standalone `ostrom checkpoint add|list|show` command with literal arguments and default runtime settings.", RULE.ostromCheckpoint);
+      else emitPreToolUse("deny", CHECKPOINT_LITERAL_REASON, RULE.ostromCheckpoint);
       return;
     }
     const suppliedCwd = shellInput.workdir ?? shellInput.Cwd ?? event.cwd;

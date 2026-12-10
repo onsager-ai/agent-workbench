@@ -1086,6 +1086,11 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   ];
   const checkpointOwnerLine = "Tolmap: smoother zoom on phones, speed not yet verified.";
   const checkpointWithComma = `ostrom checkpoint add --owner-line '${checkpointOwnerLine}'`;
+  const posixCheckpointAdds = [
+    'ostrom checkpoint add --lane example-ops --kind status --summary "Review complete: two items (checked), next review pending."',
+    'ostrom checkpoint add --kind status --summary "Short status update"',
+    'ostrom checkpoint add --lane example-ops --kind status --summary "Short status update" --owner-line "Short owner update"',
+  ];
   const rejectedCheckpointCommands = [
     "ostrom checkpoint list && pwd",
     "ostrom checkpoint list | cat",
@@ -1098,8 +1103,14 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     "ostrom 2>/dev/null checkpoint list",
     "ostrom &>/dev/null checkpoint list",
     "ostrom checkpoint list 2>&1",
-    'ostrom checkpoint add --kind status --summary "Weekly status"',
+    'ostrom checkpoint add example-ops status "Review complete (two items), next review pending."',
+    "ostrom checkpoint add example-ops status 'Weekly status'",
+    `${posixCheckpointAdds[2]} --limit 10`,
+    `${posixCheckpointAdds[2]} --config-file settings.json`,
+    `${posixCheckpointAdds[2]} >out`,
+    `${posixCheckpointAdds[2]} && pwd`,
     'ostrom checkpoint add --kind status --summary "$(date)"',
+    'ostrom checkpoint add --kind status --summary "Weekly status" --owner-line "$OWNER"',
     "ostrom checkpoint add --kind status --summary 'Use ; and | as text'",
     "ostrom checkpoint add --kind status --summary '%USERPROFILE%'",
     "ostrom checkpoint list @args",
@@ -1262,7 +1273,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   const goalCommand = "ostrom-goal set lane --statement 'Use ; && | $(literal) as text' --metric count --target 1 " +
     "--plan '{\n  \"goal\":\"read\"\n}'";
   const ostromBookkeepingCommands = [
-    "ostrom checkpoint add --kind status --summary 'Weekly status is ready'",
+    "ostrom checkpoint add --lane example-ops --kind status --summary 'Short status update' --owner-line 'Short owner update'",
+    "ostrom checkpoint add --kind status --summary short-status-update",
+    ...posixCheckpointAdds,
     "ostrom lane checkin --silent-hours 24 --limit 20",
     "ostrom goal set lane --statement 'Weekly goal' --metric count --target 1 --plan '{\"goal\":\"read\"}'",
     "ostrom goal complete lane --current 1",
@@ -5271,6 +5284,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.equal(count(), 6);
       assert.equal(bash("manager", checkpoint), null);
       assert.equal(count(), 6);
+      if (!windows) {
+        for (const command of posixCheckpointAdds) {
+          assert.equal(bash("manager", command), null, command);
+          assert.equal(count(), 6, command);
+        }
+      }
       for (const runtime of [{ shell: "/bin/bash" }, { login: true }]) {
         prompt("manager");
         assert.equal(tool("manager", "exec_command", { command: checkpoint, ...runtime }), null);
@@ -5328,6 +5347,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       else {
         assert.equal(run(checkpointWithComma), null);
         assert.equal(run(`ostrom checkpoint add --kind=status --owner-line '${checkpointOwnerLine}' --summary 'Weekly status'`), null);
+        assert.equal(run(`${checkpointWithComma} --summary 'Review complete (two items), next review pending.'`), null);
         assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 0);
         deny(checkpointWithComma, {}, { turn_id: "another-turn" });
         deny(checkpointWithComma, {}, { agent_id: "worker" });
@@ -5352,14 +5372,16 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         "ostrom checkpoint add --owner-line 'Tolmap,\nweekly'",
         `${checkpointWithComma} --owner-line second`,
         `ostrom checkpoint add --owner-line=first --owner-line '${checkpointOwnerLine}'`,
-        `${checkpointWithComma} --summary 'Tolmap, weekly'`,
-        "ostrom checkpoint add --summary 'Tolmap, weekly' --owner-line Status",
+        `${checkpointWithComma} --ref 'example, weekly'`,
+        "ostrom checkpoint add --summary 'Weekly; status' --owner-line Status",
         "ostrom checkpoint add --owner-line-file 'Tolmap, weekly'",
         "ostrom checkpoint list --owner-line 'Tolmap, weekly'",
       ]) deny(command);
       deny(checkpointWithComma, { shell: "/bin/bash" });
       deny(checkpointWithComma, { login: false });
       deny(checkpointWithComma, { command: "pwd" });
+      deny(posixCheckpointAdds[2], { shell: "/bin/bash" });
+      deny(posixCheckpointAdds[2], { login: true });
     });
 
     test("Codex PowerShell and Windows exec_command allow only literal Manager checkpoints", () => {
