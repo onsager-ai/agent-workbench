@@ -1280,7 +1280,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   const ostromBookkeepingCommands = [
     "ostrom checkpoint add --lane example-ops --kind status --summary 'Short status update' --owner-line 'Short owner update'",
     "ostrom checkpoint add --kind status --summary short-status-update",
-    ...posixCheckpointAdds,
+    ...(windows ? [] : posixCheckpointAdds),
     "ostrom lane checkin --silent-hours 24 --limit 20",
     "ostrom goal set lane --statement 'Weekly goal' --metric count --target 1 --plan '{\"goal\":\"read\"}'",
     "ostrom goal complete lane --current 1",
