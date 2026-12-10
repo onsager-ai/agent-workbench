@@ -78,20 +78,18 @@ For each maintained product, cover every applicable declaration with its scope, 
 
 ## 5. Owner decisions on format, versioning, and migration
 
-### 1. Which format should operators edit?
+The owner approved strict versioned YAML, schema versioning independent of AWB releases, normalized snapshot hashing, and staged migration with rollback. [Owner approval](https://github.com/onsager-ai/agent-workbench/pull/390#pullrequestreview-6272327996)
 
-**Recommended.** Use versioned declarative YAML with the current AWB parser and typed rule vocabulary where they fit. Keep a strict organization-pack schema around that vocabulary and leave existing `workers.yml`, `.awb.yml`, and `exceptions.yml` readers compatible. Operators can review policy in diffs with comments and source locations. The format must reject duplicate keys, unknown fields, and ambiguous YAML constructs.
+### Format requirements
 
-**Alternative.** Use JSON. It reduces YAML-specific ambiguity and is convenient for machine authors. Hand-edited packs lose comments and are less familiar to existing YAML operators.
+The future organization-pack format is versioned declarative YAML. Its schema must reject duplicate keys, unknown fields, and ambiguous YAML constructs. Keep the existing `workers.yml`, `.awb.yml`, and `exceptions.yml` readers compatible. These are requirements for the future pack format; the current AWB parser's behavior for existing files does not establish that it already guarantees every requirement. The pack model, parser support, and projections remain proposed future work.
 
-### 2. What defines a compatible version and reproducible snapshot?
+### Schema versioning and reproducible snapshots
 
-**Recommended.** Version the authored pack schema and define a deterministic normalization boundary. Validate input under the declared schema, then convert it to a canonical typed representation. Sort IDs and mapping keys and normalize set-valued selectors and conditions. Preserve content and order wherever rendering or evaluation depends on it. Hash the exact normalized policy and target context being reviewed for promotion, with pinned source revisions and relevant adapter capability versions in the snapshot. Track file locations and shadow chains alongside it. Formatting alone should preserve the normalized policy. Changing matching, authority, or decision semantics requires an explicit version change. Reject unsupported versions and retain the last valid installed policy.
+Version the authored pack schema independently of AWB releases. Validate input under its declared schema, then convert it to a canonical typed representation. Sort IDs and mapping keys and normalize set-valued selectors and conditions. Preserve content and order wherever rendering or evaluation depends on it. Hash the normalized effective policy and target context being reviewed for promotion, including pinned input revisions and relevant adapter capability versions. Track file locations and shadow chains alongside the hash. Formatting alone should preserve the normalized policy. Changing matching, authority, or decision semantics requires an explicit schema version change. Reject unsupported versions and retain the last valid installed policy.
 
-**Alternative.** Pin the pack's raw bytes and bind each pack version to one AWB release. This reduces initial normalization work. Formatting edits trigger renewed comparison and different releases may need separate pack copies.
+### Staged migration
 
-### 3. How should existing operators switch to packs?
+Run the new reader alongside the existing one. First compare dry-run effective values and installed projections, and report matches, drift, and unknowns. Resolve unknown or unintended differences before switching an affected scope. Then observe candidate decisions while current guards remain active, review the differences, and promote verified scopes one at a time using the exact reviewed snapshot. Preserve legacy inputs, private sources, and unmanaged text during rollout. Older installs continue using their existing formats and retain their existing drift status, including unknown when there is no verified reference. Roll back by reinstalling the prior reviewed revision or selecting the prior snapshots and guards through the existing setup path.
 
-**Recommended.** Run the new reader alongside the existing one. Compare effective values and installed projections offline first. Report match, drift, and unknown, and resolve unknown or unintended differences before switching the affected scope. Observe candidate decisions while current guards remain active. Use scoped parity evidence and the exact reviewed snapshot for promotion. Preserve legacy inputs, private sources, and unmanaged text during rollout. Older installs continue using their existing formats and retain their existing drift status, including unknown when there is no verified reference. Roll back by reinstalling the prior reviewed revision or selecting the prior snapshots and guards through the existing setup path. Apply rollout and rollback at the session boundaries required by launch-bound policy.
-
-**Alternative.** Convert the existing inputs and switch all outputs together. An installation with only instructional text and a verified backup may find that cheaper. Installations with live guards lose the side-by-side comparison window and have more state to restore if the conversion changes behavior.
+The rule for resuming sessions from launch-bound policy snapshots remains open for a later owner decision.
