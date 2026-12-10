@@ -2484,7 +2484,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.ok(deferred?.updatedInput);
 
     const date = new Date().toISOString().slice(0, 10);
-    const audit = path.join(stateHome, "agent-workbench", "denials", \`\${date}.jsonl\`);
+    const audit = path.join(stateHome, "agent-workbench", "denials", date + ".jsonl");
     const entries = () => fs.existsSync(audit)
       ? fs.readFileSync(audit, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
     assert.deepEqual(entries().map(({ rule, decision, origin, scope }) => ({ rule, decision, origin, scope })), [
