@@ -1846,6 +1846,26 @@ describe("workbench setup", () => {
     assert.throws(() => load({ policy: { chief_pm: chief }, routing: { ...routing, failover: { audit: "true" } } }), /failover.audit/);
   });
 
+  test("install checks the installed hook's Chief routing evaluator before publishing workers", () => {
+    const chief = { environment: "example-env", thread: "example-chief" };
+    const routing = { chief: { allowed_senders: [{ environment: "example-env", thread: "example-coordinator" }] } };
+    const f = new Fixture();
+    f.installOrchestration({ policy: { chief_pm: chief }, routing });
+    f.run("install");
+    assert.ok(exists(path.join(f.state, "workers.json")));
+
+    const broken = new Fixture();
+    broken.installOrchestration();
+    broken.run("install");
+    const workers = path.join(broken.state, "workers.json");
+    const previous = fs.readFileSync(workers);
+    broken.write(broken.overridePath, JSON.stringify({ policy: { chief_pm: chief }, routing }));
+    fs.rmSync(path.join(broken.skill, "scripts/chief-routing.mjs"));
+    const result = broken.run("install", [], false);
+    assert.match(result.stderr, /cannot resolve its Chief routing evaluator/);
+    assert.deepEqual(fs.readFileSync(workers), previous);
+  });
+
   test("install compiles the distributed base rules and reports unavailable release provenance", () => {
     const f = new Fixture();
     f.installOrchestration();
