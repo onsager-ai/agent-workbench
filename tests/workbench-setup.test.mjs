@@ -1856,6 +1856,17 @@ describe("workbench setup", () => {
     f.run("install");
     assert.ok(exists(path.join(f.state, "workers.json")));
 
+    if (!windows) {
+      const hookModule = f.hook + ".mjs";
+      const evaluator = path.join(f.skill, "scripts/chief-routing.mjs");
+      for (const module of [hookModule, evaluator]) {
+        const target = module.replace(/\.mjs$/, ".installed.mjs");
+        fs.renameSync(module, target);
+        fs.symlinkSync(path.basename(target), module);
+      }
+      f.run("install");
+    }
+
     const broken = new Fixture();
     broken.installOrchestration();
     broken.run("install");

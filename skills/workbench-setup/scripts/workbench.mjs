@@ -1488,19 +1488,21 @@ export class Setup {
     if (!routing || !Object.entries(routing).some(([key, value]) => isChiefRoutingEntry(key, value))) return;
     try {
       // policy-hook.mjs is the Node entry point on POSIX and the native entry
-      // point on Windows. Node resolves its relative imports from the real
-      // module path; inspect retains setup's existing path trust checks.
+      // point on Windows. Resolve module links as Node does, and apply the
+      // installer's path checks to both the installed entries and their targets.
       const hookModule = windows ? this.nativePolicyHook : this.nativePolicyHook + ".mjs";
-      inspect(hookModule, this.home);
+      inspect(hookModule, this.home, { link: !windows });
       const realHook = fs.realpathSync(hookModule);
+      inspect(realHook, this.home);
       const evaluator = path.resolve(path.dirname(realHook), "../../workbench-setup/scripts/chief-routing.mjs");
-      inspect(evaluator, this.home);
-      if (!fs.statSync(evaluator).isFile()) throw new Error("not a file");
+      inspect(evaluator, this.home, { link: true });
+      const realEvaluator = fs.realpathSync(evaluator);
+      inspect(realEvaluator, this.home);
       const load = "import { pathToFileURL } from 'node:url'; " +
         "const module = await import(pathToFileURL(process.argv[1])); " +
         "if (typeof module.validateChiefRouting !== 'function' || typeof module.chiefFailoverReason !== 'function') process.exit(2); " +
         "module.validateChiefRouting(JSON.parse(await new Promise(resolve => { let data = ''; process.stdin.setEncoding('utf8'); process.stdin.on('data', chunk => data += chunk); process.stdin.on('end', () => resolve(data)); })));";
-      const loaded = spawnSync(process.execPath, ["--input-type=module", "-e", load, evaluator], {
+      const loaded = spawnSync(process.execPath, ["--input-type=module", "-e", load, realEvaluator], {
         encoding: "utf8", input: JSON.stringify(routing), maxBuffer: LIMIT,
       });
       if (loaded.error || loaded.status !== 0) throw loaded.error ?? new Error("incompatible evaluator");
