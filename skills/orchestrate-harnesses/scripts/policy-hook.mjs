@@ -433,7 +433,64 @@ async function routineIntakeDenial(rules, intakeEnabled, kind) {
   }
 }
 
-async function observeInboxSend(host, facts) {
+function nativeInboxLaunchDirectory(host, event) {
+  const { session_id: session, transcript_path: transcript } = event;
+  if (!isSessionId(session) || typeof transcript !== "string" || !path.isAbsolute(transcript)) return;
+  const codex = host === "codex";
+  if (!codex && host !== "claude") return;
+  const home = os.homedir();
+  const configuredHome = codex ? process.env.CODEX_HOME : process.env.CLAUDE_CONFIG_DIR;
+  const nativeHome = configuredHome || path.join(home, codex ? ".codex" : ".claude");
+  if (!path.isAbsolute(nativeHome)) return;
+
+  // Only accept the native hook's transcript reference at its session-specific location.
+  const relative = path.relative(nativeHome, transcript);
+  const parts = relative.split(path.sep);
+  if (codex) {
+    const [store, year, month, day] = parts;
+    const date = /^rollout-(\d{4})-(\d{2})-(\d{2})T\d{2}-\d{2}-\d{2}-/.exec(parts.at(-1));
+    if (!date || parts.at(-1) !== `${date[0]}${session}.jsonl`) return;
+    if (!(store === "sessions" && parts.length === 5 &&
+          year === date[1] && month === date[2] && day === date[3]) &&
+        !(store === "archived_sessions" && parts.length === 2)) return;
+  } else if (parts.length !== 3 || parts[0] !== "projects" || parts[2] !== `${session}.jsonl`) {
+    return;
+  }
+
+  const file = path.join(fs.realpathSync.native(nativeHome), relative);
+  if (path.relative(file, fs.realpathSync.native(file)) !== "" || !fs.lstatSync(file).isFile()) return;
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  const descriptor = fs.openSync(file, O_RDONLY | (windows ? 0 : O_NOFOLLOW | O_NONBLOCK));
+  let prefix;
+  try {
+    const entry = fs.fstatSync(descriptor);
+    if (!entry.isFile()) return;
+    const buffer = Buffer.alloc(Math.min(entry.size, TRANSCRIPT_TAIL_BYTES));
+    const length = fs.readSync(descriptor, buffer, 0, buffer.length, 0);
+    prefix = buffer.toString("utf8", 0, length);
+  } finally {
+    fs.closeSync(descriptor);
+  }
+
+  // A partial final line cannot establish a binding. Stop at the first matching startup row.
+  for (const line of prefix.split("\n").slice(0, -1)) {
+    const row = JSON.parse(line);
+    let cwd;
+    if (codex) {
+      if (row?.type !== "session_meta" || row.payload?.id !== session) continue;
+      cwd = row.payload.cwd; // Serialized from the rollout recorder's config.cwd.
+    } else {
+      if (row?.type !== "user" || row.sessionId !== session || row.isSidechain === true) continue;
+      if (row.isSidechain !== false) return;
+      cwd = row.cwd;
+    }
+    if (typeof cwd === "string" && path.isAbsolute(cwd) &&
+        path.relative(cwd, fs.realpathSync.native(cwd)) === "") return cwd;
+    return;
+  }
+}
+
+async function observeInboxSend(host, event, facts) {
   if (!facts.toChief && !facts.intakeEnabled) return;
   try {
     const [{ Setup }, { composeSourceRules }, { evaluateRules, ruleEffect }] = await Promise.all([
@@ -442,12 +499,24 @@ async function observeInboxSend(host, facts) {
       import("../../workbench-setup/scripts/typed-rules.mjs"),
     ]);
     const layers = new Setup(os.homedir()).workerRuleLayers();
-    const { rules, provenance } = composeSourceRules(layers);
+    let snapshot;
+    try {
+      const launchDirectory = nativeInboxLaunchDirectory(host, event);
+      if (launchDirectory) {
+        const { loadRepositoryConfigV04 } = await import("../../workbench-setup/scripts/repository-config.mjs");
+        const repository = loadRepositoryConfigV04(launchDirectory);
+        if (repository) snapshot = composeSourceRules(layers, repository.config.rules);
+      }
+    } catch {
+      // Unavailable native binding or invalid repository rules leave the user layers in effect.
+    }
+    const { rules, provenance } = snapshot ?? composeSourceRules(layers);
     const result = evaluateRules(rules, "inbox.send", facts);
     if (ruleEffect(result).effect !== "deny") return;
     for (const match of result.matches ?? []) {
-      const origin = provenance[match.id]?.origin?.layer === "distributed" ? "distributed" : "local";
-      appendWouldDeny(host, match.id, origin, "user");
+      const layer = provenance[match.id].origin.layer;
+      const origin = layer === "personal" ? "local" : layer;
+      appendWouldDeny(host, match.id, origin, layer === "repository" ? "repository" : "user");
     }
   } catch {
     // Missing setup files or invalid source data leave the legacy send decision unchanged.
@@ -3045,7 +3114,7 @@ async function main() {
           ...(senderRole && { senderRole }),
           ...(typeof input?.mode === "string" && validSendMode(input.mode) && { sendMode: input.mode }),
         };
-        await observeInboxSend(host, facts);
+        await observeInboxSend(host, event, facts);
       }
       if (updated && wrappedSend) {
         const overwrite = wrappedSend.wrap(updated);

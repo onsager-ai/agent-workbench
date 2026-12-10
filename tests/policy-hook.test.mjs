@@ -59,8 +59,8 @@ describe("policy hook", () => {
     fs.writeFileSync(workers, JSON.stringify(bundle));
   });
 
-  function run(payload, { env, args = ["--workers", workers], hook = HOOK } = {}) {
-    const result = spawnSync(process.execPath, [hook, ...args], { input: payload, encoding: "utf8",
+  function run(payload, { env, args = ["--workers", workers], hook = HOOK, cwd } = {}) {
+    const result = spawnSync(process.execPath, [hook, ...args], { input: payload, encoding: "utf8", cwd,
       env: { ...(env ?? process.env), CLAUDE_CONFIG_DIR: env?.CLAUDE_CONFIG_DIR ?? path.join(directory, "claude") } });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stderr, "");
@@ -2515,6 +2515,141 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.notEqual(malformedSource?.permissionDecision, "deny");
     assert.ok(malformedSource?.updatedInput);
     assert.deepEqual(wouldDenyEntries(), beforeWouldDeny);
+  });
+
+  test("inbox.send observes repository rules bound to the native startup worktree", () => {
+    const home = path.join(directory, "native-home");
+    const installed = path.join(home, ".agents", "skills");
+    fs.mkdirSync(installed, { recursive: true });
+    for (const skill of ["workbench-setup", "orchestrate-harnesses"]) {
+      fs.cpSync(path.join(ROOT, "skills", skill), path.join(installed, skill), { recursive: true });
+    }
+    const override = path.join(home, ".config", "agent-workbench", "workers.yml");
+    fs.mkdirSync(path.dirname(override), { recursive: true });
+    fs.writeFileSync(override, [
+      "policy:", "  rules:",
+      "    - id: inbox-local", "      action: inbox.send", "      when: {toChief: true}",
+      "      decide: deny", "      reason: Private local rationale.",
+      "    - id: inbox-tightened", "      action: inbox.send", "      when: {toChief: true}",
+      "      decide: ask", "      reason: Private repository rationale.", "",
+    ].join("\n"));
+    const repo = path.join(directory, "native-launch-repo");
+    const child = path.join(repo, "subdirectory");
+    const elsewhere = path.join(directory, "later-worktree");
+    const rulesFile = path.join(repo, ".awb.yml");
+    const repoRules = "version: 1\nrules: [{id: inbox-tightened, decide: deny}]\n";
+    fs.mkdirSync(child, { recursive: true });
+    fs.mkdirSync(elsewhere);
+    for (const root of [repo, elsewhere]) execFileSync("git", ["-C", root, "init", "--quiet"]);
+    fs.writeFileSync(rulesFile, repoRules);
+
+    bundle.base.policy.chief_pm = { environment: "env-1", thread: "target-inbox" };
+    bundle.base.policy.inbox_intake = { coordinator: { environment: "env-1", thread: "other-inbox" } };
+    fs.writeFileSync(workers, JSON.stringify(bundle));
+    const session = "31e42a2c-1203-4856-ae35-0f821dc089d0";
+    const codexHome = path.join(home, "codex");
+    const claudeHome = path.join(home, "claude");
+    const rollout = path.join(codexHome, "sessions", "2026", "01", "02", `rollout-2026-01-02T03-04-05-${session}.jsonl`);
+    const transcript = path.join(claudeHome, "projects", "-native-launch-repo", `${session}.jsonl`);
+    const stateHome = path.join(directory, "native-state");
+    const env = {
+      ...t3Env("native-send-worker"), HOME: home, USERPROFILE: home,
+      CODEX_HOME: codexHome, CLAUDE_CONFIG_DIR: claudeHome, AGENT_WORKBENCH_STATE_HOME: stateHome,
+      XDG_CONFIG_HOME: "", NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+    };
+    const hook = path.join(installed, "orchestrate-harnesses", "scripts", "policy-hook");
+    const writeRows = (file, rows) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, rows.map((row) => JSON.stringify(row) + "\n").join(""));
+    };
+    const meta = (cwd, id = session) => ({ type: "session_meta", payload: { id, cwd } });
+    const user = (cwd, fields = {}) => ({
+      type: "user", sessionId: session, isSidechain: false, cwd,
+      message: { content: "Private transcript body." }, ...fields,
+    });
+    const input = { threadId: "target-inbox", environmentId: "env-1", mode: "queue",
+      message: "Private send body.\n\n-- WB_MSG kind=alert" };
+    const send = (host, file, { deferred = false, cwd = elsewhere, message = input.message } = {}) => {
+      const args = { ...input, message };
+      const tool_name = deferred ? "mcp__t3_code__tool_call" : "mcp__t3_code_direct__t3_thread_send";
+      const tool_input = deferred ? { name: "t3_thread_send", arguments: args } : args;
+      const native = { cwd, session_id: session, transcript_path: file, agent_id: "native-worker" };
+      const event = host === "antigravity" ? {
+        ...native, toolCall: { name: "call_mcp_tool",
+          args: { ServerName: "t3-code", ToolName: "t3_thread_send", Arguments: args } },
+      } : { ...native, hook_event_name: "PreToolUse", tool_name, tool_input };
+      return run(JSON.stringify(event), { hook, env, cwd, args: ["--workers", workers, "--host", host] }).stdout;
+    };
+    const auditDir = path.join(stateHome, "agent-workbench", "denials");
+    const observations = () => fs.existsSync(auditDir)
+      ? fs.readdirSync(auditDir).sort().flatMap((file) => fs.readFileSync(path.join(auditDir, file), "utf8")
+        .trim().split("\n").map(JSON.parse)).filter((row) => row.decision === "would-deny") : [];
+    const normalizeResponse = (output) => output.replace(/sent=\S+ id=\S+/g, "sent=TIME id=ID");
+    const expectSend = (host, file, options, repository = false) => {
+      const before = observations().length;
+      const response = send(host, file, options);
+      const expected = [
+        { host, rule: "inbox-local", decision: "would-deny", origin: "local", scope: "user" },
+      ];
+      if (repository) expected.push(
+        { host, rule: "inbox-tightened", decision: "would-deny", origin: "repository", scope: "repository" },
+      );
+      const added = observations().slice(before);
+      assert.deepEqual(added.map(({ time, ...row }) => row), expected);
+      assert.doesNotMatch(JSON.stringify(added), /Private|native-launch-repo|later-worktree|target-inbox|transcript|rollout/);
+      assert.match(response, /Private send body/);
+      return normalizeResponse(response);
+    };
+
+    for (const deferred of [false, true]) {
+      const options = { deferred };
+      const codexResponse = expectSend("codex", undefined, options);
+      const claudeResponse = expectSend("claude", undefined, options);
+      writeRows(rollout, [meta(elsewhere, "different-session"), meta(repo)]);
+      writeRows(transcript, [user(elsewhere, { isSidechain: true }), user(repo)]);
+      assert.equal(expectSend("codex", rollout, options, true), codexResponse);
+      assert.equal(expectSend("claude", transcript, options, true), claudeResponse);
+
+      writeRows(rollout, [meta(repo),
+        { type: "turn_context", payload: { cwd: elsewhere } }, meta(elsewhere)]);
+      writeRows(transcript, [user(repo), user(elsewhere)]);
+      assert.equal(expectSend("codex", rollout, options, true), codexResponse);
+      assert.equal(expectSend("claude", transcript, options, true), claudeResponse);
+      expectSend("antigravity", transcript, options);
+
+      writeRows(rollout, [meta(child), meta(repo)]);
+      writeRows(transcript, [user(child), user(repo)]);
+      expectSend("codex", rollout, { ...options, cwd: repo });
+      expectSend("claude", transcript, { ...options, cwd: repo });
+
+      writeRows(rollout, [meta(repo, "different-session")]);
+      writeRows(transcript, [user(repo, { sessionId: "different-session" })]);
+      expectSend("codex", rollout, { ...options, cwd: repo });
+      expectSend("claude", transcript, { ...options, cwd: repo });
+
+      writeRows(rollout, [meta(undefined), meta(repo)]);
+      writeRows(transcript, [user(repo, { isSidechain: undefined }), user(repo)]);
+      expectSend("codex", rollout, options);
+      expectSend("claude", transcript, options);
+
+      writeRows(rollout, [meta(repo)]);
+      writeRows(transcript, [user(repo)]);
+      fs.writeFileSync(rulesFile, "version: 1\nrules: [{id: missing-id, decide: deny}]\n");
+      expectSend("codex", rollout, options);
+      expectSend("claude", transcript, options);
+      fs.writeFileSync(rulesFile, repoRules);
+
+      const before = observations().length;
+      for (const [host, file] of [["codex", rollout], ["claude", transcript]]) {
+        const response = JSON.parse(send(host, file, { ...options, message: "Routine update.\n\n-- WB_MSG kind=status" }));
+        assert.equal(response.hookSpecificOutput.permissionDecision, "deny");
+      }
+      assert.equal(observations().length, before);
+    }
+
+    const outside = path.join(elsewhere, `${session}.jsonl`);
+    writeRows(outside, [user(repo)]);
+    expectSend("claude", outside);
   });
 
   test("invalid repository observation leaves the worker dispatch decision unchanged", () => {
