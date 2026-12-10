@@ -1860,7 +1860,10 @@ describe("workbench setup", () => {
     const workers = path.join(broken.state, "workers.json");
     const previous = fs.readFileSync(workers);
     broken.write(broken.overridePath, JSON.stringify({ policy: { chief_pm: chief }, routing }));
-    fs.rmSync(path.join(broken.skill, "scripts/chief-routing.mjs"));
+    const evaluator = path.join(broken.skill, "scripts/chief-routing.mjs");
+    broken.write(path.join(broken.home, ".agents/skills/workbench-setup-alt/scripts/chief-routing.mjs"),
+      fs.readFileSync(evaluator));
+    fs.rmSync(evaluator);
     const result = broken.run("install", [], false);
     assert.match(result.stderr, /cannot resolve its Chief routing evaluator/);
     assert.deepEqual(fs.readFileSync(workers), previous);
