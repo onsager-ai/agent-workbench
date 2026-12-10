@@ -1737,10 +1737,10 @@ function antigravityManager(thread, row) {
   }
 }
 
-async function readOnlyWorker(workers, event, agy, agyManager, agyThread) {
+async function readOnlyWorker(workers, event, agy, agyManager, workerThread) {
   if (agy) {
     if (agyManager) return false;
-    const tier = t3WorkerTier(workers, event, agyThread);
+    const tier = t3WorkerTier(workers, event, workerThread);
     return !tier || tier.access === "read-only";
   }
   if (event.agent_type != null || event.agent_id != null) {
@@ -1753,7 +1753,7 @@ async function readOnlyWorker(workers, event, agy, agyManager, agyThread) {
       return false;
     }
   }
-  const row = await t3Thread(process.env.T3CODE_THREAD_ID?.trim());
+  const row = workerThread ?? await t3Thread(process.env.T3CODE_THREAD_ID?.trim());
   return t3WorkerTier(workers, event, row)?.access === "read-only";
 }
 
@@ -2621,11 +2621,13 @@ async function main() {
     const sessions = enrolment?.sessions;
     const threads = enrolment?.threads;
     const sessionEnrolled = Array.isArray(sessions) && sessions.every(isSessionId) && sessions.includes(event.session_id);
-    const codexThread = codexTopLevel && !sessionEnrolled ? await t3Thread(event.session_id, { sessionDriver: "codex" }) : undefined;
+    const codexThread = codexTopLevel ? await t3Thread(event.session_id, { sessionDriver: "codex" }) : undefined;
     logModel ??= codexThread?.model;
+    const codexWorker = codexThread?.relationship === "subagent";
+    const workerThread = agyThread ?? (codexWorker ? codexThread : undefined);
     const threadEnrolled = topLevelT3Thread(codexThread) && Array.isArray(threads) && threads.every(isT3ThreadId) &&
       threads.includes(codexThread.threadId);
-    const codexManager = sessionEnrolled || threadEnrolled;
+    const codexManager = !codexWorker && (sessionEnrolled || threadEnrolled);
     if (codexTopLevel && !codexManager && (!codexThread || topLevelT3Thread(codexThread))) {
       enrolmentHint = "This top-level Codex session is not enrolled as a Manager. " +
         "To use Manager rules, ask the harness owner to " + (codexThread
@@ -2702,7 +2704,8 @@ async function main() {
         return;
       }
     }
-    const workerContext = (agy && !agyManager) || managerState.worker || Boolean(event.agent_id) || (codex && event.agent_type != null);
+    const workerContext = (agy && !agyManager) || codexWorker || managerState.worker ||
+      Boolean(event.agent_id) || (codex && event.agent_type != null);
     if (!agy) role = workerContext ? "worker" : mainLoop ? "manager" : "unknown";
     const observationTool = typeof tool === "string" ? tool.replaceAll("-", "_") : "";
     const observationDenial = threadObservationDenial(observationTool, args, workers, event);
@@ -2770,7 +2773,7 @@ async function main() {
         emitPreToolUse("deny", SHARE_COMMAND_REASON, RULE.managerSharePath);
         return;
       }
-      if (await readOnlyWorker(workers, event, agy, agyManager, agyThread)) {
+      if (await readOnlyWorker(workers, event, agy, agyManager, workerThread)) {
         emitPreToolUse("deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker);
         return;
       }
@@ -2848,7 +2851,7 @@ async function main() {
         !(/^[ \t]*gh[ \t]+(?:pr|issue|run)[ \t]/.test(shellCommand) && isOneShotGithubRead(shellCommand))
       : mutatingBash(shellCommand));
     if ((isEdit || agyStateWrite || isPatch || shellWrite) &&
-        await readOnlyWorker(workers, event, agy, agyManager, agyThread)) {
+        await readOnlyWorker(workers, event, agy, agyManager, workerThread)) {
       emitPreToolUse("deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker);
       return;
     }
@@ -2917,9 +2920,7 @@ async function main() {
             !managerState.invalidBrowser && codexTurnMatches()) {
           let thread;
           if (codex) {
-            // Session-enrolled Managers can resolve their role without a thread; schedules cannot.
-            const row = codexThread ?? await t3Thread(event.session_id, { sessionDriver: "codex" });
-            if (topLevelT3Thread(row)) thread = row.threadId;
+            if (topLevelT3Thread(codexThread)) thread = codexThread.threadId;
           } else {
             thread = process.env.T3CODE_THREAD_ID?.trim();
           }
@@ -3048,7 +3049,7 @@ async function main() {
       const parsed = readFooter(input?.message, enrolledSend);
       if (nativeSend) {
         caller = agyThread ?? codexThread ?? claudeCaller;
-        if (codex && (sessionEnrolled || !codexTopLevel)) {
+        if (codex && !codexTopLevel) {
           caller = await t3Thread(event.session_id, { sessionDriver: "codex" });
         }
         if (!agy && host !== "claude" && (!codex || !mainLoop || workerContext)) caller ??= await t3Thread(thread);
