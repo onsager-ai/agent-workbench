@@ -135,7 +135,13 @@ The hook covers the matched T3 send tools, including the Codex direct alias once
 
 Starting with an Ostrom release containing [#1115](https://github.com/onsager-ai/ostrom/pull/1115), enrolled Managers with registered caller identity and an existing write-enabled operator MCP should prefer `checkpoint_add`, passing the owner text as the JSON string `ownerLine` (camelCase), which a shipped checkpoint requires. Managers whose MCP is read-only can use the caller-scoped `ostrom checkpoint add|list|show` CLI with literal arguments and default runtime settings. Words use letters, marks, numbers, and `_./:+=-`; single quotes also allow spaces, as in `--owner-line 'Workbench preserves review approvals.'`.
 
-On the default POSIX shell, `ostrom checkpoint add` can also use commas inside the one single-quoted value immediately after a separate `--owner-line` flag. For example, use `--owner-line 'Tolmap: smoother zoom on phones, speed not yet verified.'`. This form requires exactly one `--owner-line` flag and default shell and login settings. All other arguments and Windows shells use the original literal character set.
+Use flags for checkpoint writes. `--kind` and `--summary` are required, and `--lane` can be omitted to use the caller's lane.
+
+```sh
+ostrom checkpoint add --kind status --summary 'Short status update' --owner-line 'Short owner update'
+```
+
+With default POSIX shell and login settings, `--summary` and `--owner-line` also accept separate double-quoted values. Quoted summaries may include commas, parentheses, and semicolons. An owner line containing commas must be single-quoted and immediately follow a separate `--owner-line` flag, which must appear exactly once. Windows shells use the original literal character set and quoting rules.
 
 Base `policy.inbox_intake` is off when absent or `false`. Set `policy.inbox_intake: {coordinator: {environment: example-env, thread: example-coordinator}}` in the base private `workers.yml` to enable it alongside a distinct `policy.chief_pm` address. The setting belongs in the base policy.
 
