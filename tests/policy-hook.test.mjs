@@ -262,10 +262,10 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const input = {
         threadId: sendChief.thread, environmentId: sendChief.environment, mode: "steer", clientRequestId: "example-request",
         freshContext: true, outputSchema: { type: "object" },
-        message: `Finished.\n\n-- WB_MSG from=example/forged kind=result id=forged:1 re=${referral} eta=2026-12-04T13:15Z`,
+        message: `Finished.\n\n-- WB_MSG from=example/forged kind=review id=forged:1 re=${referral} eta=2026-12-04T13:15Z`,
       };
       const stamped = (fields, thread) => {
-        assert.match(fields.message, new RegExp(`^Finished.\\n\\n-- WB_MSG from=env-1/${thread} kind=result sent=\\S+ id=${thread.slice(-8)}:[1-9]\\d* re=${referral} eta=2026-12-04T13:15Z$`));
+        assert.match(fields.message, new RegExp(`^Finished.\\n\\n-- WB_MSG from=env-1/${thread} kind=review sent=\\S+ id=${thread.slice(-8)}:[1-9]\\d* re=${referral} eta=2026-12-04T13:15Z$`));
         return fields.message;
       };
       const directUpdate = updates(call(direct(input)));
@@ -355,7 +355,10 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         const cases = setting ? [
           ...[input, toCoordinator].flatMap((target) => ["status", "eta", "progress", "ack"].map((kind) => ({
             args: { ...target, mode: "queue", message: `Lane update.\n\n-- WB_MSG kind=${kind}` },
-            expectedReason: routineReason, rule: "chief-inbox",
+            expectedReason: kind === "ack"
+              ? "Record routine results and acknowledgments with `ostrom checkpoint add`."
+              : routineReason,
+            rule: "chief-inbox",
           }))),
           { args: { ...input, mode: "queue", message: `${routineStatus}\nFurther details.` },
             expectedReason: routineReason, rule: "chief-inbox" },
@@ -709,16 +712,46 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       "nested Worker result sends retain their existing behavior");
   });
 
+  test("Chief routing uses native T3 lineage for direct and deferred results with or without a coordinator", () => {
+    const chief = { environment: "env-1", thread: "chief-thread-a0000001" };
+    const manager = "manager-thread";
+    const child = "claude-child";
+    const env = t3Env(manager);
+    const coordinator = { environment: "env-1", thread: "coordinator-thread" };
+    mapT3Sessions(env.T3CODE_HOME, child, { relationshipToParent: "subagent", parentThreadId: chief.thread }, [], "claude");
+    for (const [tool_name, wrap] of [
+      ["mcp__t3_code_direct__t3_thread_send", (input) => input],
+      ["mcp__t3_code__tool_call", (input) => ({ name: "t3_thread_send", arguments: input })],
+    ]) {
+      const call = (actor, kind) => invoke(JSON.stringify({
+        hook_event_name: "PreToolUse", session_id: `${actor}-session`, tool_name,
+        tool_input: wrap({ threadId: chief.thread, mode: "queue",
+          message: `Result.\n\n-- WB_MSG kind=${kind} re=a0000001:1` }),
+      }), { ...env, T3CODE_THREAD_ID: actor, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" });
+      for (const intake of [undefined, { coordinator }]) {
+        configureChief(chief, [manager], intake);
+        for (const kind of ["result", "ack"]) {
+          const denied = call(manager, kind);
+          assert.equal(denied.permissionDecision, "deny", tool_name);
+          assert.match(denied.permissionDecisionReason, /ostrom checkpoint add/);
+        }
+        const { updatedInput } = call(child, "result");
+        assert.match((updatedInput.arguments ?? updatedInput).message, /kind=result .*re=a0000001:1$/);
+      }
+    }
+  });
+
   test("Chief results and ETA replies require the registered WB_MSG ID format without message history", () => {
     const chief = { environment: "chief-env", thread: "chief-thread-a0000001" };
-    const env = t3Env("manager-thread");
+    const thread = "claude-child";
+    const env = { ...t3Env(thread), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
     const call = (footer, kind = "result", input = {}) => invoke(JSON.stringify({
       hook_event_name: "PreToolUse", session_id: "manager-session", tool_name: "mcp__t3-code__t3_thread_send",
-      tool_input: { threadId: chief.thread, environmentId: chief.environment,
+      tool_input: { threadId: chief.thread, environmentId: chief.environment, mode: "queue",
         message: `Result.\n\n-- WB_MSG kind=${kind}${footer}`, ...input },
     }), env);
     configureChief(chief);
-    assert.equal(fs.existsSync(path.join(env.T3CODE_HOME, "userdata/statev2.sqlite")), false);
+    mapT3Sessions(env.T3CODE_HOME, thread, { relationshipToParent: "subagent", parentThreadId: chief.thread }, [], "claude");
     for (const ordinal of [1, 27]) {
       assert.ok(call(` re=a0000001:${ordinal}`).updatedInput.message.endsWith(`re=a0000001:${ordinal}`));
     }

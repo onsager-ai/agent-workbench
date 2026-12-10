@@ -2926,7 +2926,6 @@ async function main() {
       let intakeRules;
       let chief;
       let toChief = false;
-      let toInbox = false;
       const identity = t3Identity();
       const parsed = readFooter(input?.message);
       if (wrappedSend || /^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send$/.test(normalizedTool)) {
@@ -2943,7 +2942,7 @@ async function main() {
         const environment = explicitSendEnvironment(input) || identity?.[0];
         toChief = targetsInbox(chief, target, environment);
         const coordinator = policy.inbox_intake?.coordinator;
-        toInbox = Boolean(coordinator && targetsInbox(coordinator, target, environment));
+        const toInbox = Boolean(coordinator && targetsInbox(coordinator, target, environment));
         queueInbox = Boolean(coordinator && (toChief || toInbox));
         if (sendingWorker && target && input.mode !== "queue" &&
             (queueInbox || isManagerSendTarget(workers, event, input, target, caller))) {
@@ -2952,13 +2951,13 @@ async function main() {
             'or cancel an open question. Retry with mode: "queue".', RULE.workerSendMode);
           return;
         }
+        if (!sendingWorker && (toChief || toInbox) && parsed?.final && ["result", "ack"].includes(parsed.fields.kind)) {
+          emitPreToolUse("deny", "Record routine results and acknowledgments with `ostrom checkpoint add`.", RULE.chiefInbox);
+          return;
+        }
       }
       const sender = queueInbox && identity ? [identity[0], caller?.threadId ?? identity[1]] : identity;
       const { eta, advisory } = resolveEta(input?.message, parsed, sender);
-      if (mainLoop && !workerContext && queueInbox && parsed?.final && ["result", "ack"].includes(parsed.fields.kind)) {
-        emitPreToolUse("deny", "Record routine results and acknowledgments with `ostrom checkpoint add`.", RULE.chiefInbox);
-        return;
-      }
       const routineDenial = await routineIntakeDenial(intakeRules, queueInbox, parsed?.fields.kind);
       if (routineDenial) {
         emitPreToolUse("deny", routineDenial.reason, routineDenial.id);
