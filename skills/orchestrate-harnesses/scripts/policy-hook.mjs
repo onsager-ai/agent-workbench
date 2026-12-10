@@ -2633,6 +2633,9 @@ async function main() {
       typeof managerState.turn === "string" && codexTurnMatches() &&
       (host !== "claude" || !thread || topLevelT3Thread(await t3Thread(thread)));
     const managerCheckpointCommand = checkpoint && managerShellException;
+    const uncountedCodexCheckpointAdd = codexManager && managerCheckpointCommand &&
+      shellInput.shell === undefined && shellInput.login === undefined &&
+      /^[ \t]*ostrom[ \t]+checkpoint[ \t]+add(?=[ \t]|$)/u.test(shellCommand);
     const managerEscalationCommand = escalationJson && managerShellException;
     if (checkpoint && !managerCheckpointCommand) {
       emitPreToolUse("deny", "Only an enrolled Manager in the current turn can run standalone Ostrom checkpoint commands.", RULE.ostromCheckpoint);
@@ -2856,7 +2859,8 @@ async function main() {
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd(), host) &&
         !isScheduleTask && !validWrappedSend && !COUNT_EXEMPT.test(previewTool ?? (codex ? canonicalTool : tool)) &&
         !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite) &&
-        !await isObserverThread(workers, event, thread, agy ? undefined : codex ? "codex" : "claudeAgent")) {
+        !await isObserverThread(workers, event, thread, agy ? undefined : codex ? "codex" : "claudeAgent") &&
+        !uncountedCodexCheckpointAdd) {
       let escalationOverLimit = false;
       try {
         managerState = updateManagerState(stateFile, (current) => {
