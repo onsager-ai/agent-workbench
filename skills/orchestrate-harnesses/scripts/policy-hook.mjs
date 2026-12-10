@@ -433,6 +433,27 @@ async function routineIntakeDenial(rules, intakeEnabled, kind) {
   }
 }
 
+async function observeInboxSend(host, facts) {
+  if (!facts.toChief && !facts.intakeEnabled) return;
+  try {
+    const [{ Setup }, { composeSourceRules }, { evaluateRules, ruleEffect }] = await Promise.all([
+      import("../../workbench-setup/scripts/workbench.mjs"),
+      import("../../workbench-setup/scripts/rules-test.mjs"),
+      import("../../workbench-setup/scripts/typed-rules.mjs"),
+    ]);
+    const layers = new Setup(os.homedir()).workerRuleLayers();
+    const { rules, provenance } = composeSourceRules(layers);
+    const result = evaluateRules(rules, "inbox.send", facts);
+    if (ruleEffect(result).effect !== "deny") return;
+    for (const match of result.matches ?? []) {
+      const origin = provenance[match.id]?.origin?.layer === "distributed" ? "distributed" : "local";
+      appendWouldDeny(host, match.id, origin, "user");
+    }
+  } catch {
+    // Missing setup files or invalid source data leave the legacy send decision unchanged.
+  }
+}
+
 function chiefInboxAdmits(chief, parsed, eta, allowCorrelatedStatus) {
   const footer = parsed?.final ? parsed.fields : undefined;
   if (["decision-request", "blocked", "alert", "review", "decision", "handover"].includes(footer?.kind)) return true;
@@ -1607,12 +1628,12 @@ function appendDenial(host, tool, rule, role, { cwd, rawModel, workers, event })
   }
 }
 
-function appendWouldDeny(host, rule, origin) {
+function appendWouldDeny(host, rule, origin, scope = "repository") {
   try {
     const time = new Date().toISOString();
     const directory = path.join(policyStateDirectory(), "denials");
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const entry = { time, host, rule, decision: "would-deny", origin, scope: "repository" };
+    const entry = { time, host, rule, decision: "would-deny", origin, scope };
     const fd = openAuditFile(path.join(directory, `${time.slice(0, 10)}.jsonl`));
     try {
       fs.writeFileSync(fd, JSON.stringify(entry) + "\n");
@@ -2919,11 +2940,14 @@ async function main() {
       return;
     }
     if (!decision && (wrappedSend || (typeof tool === "string" && tool.endsWith("t3_thread_send")))) {
+      const supportedInboxSend = Boolean(wrappedSend ||
+        /^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send$/.test(normalizedTool));
       const input = wrappedSend ? wrappedSend.input : args;
       let caller;
       let target;
       let queueInbox = false;
       let intakeRules;
+      let senderRole;
       let chief;
       let toChief = false;
       const identity = t3Identity();
@@ -2935,6 +2959,7 @@ async function main() {
         }
         if (!agy && (!codex || !mainLoop || workerContext)) caller ??= await t3Thread(thread);
         const sendingWorker = !mainLoop || workerContext || caller?.relationship === "subagent";
+        senderRole = sendingWorker ? "worker" : "manager";
         target = typeof input?.threadId === "string" ? input.threadId.trim() : "";
         const policy = readInboxPolicy(workers);
         intakeRules = policy.rules;
@@ -3003,6 +3028,24 @@ async function main() {
               : caller,
           });
         }
+      }
+      if (supportedInboxSend && !(queueInbox && needsStamp && !updated)) {
+        const facts = {
+          toChief,
+          intakeEnabled: queueInbox,
+          hasFinalFooter: Boolean(parsed?.final),
+          hasChiefReference: Boolean(chief && parsed?.final &&
+            parsed.fields.re?.startsWith(footerIdPrefix(chief.thread)) &&
+            /^[1-9]\d*$/.test(parsed.fields.re.slice(footerIdPrefix(chief.thread).length))),
+          hasValidEta: Boolean(eta),
+          ...(parsed?.final && typeof parsed.fields.kind === "string" && {
+            messageKind: ["decision-request", "blocked", "alert", "result", "status", "eta", "progress", "ack", "other"]
+              .includes(parsed.fields.kind) ? parsed.fields.kind : "other",
+          }),
+          ...(senderRole && { senderRole }),
+          ...(typeof input?.mode === "string" && validSendMode(input.mode) && { sendMode: input.mode }),
+        };
+        await observeInboxSend(host, facts);
       }
       if (updated && wrappedSend) {
         const overwrite = wrappedSend.wrap(updated);
