@@ -151,7 +151,7 @@ test("only the selected route from installed base policy is accepted", (t) => {
     [{ policy, base: {}, profiles: { sample: { policy } } }, ["--to=chief"], /policy\.chief_pm/],
     [{ base: { policy: { ...policy, inbox_intake: { coordinator: { environment: coordinator.environmentId } } } } },
       [], /policy\.inbox_intake\.coordinator/],
-    [{ base: { policy: { inbox_intake: intakePolicy } } }, [], /policy\.chief_pm/],
+    [{ base: { policy: { inbox_intake: intakePolicy } } }, ["--to=chief"], /policy\.chief_pm/],
     [{ base: { policy: { ...policy, chief_pm: { environment: " ", thread: target.threadId } } } }, ["--to=chief"], /policy\.chief_pm/],
   ]) {
     fs.writeFileSync(workers, JSON.stringify(config));
