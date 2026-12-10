@@ -435,7 +435,7 @@ async function routineIntakeDenial(rules, intakeEnabled, kind) {
 
 function chiefInboxAdmits(chief, parsed, eta, allowCorrelatedStatus) {
   const footer = parsed?.final ? parsed.fields : undefined;
-  if (["decision-request", "blocked", "alert"].includes(footer?.kind)) return true;
+  if (["decision-request", "blocked", "alert", "review", "decision", "handover"].includes(footer?.kind)) return true;
   const prefix = footerIdPrefix(chief.thread);
   const correlated = footer?.re?.startsWith(prefix) && /^[1-9]\d*$/.test(footer.re.slice(prefix.length));
   return correlated && (footer.kind === "result" || (allowCorrelatedStatus && footer.kind === "status" && eta));
@@ -2942,12 +2942,17 @@ async function main() {
         const environment = explicitSendEnvironment(input) || identity?.[0];
         toChief = targetsInbox(chief, target, environment);
         const coordinator = policy.inbox_intake?.coordinator;
-        queueInbox = Boolean(coordinator && (toChief || targetsInbox(coordinator, target, environment)));
+        const toInbox = Boolean(coordinator && targetsInbox(coordinator, target, environment));
+        queueInbox = Boolean(coordinator && (toChief || toInbox));
         if (sendingWorker && target && input.mode !== "queue" &&
             (queueInbox || isManagerSendTarget(workers, event, input, target, caller))) {
           role = "worker";
           emitPreToolUse("deny", 'Worker sends to a Manager must use mode: "queue" so they never steer a Manager turn ' +
             'or cancel an open question. Retry with mode: "queue".', RULE.workerSendMode);
+          return;
+        }
+        if (!sendingWorker && (toChief || toInbox) && parsed?.final && ["result", "ack"].includes(parsed.fields.kind)) {
+          emitPreToolUse("deny", "Record routine results and acknowledgments with `ostrom checkpoint add`.", RULE.chiefInbox);
           return;
         }
       }
