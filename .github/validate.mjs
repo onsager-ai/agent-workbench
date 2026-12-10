@@ -167,7 +167,7 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
 
   const toolName = "mcp__t3_code_direct__t3_thread_send";
   const send = (hooks, matcher, threadId) => call(hooks.PreToolUse.find((entry) => entry.matcher === matcher).hooks[0], {
-    hook_event_name: "PreToolUse", tool_name: toolName,
+    hook_event_name: "PreToolUse", agent_id: "intake-smoke-worker", tool_name: toolName,
     tool_input: { threadId, environmentId: coordinator.environment, mode: "queue", message: "Update.\n\n-- WB_MSG kind=status" },
   });
   const installedSends = [[claude, ".*"], [codex, `^${toolName}$`]];
