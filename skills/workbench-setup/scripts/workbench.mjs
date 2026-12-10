@@ -13,7 +13,8 @@ import { runOnceCommand, validOneShotJob, validOneShotThermalHosts } from "./run
 import { showLanes } from "./lanes.mjs";
 import { Conflict, homeEnvironment, inspect, isRelativeTo, isSymlink, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, operatorConfigPath, present, readOperatorConfig, runFixedCommand, shellSplit, whichAll, workbenchStateDir } from "./cli.mjs";
 import { runPrune } from "./prune.mjs";
-import { escalateHelp, runEscalate } from "./escalate.mjs";
+import { isChiefRoutingEntry, validateChiefRouting } from "./chief-routing.mjs";
+import { escalateHelp, isEscalationAddress, runEscalate } from "./escalate.mjs";
 import { runShare, shareHelp } from "./share.mjs";
 import { composeSourceRules, runRulesTest } from "./rules-test.mjs";
 import { CLAUDE_T3_SEND_MATCHER } from "./claude-hook-matchers.mjs";
@@ -438,7 +439,7 @@ function validateWorkerShape(config, { profile = false, allowRules = false } = {
     if (has(config.policy, "chief_pm")) {
       const chief = config.policy.chief_pm;
       keys(chief, ["environment", "thread"], "policy.chief_pm");
-      if (![chief.environment, chief.thread].every((id) => typeof id === "string" && /^\S+$/.test(id))) {
+      if (!isEscalationAddress(chief)) {
         throw new Conflict("policy.chief_pm requires exact nonblank environment and thread IDs");
       }
     }
@@ -446,7 +447,7 @@ function validateWorkerShape(config, { profile = false, allowRules = false } = {
       const intake = config.policy.inbox_intake;
       keys(intake, ["coordinator"], "policy.inbox_intake");
       keys(intake.coordinator, ["environment", "thread"], "policy.inbox_intake.coordinator");
-      if (![intake.coordinator.environment, intake.coordinator.thread].every((id) => typeof id === "string" && /^\S+$/.test(id))) {
+      if (!isEscalationAddress(intake.coordinator)) {
         throw new Conflict("policy.inbox_intake.coordinator requires exact nonblank environment and thread IDs");
       }
     }
@@ -648,7 +649,15 @@ export function resolveWorkerConfig(config, { allowRules = false } = {}) {
   }
   if (has(result, "routing")) {
     keys(result.routing, result.routing, "routing");
+    try {
+      if (validateChiefRouting(result.routing) && !isEscalationAddress(result.policy?.chief_pm)) {
+        throw new Error("routing.chief requires policy.chief_pm");
+      }
+    } catch (error) {
+      throw new Conflict(error.message);
+    }
     for (const [kind, names] of Object.entries(result.routing)) {
+      if (isChiefRoutingEntry(kind, names)) continue;
       if (!Array.isArray(names) || names.some((name) => typeof name !== "string" || !has(tiers, name))) {
         throw new Conflict(`routing for ${kind} must be a list of configured tier names; correct it in workers.yml`);
       }
@@ -761,6 +770,9 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
     for (const [name, profile] of Object.entries(profiles)) {
       if (!name) throw new Conflict("profile name must be a nonempty string; assign a name in workers.yml");
       validateWorkerShape(profile, { profile: true });
+      if (isDict(profile.routing) && Object.entries(profile.routing).some(([key, value]) => isChiefRoutingEntry(key, value))) {
+        throw new Conflict("Chief routing belongs in base routing in workers.yml");
+      }
       for (const key of ["one_shot_jobs", "one_shot_thermal_hosts", "inbox_intake", "manager_result_checkpoint"]) {
         if (profile.policy && has(profile.policy, key)) {
           throw new Conflict(`policy.${key} belongs in the base policy; move it out of the profile in workers.yml`);
@@ -3302,7 +3314,7 @@ const COMMANDS = {
   workers: "Show effective worker configuration",
   prune: "Remove local worktrees and branches with merged PRs",
   ops: "Run host operations",
-  escalate: "Prepare an escalation for the Chief PM",
+  escalate: "Prepare an escalation for the Coordinator or Chief PM",
   share: "Transfer files through a private R2 bucket",
   rules: "Evaluate repository policy rules (dry run)",
   decide: "Evaluate a decision from JSON on stdin using the configured System One provider",

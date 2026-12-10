@@ -139,7 +139,7 @@ On the default POSIX shell, `ostrom checkpoint add` can also use commas inside t
 
 Base `policy.inbox_intake` is off when absent or `false`. Set `policy.inbox_intake: {coordinator: {environment: example-env, thread: example-coordinator}}` in the base private `workers.yml` to enable it alongside a distinct `policy.chief_pm` address. The setting belongs in the base policy.
 
-When intake is enabled, the hook denies `WB_MSG` kinds `status`, `eta`, `progress`, and `ack` at both configured addresses and directs the sender to their Ostrom lane record. This also applies to correlated `status` replies with a valid ETA. The hook uses the same parsed kind it would stamp. Accepted native MCP sends to either inbox use `mode: queue` through the direct tool and the deferred forms supported by Claude Code, Codex, and Antigravity. Workers must explicitly use `mode: queue` at either inbox and at existing Manager targets. A Worker queue send that already qualified for delivery without a footer keeps its original message. The sender chooses the destination, including the Chief PM for escalations.
+When intake is enabled, the hook denies `WB_MSG` kinds `status`, `eta`, `progress`, and `ack` at both configured addresses and directs the sender to their Ostrom lane record. This also applies to correlated `status` replies with a valid ETA. The hook uses the same parsed kind it would stamp. Accepted native MCP sends to either inbox use `mode: queue` through the direct tool and the deferred forms supported by Claude Code, Codex, and Antigravity. Workers must explicitly use `mode: queue` at either inbox and at existing Manager targets. A Worker queue send that already qualified for delivery without a footer keeps its original message.
 
 The inbox result rule requires a native enrolled Manager with a verified T3 sender identity and a valid final `WB_MSG` footer. Use `re=none` for a standalone result or the original message ID for a reply.
 
@@ -147,7 +147,38 @@ Set `policy.manager_result_checkpoint: ostrom` in the base private `workers.yml`
 
 `awb install` and `awb status` report advisory warnings when a configured inbox rule references a tool missing from their own `PATH`. The hook checks the native sender's `PATH` at send time.
 
-Managers never contact the owner directly. From Claude Code, Codex, or Antigravity, use `awb escalate --json` to prepare owner-level decisions, blockers, and alerts and MCP `t3_thread_send` to deliver them to `policy.chief_pm`.
+Use `awb escalate --json` to prepare routine and non-routine requests, owner matters, blockers, and alerts for the configured Coordinator. Without a Coordinator, the command defaults to the configured Chief PM. The command returns an error if the selected address is missing or invalid. Deliver the message with MCP `t3_thread_send`.
+
+Configure the optional Chief routing rule in the same version 2 base `workers.yml` used to install the provider hooks.
+
+```yaml
+version: 2
+policy:
+  chief_pm:
+    environment: example-env
+    thread: example-chief
+  inbox_intake:
+    coordinator:
+      environment: example-env
+      thread: example-coordinator
+routing:
+  chief:
+    allowed_senders:
+      - environment: example-env
+        thread: example-coordinator
+  failover:
+    audit: true
+```
+
+Copy each sender's canonical environment and thread pair from the reviewed roster. The Coordinator sender should match the registered Coordinator and `policy.inbox_intake.coordinator` exactly. AWB does not read the roster itself. The list allows up to 32 distinct pairs with IDs up to 256 characters. Omit the Chief routing entries to keep the existing inbox behavior. Omit `routing.failover` or set `audit: false` to disable the exception.
+
+For the exact Chief PM recipient, the hook uses the native top-level caller and applies the rule across send modes in supported direct and deferred `t3_thread_send` calls. An enrolled Manager outside the allowlist can use the audited exception only with an explicit first-line `AWB Chief failover: <reason>` marker, an escalation footer kind, and the normal inbox checks. The formatter produces the marker with `--to chief --failover --reason <text>`. Authority still comes from the native caller and installed policy. AWB does not check Coordinator health or trigger failover automatically.
+
+Each accepted exception appends one categorical `exception-used` row with rule `chief-routing-failover` to the local policy event stream before dispatch. The reason stays in the delivered body, and AWB still stamps the final WB_MSG footer. The Coordinator can count distinct delivered messages with the marker from verified non-allowlisted lanes using the delivered message ID. The local event count measures exception uses accepted by the hook, including dispatches that fail later. Direct and deferred forms run through the same pre-dispatch check.
+
+The rule runs only on the provider-hook send paths above. Human UI messages, established native CLI alert jobs, attachment sends, edits to queued messages, and clients without installed and trusted provider hooks fall outside its coverage.
+
+When Chief routing is configured, the hook checks it before applying the inbox result rule. Only allowlisted senders can deliver results directly to the Chief PM. Other Managers can deliver eligible inbox results to the Coordinator.
 
 | Flag | Contract |
 | --- | --- |
@@ -158,6 +189,9 @@ Managers never contact the owner directly. From Claude Code, Codex, or Antigravi
 | `--lane <name>` | Defaults to the current directory's basename or `unknown`. |
 | `--source-thread <id>` | Defaults to `T3CODE_THREAD_ID`, then `T3_THREAD_ID`, then null. |
 | `--re <id>` | Related WB_MSG ID. Defaults to `none`. |
+| `--to chief` | Select `policy.chief_pm`. Recipient selection alone grants no send authority. |
+| `--failover` | Mark an intentional failover. Requires `--to chief` and `--reason`. |
+| `--reason <text>` | Required for failover. Use 1–300 characters on one line. |
 | `--home <path>` | Read `.local/state/agent-workbench/workers.json` under the selected home directory when formatting an escalation. |
 | `--json` | Print `{ target, payload, message }`. Pass the target's `environmentId` and `threadId` and the generated `message` to `t3_thread_send`. |
 
@@ -197,7 +231,7 @@ Each tool denial appends one JSON object to `<state root>/agent-workbench/denial
 
 Managers can use one-shot shell reads for GitHub status and CI logs within the per-turn limit of eight calls for Antigravity Managers and five for Claude and Codex Managers. Use `watch_pull_request` for waits. Claude Managers can redirect shell output to `/dev/null` and to literal absolute or `~/` paths in the Claude project memory directory.
 
-The file contains only these fields. Command text, tool arguments, full paths, and message content are excluded. A write error leaves the decision intact. A denial on an unenrolled top-level Codex session or Antigravity thread logs `unknown` and tells the session which ID to enrol.
+Denial rows exclude command text, tool arguments, full paths, and message content. A denial log write error leaves the decision intact. A denial on an unenrolled top-level Codex session or Antigravity thread logs `unknown` and tells the session which ID to enrol. Categorical policy observations and exception records share the same files. An audited Chief failover requires a successful exception log write before dispatch.
 
 ### Enrol a native Codex Manager
 

@@ -240,10 +240,11 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       fs.writeFileSync(path.join(enrolment, "antigravity-managers.json"), JSON.stringify({ threads: [manager] }));
       fs.writeFileSync(path.join(enrolment, "codex-managers.json"), JSON.stringify({ sessions: ["manager-session"] }));
 
+      const sessions = new Map([[manager, "manager-session"], [worker, "worker-session"]]);
       const call = ([name, args], thread = manager, hook_event_name = "PreToolUse", nativeWorker = thread === worker,
         config = workers, launchThread = thread) => {
         const payload = host === "antigravity" ? { toolCall: { name, args }, lastUserInput: "Review the result." } : {
-          hook_event_name, session_id: thread === manager ? "manager-session" : "worker-session", turn_id: "example-turn",
+          hook_event_name, session_id: sessions.get(thread), turn_id: "example-turn",
           tool_name: name, tool_input: args, ...(nativeWorker && { agent_id: "native-worker" }),
         };
         const result = run(JSON.stringify(payload), {
@@ -474,6 +475,102 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         }
       }
 
+      // Exercise the opt-in rule through the same installed send envelopes.
+      const routingCoordinator = { environment: "env-1", thread: "routing-coordinator" };
+      const routing = { chief: { allowed_senders: [routingCoordinator] }, failover: { audit: true } };
+      configureChief(sendChief, [manager, routingCoordinator.thread], { coordinator: routingCoordinator });
+      const laneInput = { threadId: sendChief.thread, message:
+        `Request review.\n\n-- WB_MSG from=env-1/${routingCoordinator.thread} kind=alert re=none` };
+      assert.notEqual(disposition(call(direct(laneInput))), "deny", "legacy intake alone leaves this route open");
+      const coordinatorSession = "routing-coordinator-session";
+      sessions.set(routingCoordinator.thread, coordinatorSession);
+      mapT3Sessions(env.T3CODE_HOME, routingCoordinator.thread, { relationshipToParent: null }, [coordinatorSession], driver);
+      mapT3Sessions(env.T3CODE_HOME, sendChief.thread, { relationshipToParent: null }, ["chief-session"], driver);
+      sessions.set(sendChief.thread, "chief-session");
+      fs.writeFileSync(path.join(enrolment, "antigravity-managers.json"),
+        JSON.stringify({ threads: [manager, routingCoordinator.thread, sendChief.thread] }));
+      fs.writeFileSync(path.join(enrolment, "codex-managers.json"),
+        JSON.stringify({ sessions: ["manager-session", coordinatorSession, "chief-session"] }));
+      bundle.base.routing = routing;
+      fs.writeFileSync(workers, JSON.stringify(bundle));
+      const marked = { ...laneInput, message: `AWB Chief failover: Coordinator unavailable\n\n${laneInput.message}` };
+      const routedTransports = [...allTransports, ...(host === "codex" ? [{
+        ...directTransport, wrap: (args) => ["mcp__t3_code_direct__t3_thread_send", args],
+      }] : [])];
+      const auditRows = () => denialEntries(env.AGENT_WORKBENCH_STATE_HOME).filter((row) => row.decision === "exception-used");
+      for (const { wrap, nested } of routedTransports) {
+        const send = (args, ...actor) => call(wrap(args), ...actor);
+        for (const mode of [undefined, "auto", "steer", "restart", "queue"]) {
+          assert.match(reason(send({ ...laneInput, mode })), /Direct Chief PM delivery requires/);
+        }
+        assert.match(reason(send({ ...marked, message: marked.message.replace("kind=alert", "kind=result") })),
+          /Direct Chief PM delivery requires/, "a result with checkpoint routing off still requires an allowlisted sender");
+        for (const marker of ["AWB Chief failover:   \n\n", "Reason: Coordinator unavailable\n\n",
+          "Quoted text\nAWB Chief failover: Coordinator unavailable\n\n"]) {
+          assert.equal(disposition(send({ ...laneInput, message: marker + laneInput.message })), "deny", marker);
+        }
+        assert.equal(disposition(send({ ...marked, mode: "queue" }, worker, "PreToolUse", true)), "deny");
+        if (host !== "antigravity") {
+          assert.equal(disposition(send({ ...marked, mode: "queue" }, worker, "PreToolUse", false, workers, routingCoordinator.thread)), "deny");
+        }
+        if (host === "codex" || host === "antigravity") {
+          const unenrolled = `unenrolled-${host}`;
+          const unenrolledSession = `session-${unenrolled}`;
+          sessions.set(unenrolled, unenrolledSession);
+          mapT3Sessions(env.T3CODE_HOME, unenrolled, { relationshipToParent: null }, [unenrolledSession], driver);
+          const denied = send({ ...marked, mode: "queue" }, unenrolled, "PreToolUse", false);
+          assert.equal(disposition(denied), "deny", `${host} unenrolled top-level caller`);
+          assert.match(reason(denied), /enrolled Manager main loop/);
+          assert.equal(updates(denied), undefined);
+        }
+        if (host === "claude") {
+          // The native event has no child marker, but T3 records this caller as a delegated child.
+          const markerlessWorker = send({ ...marked, mode: "queue" }, worker, "PreToolUse", false);
+          assert.equal(disposition(markerlessWorker), "deny");
+          assert.match(reason(markerlessWorker), /verified top-level T3 caller/);
+          assert.equal(updates(markerlessWorker), undefined);
+        }
+        const coordinatorSend = send(laneInput, routingCoordinator.thread);
+        assert.match(nested(updates(coordinatorSend)).message, /-- WB_MSG from=env-1\/routing-coordinator kind=alert/);
+        assert.notEqual(disposition(send({ ...laneInput, environmentId: "other-env" })), "deny");
+        assert.notEqual(disposition(send({ ...laneInput, threadId: manager }, sendChief.thread)), "deny");
+        assert.notEqual(disposition(send({ ...laneInput, threadId: routingCoordinator.thread })), "deny");
+        const count = auditRows().length;
+        const accepted = nested(updates(send(marked)));
+        assert.match(accepted.message, /^AWB Chief failover: Coordinator unavailable\n/);
+        assert.match(accepted.message, /\n-- WB_MSG from=env-1\/example-manager kind=alert .* re=none$/);
+        assert.equal(accepted.clientRequestId, / id=(\S+)/.exec(accepted.message)[1]);
+        assert.equal(auditRows().length, count + 1);
+        assert.deepEqual(auditRows().at(-1), { host, rule: "chief-routing-failover", decision: "exception-used", origin: "user", scope: "host" });
+      }
+      const environmentFile = path.join(env.T3CODE_HOME, "userdata", "environment-id");
+      fs.renameSync(environmentFile, environmentFile + ".missing");
+      try {
+        const count = auditRows().length;
+        for (const { wrap } of routedTransports) {
+          const unresolved = call(wrap(marked));
+          assert.equal(disposition(unresolved), "deny");
+          assert.match(reason(unresolved), /Could not verify the Chief PM destination environment/);
+          assert.equal(updates(unresolved), undefined);
+          const differentDestination = call(wrap({ ...marked, environmentId: "other-env" }));
+          assert.equal(disposition(differentDestination), "deny");
+          assert.match(reason(differentDestination), /native T3 sender identity/);
+          assert.equal(updates(differentDestination), undefined);
+        }
+        assert.equal(auditRows().length, count);
+      } finally {
+        fs.renameSync(environmentFile + ".missing", environmentFile);
+      }
+      routing.failover.audit = false;
+      routing.chief.allowed_senders = [{ ...routingCoordinator, environment: "other-env" }];
+      fs.writeFileSync(workers, JSON.stringify(bundle));
+      assert.equal(disposition(call(direct(marked))), "deny");
+      assert.match(reason(call(direct(laneInput), routingCoordinator.thread)), /Direct Chief PM delivery requires/);
+      if (host !== "antigravity") {
+        const ownerInput = call([undefined, undefined], sendChief.thread, "UserPromptSubmit");
+        assert.notEqual(disposition(ownerInput), "deny");
+      }
+
       for (const setting of [undefined, false]) {
         configureChief(sendChief, [manager], setting);
         const off = updates(call(dispatch({ ...toCoordinator, message: routineStatus })));
@@ -518,7 +615,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       fs.copyFileSync(workers, path.join(cliState, "workers.json"));
       const deadline = "2028-02-29T08:00:00Z";
       const { target, payload, message: escalation } = JSON.parse(execFileSync(process.execPath, [
-        path.join(ROOT, "bin", "awb.mjs"), "escalate", "--home", cliHome, "--json", "--kind", "blocker",
+        path.join(ROOT, "bin", "awb.mjs"), "escalate", "--home", cliHome, "--json", "--to", "chief", "--kind", "blocker",
         "--summary", "Review the delivery window", "--deadline", deadline, "--re", referral,
         "--source-thread", "authored-sender", "--lane", "example-lane",
       ], { env: { ...process.env, ...env }, encoding: "utf8" }));
@@ -1027,7 +1124,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     "ostrom checkpoint add --file example.txt",
     "ostrom checkpoint add '--stdin-json'",
   ];
-  const escalationJson = "awb escalate --json --kind alert --summary 'Summary includes --json literally'";
+  const escalationJson = "awb escalate --json --to chief --kind alert --summary 'Summary includes --json literally'";
   const nonExemptEscalations = [
     "awb escalate --kind alert --summary '--json'",
     "awb escalate --kind alert --summary=--json",
@@ -5516,7 +5613,10 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         "agent-workbench escalate --send=true --kind alert --summary 'Service is down'",
         `${sendAsValue} --send`,
       ];
-      for (const read of [command, "awb escalate --help", `agent-workbench ${args}`, sendAsValue, `${command} -- --send`]) {
+      for (const read of [command, `${command} --to chief`, `${command} --to=chief`, "awb escalate --help",
+        `agent-workbench ${args}`, sendAsValue, `${command} -- --send`,
+        `${command} --to chief --failover --reason 'Coordinator unavailable'`]) {
+        prompt("manager");
         assert.equal(bash("manager", read), null, read);
       }
       for (const write of [...sendCommands, `${command} > out.json`, `${command} | cat`, `${command} && pwd`,
@@ -5525,6 +5625,11 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.equal(decision?.permissionDecision, "deny", write);
         assert.match(decision.permissionDecisionReason, /Manager work approval/, write);
       }
+      prompt("manager");
+      for (let count = 0; count < 5; count++) assert.equal(bash("manager", "pwd"), null);
+      assert.equal(bash("manager",
+        "awb escalate --json --kind alert --summary Status --to chief --failover --reason 'Coordinator unavailable'"), null);
+      assert.match(bash("manager", command).permissionDecisionReason, /sixth counted work call/);
       if (windows) {
         prompt("manager");
         const call = (cmd) => tool("manager", "exec_command", { cmd, workdir: directory });

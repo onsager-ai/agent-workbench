@@ -10,6 +10,9 @@ import { runEscalate } from "../skills/workbench-setup/scripts/escalate.mjs";
 
 const cli = fileURLToPath(new URL("../bin/awb.mjs", import.meta.url));
 const target = { environmentId: "env-chief", threadId: "thread-chief" };
+const coordinator = { environmentId: "env-coordinator", threadId: "thread-coordinator" };
+const chiefPolicy = { environment: target.environmentId, thread: target.threadId };
+const intakePolicy = { coordinator: { environment: coordinator.environmentId, thread: coordinator.threadId } };
 const summary = ["--summary", "Review the release timing"];
 
 function fixture(t) {
@@ -24,7 +27,7 @@ function fixture(t) {
   fs.mkdirSync(path.dirname(identity), { recursive: true });
   fs.writeFileSync(identity, target.environmentId);
   const workers = path.join(stateDir, "workers.json");
-  const policy = { chief_pm: { environment: target.environmentId, thread: target.threadId } };
+  const policy = { chief_pm: chiefPolicy, inbox_intake: intakePolicy };
   fs.writeFileSync(workers, JSON.stringify({ base: { policy } }));
   const env = { ...process.env, T3CODE_HOME: t3Home, T3CODE_THREAD_ID: "thread-native", T3_THREAD_ID: "thread-sender" };
   const runCli = (...args) => spawnSync(process.execPath, [cli, ...args], { cwd, env, encoding: "utf8" });
@@ -35,7 +38,7 @@ function fixture(t) {
 test("decision JSON and plain text have the configured target, payload and matching footer", (t) => {
   const { run } = fixture(t);
   const args = [
-    "--kind", "decision", "--summary", "  Choose the review date  ",
+    "--to", "chief", "--kind", "decision", "--summary", "  Choose the review date  ",
     "--option", " Monday ", "--option", "Tuesday", "--deadline", "2028-02-29T08:00:00Z",
     "--lane", "lane-other", "--source-thread", "thread-other", "--re", "chief:3",
   ];
@@ -64,18 +67,18 @@ test("decision JSON and plain text have the configured target, payload and match
 test("blocker and alert work with and without optional flags", (t) => {
   const { run, env } = fixture(t);
   const cases = [
-    { kind: "blocker", footerKind: "blocked", options: [], flags: [], sourceThreadId: "thread-native" },
-    { kind: "blocker", footerKind: "blocked", options: [], flags: [], sourceThreadId: "thread-sender" },
+    { kind: "blocker", footerKind: "blocked", options: [], flags: [], sourceThreadId: "thread-native", expected: coordinator },
+    { kind: "blocker", footerKind: "blocked", options: [], flags: [], sourceThreadId: "thread-sender", expected: coordinator },
     { kind: "alert", footerKind: "alert", options: ["Inspect", "Wait"],
-      flags: ["--option", "Inspect", "--option", "Wait"], sourceThreadId: null },
+      flags: ["--to=chief", "--option", "Inspect", "--option", "Wait"], sourceThreadId: null, expected: target },
   ];
-  for (const { kind, footerKind, options, flags, sourceThreadId } of cases) {
+  for (const { kind, footerKind, options, flags, sourceThreadId, expected } of cases) {
     if (sourceThreadId !== "thread-native") delete env.T3CODE_THREAD_ID;
     if (sourceThreadId === null) delete env.T3_THREAD_ID;
     const result = run("--kind", kind, ...summary, ...flags, "--json");
     assert.equal(result.status, 0, result.stderr);
     const envelope = JSON.parse(result.stdout);
-    assert.deepEqual(envelope.target, target);
+    assert.deepEqual(envelope.target, expected);
     assert.equal(envelope.payload.kind, kind);
     assert.equal(envelope.payload.lane, "lane-example");
     assert.equal(envelope.payload.sourceThreadId, sourceThreadId);
@@ -85,7 +88,8 @@ test("blocker and alert work with and without optional flags", (t) => {
     assert.match(envelope.message, new RegExp(`^-- WB_MSG .* kind=${footerKind} .* re=none$`, "m"));
     const plain = run("--kind", kind, ...summary, ...flags);
     assert.equal(plain.status, 0, plain.stderr);
-    assert.ok(plain.stdout.includes("Escalation (" + kind + ") for lane-example"));
+    const recipient = expected === coordinator ? "Coordinator" : "Chief PM";
+    assert.ok(plain.stdout.startsWith(`${recipient} target: environmentId=${expected.environmentId} threadId=${expected.threadId}\n\nEscalation (${kind}) for lane-example`));
   }
 });
 
@@ -113,6 +117,12 @@ test("invalid input fails without a usable envelope", (t) => {
     [[...blocker, "--thread", "thread-other"], /--thread/],
     [[...blocker, "--environment", "env-other"], /--environment/],
     [[...blocker, "--t3-cmd", "other-command"], /--t3-cmd/],
+    [[...blocker, "--to", "other"], /--to must be chief/],
+    [[...blocker, "--reason", "Unavailable"], /--reason requires --failover/],
+    [[...blocker, "--failover", "--reason", "Unavailable"], /--failover requires --to chief/],
+    [[...blocker, "--to", "chief", "--failover"], /--failover requires --to chief/],
+    [[...blocker, "--to", "chief", "--failover", "--reason", "  "], /single-line --reason/],
+    [[...blocker, "--to", "chief", "--failover", "--reason", "line\nbreak"], /single-line --reason/],
   ];
   for (const control of ["\t", "\n", "\u0085"]) {
     cases.push(
@@ -132,25 +142,45 @@ test("invalid input fails without a usable envelope", (t) => {
   }
 });
 
-test("only a complete Chief PM route from installed base policy is accepted", (t) => {
+test("only the selected route from installed base policy is accepted", (t) => {
   const { run, workers } = fixture(t);
   const args = ["--kind", "blocker", ...summary, "--json"];
-  const route = { environment: target.environmentId, thread: target.threadId };
-  for (const config of [
-    { policy: { chief_pm: route }, base: {}, profiles: { sample: { policy: { chief_pm: route } } } },
-    { base: { policy: { chief_pm: { environment: " ", thread: target.threadId } } } },
-    { base: { policy: { chief_pm: { environment: target.environmentId } } } },
+  const policy = { chief_pm: chiefPolicy, inbox_intake: intakePolicy };
+  for (const [config, flags, error] of [
+    [{ policy, base: {}, profiles: { sample: { policy } } }, [], /policy\.chief_pm/],
+    [{ policy, base: {}, profiles: { sample: { policy } } }, ["--to=chief"], /policy\.chief_pm/],
+    [{ base: { policy: { ...policy, inbox_intake: { coordinator: { environment: coordinator.environmentId } } } } },
+      [], /policy\.inbox_intake\.coordinator/],
+    [{ base: { policy: { inbox_intake: intakePolicy } } }, ["--to=chief"], /policy\.chief_pm/],
+    [{ base: { policy: { ...policy, chief_pm: { environment: " ", thread: target.threadId } } } }, ["--to=chief"], /policy\.chief_pm/],
   ]) {
     fs.writeFileSync(workers, JSON.stringify(config));
-    const result = run(...args);
+    const result = run(...args, ...flags);
     assert.equal(result.status, 1);
     assert.equal(result.stdout, "");
-    assert.match(result.stderr, /policy\.chief_pm/);
+    assert.match(result.stderr, error);
+  }
+  for (const inbox_intake of [undefined, false]) {
+    fs.writeFileSync(workers, JSON.stringify({ base: { policy: { chief_pm: chiefPolicy, inbox_intake } } }));
+    const chiefOnly = run(...args);
+    assert.equal(chiefOnly.status, 0, chiefOnly.stderr);
+    assert.deepEqual(JSON.parse(chiefOnly.stdout).target, target);
   }
   fs.rmSync(workers);
   const missing = run(...args);
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /cannot read installed workers\.json/);
+});
+
+test("explicit failover keeps the reason and a final footer in the Chief message", (t) => {
+  const { run } = fixture(t);
+  const result = run("--json", "--kind", "blocker", ...summary, "--to", "chief",
+    "--failover", "--reason", "  Coordinator unavailable  ");
+  assert.equal(result.status, 0, result.stderr);
+  const envelope = JSON.parse(result.stdout);
+  assert.deepEqual(envelope.target, target);
+  assert.match(envelope.message, /^AWB Chief failover: Coordinator unavailable\n\nEscalation/);
+  assert.match(envelope.message, /\n-- WB_MSG .* kind=blocked .* re=none$/);
 });
 
 const sendGuidance = /--send is no longer supported.*awb escalate --json.*MCP t3_thread_send/;
@@ -208,7 +238,7 @@ test("escalation help works with both CLI spellings and is listed in the command
   const { home, runCli } = fixture(t);
   const general = runCli("help");
   assert.equal(general.status, 0, general.stderr);
-  assert.match(general.stdout, /^  escalate\s+Prepare an escalation for the Chief PM$/m);
+  assert.match(general.stdout, /^  escalate\s+Prepare an escalation for the Coordinator or Chief PM$/m);
   const topic = runCli("--home", home, "help", "escalate");
   const direct = runCli("escalate", "--help");
   assert.equal(topic.status, 0, topic.stderr);
