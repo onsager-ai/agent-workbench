@@ -2309,6 +2309,36 @@ const OWNER_LINE_WITH_COMMA = String.raw`'(?!--)(?:${MANAGER_LITERAL_CHAR}| )*,(
 const CHECKPOINT_WITH_OWNER_COMMA = new RegExp(
   String.raw`^[ \t]*ostrom[ \t]+checkpoint[ \t]+add(?:[ \t]+${CHECKPOINT_OTHER_ARG})*` +
   String.raw`[ \t]+--owner-line[ \t]+${OWNER_LINE_WITH_COMMA}(?:[ \t]+${CHECKPOINT_OTHER_ARG})*[ \t]*(?![\s\S])`, "u");
+
+const OSTROM_BOOKKEEPING_FLAGS = new Map([
+  ["checkpoint add", new Set(["--json", "--lane", "--kind", "--summary", "--owner-line", "--evidence", "--ref"])],
+  ["lane checkin", new Set(["--silent-hours", "--include-parked", "--limit"])],
+  ["wait list", new Set(["--status", "--authority", "--urgency", "--lane", "--limit"])],
+  ["decision create", new Set(["--title", "--authority", "--category", "--urgency", "--recommendation",
+    "--requested-by", "--lane", "--evidence", "--options", "--expires-at"])],
+  ["goal set", new Set(["--thread", "--statement", "--metric", "--target", "--current", "--unit", "--week", "--plan",
+    "--approved-decision", "--metric-source"])],
+  ["goal complete", new Set(["--thread", "--week", "--current"])],
+]);
+
+function isStandaloneOstromBookkeeping(command, legacyGoal = false) {
+  if (typeof command !== "string" || !STANDALONE_SHELL.test(command)) return false;
+  try {
+    const words = shlex(command, true);
+    const legacy = legacyGoal && words[0] === "ostrom-goal" && ["set", "complete"].includes(words[1]);
+    const key = legacy ? `goal ${words[1]}` : words.slice(1, 3).join(" ");
+    const allowed = OSTROM_BOOKKEEPING_FLAGS.get(key);
+    if (!legacy && (words[0] !== "ostrom" || !allowed)) return false;
+    if (legacy && !allowed) return false;
+    return words.slice(legacy ? 2 : 3).every((word) => {
+      if (!word.startsWith("--")) return true;
+      const name = word.split("=", 1)[0];
+      return allowed.has(name);
+    });
+  } catch {
+    return false;
+  }
+}
 const ESCALATION_JSON_LITERAL = new RegExp(String.raw`^[ \t]*awb[ \t]+escalate[ \t]+--json(?:[ \t]+${MANAGER_LITERAL_WORD})*[ \t]*(?![\s\S])`, "u");
 const ESCALATION_HELP_OR_SEND = /[ \t]'?(?:-h[^ \t']*|--(?:help|send))(?=[= \t']|$)/;
 
@@ -2676,13 +2706,18 @@ async function main() {
       (!windows && !nativeWindowsShell && shellInput.shell === undefined && shellInput.login === undefined &&
         CHECKPOINT_WITH_OWNER_COMMA.test(shellCommand)));
     const escalationJson = isShell && ESCALATION_JSON_LITERAL.test(shellCommand) && !ESCALATION_HELP_OR_SEND.test(shellCommand);
+    const ostromBookkeepingCandidate = shellTool && !windows && !nativeWindowsShell &&
+      shellInput.shell === undefined && shellInput.login === undefined &&
+      isStandaloneOstromBookkeeping(shellCommand, true);
     const conflictingCommands = codex && tool === "exec_command" && shellInput.command != null &&
       shellInput.cmd != null && shellInput.command !== shellInput.cmd;
-    const managerShellException = (checkpoint || escalationJson) && mainLoop && !workerContext &&
+    const managerShellException = (checkpoint || escalationJson || ostromBookkeepingCandidate) && mainLoop && !workerContext &&
       !conflictingCommands && event.agent_id == null && event.agent_type == null &&
       typeof managerState.turn === "string" && codexTurnMatches() &&
       (host !== "claude" || !thread || topLevelT3Thread(await t3Thread(thread)));
     const managerCheckpointCommand = checkpoint && managerShellException;
+    const managerOstromBookkeepingCommand = ostromBookkeepingCandidate && managerShellException;
+    const uncountedManagerOstromCommand = managerOstromBookkeepingCommand;
     const uncountedCodexCheckpointAdd = codexManager && managerCheckpointCommand &&
       shellInput.shell === undefined && shellInput.login === undefined &&
       /^[ \t]*ostrom[ \t]+checkpoint[ \t]+add(?=[ \t]|$)/u.test(shellCommand);
@@ -2761,7 +2796,7 @@ async function main() {
       (Boolean(share) || (!windows && !nativeWindowsShell && SHARE_HELP.test(shellCommand)));
     const managerGithubRead = mainLoop && !workerContext && isShell && isOneShotGithubRead(shellCommand);
     if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand && !managerGithubRead &&
-        !managerCheckpointCommand && !managerEscalationCommand &&
+        !managerCheckpointCommand && !managerOstromBookkeepingCommand && !managerEscalationCommand &&
         !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) && !managerShareCommand && !localRead) {
       const [shellReason, shellRule] = classifyBash(shellCommand, shellEvent, false, nativeWindowsShell);
       if (shellReason) emitPreToolUse("deny", shellReason, shellRule);
@@ -2915,7 +2950,7 @@ async function main() {
         !isScheduleTask && !validWrappedSend && !COUNT_EXEMPT.test(previewTool ?? (codex ? canonicalTool : tool)) &&
         !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite) &&
         !await isObserverThread(workers, event, thread, agy ? undefined : codex ? "codex" : "claudeAgent") &&
-        !uncountedCodexCheckpointAdd) {
+        !uncountedCodexCheckpointAdd && !uncountedManagerOstromCommand) {
       let escalationOverLimit = false;
       try {
         managerState = updateManagerState(stateFile, (current) => {
