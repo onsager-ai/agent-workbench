@@ -728,7 +728,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const call = (actor, kind) => invoke(JSON.stringify({
         hook_event_name: "PreToolUse", session_id: `${actor}-session`, tool_name,
         tool_input: wrap({ threadId: chief.thread, mode: "queue",
-          message: `Result.\n\n-- WB_MSG kind=${kind} re=a0000001:1` }),
+          message: `Result.\n\n-- WB_MSG kind=${kind} re=${sampleMessageRef("a0000001", "1")}` }),
       }), { ...env, T3CODE_THREAD_ID: actor, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" });
       for (const intake of [undefined, { coordinator }]) {
         configureChief(chief, [manager], intake);
@@ -738,7 +738,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           assert.match(denied.permissionDecisionReason, /ostrom checkpoint add/);
         }
         const { updatedInput } = call(child, "result");
-        assert.match((updatedInput.arguments ?? updatedInput).message, /kind=result .*re=a0000001:1$/);
+        assert.match((updatedInput.arguments ?? updatedInput).message, new RegExp(`kind=result .*re=${sampleMessageRef("a0000001", "1")}$`));
       }
     }
   });
