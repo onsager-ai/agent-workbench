@@ -127,7 +127,7 @@ The Manager sync reference defines the opt-in gate, enrollment requirements, and
 
 ### Chief PM inbox
 
-Set `policy.chief_pm: {environment: example-env, thread: example-thread}` in the base private `workers.yml` and rerun `awb install`. A Manager's `t3_thread_send` to that exact T3 environment and thread requires a single final `WB_MSG` footer with `kind=decision-request`, `kind=blocked`, `kind=alert`, or a reply that meets the following requirements. A `kind=result` reply requires `re` with the registered Chief PM thread's last eight characters, a colon, and a positive decimal ordinal. When `policy.inbox_intake` is off, a `kind=status` reply with the same `re` format and a valid ETA also qualifies. AWB checks the authored ETA or infers it from one explicit UTC `ETA: YYYY-MM-DDTHH:MMZ` in the prose. The hook checks syntax without opening message history. Scheduled turns use the same rule. Send routine lane status and heartbeats to Ostrom.
+Set `policy.chief_pm: {environment: example-env, thread: example-thread}` in the base private `workers.yml` and rerun `awb install`. A Manager's `t3_thread_send` to that exact T3 environment and thread requires a single final `WB_MSG` footer with `kind=decision-request`, `kind=blocked`, `kind=alert`, `kind=review`, `kind=decision`, `kind=handover`, or an admitted `kind=result`. When `policy.inbox_intake` is off, a `kind=status` reply also qualifies if `re` uses the Chief PM thread's last eight characters followed by a colon and a positive decimal ordinal, and the reply has a valid ETA. AWB checks the authored ETA or infers it from one explicit UTC `ETA: YYYY-MM-DDTHH:MMZ` in the prose. The hook checks syntax without opening message history. Scheduled turns use the same rule. Send routine lane status and heartbeats to Ostrom.
 
 The [WB_MSG footer contract](../skills/orchestrate-harnesses/references/manager-sync.md#wb-msg-footer) supports `kind=task` with an optional `goal=<opaque-id>`. For the first ETA reply and any revision, copy the exact delivered task ID into `re` so reporting can join the reply to its task.
 
@@ -140,6 +140,12 @@ On the default POSIX shell, `ostrom checkpoint add` can also use commas inside t
 Base `policy.inbox_intake` is off when absent or `false`. Set `policy.inbox_intake: {coordinator: {environment: example-env, thread: example-coordinator}}` in the base private `workers.yml` to enable it alongside a distinct `policy.chief_pm` address. The setting belongs in the base policy.
 
 When intake is enabled, the hook denies `WB_MSG` kinds `status`, `eta`, `progress`, and `ack` at both configured addresses and directs the sender to their Ostrom lane record. This also applies to correlated `status` replies with a valid ETA. The hook uses the same parsed kind it would stamp. Accepted native MCP sends to either inbox use `mode: queue` through the direct tool and the deferred forms supported by Claude Code, Codex, and Antigravity. Workers must explicitly use `mode: queue` at either inbox and at existing Manager targets. A Worker queue send that already qualified for delivery without a footer keeps its original message.
+
+The inbox result rule requires a native enrolled Manager with a verified T3 sender identity and a valid final `WB_MSG` footer. Use `re=none` for a standalone result or the original message ID for a reply.
+
+Set `policy.manager_result_checkpoint: ostrom` in the base private `workers.yml` and rerun `awb install` to direct results for either inbox to `ostrom checkpoint add` when the executable resolves on the native hook's `PATH`. Omit the setting or set it to `false` to use the inbox. On a host without Ostrom, the hook also uses the inbox, stamps the result, and provides a short hint.
+
+`awb install` and `awb status` report advisory warnings when a configured inbox rule references a tool missing from their own `PATH`. The hook checks the native sender's `PATH` at send time.
 
 Use `awb escalate --json` to prepare routine and non-routine requests, owner matters, blockers, and alerts for the configured Coordinator. Without a Coordinator, the command defaults to the configured Chief PM. The command returns an error if the selected address is missing or invalid. Deliver the message with MCP `t3_thread_send`.
 
@@ -171,6 +177,8 @@ For the exact Chief PM recipient, the hook uses the native top-level caller and 
 Each accepted exception appends one categorical `exception-used` row with rule `chief-routing-failover` to the local policy event stream before dispatch. The reason stays in the delivered body, and AWB still stamps the final WB_MSG footer. The Coordinator can count distinct delivered messages with the marker from verified non-allowlisted lanes using the delivered message ID. The local event count measures exception uses accepted by the hook, including dispatches that fail later. Direct and deferred forms run through the same pre-dispatch check.
 
 The rule runs only on the provider-hook send paths above. Human UI messages, established native CLI alert jobs, attachment sends, edits to queued messages, and clients without installed and trusted provider hooks fall outside its coverage.
+
+When Chief routing is configured, the hook checks it before applying the inbox result rule. Only allowlisted senders can deliver results directly to the Chief PM. Other Managers can deliver eligible inbox results to the Coordinator.
 
 | Flag | Contract |
 | --- | --- |

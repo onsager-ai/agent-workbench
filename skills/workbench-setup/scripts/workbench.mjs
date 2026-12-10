@@ -23,6 +23,7 @@ import { runTriageReport, triageHelp } from "./prompt-triage.mjs";
 import { validateRules } from "./typed-rules.mjs";
 import { readPolicyExceptions } from "./policy-exceptions.mjs";
 import { RepositoryConfigError } from "./repository-config.mjs";
+import { missingRuleDependencies, ruleDependencyWarning } from "./rule-dependencies.mjs";
 import { isMergeKey } from "../vendor/yaml/dist/schema/yaml-1.1/merge.js";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
@@ -417,7 +418,7 @@ function validateWorkerShape(config, { profile = false, allowRules = false } = {
   if (has(config, "policy")) {
     keys(config.policy, ["max_auto_rework", "thread_limits", "context", "stop_classifier", "browser", "schedules", "manager_models",
       "manager_threads", "observer_threads", "manager_model_pairs", "one_shot_jobs", "one_shot_thermal_hosts", "chief_pm",
-      "prompt_triage", "inbox_intake", "rules"], "policy");
+      "prompt_triage", "inbox_intake", "manager_result_checkpoint", "rules"], "policy");
     if (has(config.policy, "rules")) {
       if (!allowRules) throw new Conflict("policy.rules belongs in the distributed base workers.yml");
       try { validateRules(config.policy.rules); }
@@ -449,6 +450,10 @@ function validateWorkerShape(config, { profile = false, allowRules = false } = {
       if (!isEscalationAddress(intake.coordinator)) {
         throw new Conflict("policy.inbox_intake.coordinator requires exact nonblank environment and thread IDs");
       }
+    }
+    if (has(config.policy, "manager_result_checkpoint") &&
+        config.policy.manager_result_checkpoint !== false && config.policy.manager_result_checkpoint !== "ostrom") {
+      throw new Conflict("policy.manager_result_checkpoint must be false or ostrom in the base policy");
     }
     if (has(config.policy, "one_shot_thermal_hosts") && !validOneShotThermalHosts(config.policy.one_shot_thermal_hosts)) {
       throw new Conflict("policy.one_shot_thermal_hosts must be a list of short hostnames; correct it in workers.yml");
@@ -768,7 +773,7 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
       if (isDict(profile.routing) && Object.entries(profile.routing).some(([key, value]) => isChiefRoutingEntry(key, value))) {
         throw new Conflict("Chief routing belongs in base routing in workers.yml");
       }
-      for (const key of ["one_shot_jobs", "one_shot_thermal_hosts", "inbox_intake"]) {
+      for (const key of ["one_shot_jobs", "one_shot_thermal_hosts", "inbox_intake", "manager_result_checkpoint"]) {
         if (profile.policy && has(profile.policy, key)) {
           throw new Conflict(`policy.${key} belongs in the base policy; move it out of the profile in workers.yml`);
         }
@@ -2434,6 +2439,7 @@ export class Setup {
     let collision;
     let workersAside;
     let preserveCodex;
+    let dependencyWarnings;
     this.withLock(() => {
       const [state, oldBlock, private_] = this.preflight();
       let nativeLock;
@@ -2520,6 +2526,7 @@ export class Setup {
       this.checkAgents(state, Object.keys(desired));
       const fragments = present(this.models) ? this.personalWorkerFragments() : [];
       const bundle = this.workersBundle({ fragments });
+      dependencyWarnings = missingRuleDependencies(bundle?.base.policy);
       const workersBytes = bundle ? serializeWorkers(bundle) : null;
       const currentWorkers = present(this.workersPath) ? read(this.workersPath) : null;
       let reference = state?.policy_rules_reference;
@@ -2695,6 +2702,7 @@ export class Setup {
     console.log(`claude agents: ${names.join(", ") || "none"}`);
     if (!names.length) console.log("no Claude agents generated: orchestrate-harnesses is not installed");
     if (collision) console.warn(`warning: foreign awb found at ${collision}; use agent-workbench instead.`);
+    if (!fromSetup) for (const warning of dependencyWarnings) console.warn(`warning: ${ruleDependencyWarning(warning)}`);
     const name = collision ? "agent-workbench" : "awb";
     const { command, onPath } = this.launcherHint(name);
     if (!fromSetup && needsTrust) {
@@ -2774,6 +2782,7 @@ export class Setup {
       resolved_workers: workersStatus,
       policy_rules_commit: rulesCommit,
       policy_rules_drift: rulesDrift,
+      policy_rule_dependency_warnings: missingRuleDependencies(bundle?.base.policy),
       ...(exceptions === undefined ? {} : { policy_exceptions: exceptions }),
       personal_package: { present: present(this.personal), applied_files: state.personal_files,
         ...(personalError ? { error: personalError } : {}) },
@@ -2828,6 +2837,9 @@ export class Setup {
         workersStatus.startsWith("invalid") ? "resolve the Worker configuration, then run awb install" : "run awb install");
       add(rulesDrift === "drift" ? "action needed" : "optional", "Policy rules drift",
         rulesCommit ? `${rulesDrift} (${rulesCommit})` : "unknown (installed commit unavailable)");
+      for (const warning of report.policy_rule_dependency_warnings) {
+        add("warning", "Policy rule dependency", ruleDependencyWarning(warning));
+      }
       for (const [kind, settings] of Object.entries(nativeStatus)) {
         if (kind === "error") add("action needed", "Native settings", settings, "resolve the configuration, then run awb install");
         else if (typeof settings === "string") {
