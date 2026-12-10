@@ -1494,7 +1494,8 @@ describe("workbench setup", () => {
     assert.deepEqual(Object.keys(JSON.parse(machine.stdout)).sort(), [
       "agents", "available_release", "available_template_hash", "available_version", "claude", "codex",
       "codex_hooks", "codex_trust", "hooks", "installed_release", "installed_template_hash", "installed_version",
-      "launcher", "native_settings", "personal", "personal_package", "policy_rules_commit", "policy_rules_drift", "private_bytes", "resolved_workers", "shared",
+      "launcher", "native_settings", "personal", "personal_package", "policy_rule_dependency_warnings",
+      "policy_rules_commit", "policy_rules_drift", "private_bytes", "resolved_workers", "shared",
       ...(windows ? ["codex_instructions"] : []),
     ].sort());
     assert.ok(!fs.existsSync(marker), "JSON status does not make a network lookup");
@@ -1798,6 +1799,7 @@ describe("workbench setup", () => {
       [{ policy: { manager_models: [] } }, /unknown keys.*manager_models/],
       [{ policy: { chief_pm: {} } }, /unknown keys.*chief_pm/],
       [{ policy: { inbox_intake: false } }, /unknown keys.*inbox_intake/],
+      [{ policy: { manager_result_checkpoint: "ostrom" } }, /unknown keys.*manager_result_checkpoint/],
       [{ policy: { max_auto_rework: 1 } }, /unknown keys.*max_auto_rework/],
       [{ policy: { manager_threads: "example-thread" } }, /manager_threads must be a list/],
       [{ policy: { manager_model_pairs: [{}] } }, /must contain nonblank thread and model IDs/],
@@ -1832,6 +1834,52 @@ describe("workbench setup", () => {
     assert.throws(() => load({ policy: { inbox_intake: true } }), /inbox_intake.*mapping/);
     assert.throws(() => load({ policy: { inbox_intake: { coordinator: { ...intake.coordinator, thread: "two words" } } } }), /exact nonblank/);
     assert.throws(() => load({ profiles: { example: { policy: { inbox_intake: false } } } }), /belongs in the base policy/);
+  });
+
+  test("install and status report missing tools for configured inbox rules", () => {
+    const f = new Fixture();
+    const noTool = path.join(f.temporary, "no-tool");
+    const withTool = path.join(f.temporary, "with-tool");
+    fs.mkdirSync(noTool);
+    fs.mkdirSync(withTool);
+    fs.writeFileSync(path.join(withTool, windows ? "ostrom.cmd" : "ostrom"), "", { mode: 0o700 });
+    const env = { PATH: noTool, PATHEXT: ".CMD" };
+    const status = (environment = env) => JSON.parse(f.run("status", [], true, environment).stdout);
+    const install = (environment = env) => f.run("install", [], true, environment);
+    assert.doesNotMatch(install().stderr, /ostrom/i);
+    assert.deepEqual(status().policy_rule_dependency_warnings, []);
+
+    f.installOrchestration();
+    const setup = new Setup(f.home);
+    const configure = (config) => f.write(f.overridePath, JSON.stringify(config));
+    configure({ policy: { manager_result_checkpoint: true } });
+    assert.throws(() => setup.workersBundle(), /manager_result_checkpoint must be false or ostrom/);
+    configure({ profiles: { example: { policy: { manager_result_checkpoint: "ostrom" } } } });
+    assert.throws(() => setup.workersBundle(), /manager_result_checkpoint belongs in the base policy/);
+
+    const chief = { environment: "example-env", thread: "example-chief" };
+    const intake = { coordinator: { environment: "example-env", thread: "example-coordinator" } };
+    const warning = (rule) => ({ action: "inbox.send", rule: `policy.${rule}`, tool: "ostrom" });
+    configure({ policy: { chief_pm: chief, manager_result_checkpoint: false } });
+    assert.doesNotMatch(install().stderr, /ostrom/i);
+    assert.deepEqual(status().policy_rule_dependency_warnings, []);
+
+    configure({ policy: { chief_pm: chief, inbox_intake: intake } });
+    assert.match(install().stderr, /inbox\.send \(policy\.inbox_intake\) references ostrom/);
+    assert.deepEqual(status().policy_rule_dependency_warnings, [warning("inbox_intake")]);
+
+    configure({ policy: { chief_pm: chief, manager_result_checkpoint: "ostrom" } });
+    assert.match(install().stderr, /inbox\.send \(policy\.manager_result_checkpoint\) references ostrom/);
+    assert.deepEqual(status().policy_rule_dependency_warnings, [warning("manager_result_checkpoint")]);
+    const humanStatus = spawnSync(process.execPath, [f.script, "--home", f.home, "status"], {
+      encoding: "utf8", env: { ...process.env, XDG_CONFIG_HOME: "", ...env },
+    });
+    assert.equal(humanStatus.status, 0, humanStatus.stdout + humanStatus.stderr);
+    assert.match(humanStatus.stdout, /warning +Policy rule dependency: inbox\.send \(policy\.manager_result_checkpoint\) references ostrom/);
+
+    const withOstrom = { ...env, PATH: withTool };
+    assert.doesNotMatch(install(withOstrom).stderr, /ostrom/i);
+    assert.deepEqual(status(withOstrom).policy_rule_dependency_warnings, []);
   });
 
   test("install compiles the distributed base rules and reports unavailable release provenance", () => {

@@ -110,9 +110,10 @@ const FOOTER = /(?<![^\n])-- WB_MSG\b[^\n]*/g;
 const ENROLLED_FOOTER = /(?<![^\n])[ \t]*-- WB_MSG\b[^\n]*/g;
 const FOOTER_FIELD = /\s(kind|id|re)=(\S+)/g;
 const FOOTER_ETA = /\seta=(\S*)/g;
+const CHECKPOINT_INBOX_REASON = "Record routine results and acknowledgments with `ostrom checkpoint add`.";
 const WB_MSG_KINDS = new Map([
   ["request", {}],
-  ["result", { chief: "correlated", managerCheckpoint: true }],
+  ["result", { chief: "correlated" }],
   ["plan", {}],
   ["status", { chief: "correlated-eta", routineIntake: true }],
   ["decision-request", { chief: "direct" }],
@@ -125,7 +126,7 @@ const WB_MSG_KINDS = new Map([
   ["handover", { chief: "direct" }],
   ["eta", { routineIntake: true }],
   ["progress", { routineIntake: true }],
-  ["ack", { routineIntake: true, managerCheckpoint: true }],
+  ["ack", { routineIntake: true }],
 ]);
 const CHIEF_DIRECT_KINDS = [...WB_MSG_KINDS].filter(([, policy]) => policy.chief === "direct")
   .map(([kind]) => `kind=${kind}`).join(", ");
@@ -459,6 +460,12 @@ function readInboxPolicy(workers) {
 
 function targetsInbox(inbox, thread, environment) {
   return Boolean(inbox && thread === inbox.thread && environment === inbox.environment);
+}
+
+async function resultCheckpointAvailable() {
+  // The hook can also be installed without the setup skill.
+  const setup = await import("../../workbench-setup/scripts/rule-dependencies.mjs").catch(() => null);
+  return setup?.ruleToolAvailable("ostrom") ?? false;
 }
 
 async function routineIntakeDenial(rules, intakeEnabled, kind) {
@@ -3038,6 +3045,8 @@ async function main() {
       let intakeRules;
       let chief;
       let toChief = false;
+      let managerInboxResult = false;
+      let resultCheckpointRoute;
       const identity = t3Identity();
       const parsed = readFooter(input?.message, enrolledSend);
       if (nativeSend) {
@@ -3063,9 +3072,13 @@ async function main() {
             'or cancel an open question. Retry with mode: "queue".', RULE.workerSendMode);
           return;
         }
-        if (!sendingWorker && (toChief || toInbox) && parsed?.final && WB_MSG_KINDS.get(parsed.fields.kind)?.managerCheckpoint) {
-          emitPreToolUse("deny", "Record routine results and acknowledgments with `ostrom checkpoint add`.", RULE.chiefInbox);
-          return;
+        if (!sendingWorker && (toChief || toInbox) && parsed?.final) {
+          if (parsed.fields.kind === "ack") {
+            emitPreToolUse("deny", CHECKPOINT_INBOX_REASON, RULE.chiefInbox);
+            return;
+          }
+          managerInboxResult = parsed.fields.kind === "result";
+          resultCheckpointRoute = policy.manager_result_checkpoint;
         }
       }
       if (enrolledSend) {
@@ -3078,13 +3091,17 @@ async function main() {
       const sender = enrolledSend
         ? (identity && caller?.threadId ? [identity[0], caller.threadId] : null)
         : queueInbox && identity ? [identity[0], caller?.threadId ?? identity[1]] : identity;
+      if (managerInboxResult && (!enrolledSend || !sender)) {
+        emitPreToolUse("deny", "Send this inbox result from a native enrolled Manager session with a T3 sender identity.", RULE.wbMsgFooter);
+        return;
+      }
       const { eta, advisory } = resolveEta(input?.message, parsed, sender);
       const routineDenial = await routineIntakeDenial(intakeRules, queueInbox, parsed?.fields.kind);
       if (routineDenial) {
         emitPreToolUse("deny", routineDenial.reason, routineDenial.id);
         return;
       }
-      if (mainLoop && !workerContext && toChief && !chiefInboxAdmits(chief, parsed, eta, !queueInbox)) {
+      if (mainLoop && !workerContext && toChief && !managerInboxResult && !chiefInboxAdmits(chief, parsed, eta, !queueInbox)) {
         const replyKinds = queueInbox ? "or kind=result with re in Chief PM's WB_MSG ID format." :
           "kind=result with re in Chief PM's WB_MSG ID format, or kind=status with the same re format and a valid UTC ETA (YYYY-MM-DDTHH:MMZ).";
         emitPreToolUse("deny", `Chief PM requires a final WB_MSG footer with ${CHIEF_DIRECT_KINDS}, ` +
@@ -3095,6 +3112,17 @@ async function main() {
         emitPreToolUse("deny", "Pass a valid t3_thread_send mode.", RULE.chiefInbox);
         return;
       }
+      let resultHint;
+      if (managerInboxResult) {
+        if (resultCheckpointRoute === "ostrom" && await resultCheckpointAvailable()) {
+          emitPreToolUse("deny", CHECKPOINT_INBOX_REASON, RULE.chiefInbox);
+          return;
+        }
+        resultHint = resultCheckpointRoute === "ostrom"
+          ? "Using the inbox for this result because ostrom is unavailable on PATH."
+          : "Using the inbox for this result because checkpoint routing is off.";
+      }
+      const sendAdvisory = [resultHint, advisory].filter(Boolean).join(" ");
       const defaultRequest = mainLoop && !workerContext && target &&
         isManagerSendTarget(workers, event, input, target, caller);
       const needsStamp = Boolean(parsed || defaultRequest);
@@ -3127,11 +3155,11 @@ async function main() {
       }
       if (updated && wrappedSend) {
         const overwrite = wrappedSend.wrap(updated);
-        emitUpdate({ ...args, ...overwrite }, overwrite, advisory);
+        emitUpdate({ ...args, ...overwrite }, overwrite, sendAdvisory);
       } else if (updated) {
         const overwrite = { ...(queueInbox && { mode: "queue" }), ...(needsStamp && { message: updated.message }),
           ...(enrolledSend && { clientRequestId: updated.clientRequestId }) };
-        emitUpdate(updated, overwrite, advisory);
+        emitUpdate(updated, overwrite, sendAdvisory);
       } else if (enrolledSend) {
         emitPreToolUse("deny", "Could not stamp the WB_MSG footer with its native T3 sender identity and ID.", RULE.wbMsgFooter);
       } else if (queueInbox && needsStamp) {

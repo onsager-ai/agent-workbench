@@ -166,9 +166,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     return path.join(directory, "wbmsg", createHash("sha256").update(thread).digest("hex") + ".seq");
   }
 
-  function configureChief(chief, manager_threads, inbox_intake) {
+  function configureChief(chief, manager_threads, inbox_intake, manager_result_checkpoint) {
     const overlay = path.join(directory, "chief-workers.yml");
-    fs.writeFileSync(overlay, JSON.stringify({ policy: { chief_pm: chief, manager_threads, inbox_intake } }));
+    fs.writeFileSync(overlay, JSON.stringify({ policy: { chief_pm: chief, manager_threads, inbox_intake, manager_result_checkpoint } }));
     bundle = workerBundle(WORKERS, [overlay]);
     fs.writeFileSync(workers, JSON.stringify(bundle));
   }
@@ -531,6 +531,15 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           const queued = updates(call(wrap(args)));
           const message = stamped(nested(queued), manager);
           assert.deepEqual(queued, expected({ ...args, mode: "queue", message, ...receipt(message) }));
+
+          const standalone = { ...args, message: "Finished.\n\n-- WB_MSG kind=result re=none" };
+          const sent = call(wrap(standalone));
+          assert.notEqual(disposition(sent), "deny");
+          assert.equal(host === "antigravity" ? sent.reason : sent.additionalContext,
+            "Using the inbox for this result because checkpoint routing is off.");
+          const resultMessage = nested(updates(sent)).message;
+          assert.match(resultMessage, new RegExp(`^Finished.\\n\\n-- WB_MSG from=env-1/${manager} kind=result sent=\\S+ id=${manager.slice(-8)}:[1-9]\\d* re=none$`));
+          assert.deepEqual(updates(sent), expected({ ...standalone, mode: "queue", message: resultMessage, ...receipt(resultMessage) }));
         }
 
         const acknowledgment = "Lane update.\n\n-- WB_MSG kind=ack re=none";
@@ -732,7 +741,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(denied.permissionDecisionReason, new RegExp(`kind=${kind}(?:,|$)`));
     }
     const reply = "re=" + sampleMessageRef(sendChief.thread.slice(-8), 4);
-    assert.match(call("result", sendChief.thread, reply).permissionDecisionReason, /ostrom checkpoint add/);
+    assert.match(call("result", sendChief.thread, reply).updatedInput.message, /kind=result/);
     assert.ok(call("status", sendChief.thread, reply + " eta=2026-12-04T14:00Z").updatedInput);
     for (const kind of ["review", "decision", "handover"]) {
       assert.match(call(kind, sendPeer).updatedInput.message, new RegExp(`kind=${kind} `));
@@ -800,7 +809,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.match(call(status, { environmentId: "another-env" }).updatedInput.message, /kind=status/);
   });
 
-  test("both configured inboxes refuse Manager results and acknowledgments while admitting approved kinds", () => {
+  test("both inboxes keep acknowledgment and legacy sender restrictions", () => {
     const chief = { environment: "env-1", thread: "chief-thread" };
     const coordinator = { environment: "coordinator-env", thread: "coordinator-thread" };
     configureChief(chief, ["manager-thread"], { coordinator });
@@ -813,11 +822,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }), env);
 
     for (const target of [chief, coordinator]) {
-      for (const kind of ["result", "ack"]) {
-        const denied = call(target, kind);
-        assert.equal(denied.permissionDecision, "deny", `${target.thread}: ${kind}`);
-        assert.match(denied.permissionDecisionReason, /ostrom checkpoint add/);
-      }
+      assert.match(call(target, "ack").permissionDecisionReason, /ostrom checkpoint add/);
+      assert.match(call(target, "result").permissionDecisionReason, /native enrolled Manager session/);
       for (const kind of ["decision-request", "blocked", "alert", "review", "decision", "handover"]) {
         const allowed = call(target, kind);
         assert.ok(allowed.updatedInput, `${target.thread}: ${kind}`);
@@ -840,6 +846,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const manager = "manager-thread";
     const child = "claude-child";
     const env = t3Env(manager);
+    const noTool = path.join(directory, "no-tool");
+    const toolDir = path.join(directory, "with-tool");
+    fs.mkdirSync(noTool);
+    fs.mkdirSync(toolDir);
+    fs.writeFileSync(path.join(toolDir, windows ? "ostrom.cmd" : "ostrom"), "", { mode: 0o700 });
+    fs.mkdirSync(path.join(noTool, windows ? "ostrom.cmd" : "ostrom"));
     const coordinator = { environment: "env-1", thread: "coordinator-thread" };
     mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, [], "claude");
     mapT3Sessions(env.T3CODE_HOME, child, { relationshipToParent: "subagent", parentThreadId: chief.thread }, [], "claude");
@@ -847,22 +859,50 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       ["mcp__t3_code_direct__t3_thread_send", (input) => input],
       ["mcp__t3_code__tool_call", (input) => ({ name: "t3_thread_send", arguments: input })],
     ]) {
-      const call = (actor, target, kind, turn) => invoke(JSON.stringify({
-        hook_event_name: "PreToolUse", session_id: `${actor}-${turn}-session`, tool_name,
-        tool_input: wrap({ threadId: target.thread, mode: "queue",
-          message: `Result.\n\n-- WB_MSG kind=${kind} re=${sampleMessageRef("a0000001", "1")}` }),
-      }), { ...env, T3CODE_THREAD_ID: actor, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" });
-      for (const [intakeName, intake] of [["chief-only", undefined], ["both-inboxes", { coordinator }]]) {
-        configureChief(chief, [manager], intake);
+      const call = (actor, target, commandPath, fields = "kind=result re=none", environment = env) => invoke(JSON.stringify({
+        hook_event_name: "PreToolUse", session_id: `${actor}-session`, tool_name,
+        tool_input: wrap({ threadId: target.thread, environmentId: target.environment, mode: "queue",
+          message: `Result.\n\n-- WB_MSG ${fields}` }),
+      }), { ...environment, PATH: commandPath, PATHEXT: ".CMD", T3CODE_THREAD_ID: actor,
+        NODE_OPTIONS: "--disable-warning=ExperimentalWarning" });
+      for (const intake of [undefined, { coordinator }]) {
         for (const target of intake ? [chief, coordinator] : [chief]) {
-          for (const kind of ["result", "ack"]) {
-            const denied = call(manager, target, kind, `${tool_name}-${intakeName}`);
-            assert.equal(denied.permissionDecision, "deny", tool_name);
-            assert.match(denied.permissionDecisionReason, /ostrom checkpoint add/);
+          for (const [route, commandPath, hint] of [
+            [undefined, toolDir, /checkpoint routing is off/],
+            [false, toolDir, /checkpoint routing is off/],
+            ["ostrom", noTool, /ostrom is unavailable on PATH/],
+            ["ostrom", toolDir, null],
+          ]) {
+            configureChief(chief, [manager], intake, route);
+            const result = call(manager, target, commandPath);
+            if (!hint) {
+              assert.equal(result.permissionDecision, "deny", tool_name);
+              assert.match(result.permissionDecisionReason, /ostrom checkpoint add/);
+              assert.equal(result.updatedInput, undefined);
+              continue;
+            }
+            assert.notEqual(result.permissionDecision, "deny", tool_name);
+            assert.match(result.additionalContext, hint);
+            const delivered = result.updatedInput.arguments ?? result.updatedInput;
+            assert.match(delivered.message, /from=env-1\/manager-thread kind=result sent=\S+ id=r-thread:[1-9]\d* re=none$/);
+            assert.equal(delivered.mode, "queue");
+            assert.equal(delivered.clientRequestId, / id=(\S+)/.exec(delivered.message)[1]);
           }
-          const { updatedInput } = call(child, target, "result", `${tool_name}-${intakeName}`);
+          for (const directory of [noTool, toolDir]) {
+            const malformed = call(manager, target, directory, "kind=result re=broken");
+            assert.match(malformed.permissionDecisionReason, /Invalid WB_MSG re=/);
+            assert.equal(malformed.updatedInput, undefined);
+          }
+          const missingIdentity = call(manager, target, toolDir, undefined, { ...env, T3CODE_HOME: noTool });
+          assert.match(missingIdentity.permissionDecisionReason, /native enrolled Manager session/);
+          const other = call(manager, { ...target, environment: "elsewhere" }, toolDir);
+          assert.ok(other.updatedInput);
+          assert.equal(other.additionalContext, undefined);
+          const reply = sampleMessageRef("a0000001", "1");
+          const { updatedInput, additionalContext } = call(child, target, toolDir, `kind=result re=${reply}`);
           assert.match((updatedInput.arguments ?? updatedInput).message,
-            new RegExp(`kind=result .*re=${sampleMessageRef("a0000001", "1")}$`));
+            new RegExp(`kind=result .*re=${reply}$`));
+          assert.equal(additionalContext, undefined);
         }
       }
     }
