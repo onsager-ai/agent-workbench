@@ -2152,7 +2152,7 @@ function isOneShotGithubRead(command) {
 // A skills-only update can leave an older CLI installed that still sends messages.
 const WORKBENCH_GLOBAL_VALUE_OPTIONS = new Set(["--home", "--skills-cmd", "--cwd", "--workspace"]);
 const WORKBENCH_GLOBAL_BOOLEAN_OPTIONS = new Set(["--json", "--antigravity", "--help", "-h"]);
-const ESCALATION_VALUE_OPTIONS = new Set(["--kind", "--summary", "--option", "--deadline", "--lane", "--source-thread", "--re", "--home"]);
+const ESCALATION_VALUE_OPTIONS = new Set(["--kind", "--summary", "--option", "--deadline", "--lane", "--source-thread", "--re", "--home", "--to"]);
 
 function hasEscalationSend(args) {
   let index = 0;

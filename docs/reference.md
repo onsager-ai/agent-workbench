@@ -139,9 +139,9 @@ On the default POSIX shell, `ostrom checkpoint add` can also use commas inside t
 
 Base `policy.inbox_intake` is off when absent or `false`. Set `policy.inbox_intake: {coordinator: {environment: example-env, thread: example-coordinator}}` in the base private `workers.yml` to enable it alongside a distinct `policy.chief_pm` address. The setting belongs in the base policy.
 
-When intake is enabled, the hook denies `WB_MSG` kinds `status`, `eta`, `progress`, and `ack` at both configured addresses and directs the sender to their Ostrom lane record. This also applies to correlated `status` replies with a valid ETA. The hook uses the same parsed kind it would stamp. Accepted native MCP sends to either inbox use `mode: queue` through the direct tool and the deferred forms supported by Claude Code, Codex, and Antigravity. Workers must explicitly use `mode: queue` at either inbox and at existing Manager targets. A Worker queue send that already qualified for delivery without a footer keeps its original message. The sender chooses the destination, including the Chief PM for escalations.
+When intake is enabled, the hook denies `WB_MSG` kinds `status`, `eta`, `progress`, and `ack` at both configured addresses and directs the sender to their Ostrom lane record. This also applies to correlated `status` replies with a valid ETA. The hook uses the same parsed kind it would stamp. Accepted native MCP sends to either inbox use `mode: queue` through the direct tool and the deferred forms supported by Claude Code, Codex, and Antigravity. Workers must explicitly use `mode: queue` at either inbox and at existing Manager targets. A Worker queue send that already qualified for delivery without a footer keeps its original message.
 
-Managers never contact the owner directly. From Claude Code, Codex, or Antigravity, use `awb escalate --json` to prepare owner-level decisions, blockers, and alerts and MCP `t3_thread_send` to deliver them to `policy.chief_pm`.
+Use `awb escalate --json` to prepare routine requests for `policy.inbox_intake.coordinator`. Use `awb escalate --json --to chief` for owner matters, non-routine escalations, and alerts. That flag selects `policy.chief_pm`, including when intake is off. The command returns an error if the selected address is missing or invalid. Deliver the resulting message with MCP `t3_thread_send`.
 
 | Flag | Contract |
 | --- | --- |
@@ -152,6 +152,7 @@ Managers never contact the owner directly. From Claude Code, Codex, or Antigravi
 | `--lane <name>` | Defaults to the current directory's basename or `unknown`. |
 | `--source-thread <id>` | Defaults to `T3CODE_THREAD_ID`, then `T3_THREAD_ID`, then null. |
 | `--re <id>` | Related WB_MSG ID. Defaults to `none`. |
+| `--to chief` | Select `policy.chief_pm`. Omit the flag to select `policy.inbox_intake.coordinator`. |
 | `--home <path>` | Read `.local/state/agent-workbench/workers.json` under the selected home directory when formatting an escalation. |
 | `--json` | Print `{ target, payload, message }`. Pass the target's `environmentId` and `threadId` and the generated `message` to `t3_thread_send`. |
 

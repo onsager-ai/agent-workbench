@@ -25,7 +25,7 @@ Commands:
   workers    Show effective Worker configuration
   prune      Remove local worktrees and branches with merged PRs
   ops        Run host operations
-  escalate   Prepare an escalation for the Chief PM
+  escalate   Prepare an escalation for the Coordinator or Chief PM
   share      Transfer files through a private R2 bucket
   rules      Evaluate repository policy rules (dry run)
   decide     Evaluate an advisory decision from JSON on stdin

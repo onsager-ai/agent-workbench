@@ -13,13 +13,15 @@ Options:
   --lane <name>          Lane name (defaults to the current directory name)
   --source-thread <id>   Sender thread (defaults to T3CODE_THREAD_ID, then T3_THREAD_ID)
   --re <id>              Related WB_MSG ID (defaults to "none")
+  --to chief             Use the Chief PM for owner matters, non-routine requests, and alerts
   --home <path>          Use a selected home directory for formatting
   --json                 Print the target, payload and message as JSON
   --help, -h             Show command help
 
 The summary must contain 1–300 characters. Summaries and labels must be
 single-line text without control characters. Decisions require options.
-The recipient comes from policy.chief_pm in the installed workers.json.
+The default recipient is policy.inbox_intake.coordinator in the installed workers.json.
+Use --to chief to select policy.chief_pm. The selected route must be configured.
 Use --json and pass target.environmentId, target.threadId, and message to MCP t3_thread_send.`;
 
 const footerKinds = new Map([
@@ -33,6 +35,11 @@ const utcSeconds = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 const formatTime = (date) => date.toISOString().replace(/\.\d{3}Z$/, "Z");
 const characterCount = (value) => Array.from(value).length;
 
+export function isEscalationAddress(address) {
+  const { environment, thread } = address ?? {};
+  return [environment, thread].every((id) => typeof id === "string" && token.test(id)) && !thread.startsWith("-");
+}
+
 function parseEscalation(args) {
   const options = {
     kind: { type: "string" },
@@ -42,6 +49,7 @@ function parseEscalation(args) {
     lane: { type: "string", default: path.basename(process.cwd()) || "unknown" },
     "source-thread": { type: "string" },
     re: { type: "string", default: "none" },
+    to: { type: "string" },
     home: { type: "string" },
     json: { type: "boolean" },
     help: { type: "boolean", short: "h" },
@@ -63,6 +71,7 @@ function parseEscalation(args) {
     }
   }
   const { values } = parseArgs({ args: normalizedArgs, options });
+  if (values.to !== undefined && values.to !== "chief") throw new Error("--to must be chief");
   return values;
 }
 
@@ -115,19 +124,21 @@ function buildEscalation(flags, environment) {
   return { payload, message };
 }
 
-function chiefTarget(home) {
+function escalationTarget(home, to) {
+  const key = to === "chief" ? "policy.chief_pm" : "policy.inbox_intake.coordinator";
   const file = path.join(workbenchStateDir(home), "workers.json");
   let config;
   try {
     config = JSON.parse(fs.readFileSync(file, "utf8"));
   } catch {
-    throw new Error("cannot read installed workers.json; configure policy.chief_pm and run awb install");
+    throw new Error(`cannot read installed workers.json; configure ${key} and run awb install`);
   }
-  const { environment, thread } = config?.base?.policy?.chief_pm ?? {};
-  if (![environment, thread].every((id) => typeof id === "string" && token.test(id)) || thread.startsWith("-")) {
-    throw new Error("policy.chief_pm requires valid environment and thread IDs in installed workers.json; run awb install");
+  const policy = config?.base?.policy;
+  const address = to === "chief" ? policy?.chief_pm : policy?.inbox_intake?.coordinator;
+  if (!isEscalationAddress(address)) {
+    throw new Error(`${key} requires valid environment and thread IDs in installed workers.json; configure it and run awb install`);
   }
-  return { environmentId: environment, threadId: thread };
+  return { environmentId: address.environment, threadId: address.thread };
 }
 
 function localT3Environment() {
@@ -151,9 +162,9 @@ export function runEscalate(args, { home } = {}) {
     const selectedHome = path.resolve(flags.home ?? home ?? os.homedir());
     const environment = localT3Environment();
     const { payload, message } = buildEscalation(flags, environment);
-    const target = chiefTarget(selectedHome);
+    const target = escalationTarget(selectedHome, flags.to);
     if (flags.json) console.log(JSON.stringify({ target, payload, message }, null, 2));
-    else console.log(`Chief PM target: environmentId=${target.environmentId} threadId=${target.threadId}\n\n${message}`);
+    else console.log(`${flags.to === "chief" ? "Chief PM" : "Coordinator"} target: environmentId=${target.environmentId} threadId=${target.threadId}\n\n${message}`);
     return 0;
   } catch (error) {
     console.error(`awb escalate: ${error.message}`);

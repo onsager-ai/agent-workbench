@@ -518,7 +518,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       fs.copyFileSync(workers, path.join(cliState, "workers.json"));
       const deadline = "2028-02-29T08:00:00Z";
       const { target, payload, message: escalation } = JSON.parse(execFileSync(process.execPath, [
-        path.join(ROOT, "bin", "awb.mjs"), "escalate", "--home", cliHome, "--json", "--kind", "blocker",
+        path.join(ROOT, "bin", "awb.mjs"), "escalate", "--home", cliHome, "--json", "--to", "chief", "--kind", "blocker",
         "--summary", "Review the delivery window", "--deadline", deadline, "--re", referral,
         "--source-thread", "authored-sender", "--lane", "example-lane",
       ], { env: { ...process.env, ...env }, encoding: "utf8" }));
@@ -986,7 +986,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     "ostrom checkpoint add --file example.txt",
     "ostrom checkpoint add '--stdin-json'",
   ];
-  const escalationJson = "awb escalate --json --kind alert --summary 'Summary includes --json literally'";
+  const escalationJson = "awb escalate --json --to chief --kind alert --summary 'Summary includes --json literally'";
   const nonExemptEscalations = [
     "awb escalate --kind alert --summary '--json'",
     "awb escalate --kind alert --summary=--json",
@@ -5475,7 +5475,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         "agent-workbench escalate --send=true --kind alert --summary 'Service is down'",
         `${sendAsValue} --send`,
       ];
-      for (const read of [command, "awb escalate --help", `agent-workbench ${args}`, sendAsValue, `${command} -- --send`]) {
+      for (const read of [command, `${command} --to chief`, `${command} --to=chief`, "awb escalate --help",
+        `agent-workbench ${args}`, sendAsValue, `${command} -- --send`]) {
         assert.equal(bash("manager", read), null, read);
       }
       for (const write of [...sendCommands, `${command} > out.json`, `${command} | cat`, `${command} && pwd`,

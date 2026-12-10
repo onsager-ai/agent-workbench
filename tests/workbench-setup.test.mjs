@@ -1831,6 +1831,7 @@ describe("workbench setup", () => {
     assert.throws(() => load({ policy: { chief_pm: chief, inbox_intake: { coordinator: chief } } }), /distinct/);
     assert.throws(() => load({ policy: { inbox_intake: true } }), /inbox_intake.*mapping/);
     assert.throws(() => load({ policy: { inbox_intake: { coordinator: { ...intake.coordinator, thread: "two words" } } } }), /exact nonblank/);
+    assert.throws(() => load({ policy: { inbox_intake: { coordinator: { ...intake.coordinator, thread: "-flag" } } } }), /exact nonblank/);
     assert.throws(() => load({ profiles: { example: { policy: { inbox_intake: false } } } }), /belongs in the base policy/);
   });
 

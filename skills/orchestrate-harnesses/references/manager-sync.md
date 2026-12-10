@@ -113,7 +113,7 @@ Keep your own turns to deciding, briefing, merging and reporting. Hand any engin
 
 ### Owner decisions
 
-Managers never contact the owner directly. Prepare owner-level decisions, blockers, and alerts with `awb escalate --json` for the Chief PM configured in `policy.chief_pm`. The Chief PM removes duplicates, asks the owner when needed, and relays the answer.
+Prepare owner-level decisions, non-routine escalations, and alerts with `awb escalate --json --to chief` for the Chief PM configured in `policy.chief_pm`. The Chief PM removes duplicates, asks the owner when needed, and relays the answer. For routine Coordinator requests, `awb escalate --json` uses `policy.inbox_intake.coordinator`.
 
 Use `--kind decision|blocker|alert` and `--summary` with up to 300 characters. Decisions require two to five `--option` labels of up to 40 characters each, with the recommendation first. Blockers and alerts can include the same set of options. Set an optional `--deadline YYYY-MM-DDTHH:MM:SSZ` in UTC. Pass the JSON output's `target.environmentId`, `target.threadId`, and `message` to MCP `t3_thread_send` using the [T3 delivery rules](#choose-the-t3-delivery-mode). Run `awb help escalate` for all flags.
 
