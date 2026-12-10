@@ -2312,10 +2312,15 @@ const CHECKPOINT_WITH_OWNER_COMMA = new RegExp(
 
 const OSTROM_BOOKKEEPING_FLAGS = new Map([
   ["checkpoint add", new Set(["--json", "--lane", "--kind", "--summary", "--owner-line", "--evidence", "--ref"])],
-  ["lane checkin", new Set(["--silent-hours", "--include-parked", "--limit"])],
-  ["wait list", new Set(["--status", "--authority", "--urgency", "--lane", "--limit"])],
-  ["decision create", new Set(["--title", "--authority", "--category", "--urgency", "--recommendation",
+  ["lane checkin", new Set(["--json", "--silent-hours", "--include-parked", "--limit"])],
+  ["wait list", new Set(["--limit", "--json"])],
+  ["decision create", new Set(["--json", "--title", "--authority", "--category", "--urgency", "--recommendation",
     "--requested-by", "--lane", "--evidence", "--options", "--expires-at"])],
+  ["goal set", new Set(["--json", "--statement", "--metric", "--target", "--current", "--unit", "--week", "--plan",
+    "--approved-decision", "--metric-source"])],
+  ["goal complete", new Set(["--json", "--week", "--current"])],
+]);
+const LEGACY_GOAL_FLAGS = new Map([
   ["goal set", new Set(["--thread", "--statement", "--metric", "--target", "--current", "--unit", "--week", "--plan",
     "--approved-decision", "--metric-source"])],
   ["goal complete", new Set(["--thread", "--week", "--current"])],
@@ -2327,7 +2332,7 @@ function isStandaloneOstromBookkeeping(command, legacyGoal = false) {
     const words = shlex(command, true);
     const legacy = legacyGoal && words[0] === "ostrom-goal" && ["set", "complete"].includes(words[1]);
     const key = legacy ? `goal ${words[1]}` : words.slice(1, 3).join(" ");
-    const allowed = OSTROM_BOOKKEEPING_FLAGS.get(key);
+    const allowed = (legacy ? LEGACY_GOAL_FLAGS : OSTROM_BOOKKEEPING_FLAGS).get(key);
     if (!legacy && (words[0] !== "ostrom" || !allowed)) return false;
     if (legacy && !allowed) return false;
     return words.slice(legacy ? 2 : 3).every((word) => {
@@ -2338,6 +2343,19 @@ function isStandaloneOstromBookkeeping(command, legacyGoal = false) {
   } catch {
     return false;
   }
+}
+
+function isWindowsOstromBookkeeping(command) {
+  if (typeof command !== "string" || !WINDOWS_STANDALONE.test(command)) return false;
+  const words = [...command.matchAll(new RegExp(WINDOWS_LITERAL_WORD, "gi"))].map(([word]) => word);
+  if (!words.length || words[0].toLowerCase() !== "ostrom") return false;
+  const key = words.slice(1, 3).join(" ").toLowerCase();
+  const allowed = OSTROM_BOOKKEEPING_FLAGS.get(key);
+  if (!allowed) return false;
+  return words.slice(3).every((word) => {
+    if (!word.startsWith("--")) return true;
+    return allowed.has(word.split("=", 1)[0].toLowerCase());
+  });
 }
 const ESCALATION_JSON_LITERAL = new RegExp(String.raw`^[ \t]*awb[ \t]+escalate[ \t]+--json(?:[ \t]+${MANAGER_LITERAL_WORD})*[ \t]*(?![\s\S])`, "u");
 const ESCALATION_HELP_OR_SEND = /[ \t]'?(?:-h[^ \t']*|--(?:help|send))(?=[= \t']|$)/;
@@ -2695,7 +2713,7 @@ async function main() {
     const codexTurnMatches = () => !codexManager || Boolean(managerState.turn && managerState.turn === event.turn_id);
     const workApproved = () => managerState.approved && codexTurnMatches();
     const powerShell = tool === "PowerShell" || tool === "powershell";
-    const nativeWindowsShell = powerShell || (windows && codex && tool === "exec_command");
+    const nativeWindowsShell = powerShell || (windows && (codex && tool === "exec_command" || agy && tool === "run_command"));
     const isShell = powerShell || (agy ? tool === "run_command" : tool === "Bash" || (codexManager && tool === "exec_command"));
     const shellTool = isShell || (codex && tool === "exec_command");
     const shellInput = isDict(args) ? args : {};
@@ -2706,9 +2724,9 @@ async function main() {
       (!windows && !nativeWindowsShell && shellInput.shell === undefined && shellInput.login === undefined &&
         CHECKPOINT_WITH_OWNER_COMMA.test(shellCommand)));
     const escalationJson = isShell && ESCALATION_JSON_LITERAL.test(shellCommand) && !ESCALATION_HELP_OR_SEND.test(shellCommand);
-    const ostromBookkeepingCandidate = shellTool && !windows && !nativeWindowsShell &&
-      shellInput.shell === undefined && shellInput.login === undefined &&
-      isStandaloneOstromBookkeeping(shellCommand, true);
+    const ostromBookkeepingCandidate = shellTool && shellInput.shell === undefined && shellInput.login === undefined &&
+      (nativeWindowsShell ? isWindowsOstromBookkeeping(shellCommand)
+        : !windows && isStandaloneOstromBookkeeping(shellCommand, true));
     const conflictingCommands = codex && tool === "exec_command" && shellInput.command != null &&
       shellInput.cmd != null && shellInput.command !== shellInput.cmd;
     const managerShellException = (checkpoint || escalationJson || ostromBookkeepingCandidate) && mainLoop && !workerContext &&
@@ -2997,6 +3015,7 @@ async function main() {
       }
     }
     if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand && !managerGithubRead &&
+        !managerOstromBookkeepingCommand &&
         !managerCheckpointCommand && !managerEscalationCommand && !managerShareCommand &&
         (host !== "claude" || nativeWindowsShell || mutatingBash(shellCommand, true))) {
       decision = "deny";
