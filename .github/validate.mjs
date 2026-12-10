@@ -181,6 +181,20 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
     assert.equal(JSON.parse(send(hooks, matcher, coordinator.thread)).hookSpecificOutput.permissionDecisionReason, legacyReason);
     assert.equal(send(hooks, matcher, "unrelated-thread").trim(), "");
   }
+
+  const chiefEvaluator = path.join(path.dirname(evaluator), "chief-routing.mjs");
+  fs.renameSync(chiefEvaluator, chiefEvaluator + ".missing");
+  for (const [hooks, matcher] of installedSends) {
+    assert.equal(JSON.parse(send(hooks, matcher, chief.thread)).hookSpecificOutput.permissionDecisionReason, legacyReason);
+  }
+  compiled.base.routing = { ...compiled.base.routing, chief: { allowed_senders: [coordinator] } };
+  fs.writeFileSync(workers, JSON.stringify(compiled));
+  for (const [hooks, matcher] of installedSends) {
+    const result = JSON.parse(send(hooks, matcher, chief.thread)).hookSpecificOutput;
+    assert.equal(result.permissionDecision, "deny");
+    assert.match(result.permissionDecisionReason, /Could not load or validate installed Chief PM routing/);
+    assert.equal(send(hooks, matcher, "unrelated-thread").trim(), "");
+  }
 }
 
 async function hookUpgrade(tmp, env, release64, release65) {
@@ -382,7 +396,7 @@ if (check === "tests") {
       const files = tarball.files.map((item) => item.path).sort();
       const expected = [
         "LICENSE", "README.md", "README.zh-CN.md", "bin/awb.mjs", "bin/prune.mjs", "package.json",
-        "skills/orchestrate-harnesses/scripts/chief-routing.mjs",
+        "skills/workbench-setup/scripts/chief-routing.mjs",
         "skills/workbench-setup/scripts/cli.mjs",
         "skills/workbench-setup/scripts/escalate.mjs",
         "skills/workbench-setup/scripts/decide.mjs",

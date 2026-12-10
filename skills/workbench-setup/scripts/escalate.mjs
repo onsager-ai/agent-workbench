@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { failoverPrefix, validFailoverReason } from "../../orchestrate-harnesses/scripts/chief-routing.mjs";
+import { failoverPrefix, validFailoverReason } from "./chief-routing.mjs";
 import { workbenchStateDir } from "./cli.mjs";
 
 export const escalateHelp = `Usage: awb escalate --kind <decision|blocker|alert> --summary <text> [options]

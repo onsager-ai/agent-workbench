@@ -13,7 +13,7 @@ import { runOnceCommand, validOneShotJob, validOneShotThermalHosts } from "./run
 import { showLanes } from "./lanes.mjs";
 import { Conflict, homeEnvironment, inspect, isRelativeTo, isSymlink, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, operatorConfigPath, present, readOperatorConfig, runFixedCommand, shellSplit, whichAll, workbenchStateDir } from "./cli.mjs";
 import { runPrune } from "./prune.mjs";
-import { isChiefRoutingEntry, validateChiefRouting } from "../../orchestrate-harnesses/scripts/chief-routing.mjs";
+import { isChiefRoutingEntry, validateChiefRouting } from "./chief-routing.mjs";
 import { escalateHelp, isEscalationAddress, runEscalate } from "./escalate.mjs";
 import { runShare, shareHelp } from "./share.mjs";
 import { composeSourceRules, runRulesTest } from "./rules-test.mjs";

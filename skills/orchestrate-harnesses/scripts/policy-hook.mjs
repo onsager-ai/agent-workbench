@@ -6,7 +6,6 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { chiefFailoverReason, validateChiefRouting } from "./chief-routing.mjs";
 import { denialLane, denialModel } from "./denial-metadata.mjs";
 import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
@@ -3050,40 +3049,47 @@ async function main() {
         chief = policy.chief_pm;
         const environment = explicitSendEnvironment(input) || identity?.[0];
         toChief = targetsInbox(chief, target, environment);
-        if (routing && toChief) {
-          let chiefRouting;
-          try {
-            chiefRouting = validateChiefRouting(routing);
-          } catch {
-            emitPreToolUse("deny", "Invalid installed Chief PM routing. Correct workers.yml and rerun awb install.", RULE.chiefRouting);
+        const couldTargetChief = toChief || (!environment && chief?.thread === target);
+        if (couldTargetChief && routing && ["chief", "failover"].some((key) =>
+          Object.hasOwn(routing, key) && !Array.isArray(routing[key]))) {
+          if (!environment) {
+            emitPreToolUse("deny", "Could not verify the Chief PM destination environment. Send through the Coordinator.", RULE.chiefRouting);
             return;
           }
-          if (chiefRouting) {
-            const nativeCaller = agy ? agyThread : codex
-              ? codexThread ?? await t3Thread(event.session_id, { sessionDriver: "codex" })
-              : await t3Thread(event.session_id, { sessionDriver: "claudeAgent" });
-            const nativeTopLevel = topLevelT3Thread(nativeCaller);
-            if (event.agent_id != null || event.agent_type != null ||
-                nativeCaller?.relationship === "subagent" || caller?.relationship === "subagent" || !nativeTopLevel) {
-              emitPreToolUse("deny", "Direct Chief PM routing requires a verified top-level T3 caller. Send through the Coordinator.", RULE.chiefRouting);
-              return;
-            }
-            if (!mainLoop || workerContext) {
-              emitPreToolUse("deny", "Direct Chief PM routing requires an enrolled Manager main loop. Send through the Coordinator.", RULE.chiefRouting);
-              return;
-            }
-            if (!enrolledSend || !identity || identity[1] !== nativeCaller.threadId ||
-                nativeCaller.threadId !== caller?.threadId) {
-              emitPreToolUse("deny", "Could not verify the enrolled T3 sender and Chief PM address. Send through the Coordinator.", RULE.chiefRouting);
-              return;
-            }
-            const allowed = chiefRouting.senders.some((address) => targetsInbox(address, nativeCaller.threadId, identity[0]));
-            auditFailover = !allowed && chiefRouting.audit && Boolean(chiefFailoverReason(input.message)) &&
-              ["decision-request", "blocked", "alert"].includes(parsed?.fields.kind);
-            if (!allowed && !auditFailover) {
-              emitPreToolUse("deny", "Send this message through the Coordinator. Direct Chief PM delivery requires a configured sender or explicit audited failover.", RULE.chiefRouting);
-              return;
-            }
+          let chiefRouting;
+          let chiefFailoverReason;
+          try {
+            const evaluator = await import("../../workbench-setup/scripts/chief-routing.mjs");
+            chiefRouting = evaluator.validateChiefRouting(routing);
+            chiefFailoverReason = evaluator.chiefFailoverReason;
+          } catch {
+            emitPreToolUse("deny", "Could not load or validate installed Chief PM routing. Check workers.yml and rerun awb install.", RULE.chiefRouting);
+            return;
+          }
+          const nativeCaller = agy ? agyThread : codex
+            ? codexThread ?? await t3Thread(event.session_id, { sessionDriver: "codex" })
+            : await t3Thread(event.session_id, { sessionDriver: "claudeAgent" });
+          const nativeTopLevel = topLevelT3Thread(nativeCaller);
+          if (event.agent_id != null || event.agent_type != null ||
+              nativeCaller?.relationship === "subagent" || caller?.relationship === "subagent" || !nativeTopLevel) {
+            emitPreToolUse("deny", "Direct Chief PM routing requires a verified top-level T3 caller. Send through the Coordinator.", RULE.chiefRouting);
+            return;
+          }
+          if (!mainLoop || workerContext) {
+            emitPreToolUse("deny", "Direct Chief PM routing requires an enrolled Manager main loop. Send through the Coordinator.", RULE.chiefRouting);
+            return;
+          }
+          if (!enrolledSend || !identity || identity[1] !== nativeCaller.threadId ||
+              nativeCaller.threadId !== caller?.threadId) {
+            emitPreToolUse("deny", "Could not verify the enrolled T3 sender and Chief PM address. Send through the Coordinator.", RULE.chiefRouting);
+            return;
+          }
+          const allowed = chiefRouting.senders.some((address) => targetsInbox(address, nativeCaller.threadId, identity[0]));
+          auditFailover = !allowed && chiefRouting.audit && Boolean(chiefFailoverReason(input.message)) &&
+            ["decision-request", "blocked", "alert"].includes(parsed?.fields.kind);
+          if (!allowed && !auditFailover) {
+            emitPreToolUse("deny", "Send this message through the Coordinator. Direct Chief PM delivery requires a configured sender or explicit audited failover.", RULE.chiefRouting);
+            return;
           }
         }
         const coordinator = policy.inbox_intake?.coordinator;

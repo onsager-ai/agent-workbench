@@ -541,6 +541,21 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.equal(auditRows().length, count + 1);
         assert.deepEqual(auditRows().at(-1), { host, rule: "chief-routing-failover", decision: "exception-used", origin: "user", scope: "host" });
       }
+      const environmentFile = path.join(env.T3CODE_HOME, "userdata", "environment-id");
+      fs.renameSync(environmentFile, environmentFile + ".missing");
+      try {
+        const count = auditRows().length;
+        for (const { wrap } of routedTransports) {
+          const unresolved = call(wrap(marked));
+          assert.equal(disposition(unresolved), "deny");
+          assert.match(reason(unresolved), /Could not verify the Chief PM destination environment/);
+          assert.equal(updates(unresolved), undefined);
+          assert.notEqual(disposition(call(wrap({ ...marked, environmentId: "other-env" }))), "deny");
+        }
+        assert.equal(auditRows().length, count);
+      } finally {
+        fs.renameSync(environmentFile + ".missing", environmentFile);
+      }
       routing.failover.audit = false;
       routing.chief.allowed_senders = [{ ...routingCoordinator, environment: "other-env" }];
       fs.writeFileSync(workers, JSON.stringify(bundle));
