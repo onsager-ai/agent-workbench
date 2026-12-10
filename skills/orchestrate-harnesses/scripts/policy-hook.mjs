@@ -462,10 +462,11 @@ function targetsInbox(inbox, thread, environment) {
   return Boolean(inbox && thread === inbox.thread && environment === inbox.environment);
 }
 
-async function resultCheckpointAvailable() {
+async function resultCheckpointFallbackReason() {
   // The hook can also be installed without the setup skill.
   const setup = await import("../../workbench-setup/scripts/rule-dependencies.mjs").catch(() => null);
-  return setup?.ruleToolAvailable("ostrom") ?? false;
+  if (!setup) return "the AWB checkpoint dependency check could not load.";
+  if (!setup.ruleToolAvailable("ostrom")) return "ostrom is unavailable on PATH.";
 }
 
 async function routineIntakeDenial(rules, intakeEnabled, kind) {
@@ -3114,13 +3115,14 @@ async function main() {
       }
       let resultHint;
       if (managerInboxResult) {
-        if (resultCheckpointRoute === "ostrom" && await resultCheckpointAvailable()) {
+        const fallbackReason = resultCheckpointRoute === "ostrom"
+          ? await resultCheckpointFallbackReason()
+          : "checkpoint routing is off.";
+        if (!fallbackReason) {
           emitPreToolUse("deny", CHECKPOINT_INBOX_REASON, RULE.chiefInbox);
           return;
         }
-        resultHint = resultCheckpointRoute === "ostrom"
-          ? "Using the inbox for this result because ostrom is unavailable on PATH."
-          : "Using the inbox for this result because checkpoint routing is off.";
+        resultHint = `Using the inbox for this result because ${fallbackReason}`;
       }
       const sendAdvisory = [resultHint, advisory].filter(Boolean).join(" ");
       const defaultRequest = mainLoop && !workerContext && target &&
