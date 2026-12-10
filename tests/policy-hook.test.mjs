@@ -1088,9 +1088,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   const checkpointWithComma = `ostrom checkpoint add --owner-line '${checkpointOwnerLine}'`;
   const posixCheckpointAdds = [
     'ostrom checkpoint add --lane example-ops --kind status --summary "Review complete: two items (checked), next review pending."',
-    'ostrom checkpoint add --kind status --summary "Short status update"',
+    'ostrom checkpoint add --kind status --ref record-id --summary "Updated 2 checks for docs/readme"',
+    'ostrom checkpoint add --kind status --summary "Updated 2 run-notes."',
+    "ostrom checkpoint add --kind status --summary 'Updated 2 run-notes; see docs/readme'",
     'ostrom checkpoint add --lane example-ops --kind status --summary "Short status update" --owner-line "Short owner update"',
   ];
+  const doubleQuotedCheckpointAdd = posixCheckpointAdds.at(-1);
   const rejectedCheckpointCommands = [
     "ostrom checkpoint list && pwd",
     "ostrom checkpoint list | cat",
@@ -1105,10 +1108,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     "ostrom checkpoint list 2>&1",
     'ostrom checkpoint add example-ops status "Review complete (two items), next review pending."',
     "ostrom checkpoint add example-ops status 'Weekly status'",
-    `${posixCheckpointAdds[2]} --limit 10`,
-    `${posixCheckpointAdds[2]} --config-file settings.json`,
-    `${posixCheckpointAdds[2]} >out`,
-    `${posixCheckpointAdds[2]} && pwd`,
+    `${doubleQuotedCheckpointAdd} --limit 10`,
+    `${doubleQuotedCheckpointAdd} --config-file settings.json`,
+    `${doubleQuotedCheckpointAdd} >out`,
+    `${doubleQuotedCheckpointAdd}; pwd`,
+    `${doubleQuotedCheckpointAdd} && pwd`,
+    "ostrom checkpoint add --help",
     'ostrom checkpoint add --kind status --summary "$(date)"',
     'ostrom checkpoint add --kind status --summary "Weekly status" --owner-line "$OWNER"',
     "ostrom checkpoint add --kind status --summary 'Use ; and | as text'",
@@ -5373,15 +5378,15 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         `${checkpointWithComma} --owner-line second`,
         `ostrom checkpoint add --owner-line=first --owner-line '${checkpointOwnerLine}'`,
         `${checkpointWithComma} --ref 'example, weekly'`,
-        "ostrom checkpoint add --summary 'Weekly; status' --owner-line Status",
+        "ostrom checkpoint add --summary 'Weekly | status' --owner-line Status",
         "ostrom checkpoint add --owner-line-file 'Tolmap, weekly'",
         "ostrom checkpoint list --owner-line 'Tolmap, weekly'",
       ]) deny(command);
       deny(checkpointWithComma, { shell: "/bin/bash" });
       deny(checkpointWithComma, { login: false });
       deny(checkpointWithComma, { command: "pwd" });
-      deny(posixCheckpointAdds[2], { shell: "/bin/bash" });
-      deny(posixCheckpointAdds[2], { login: true });
+      deny(doubleQuotedCheckpointAdd, { shell: "/bin/bash" });
+      deny(doubleQuotedCheckpointAdd, { login: true });
     });
 
     test("Codex PowerShell and Windows exec_command allow only literal Manager checkpoints", () => {

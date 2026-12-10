@@ -141,7 +141,7 @@ Use flags for checkpoint writes. `--kind` and `--summary` are required, and `--l
 ostrom checkpoint add --kind status --summary 'Short status update' --owner-line 'Short owner update'
 ```
 
-With default POSIX shell and login settings, `--summary` and `--owner-line` also accept separate double-quoted values. Quoted summaries may include commas and parentheses. An owner line containing commas must be single-quoted and immediately follow a separate `--owner-line` flag, which must appear exactly once. Windows shells use the original literal character set and quoting rules.
+With default POSIX shell and login settings, `--summary` and `--owner-line` also accept separate double-quoted values. Quoted summaries may include commas, parentheses, and semicolons. An owner line containing commas must be single-quoted and immediately follow a separate `--owner-line` flag, which must appear exactly once. Windows shells use the original literal character set and quoting rules.
 
 Base `policy.inbox_intake` is off when absent or `false`. Set `policy.inbox_intake: {coordinator: {environment: example-env, thread: example-coordinator}}` in the base private `workers.yml` to enable it alongside a distinct `policy.chief_pm` address. The setting belongs in the base policy.
 

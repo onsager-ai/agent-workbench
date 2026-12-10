@@ -2318,9 +2318,9 @@ const CHECKPOINT_ADD_COMMON = String.raw`(?:[ \t]+(?:--json|--(?:lane|kind|evide
 const CHECKPOINT_ADD_LITERAL = new RegExp(CHECKPOINT_ADD_PREFIX +
   String.raw`(?:${CHECKPOINT_ADD_COMMON}|[ \t]+--(?:summary|owner-line)${checkpointValue()})*` + CHECKPOINT_ADD_SUFFIX, "u");
 
-// Commas and parentheses are literal inside a quoted summary. Keep every
+// Commas, parentheses and semicolons are literal inside a quoted summary. Keep every
 // unquoted word and the other flags within the original character set.
-const POSIX_SUMMARY_CHAR = String.raw`(?:${MANAGER_LITERAL_CHAR}|[ ,()])`;
+const POSIX_SUMMARY_CHAR = String.raw`(?:${MANAGER_LITERAL_CHAR}|[ ,();])`;
 const POSIX_SUMMARY_VALUE = checkpointValue(POSIX_SUMMARY_CHAR, true);
 const POSIX_OWNER_VALUE = checkpointValue(undefined, true);
 const CHECKPOINT_POSIX_ARG = String.raw`(?:${CHECKPOINT_ADD_COMMON}|[ \t]+--summary${POSIX_SUMMARY_VALUE})`;
