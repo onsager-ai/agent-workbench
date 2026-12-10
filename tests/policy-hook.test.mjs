@@ -180,7 +180,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     fs.writeFileSync(workers, JSON.stringify(bundle));
   }
 
-  function mapT3Sessions(home, thread, lineage, sessions, driver, ownerNodeId = null) {
+  function mapT3Sessions(home, thread, lineage, sessions, driver, ownerNodeId = null, threadDetails = {}) {
     const file = path.join(home, "userdata/statev2.sqlite");
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const db = new DatabaseSync(file);
@@ -191,7 +191,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           thread_id TEXT NOT NULL, driver TEXT NOT NULL, owner_node_id TEXT, payload_json TEXT NOT NULL
         );
       `);
-      db.prepare("INSERT OR IGNORE INTO orchestration_v2_projection_threads VALUES (?, ?)").run(thread, JSON.stringify({ lineage }));
+      db.prepare("INSERT OR IGNORE INTO orchestration_v2_projection_threads VALUES (?, ?)").run(thread, JSON.stringify({ lineage, ...threadDetails }));
       const insert = db.prepare("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)");
       for (const nativeId of sessions) insert.run(thread, driver, ownerNodeId, JSON.stringify({ nativeThreadRef: { nativeId } }));
     } finally {
@@ -5044,6 +5044,49 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       prompt("native-child", APPROVED);
       assert.ok(!fs.existsSync(stateFile("native-child")));
       assert.equal(patch("native-child"), null);
+    });
+
+    test("Codex uses app-owned T3 child lineage and tier without a Worker prompt marker", () => {
+      const parent = "mcp:launch:example-parent";
+      const writer = "thread:delegated-task:writer";
+      const reader = "thread:delegated-task:reader";
+      const tiers = bundle.profiles.codex.tiers;
+      Object.assign(tiers.luna, { provider: "codex", access: "write" });
+      Object.assign(tiers.sol, { provider: "codex", access: "read-only" });
+      fs.writeFileSync(workers, JSON.stringify(bundle));
+
+      mapCodexSessions(parent, { relationshipToParent: null }, ["ambiguous"]);
+      const lineage = { relationshipToParent: "subagent", parentThreadId: parent };
+      mapT3Sessions(t3Home(), writer, lineage, ["writer", "ambiguous"], "codex", null, {
+        providerInstanceId: "codex", modelSelection: { model: tiers.luna.model },
+      });
+      mapT3Sessions(t3Home(), reader, lineage, ["reader"], "codex", null, {
+        providerInstanceId: "codex", modelSelection: { model: tiers.sol.model },
+      });
+      mapCodexSessions(writer, lineage, ["node-owned"], "native-subagent-node");
+
+      // Even an accidental session enrolment cannot make the verified child a Manager.
+      writeEnrolment({ sessions: ["writer"], threads: [parent, writer, reader] });
+      prompt("writer", "Edit the assigned file.");
+      prompt("reader", "Review the assigned file.");
+      assert.equal(fs.existsSync(stateFile("writer")), false);
+      assert.equal(fs.existsSync(stateFile("reader")), false);
+      assert.equal(patch("writer"), null);
+      assert.match(patch("reader")?.permissionDecisionReason, readOnlyDenial);
+
+      const automation = { cmd: "crontab -e" };
+      assert.match(tool("writer", "exec_command", automation)?.permissionDecisionReason, /Workers cannot create automation/);
+      assert.equal(denialEntries().at(-1).role, "worker");
+
+      const watch = { repository: "org/project", number: 1 };
+      const tool_name = "mcp__t3_code__watch_pull_request";
+      assert.match(tool("writer", tool_name, watch)?.permissionDecisionReason, /Workers cannot create automation/);
+      for (const session of ["standalone", "ambiguous", "node-owned"]) {
+        prompt(session, "Role: Worker\nEdit the assigned file.");
+        const output = event("PreToolUse", session, { tool_name, tool_input: watch }, { T3CODE_THREAD_ID: writer });
+        assert.match(output?.permissionDecisionReason, /ambiguous automation creation is denied/);
+        assert.equal(denialEntries().at(-1).role, "unknown");
+      }
     });
 
     test("Codex thread enrolment rejects a native ID shared by a parent and child", () => {
