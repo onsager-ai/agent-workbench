@@ -5399,16 +5399,18 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           assert.equal(shell(command), null, command);
         }
         prompt("manager", APPROVED);
+        const quotedSummary = 'ostrom checkpoint add --kind status --summary "Weekly status"';
+        if (!nativeWindows) assert.equal(shell(quotedSummary), null, quotedSummary);
         for (const command of [
           String.raw`& 'C:\Program Files\Ostrom\ostrom.exe' checkpoint list`,
           'cmd.exe /c "ostrom checkpoint list"',
           'powershell.exe -Command "ostrom checkpoint list"',
           'ostrom checkpoint list | Out-Host',
-          'ostrom checkpoint add --kind status --summary "Weekly status"',
+          ...(nativeWindows ? [quotedSummary] : []),
           "ostrom.exe checkpoint list",
           "ostrom checkpoint add --kind status --summary '%USERPROFILE%'",
         ]) {
-          assert.equal(shell(command).permissionDecision, "deny", command);
+          assert.equal(shell(command)?.permissionDecision, "deny", command);
           assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint", command);
         }
         if (nativeWindows) {
