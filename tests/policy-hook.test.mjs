@@ -475,8 +475,10 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           assert.deepEqual(queued, expected({ ...args, mode: "queue", message }));
         }
 
+        const acknowledgment = "Lane update.\n\n-- WB_MSG kind=ack";
         for (const message of [
-          ...["status", "eta", "progress", "ack"].map((kind) => `Lane update.\n\n-- WB_MSG kind=${kind}`),
+          ...["status", "eta", "progress"].map((kind) => `Lane update.\n\n-- WB_MSG kind=${kind}`),
+          acknowledgment,
           forecast.message,
           `${routineStatus}\nFurther details.`,
           `Lane update.\n-- WB_MSG kind=alert\n-- WB_MSG kind=progress`,
@@ -484,7 +486,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           for (const args of [input, toCoordinator]) {
             const routine = call(wrap({ ...args, mode: "queue", message }));
             assert.equal(disposition(routine), "deny");
-            assert.match(reason(routine), /in your Ostrom lane record/);
+            assert.match(reason(routine), message === acknowledgment ? /ostrom checkpoint add/ : /in your Ostrom lane record/);
             assert.equal(updates(routine), undefined);
           }
         }
@@ -661,12 +663,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const status = "Routine status.\n\n-- WB_MSG kind=status";
     assert.match(call(status).updatedInput.message, /kind=status/);
     configureChief({ environment: "env-1", thread: "chief-thread" });
-    for (const kind of ["decision-request", "blocked", "alert"]) {
+    for (const kind of ["decision-request", "blocked", "alert", "decision"]) {
       const result = call(`Important item.\n\n-- WB_MSG kind=${kind}`);
       assert.equal(result.updatedInput.mode, "queue");
       assert.match(result.updatedInput.message, new RegExp(`kind=${kind}`));
     }
-    for (const message of [status, "Digest without a footer.", "Digest.\n-- WB_MSG kind=decision",
+    for (const message of [status, "Digest without a footer.",
       `Routine status.\n\n-- WB_MSG kind=status re=${sampleMessageRef("a0000001", "1")}`,
       "ETA: 2026-12-04T14:00Z\n\n-- WB_MSG kind=status",
       "Ambiguous.\n-- WB_MSG kind=alert kind=status", "Digest.\n-- WB_MSG kind=alert\nFurther status.",
@@ -702,7 +704,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       }
     }
     assert.match(call(chief, null).permissionDecisionReason, /in Ostrom or your own thread/);
-    assert.notEqual(call(coordinator, null).permissionDecision, "deny",
+    assert.equal(call(coordinator, null), null,
       "coordinator's missing-footer behavior stays unchanged");
     assert.ok(call(chief, "result", { environmentId: "other-env" }).updatedInput,
       "environment mismatch leaves the destination outside the inbox rule");
