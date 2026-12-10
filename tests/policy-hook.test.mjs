@@ -203,7 +203,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   const sendPeer = "manager-peer";
   const sendParent = "manager-parent";
   const sendInput = (threadId, mode) => ({
-    threadId, ...(mode === undefined ? {} : { mode }), message: "Finished.\n\n-- WB_MSG kind=alert",
+    threadId, ...(mode === undefined ? {} : { mode }), message: "Finished.\n\n-- WB_MSG kind=alert re=none",
   });
 
   function assertSendAllowed(result, mode) {
@@ -241,13 +241,13 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       fs.writeFileSync(path.join(enrolment, "codex-managers.json"), JSON.stringify({ sessions: ["manager-session"] }));
 
       const call = ([name, args], thread = manager, hook_event_name = "PreToolUse", nativeWorker = thread === worker,
-        config = workers) => {
+        config = workers, launchThread = thread) => {
         const payload = host === "antigravity" ? { toolCall: { name, args }, lastUserInput: "Review the result." } : {
           hook_event_name, session_id: thread === manager ? "manager-session" : "worker-session", turn_id: "example-turn",
           tool_name: name, tool_input: args, ...(nativeWorker && { agent_id: "native-worker" }),
         };
         const result = run(JSON.stringify(payload), {
-          env: { ...env, T3CODE_THREAD_ID: thread }, args: ["--workers", config, "--host", host],
+          env: { ...env, T3CODE_THREAD_ID: launchThread }, args: ["--workers", config, "--host", host],
         });
         const output = result.stdout ? JSON.parse(result.stdout) : {};
         return host === "antigravity" ? output : output.hookSpecificOutput ?? {};
@@ -255,6 +255,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       if (host !== "antigravity") call([undefined, undefined], manager, "UserPromptSubmit");
       const direct = (input) => [prefix + "t3_thread_send", input];
       const dispatch = (input, name = " t3_thread_send ") => [prefix + "tool_call", { name, arguments: input }];
+      const enrolled = host !== "claude";
       const updates = (result) => result.overwrite ?? result.updatedInput;
       const disposition = (result) => result.decision ?? result.permissionDecision;
       const reason = (result) => result.reason ?? result.permissionDecisionReason;
@@ -268,9 +269,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.match(fields.message, new RegExp(`^Finished.\\n\\n-- WB_MSG from=env-1/${thread} kind=review sent=\\S+ id=${thread.slice(-8)}:[1-9]\\d* re=${referral} eta=2026-12-04T13:15Z$`));
         return fields.message;
       };
+      const receipt = (message) => enrolled ? { clientRequestId: / id=(\S+)/.exec(message)[1] } : {};
       const directUpdate = updates(call(direct(input)));
       stamped(directUpdate, manager);
-      assert.deepEqual(directUpdate, host === "antigravity" ? { message: directUpdate.message } : { ...input, message: directUpdate.message });
+      assert.deepEqual(directUpdate, {
+        ...(host === "antigravity" ? {} : input), message: directUpdate.message, ...receipt(directUpdate.message),
+      });
 
       const lazy = (tool, args, ServerName = "t3-code") => ["call_mcp_tool", { ServerName, ToolName: tool, Arguments: args }];
       const transports = [{
@@ -291,9 +295,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       for (const { wrap, nested, expected } of transports) {
         const changed = updates(call(wrap(input)));
         const message = stamped(nested(changed), manager);
-        assert.deepEqual(changed, expected({ ...input, message }));
+        assert.deepEqual(changed, expected({ ...input, message, ...receipt(message) }));
 
-        const routine = call(wrap({ ...input, message: "Routine update.\n\n-- WB_MSG kind=status" }));
+        const routine = call(wrap({ ...input, message: "Routine update.\n\n-- WB_MSG kind=status re=none" }));
         assert.equal(disposition(routine), "deny");
         assert.match(reason(routine), /Chief PM requires/);
         const workerSteer = call(wrap({ ...input, threadId: manager }), worker);
@@ -303,7 +307,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         const workerMessage = stamped(nested(workerQueue), worker);
         assert.deepEqual(workerQueue, expected({ ...input, threadId: manager, mode: "queue", message: workerMessage }));
 
-        const planToChief = call(wrap({ ...input, message: "Committed delivery.\n\n-- WB_MSG kind=plan eta=2026-12-09T14:30Z" }));
+        const planToChief = call(wrap({ ...input, message: "Committed delivery.\n\n-- WB_MSG kind=plan re=none eta=2026-12-09T14:30Z" }));
         assert.equal(disposition(planToChief), "deny");
         assert.match(reason(planToChief), /Chief PM requires/);
         const peerPlan = call(wrap({ ...input, threadId: sendPeer,
@@ -315,16 +319,67 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
 
       const coordinator = { environment: "coordinator-env", thread: "coordinator-thread" };
       const toCoordinator = { ...input, threadId: coordinator.thread, environmentId: coordinator.environment };
-      const routineStatus = "Lane update.\n\n-- WB_MSG kind=status";
+      const routineStatus = "Lane update.\n\n-- WB_MSG kind=status re=none";
       const { environmentId: omitted, ...localChief } = input;
       const forecast = { ...localChief, message: `Forecast. ETA: 2026-12-04T13:15Z\n\n-- WB_MSG kind=status re=${referral}` };
       const prose = "Status and ETA are available in Ostrom.";
-      const request = "Please check the delivery window.\n\n-- WB_MSG kind=request";
+      const request = "Please check the delivery window.\n\n-- WB_MSG kind=request re=none";
+      const directOverwrite = ({ message, mode, clientRequestId }) => ({
+        message, ...(mode === undefined ? {} : { mode }),
+        ...(clientRequestId === / id=(\S+)/.exec(message)?.[1] && clientRequestId ? { clientRequestId } : {}),
+      });
       const directTransport = {
         wrap: direct, nested: (update) => update,
-        expected: (args) => host === "antigravity" ? { message: args.message, mode: args.mode } : args,
+        expected: (args) => host === "antigravity" ? directOverwrite(args) : args,
       };
       const allTransports = [directTransport, ...transports];
+
+      if (enrolled) {
+        const arbitrary = { ...input, threadId: "unregistered-target", environmentId: "other-environment" };
+        const launchThread = host === "codex" ? "stale-launch-thread" : manager;
+        const directAlias = {
+          ...directTransport,
+          wrap: (args) => ["mcp__t3_code_direct__t3_thread_send", args],
+        };
+        for (const { wrap, nested } of [...allTransports, ...(host === "codex" ? [directAlias] : [])]) {
+          const counter = counterPath(manager);
+          const next = Number(fs.readFileSync(counter, "utf8")) + 1;
+          for (const [index, reference, authoredId, requestId] of [
+            [next, "none", "draft:41", { retry: true }],
+            [next + 1, "prior:42", sampleMessageRef(manager.slice(-8), next + 1), sampleMessageRef(manager.slice(-8), next + 1)],
+          ]) {
+            const args = { ...arbitrary, clientRequestId: requestId, message: `Finished.\n\n-- WB_MSG from=wrong/actor kind=review id=${authoredId} re=${reference}` };
+            const update = nested(updates(call(wrap(args), manager, "PreToolUse", false, workers, launchThread)));
+            const id = sampleMessageRef(manager.slice(-8), index);
+            assert.equal(update.clientRequestId, id);
+            assert.match(update.message, new RegExp(`^Finished.\\n\\n-- WB_MSG from=env-1/${manager} kind=review sent=\\S+ id=${id} re=${reference}$`));
+            assert.equal(Number(fs.readFileSync(counter, "utf8")), index);
+          }
+
+          const footer = "-- WB_MSG kind=request re=none";
+          for (const [message, diagnostic] of [
+            ["Finished.", /exactly one final WB_MSG footer/],
+            [`Finished.\n${footer}\nMore.`, /exactly one final WB_MSG footer/],
+            [`Finished.\n  ${footer}\n${footer}`, /exactly one final WB_MSG footer/],
+            ["Finished.\n-- WB_MSG: kind=request re=none", /Malformed WB_MSG footer/],
+            [`Finished.\n${footer} garbage`, /Malformed WB_MSG footer/],
+            ["Finished.\n-- WB_MSG re=none", /one defined kind/],
+            ["Finished.\n-- WB_MSG kind=other re=none", /one defined kind/],
+            [`Finished.\n${footer} kind=`, /duplicate kind/],
+            ["Finished.\n-- WB_MSG kind=request", /requires re=none/],
+            [`Finished.\n${footer} re=`, /duplicate re/],
+            ["Finished.\n-- WB_MSG kind=request re=", /Invalid WB_MSG re=""/],
+            ["Finished.\n-- WB_MSG kind=request re=loose:0", /Invalid WB_MSG re="loose:0"/],
+            [`Finished.\n-- WB_MSG kind=request re=bad\x1b${"x".repeat(80)}`, /Invalid WB_MSG re="bad\\u001b.{60}"…/],
+          ]) {
+            const result = call(wrap({ ...arbitrary, message }));
+            assert.equal(disposition(result), "deny");
+            assert.match(reason(result), diagnostic);
+            assert.equal(updates(result), undefined);
+          }
+          assert.equal(Number(fs.readFileSync(counter, "utf8")), next + 1);
+        }
+      }
 
       const legacyConfig = path.join(directory, "legacy-workers.json");
       const witnessConfig = path.join(directory, "witness-workers.json");
@@ -335,7 +390,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const admissionReason = "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, or kind=result with re in Chief PM's WB_MSG ID format. Record routine status and heartbeats in Ostrom or your own thread.";
       const snapshot = (result) => JSON.parse(JSON.stringify({ ...result,
         rule: disposition(result) === "deny" ? denialEntries(env.AGENT_WORKBENCH_STATE_HOME).at(-1)?.rule : undefined,
-      }, (key, value) => key === "message" ? value.replace(/ sent=\S+ id=\S+/g, " sent=<time> id=<stamp>") : value));
+      }, (key, value) => key === "message" ? value.replace(/ sent=\S+ id=\S+/g, " sent=<time> id=<stamp>") :
+        key === "clientRequestId" && enrolled ? "<stamp>" : value));
 
       configureChief(sendChief, [manager], { coordinator });
       const witness = structuredClone(bundle);
@@ -354,20 +410,23 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         fs.writeFileSync(legacyConfig, JSON.stringify(legacy));
         const cases = setting ? [
           ...[input, toCoordinator].flatMap((target) => ["status", "eta", "progress", "ack"].map((kind) => ({
-            args: { ...target, mode: "queue", message: `Lane update.\n\n-- WB_MSG kind=${kind}` },
+            args: { ...target, mode: "queue", message: `Lane update.\n\n-- WB_MSG kind=${kind} re=none` },
             expectedReason: kind === "ack"
               ? "Record routine results and acknowledgments with `ostrom checkpoint add`."
               : routineReason,
             rule: "chief-inbox",
           }))),
           { args: { ...input, mode: "queue", message: `${routineStatus}\nFurther details.` },
-            expectedReason: routineReason, rule: "chief-inbox" },
+            expectedReason: enrolled ? "Add exactly one final WB_MSG footer after the message body." : routineReason,
+            rule: enrolled ? "wb-msg-footer" : "chief-inbox" },
           { args: { ...input, message: routineStatus }, actor: worker, nativeWorker: host !== "claude",
             expectedReason: workerModeReason, rule: "worker-send-mode" },
           { args: { ...input, mode: "queue", message: routineStatus },
             actor: host === "claude" ? worker : manager, nativeWorker: false, expectedReason: routineReason, rule: "chief-inbox" },
           { args: { ...input, mode: "queue", message: prose },
-            actor: host === "claude" ? worker : manager, nativeWorker: false, expectedReason: admissionReason, rule: "chief-inbox" },
+            actor: host === "claude" ? worker : manager, nativeWorker: false,
+            expectedReason: enrolled ? "Add exactly one final WB_MSG footer after the message body." : admissionReason,
+            rule: enrolled ? "wb-msg-footer" : "chief-inbox" },
           ...[input, toCoordinator].map((target) => ({ args: { ...target, environmentId: "other-env", message: routineStatus },
             mode: "steer" })),
           { args: input, mode: "queue" },
@@ -388,9 +447,10 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
             } else {
               assert.notEqual(disposition(candidate), "deny", label);
               const update = updates(candidate);
-              const expected = { ...args, mode, message: transport.nested(update).message };
+              const message = transport.nested(update).message;
+              const expected = { ...args, mode, message, ...receipt(message) };
               assert.deepEqual(update, transport === directTransport && host === "antigravity" && mode === args.mode
-                ? { message: expected.message } : transport.expected(expected), label);
+                ? directOverwrite({ ...expected, mode: undefined }) : transport.expected(expected), label);
             }
           }
         }
@@ -449,7 +509,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       }
       const offDirectTransport = {
         ...directTransport,
-        expected: (args) => host === "antigravity" ? { message: args.message } : args,
+        expected: (args) => host === "antigravity" ? directOverwrite({ ...args, mode: undefined }) : args,
       };
       for (const transport of [offDirectTransport, ...transports]) assertWorkerQueueContract(transport);
 
@@ -472,12 +532,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         for (const args of [input, toCoordinator]) {
           const queued = updates(call(wrap(args)));
           const message = stamped(nested(queued), manager);
-          assert.deepEqual(queued, expected({ ...args, mode: "queue", message }));
+          assert.deepEqual(queued, expected({ ...args, mode: "queue", message, ...receipt(message) }));
         }
 
-        const acknowledgment = "Lane update.\n\n-- WB_MSG kind=ack";
+        const acknowledgment = "Lane update.\n\n-- WB_MSG kind=ack re=none";
         for (const message of [
-          ...["status", "eta", "progress"].map((kind) => `Lane update.\n\n-- WB_MSG kind=${kind}`),
+          ...["status", "eta", "progress"].map((kind) => `Lane update.\n\n-- WB_MSG kind=${kind} re=none`),
           acknowledgment,
           forecast.message,
           `${routineStatus}\nFurther details.`,
@@ -486,7 +546,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           for (const args of [input, toCoordinator]) {
             const routine = call(wrap({ ...args, mode: "queue", message }));
             assert.equal(disposition(routine), "deny");
-            assert.match(reason(routine), message === acknowledgment ? /ostrom checkpoint add/ : /in your Ostrom lane record/);
+            assert.match(reason(routine), message === acknowledgment ? /ostrom checkpoint add/ :
+              enrolled && message.split("\n").filter(Boolean).length > 2
+              ? /exactly one final WB_MSG footer/ : /in your Ostrom lane record/);
             assert.equal(updates(routine), undefined);
           }
         }
@@ -507,14 +569,14 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.equal(disposition(invalidMode), "deny");
         assert.equal(updates(invalidMode), undefined);
 
-        const unfooted = updates(call(wrap({ ...toCoordinator, message: prose })));
-        assert.deepEqual(unfooted, host === "antigravity" && wrap === direct ? { mode: "queue" } :
-          expected({ ...toCoordinator, mode: "queue", message: prose }));
+        const unfooted = call(wrap({ ...toCoordinator, message: prose }));
+        if (enrolled) assert.match(reason(unfooted), /exactly one final WB_MSG footer/);
+        else assert.deepEqual(updates(unfooted), expected({ ...toCoordinator, mode: "queue", message: prose }));
 
         for (const message of [prose, request]) {
           const blocked = call(wrap({ ...input, mode: "queue", message }));
           assert.equal(disposition(blocked), "deny");
-          assert.match(reason(blocked), /Chief PM requires/);
+          assert.match(reason(blocked), enrolled && message === prose ? /exactly one final WB_MSG footer/ : /Chief PM requires/);
           assert.doesNotMatch(reason(blocked), /kind=status/);
           assert.equal(updates(blocked), undefined);
         }
@@ -523,7 +585,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         const escalatedMessage = nested(escalated).message;
         assert.equal(escalatedMessage.split("\n").slice(0, -1).join("\n"), escalation.split("\n").slice(0, -1).join("\n"));
         assert.match(escalatedMessage, new RegExp(`\\n-- WB_MSG from=env-1/${manager} kind=blocked .* re=${referral}$`));
-        assert.deepEqual(escalated, expected({ ...input, ...target, mode: "queue", message: escalatedMessage }));
+        assert.deepEqual(escalated, expected({ ...input, ...target, mode: "queue", message: escalatedMessage, ...receipt(escalatedMessage) }));
       }
 
       if (!windows) {
@@ -547,7 +609,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           const payload = ["awb-wb-msg/v1", args.environmentId ?? "env-1", args.threadId,
             message.slice(0, message.lastIndexOf(" sig="))].join("\n");
           assert.equal(verify(null, Buffer.from(payload), publicKey, Buffer.from(signature[2], "base64url")), true);
-          assert.deepEqual(update, expected({ ...args, mode, message }));
+          assert.deepEqual(update, expected({ ...args, mode, message, ...receipt(message) }));
           return message;
         };
         configureChief(sendChief, [manager]);
@@ -574,8 +636,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       configureChief(sendChief, [manager, coordinator.thread], { coordinator });
       const enrolledCoordinator = { ...toCoordinator, environmentId: "other-env", message: prose };
       assert.match(reason(call(dispatch(enrolledCoordinator), worker)), /Retry with mode: "queue"/);
-      const defaultRequest = updates(call(dispatch({ ...toCoordinator, message: prose })));
-      assert.match(defaultRequest.arguments.message, /kind=request/);
+      const defaultRequest = call(dispatch({ ...toCoordinator, message: prose }));
+      if (enrolled) assert.match(reason(defaultRequest), /exactly one final WB_MSG footer/);
+      else assert.match(updates(defaultRequest).arguments.message, /kind=request/);
 
       const counter = counterPath(worker);
       fs.writeFileSync(counter, "invalid counter\n");
@@ -3974,7 +4037,10 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const read = { name: "view_file", args: { AbsolutePath: "/workspace/file.mjs" } };
       const prompt = { lastUserInput: "Review this." };
       for (let i = 0; i < 8; i++) assert.deepEqual(antigravity(read, env, prompt), { decision: "allow" });
-      assert.deepEqual(antigravity(call("t3_thread_send"), env, prompt), { decision: "allow" });
+      fs.writeFileSync(path.join(env.T3CODE_HOME, "userdata/environment-id"), "env-1\n");
+      const sent = antigravity(call("t3_thread_send", sendInput("any-target", "queue")), env, prompt);
+      assert.equal(sent.decision, "allow");
+      assert.equal(sent.overwrite.clientRequestId, / id=(\S+)/.exec(sent.overwrite.message)[1]);
       const ninth = antigravity(read, env, prompt);
       assert.equal(ninth.decision, "deny");
       assert.match(ninth.reason, /The ninth counted work call \(view_file\)/);
@@ -4024,12 +4090,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       fs.writeFileSync(path.join(env.T3CODE_HOME, "userdata/environment-id"), "local-env\n");
       const sendToChief = (kind) => antigravity(call("t3_thread_send", {
         environmentId: "chief-env", threadId: "chief-thread", mode: "queue",
-        message: `Lane update.\n\n-- WB_MSG kind=${kind}`,
+        message: `Lane update.\n\n-- WB_MSG kind=${kind} re=none`,
       }), env);
       assert.equal(sendToChief("status").decision, "deny");
       const alert = sendToChief("alert");
       assert.equal(alert.decision, "allow");
-      assert.deepEqual(Object.keys(alert.overwrite), ["message"]);
+      assert.deepEqual(Object.keys(alert.overwrite), ["message", "clientRequestId"]);
       assert.match(alert.overwrite.message, /kind=alert/);
     });
 
@@ -5792,6 +5858,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const fork = { ...lineage, relationshipToParent: "fork" };
       mapCodexSessions("codex-brief", fork, ["brief-worker"]);
       mapCodexSessions("codex-exec", fork, []);
+      mapCodexSessions("codex-manager", { relationshipToParent: null }, ["manager"]);
       enrol("manager", "brief-worker");
       prompt("manager");
       prompt("brief-worker", "Role: Worker\nRun the assigned task.");
@@ -5808,11 +5875,13 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       }
       const manager = sendTool("manager", "mcp__t3_code_direct__t3_thread_send", "codex-manager");
       for (const mode of [undefined, "auto", "steer"]) assertSendAllowed(manager(sendInput(sendPeer, mode)), mode);
-      const defaulted = manager({ threadId: sendPeer, message: "Please review this decision." });
-      assert.match(defaulted.updatedInput.message,
-        /^Please review this decision\.\n\n-- WB_MSG from=env-1\/codex-manager kind=request sent=\d{4}-\d\d-\d\dT\d\d:\d\dZ id=-manager:\d+ re=none$/);
-      const unrelated = manager({ threadId: "unregistered-target", message: "Plain message." });
-      assert.equal(unrelated?.updatedInput, undefined);
+      for (const target of [sendPeer, "unregistered-target"]) {
+        assert.match(manager({ threadId: target, message: "Please review this decision." }).permissionDecisionReason,
+          /exactly one final WB_MSG footer/);
+      }
+      enrol("manager", "brief-worker", "standalone");
+      const unmapped = sendTool("standalone", "mcp__t3_code_direct__t3_thread_send", "stale-launch-thread");
+      assert.match(unmapped(sendInput("any-target", "queue")).permissionDecisionReason, /native T3 sender identity/);
       const workerWithoutFooter = workers[0]({ threadId: sendPeer, mode: "queue", message: "Please review this." });
       assert.equal(workerWithoutFooter?.updatedInput, undefined);
       configureChief(sendChief, []);
@@ -5864,16 +5933,19 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       mapCodexSessions(thread, { relationshipToParent: null }, [session]);
       writeEnrolment({ threads: [thread] });
       prompt(session, "Run the registered Infra status check.");
+      fs.writeFileSync(path.join(t3Home(), "userdata/environment-id"), "local-env\n");
       for (const sendTool of ["mcp__t3_code__t3_thread_send", "mcp__t3_code_direct__t3_thread_send", "t3_thread_send"]) {
         const input = { environmentId: "chief-env", threadId: "chief-thread", mode: "queue" };
-        const status = { ...input, message: "Scheduled heartbeat.\n\n-- WB_MSG kind=status" };
+        const status = { ...input, message: "Scheduled heartbeat.\n\n-- WB_MSG kind=status re=none" };
         assert.match(tool(session, sendTool, status).permissionDecisionReason, /Ostrom/);
         assert.equal(tool("unmapped-session", sendTool, status), null);
-        assert.equal(tool(session, sendTool, { ...input, message: "Service down.\n\n-- WB_MSG kind=alert" }), null);
+        const alert = tool(session, sendTool, { ...input, message: "Service down.\n\n-- WB_MSG kind=alert re=none" });
+        assert.match(alert.updatedInput.message, /from=local-env\/scheduled-thread/);
+        assert.equal(alert.updatedInput.clientRequestId, / id=(\S+)/.exec(alert.updatedInput.message)[1]);
       }
       fs.writeFileSync(path.join(t3Home(), "userdata/environment-id"), "chief-env\n");
       assert.match(tool(session, "mcp__t3_code__t3_thread_send", { threadId: "chief-thread",
-        message: "Scheduled heartbeat.\n\n-- WB_MSG kind=status" }).permissionDecisionReason, /Ostrom/);
+        message: "Scheduled heartbeat.\n\n-- WB_MSG kind=status re=none" }).permissionDecisionReason, /Ostrom/);
     });
 
     test("delegate_task requires a model under the sanitized name", () => {

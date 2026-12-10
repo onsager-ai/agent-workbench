@@ -44,7 +44,7 @@ const RULE = {
   unknownAutomation: "unknown-automation", oneShotJob: "one-shot-job", oneShotState: "one-shot-state", policyError: "policy-error",
   exceptionState: "exception-state",
   chiefInbox: "chief-inbox", workerSendMode: "worker-send-mode",
-  deferredSendInput: "deferred-send-input",
+  deferredSendInput: "deferred-send-input", wbMsgFooter: "wb-msg-footer",
   antigravityAskQuestion: "antigravity-ask-question",
   ostromConnect: "ostrom-connect",
   ostromCheckpoint: "ostrom-checkpoint",
@@ -107,8 +107,15 @@ const stopReason = (codex) => `If this asks the user something, re-ask it with $
   "Do not explain or acknowledge this check.";
 const TRANSCRIPT_TAIL_BYTES = 256 * 1024;
 const FOOTER = /(?<![^\n])-- WB_MSG\b[^\n]*/g;
+const ENROLLED_FOOTER = /(?<![^\n])[ \t]*-- WB_MSG\b[^\n]*/g;
 const FOOTER_FIELD = /\s(kind|id|re)=(\S+)/g;
 const FOOTER_ETA = /\seta=(\S*)/g;
+const WB_MSG_KINDS = new Set([
+  "request", "result", "decision", "plan", "status", "alert", "task", "decision-request", "blocked",
+  "review", "review-request", "eta", "progress", "ack",
+]);
+// WB_MSG IDs use up to eight characters from the native thread ID, as in prompt triage.
+const WB_MSG_ID = /^[A-Za-z0-9_:-]{1,8}:[1-9]\d{0,15}$/;
 const DEFERRED_T3_CALL = /^mcp__t3[-_]code__tool_call$/;
 const DEFERRED_SEND_FIELDS = new Set(["threadId", "message", "environmentId", "mode", "freshContext", "outputSchema", "clientRequestId"]);
 
@@ -293,32 +300,59 @@ function nextSequence(stateDir, thread) {
 
 const footerIdPrefix = (thread) => `${thread.slice(-8)}:`;
 
-function readFooter(message) {
+function readFooter(message, enrolled = false) {
   if (typeof message !== "string") return undefined;
-  const matches = [...message.matchAll(FOOTER)];
+  const matches = [...message.matchAll(enrolled ? ENROLLED_FOOTER : FOOTER)];
   const match = matches.at(-1);
   if (!match) return undefined;
   const entries = [...match[0].matchAll(FOOTER_FIELD)].map(([, key, value]) => [key, value]);
   const fields = Object.fromEntries(entries);
-  const final = matches.length === 1 && Boolean(message.slice(0, match.index).trim()) &&
-    !message.slice(match.index + match[0].length).trim() && entries.length === Object.keys(fields).length;
-  return { match, fields, final };
+  const singleFinal = matches.length === 1 && Boolean(message.slice(0, match.index).trim()) &&
+    !message.slice(match.index + match[0].length).trim();
+  const final = singleFinal && entries.length === Object.keys(fields).length;
+  return { match, fields, final, singleFinal };
 }
 
-function stampFooter(args, stateDir, identity, { parsed, eta, defaultRequest }) {
+function enrolledFooterDenial(parsed) {
+  if (!parsed?.singleFinal) return "Add exactly one final WB_MSG footer after the message body.";
+  const line = parsed.match[0].trimEnd();
+  if (!/^-- WB_MSG(?:[ \t]|$)/.test(line)) return "Malformed WB_MSG footer. Use -- WB_MSG followed by key=value fields.";
+  const tokens = line.split(/[ \t]+/).slice(2);
+  const seen = new Set();
+  for (const token of tokens) {
+    const field = /^(kind|re|id|from|sent|eta|goal|sig_v|kid|sig)=(\S*)$/.exec(token);
+    if (!field) return "Malformed WB_MSG footer. Use supported key=value fields.";
+    const [, key, value] = field;
+    // ETA retains its existing advisory for invalid or repeated timestamps.
+    if (seen.has(key) && key !== "eta") return `WB_MSG footer contains duplicate ${key} fields.`;
+    seen.add(key);
+    if (key === "re" && value !== "none" && !WB_MSG_ID.test(value)) {
+      const display = JSON.stringify(value.slice(0, 64)).replace(/[^\x20-\x7e]/g,
+        (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
+      return `Invalid WB_MSG re=${display}${value.length > 64 ? "…" : ""}. Use none or a WB_MSG ID.`;
+    }
+    if (!value && !["kind", "eta"].includes(key)) return "Malformed WB_MSG footer. Use supported key=value fields.";
+  }
+  if (!WB_MSG_KINDS.has(parsed.fields.kind)) return "WB_MSG footer requires one defined kind.";
+  if (!seen.has("re")) return "WB_MSG footer requires re=none or a WB_MSG ID.";
+}
+
+function stampFooter(args, stateDir, identity, { parsed, eta, defaultRequest, enrolled }) {
   const { message } = dict(args);
   if (typeof message !== "string" || !identity?.[1] || stateDir === null || (!parsed && !defaultRequest)) return null;
   const { match, fields } = parsed ?? { fields: { kind: "request" } };
   const goal = fields.kind === "task" && match?.[0].match(/\sgoal=(\S+)/)?.[1];
   const [environment, thread] = identity;
   const sent = new Date().toISOString().slice(0, 16) + "Z";
+  const id = `${footerIdPrefix(thread)}${nextSequence(stateDir, thread)}`;
+  if (enrolled && !WB_MSG_ID.test(id)) throw new TypeError("invalid WB_MSG ID");
   const footer = `-- WB_MSG from=${environment}/${thread} kind=${fields.kind ?? "decision"} sent=${sent} ` +
-    `id=${footerIdPrefix(thread)}${nextSequence(stateDir, thread)} re=${fields.re ?? "none"}` +
+    `id=${id} re=${fields.re ?? "none"}` +
     `${eta ? ` eta=${eta}` : ""}${goal ? ` goal=${goal}` : ""}`;
   const updated = match
     ? message.slice(0, match.index) + footer + message.slice(match.index + match[0].length)
     : message + (message.trimEnd() ? "\n\n" : "") + footer;
-  return { ...args, message: updated };
+  return { ...args, message: updated, ...(enrolled && { clientRequestId: id }) };
 }
 
 function etaIsValid(value) {
@@ -391,7 +425,7 @@ function validSendMode(mode) {
   return mode == null || ["auto", "queue", "steer", "restart"].includes(mode);
 }
 
-function validDeferredSend(input) {
+function validDeferredSend(input, enrolled) {
   if (!isDict(input) || !Object.keys(input).every((key) => DEFERRED_SEND_FIELDS.has(key))) return false;
   const nonblank = (value) => typeof value === "string" && value.trim().length > 0;
   const { threadId, message, environmentId, mode, freshContext, outputSchema, clientRequestId } = input;
@@ -400,7 +434,7 @@ function validDeferredSend(input) {
     validSendMode(mode) &&
     (freshContext == null || typeof freshContext === "boolean") &&
     (outputSchema == null || isDict(outputSchema)) &&
-    (clientRequestId == null || (nonblank(clientRequestId) && clientRequestId.trim().length <= 256 && clientRequestId.isWellFormed()));
+    (enrolled || clientRequestId == null || (nonblank(clientRequestId) && clientRequestId.trim().length <= 256 && clientRequestId.isWellFormed()));
 }
 
 function readInboxPolicy(workers) {
@@ -2854,7 +2888,9 @@ async function main() {
     }
     const workLimit = agy ? 8 : 5;
     const wrappedSend = deferredSend(tool, args, agy);
-    const validWrappedSend = wrappedSend && validDeferredSend(wrappedSend.input);
+    const nativeSend = wrappedSend || /^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send$/.test(normalizedTool);
+    const enrolledSend = Boolean(nativeSend && (agyManager || codexManager));
+    const validWrappedSend = wrappedSend && validDeferredSend(wrappedSend.input, enrolledSend);
     if (!decision && mainLoop && !managerState.worker && !workApproved() && typeof tool === "string" &&
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd(), host) &&
         !isScheduleTask && !validWrappedSend && !COUNT_EXEMPT.test(previewTool ?? (codex ? canonicalTool : tool)) &&
@@ -2927,8 +2963,8 @@ async function main() {
       let chief;
       let toChief = false;
       const identity = t3Identity();
-      const parsed = readFooter(input?.message);
-      if (wrappedSend || /^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send$/.test(normalizedTool)) {
+      const parsed = readFooter(input?.message, enrolledSend);
+      if (nativeSend) {
         caller = agyThread ?? codexThread;
         if (codex && (sessionEnrolled || !codexTopLevel)) {
           caller = await t3Thread(event.session_id, { sessionDriver: "codex" });
@@ -2956,7 +2992,16 @@ async function main() {
           return;
         }
       }
-      const sender = queueInbox && identity ? [identity[0], caller?.threadId ?? identity[1]] : identity;
+      if (enrolledSend) {
+        const footerDenial = enrolledFooterDenial(parsed);
+        if (footerDenial) {
+          emitPreToolUse("deny", footerDenial, RULE.wbMsgFooter);
+          return;
+        }
+      }
+      const sender = enrolledSend
+        ? (identity && caller?.threadId ? [identity[0], caller.threadId] : null)
+        : queueInbox && identity ? [identity[0], caller?.threadId ?? identity[1]] : identity;
       const { eta, advisory } = resolveEta(input?.message, parsed, sender);
       const routineDenial = await routineIntakeDenial(intakeRules, queueInbox, parsed?.fields.kind);
       if (routineDenial) {
@@ -2981,10 +3026,10 @@ async function main() {
       let updated;
       try {
         if (needsStamp) {
-          updated = stampFooter(sendInput, workers ? path.dirname(workers) : null, sender, { parsed, eta, defaultRequest });
+          updated = stampFooter(sendInput, workers ? path.dirname(workers) : null, sender, { parsed, eta, defaultRequest, enrolled: enrolledSend });
         } else if (queueInbox && input.mode !== "queue") updated = sendInput;
       } catch (error) {
-        if (!queueInbox) throw error;
+        if (!queueInbox && !enrolledSend) throw error;
       }
       if (updated && needsStamp && target && mainLoop && !workerContext && event.agent_id == null &&
           caller?.relationship !== "subagent" &&
@@ -3008,8 +3053,11 @@ async function main() {
         const overwrite = wrappedSend.wrap(updated);
         emitUpdate({ ...args, ...overwrite }, overwrite, advisory);
       } else if (updated) {
-        const overwrite = { ...(queueInbox && { mode: "queue" }), ...(needsStamp && { message: updated.message }) };
+        const overwrite = { ...(queueInbox && { mode: "queue" }), ...(needsStamp && { message: updated.message }),
+          ...(enrolledSend && { clientRequestId: updated.clientRequestId }) };
         emitUpdate(updated, overwrite, advisory);
+      } else if (enrolledSend) {
+        emitPreToolUse("deny", "Could not stamp the WB_MSG footer with its native T3 sender identity and ID.", RULE.wbMsgFooter);
       } else if (queueInbox && needsStamp) {
         emitPreToolUse("deny", "Could not stamp the intake message with its native T3 sender identity.", RULE.chiefInbox);
       } else if (agy) emitPreToolUse("allow");
