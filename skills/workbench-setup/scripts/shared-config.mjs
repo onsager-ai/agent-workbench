@@ -153,8 +153,11 @@ function threadLimits(policy) {
 }
 
 /** Load and validate the worktree layer against the caller's resolved upstream policy. */
-export function loadRepositoryLayer(repositoryRoot, upstream, { warn = console.warn, allowSubdirectory = false } = {}) {
+export function loadRepositoryLayer(repositoryRoot, upstream, {
+  warn = (message) => console.warn(message), allowSubdirectory = false,
+} = {}) {
   const root = resolveRepositoryRoot(repositoryRoot, { allowSubdirectory });
+  if (!root) return null;
   const file = path.join(root, ".awb", "config.yml");
   const legacyFile = path.join(root, ".awb.yml");
   const layer = readModernRepositoryConfig(file);
@@ -203,7 +206,8 @@ export function loadRepositoryLayer(repositoryRoot, upstream, { warn = console.w
   }
   if (legacy) warn(modern
     ? `warning: using ${file}; equivalent legacy repository configuration at ${legacyFile}`
-    : `warning: reading legacy repository configuration at ${legacyFile}; move it to ${file}`);
+    : `warning: reading legacy repository configuration at ${legacyFile}; move it to ${file}`,
+  { code: modern ? "equivalent" : "legacy-only", file: path.basename(legacyFile) });
   return { overrides, additions, policy, policyOrigin };
 }
 

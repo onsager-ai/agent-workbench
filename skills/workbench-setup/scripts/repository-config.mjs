@@ -127,8 +127,9 @@ function canonicalWorktreeRoot(root, allowSubdirectory) {
   const env = Object.fromEntries(Object.entries(process.env)
     .filter(([name]) => !gitWorktreeOverrides.has(name.toUpperCase())));
   const result = spawnSync("git", ["-C", root, "rev-parse", "--show-toplevel"], {
-    encoding: "utf8", windowsHide: true, env,
+    encoding: "utf8", windowsHide: true, env, timeout: 2000,
   });
+  if (result.error?.code === "ETIMEDOUT") return null;
   const reportedRoot = result.stdout?.replace(process.platform === "win32" ? /\r?\n$/ : /\n$/, "");
   if (result.error || result.status !== 0 || !reportedRoot) {
     throw new RepositoryConfigError(root, "repositoryRoot must name a Git worktree", { cause: result.error });

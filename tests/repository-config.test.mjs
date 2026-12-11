@@ -120,6 +120,19 @@ test("v0.4 rejects invalid, missing and non-directory roots", (t) => {
   });
 });
 
+test("Git discovery timeout leaves the upstream policy in effect", { skip: process.platform === "win32" }, (t) => {
+  const root = worktreeFixture(t);
+  const user = userPolicy();
+  const upstream = resolveRepositoryPolicy(root, user);
+  fs.writeFileSync(path.join(root, ".awb.yml"), "version: 1\npolicy:\n  max_auto_rework: 0\n");
+  const bin = tempDirectory(t);
+  fs.writeFileSync(path.join(bin, "git"), "#!/bin/sh\nexec sleep 10\n", { mode: 0o755 });
+  const originalPath = process.env.PATH;
+  t.after(() => { process.env.PATH = originalPath; });
+  process.env.PATH = `${bin}${path.delimiter}${originalPath}`;
+  assert.deepEqual(resolveRepositoryPolicy(root, user), upstream);
+});
+
 test("v0.4 rejects a directory at the config path", (t) => {
   const root = worktreeFixture(t);
   const file = path.join(root, ".awb.yml");

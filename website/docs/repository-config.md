@@ -26,11 +26,13 @@ policy:
 
 ## Migration and runtime coverage {#runtime}
 
-For one release, AWB accepts a version 1 `.awb.yml` at the worktree root when `.awb/config.yml` is absent. If both files are present and describe the same settings, AWB uses `.awb/config.yml`. Both cases produce a warning. If the files disagree, AWB reports both paths and rejects the repository layer.
+For one release, AWB accepts a version 1 `.awb.yml` at the worktree root when `.awb/config.yml` is absent. The legacy format cannot carry `thread_limits`. If both files describe the same settings, AWB uses `.awb/config.yml`. Both cases produce a warning. Different settings are a conflict, and AWB rejects the repository layer.
 
 To migrate, set `version: 3`, move top-level `rules` under `policy`, and commit the file as `.awb/config.yml`. Install and update leave tracked repository files to their maintainers.
 
-Repository rules are observe-only. Dry runs report decisions. The dispatch hook records migration warnings and conflicts in the local policy log and can log a `would-deny` for the built-in demo rule. The existing [policy hooks](./policy-hooks.md) still govern tool calls.
+Repository rules are observe-only. Dry runs report decisions. The dispatch hook records migration warnings, conflicts, and invalid configuration in the local policy log and can log a `would-deny` for the built-in demo rule. The existing policy hooks still govern tool calls. See [policy hooks](./policy-hooks.md).
+
+The hook blocks agent file tools and common shell commands from writing these repository files, the user `config.yml`, and the default `decide.key` beside it. This guard covers supported tool calls and provides no sandbox isolation. Custom `decide.api_key_file` paths fall outside the guard. Keep the key at the default path.
 
 ## Try a repository rule {#dry-run}
 

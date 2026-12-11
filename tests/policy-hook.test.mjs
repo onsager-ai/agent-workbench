@@ -2803,14 +2803,16 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
 
     fs.writeFileSync(legacy, "version: 1\nrules: [{id: demo-worker-dispatch, decide: deny}]\n");
     assert.equal(run(payload, options).stdout, result.stdout);
-    assert.match(readEntries()[1].warning, /equivalent legacy repository configuration/);
+    assert.equal(readEntries()[1].warning, "equivalent");
+    assert.equal(readEntries()[1].file, ".awb.yml");
 
     fs.unlinkSync(modern);
     assert.equal(run(payload, options).stdout, result.stdout);
     const warning = readEntries()[3];
     assert.equal(warning.decision, "repository-warning");
     assert.equal(warning.scope, "repository");
-    assert.ok(warning.warning.includes(legacy) && warning.warning.includes(modern));
+    assert.equal(warning.warning, "legacy-only");
+    assert.equal(warning.file, ".awb.yml");
     assert.equal(readEntries()[4].decision, "would-deny");
 
     fs.writeFileSync(modern, "version: 3\npolicy:\n  rules: [{id: demo-worker-dispatch, decide: ask}]\n");
@@ -2818,8 +2820,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const allEntries = readEntries();
     assert.equal(allEntries.length, 6);
     assert.equal(allEntries[5].decision, "repository-warning");
-    assert.match(allEntries[5].warning, /conflicting repository configuration/);
-    assert.ok(allEntries[5].warning.includes(legacy) && allEntries[5].warning.includes(modern));
+    assert.equal(allEntries[5].warning, "conflict");
+    assert.equal(allEntries[5].file, "config.yml");
+    assert.equal(JSON.stringify(allEntries).includes(repository), false);
 
     fs.unlinkSync(legacy);
     fs.writeFileSync(modern, "version: 3\npolicy:\n  rules: [{id: demo-worker-dispatch, decide: deny}]\n");
@@ -2837,24 +2840,45 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const repository = path.join(directory, "repository");
     fs.mkdirSync(repository);
     execFileSync("git", ["-C", repository, "init", "--quiet"]);
-    fs.writeFileSync(path.join(repository, ".awb.yml"), "version: 1\nrules: not-a-sequence\n");
+    const legacy = path.join(repository, ".awb.yml");
+    const modern = path.join(repository, ".awb", "config.yml");
     const stateHome = path.join(directory, "state");
-    const output = invoke(JSON.stringify({
+    const env = { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const dispatch = (cwd) => invoke(JSON.stringify({
       hook_event_name: "PreToolUse", tool_name: "mcp__t3-code__delegate_task",
-      session_id: "observer-error-test", cwd: repository,
+      session_id: "observer-error-test", cwd,
       tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
-    }), { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome });
-    assert.equal(output.permissionDecision, undefined);
-    assert.equal(output.updatedInput.task, "Role: Worker\nReview the change.");
-    assert.equal(fs.existsSync(path.join(stateHome, "agent-workbench", "denials")), false);
+    }), env);
+    const assertAllowed = (cwd) => {
+      const output = dispatch(cwd);
+      assert.equal(output.permissionDecision, undefined);
+      assert.equal(output.updatedInput.task, "Role: Worker\nReview the change.");
+    };
+    const log = path.join(stateHome, "agent-workbench", "denials");
+    assertAllowed(undefined);
+    assert.equal(fs.existsSync(log), false);
 
-    const noCwd = invoke(JSON.stringify({
-      hook_event_name: "PreToolUse", tool_name: "mcp__t3-code__delegate_task",
-      session_id: "observer-missing-cwd",
-      tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
-    }), { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome });
-    assert.equal(noCwd.updatedInput.task, "Role: Worker\nReview the change.");
-    assert.equal(fs.existsSync(path.join(stateHome, "agent-workbench", "denials")), false);
+    for (const source of ["version: 1\nrules: not-a-sequence\n",
+      "version: 1\nrules: [{id: unknown-rule, decide: deny}]\n"]) {
+      fs.writeFileSync(legacy, source);
+      assertAllowed(repository);
+    }
+    fs.unlinkSync(legacy);
+    fs.mkdirSync(path.dirname(modern));
+    fs.writeFileSync(modern, " ".repeat(64 * 1024 + 1));
+    assertAllowed(repository);
+    const renamed = path.join(repository, "config-backup");
+    fs.renameSync(path.dirname(modern), renamed);
+    fs.symlinkSync(renamed, path.dirname(modern), "junction");
+    assertAllowed(repository);
+
+    const audit = fs.readdirSync(log).flatMap((name) =>
+      fs.readFileSync(path.join(log, name), "utf8").trim().split("\n").map((line) => JSON.parse(line)));
+    assert.deepEqual(audit.map((entry) => [entry.decision, entry.warning, entry.file]), [
+      ["repository-warning", "invalid", ".awb.yml"], ["repository-warning", "invalid", ".awb.yml"],
+      ["repository-warning", "invalid", "config.yml"], ["repository-warning", "invalid", "config.yml"],
+    ]);
+    assert.equal(JSON.stringify(audit).includes(repository), false);
   });
 
   test("delegate_task matches provider tiers only by exact provider and model", () => {
@@ -4021,6 +4045,26 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(shell("touch ../.awb/config.yml").reason, expected);
       assert.deepEqual(shell("cat ../.awb/config.yml"), { decision: "allow" });
       assert.deepEqual(shell("touch ../unrelated.yml"), { decision: "allow" });
+      fs.mkdirSync(path.join(repo, ".awb"));
+      for (const command of ["mv a.txt .", "mv x ./", "cp -r src/ ."]) {
+        assert.deepEqual(shell(command, repo), { decision: "allow" }, command);
+      }
+      assert.deepEqual(shell("mv a .."), { decision: "allow" });
+      for (const command of ["mv .awb x", "rm -rf .awb", "mv evil .awb/config.yml",
+        "mv config.yml .awb/", "cp -r .awb .", "cp --target-directory=.awb config.yml"]) {
+        assert.match(shell(command, repo).reason, expected, command);
+      }
+      for (const flag of ["-Ei", "-ni", "-si", "--in-place"]) {
+        assert.match(shell(`sed ${flag} 's/x/y/' .awb/config.yml`, repo).reason, expected, flag);
+      }
+      assert.deepEqual(shell("sed -En 's/x/y/' .awb/config.yml", repo), { decision: "allow" });
+
+      const awbDirectory = path.join(repo, ".awb");
+      const awbChild = path.join(awbDirectory, "child");
+      fs.mkdirSync(path.join(awbDirectory, ".git"));
+      fs.mkdirSync(path.join(awbChild, ".git"), { recursive: true });
+      assert.match(shell("touch config.yml", awbDirectory).reason, expected);
+      assert.match(shell("touch ../config.yml", awbChild).reason, expected);
 
       const patch = "*** Begin Patch\n*** Add File: ../.awb/config.yml\n+version: 3\n*** End Patch";
       const result = run(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "apply_patch",

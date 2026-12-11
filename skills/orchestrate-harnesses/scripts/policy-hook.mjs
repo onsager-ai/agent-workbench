@@ -1690,20 +1690,24 @@ async function observeWorkerDispatch(host, event, tool, workers) {
     : tool;
   if (!OBSERVED_DISPATCH_TOOLS.has(canonicalTool)) return;
   if (typeof event?.cwd !== "string" || !event.cwd.trim()) return;
-  const warn = (warning) => appendRepositoryObservation(host, { decision: "repository-warning", warning });
+  const warn = (warning, file) => appendRepositoryObservation(host, { decision: "repository-warning", warning, file });
   try {
     const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
     const { evaluateActionAtRepository } = await import("../../workbench-setup/scripts/rules-test.mjs");
-    const { RepositoryConfigConflict } = await import("../../workbench-setup/scripts/repository-config.mjs");
+    const { RepositoryConfigConflict, RepositoryConfigError } = await import("../../workbench-setup/scripts/repository-config.mjs");
     try {
       const result = evaluateActionAtRepository(event.cwd, "worker.dispatch", {
-        policy: config.policy, warn, allowSubdirectory: true,
+        policy: config.policy, warn: (_message, { code, file }) => warn(code, file), allowSubdirectory: true,
       });
       if (!result.matched || result.rule.decide !== "deny") return;
       const origin = result.rule.shadowed ? "repository" : "user";
       appendRepositoryObservation(host, { rule: result.rule.id, decision: "would-deny", origin });
     } catch (error) {
-      if (error instanceof RepositoryConfigConflict) warn(error.message);
+      if (error instanceof RepositoryConfigError) {
+        const file = path.basename(error.file);
+        warn(error instanceof RepositoryConfigConflict ? "conflict" : "invalid",
+          [".awb.yml", "config.yml"].includes(file) ? file : null);
+      }
     }
   } catch {
     // Observation is best-effort and cannot affect the tool decision.
@@ -1965,6 +1969,10 @@ function resolveJobPath(file, cwd = process.cwd()) {
 }
 
 function repositoryConfigPaths(directory) {
+  // A marker inside .awb must never hide the enclosing worktree's configuration.
+  for (let current = directory; current !== path.dirname(current); current = path.dirname(current)) {
+    if (protectedPathKey(path.basename(current)) === ".awb") directory = path.dirname(current);
+  }
   for (let root = directory; ; root = path.dirname(root)) {
     const dotGit = fs.lstatSync(path.join(root, ".git"), { throwIfNoEntry: false });
     if (dotGit?.isDirectory() || dotGit?.isFile()) {
@@ -2067,7 +2075,29 @@ function literalFileCopyDestination(args, cwd) {
   return null;
 }
 
-function shellWritesProtectedPath(command, cwd, isProtected, nativeWindows = false, exactCopy = false) {
+function writesConfigByCopyOrMove(name, args, cwd, isProtected) {
+  const endOfOptions = args.indexOf("--");
+  const options = endOfOptions === -1 ? args : args.slice(0, endOfOptions);
+  const directoryFlag = options.findIndex((arg) => /^(?:-t|--target-directory)(?:=|$)/.test(arg));
+  const targetOption = options[directoryFlag];
+  const equals = targetOption?.indexOf("=");
+  const directoryOperand = equals === -1 ? directoryFlag + 1 : -1;
+  const sources = options.filter((arg, index) => index !== directoryOperand && !arg.startsWith("-"));
+  if (endOfOptions !== -1) sources.push(...args.slice(endOfOptions + 1));
+  const destination = directoryFlag === -1 ? sources.pop()
+    : directoryOperand !== -1 ? options[directoryOperand] : targetOption.slice(equals + 1);
+  if (name === "mv" && sources.some((source) => isProtected(source, cwd, true))) return true;
+  if (!destination) return false;
+  const protectedDestination = isProtected(destination, cwd, true);
+  const noTargetDirectory = options.some((arg) => arg === "--no-target-directory" || /^-[a-zA-Z]*T/.test(arg));
+  const resolved = resolveJobPath(expandHome(destination), cwd);
+  if (noTargetDirectory || !resolved ||
+      (directoryFlag === -1 && !fs.statSync(resolved, { throwIfNoEntry: false })?.isDirectory())) return protectedDestination;
+  return sources.some((source) => /[*?\[\]{}$\x60%\r\n]/.test(source) ? protectedDestination
+    : isProtected(destination + path.sep + path.basename(expandHome(source)), cwd, true));
+}
+
+function shellWritesProtectedPath(command, cwd, isProtected, nativeWindows = false, kind) {
   try {
     const directories = new Set([cwd]);
     for (const words of shellCommands(command, nativeWindows)) {
@@ -2081,8 +2111,10 @@ function shellWritesProtectedPath(command, cwd, isProtected, nativeWindows = fal
         directories.add(cwd);
       }
       const body = literalShellBody(statement);
-      if (body && shellWritesProtectedPath(body, here, isProtected, false, exactCopy)) return true;
-      if (["cp", "install", "ln"].includes(name)) {
+      if (body && shellWritesProtectedPath(body, here, isProtected, false, kind)) return true;
+      if (kind === "config" && (name === "mv" || name === "cp")) {
+        if (writesConfigByCopyOrMove(name, args, here, isProtected)) return true;
+      } else if (["cp", "install", "ln"].includes(name)) {
         const directoryFlag = args.findIndex((arg) => /^(?:-t|--target-directory)(?:=|$)/.test(arg));
         let destination = args.at(-1);
         if (directoryFlag !== -1) {
@@ -2090,10 +2122,10 @@ function shellWritesProtectedPath(command, cwd, isProtected, nativeWindows = fal
           destination = equals === -1 ? args[directoryFlag + 1] : args[directoryFlag].slice(equals + 1);
         }
         if (isProtected(destination, here, true)) {
-          const copy = exactCopy && name === "cp" ? literalFileCopyDestination(args, here) : null;
+          const copy = kind !== "jobs" && name === "cp" ? literalFileCopyDestination(args, here) : null;
           if (!copy || isProtected(copy, here, true)) return true;
         }
-      } else if (FILE_MUTATIONS.has(name) || (name === "sed" && args.some((arg) => /^(-i|--in-place)/.test(arg)))) {
+      } else if (FILE_MUTATIONS.has(name) || (name === "sed" && args.some((arg) => /^(--in-place|-[a-zA-Z]*i)/.test(arg)))) {
         if (args.some((file) => !file.startsWith("-") && isProtected(file, here, ["mv", "rm", "rmdir"].includes(name)))) return true;
       }
     }
@@ -2941,7 +2973,7 @@ async function main() {
         ? patchPaths(typeof args === "string" ? args : shellInput.command)?.some((file) => matches(file, callCwd))
         : isEdit ? [shellInput.file_path, shellInput.notebook_path, shellInput.TargetFile, shellInput.Path, shellInput.path]
           .some((file) => matches(file, callCwd, true))
-          : shellTool && shellWritesProtectedPath(shellCommand, callCwd, matches, nativeWindowsShell, kind !== "jobs");
+          : shellTool && shellWritesProtectedPath(shellCommand, callCwd, matches, nativeWindowsShell, kind);
     };
     if (writesProtectedPath("config")) {
       emitPreToolUse("deny", CONFIG_WRITE_REASON, RULE.configState);
