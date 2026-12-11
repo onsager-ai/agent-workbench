@@ -1,3 +1,4 @@
+import { warnLegacyConfig } from "./cli.mjs";
 import { resolveRepositoryPolicy } from "./policy-resolver.mjs";
 import { loadRepositoryConfigV04, RepositoryConfigError } from "./repository-config.mjs";
 import { composeRules, evaluateRules, ruleEffect } from "./typed-rules.mjs";
@@ -76,6 +77,7 @@ function runSourceRulesTest(action, repositoryRoot, options, loadLayers) {
   }
   const repository = loadRepositoryConfigV04(repositoryRoot);
   const { rules, provenance } = composeSourceRules(loadLayers(), repository?.config.rules);
+  if (repository) warnLegacyConfig(repository.file);
   const result = evaluateRules(rules, action, facts);
   const { effect, reason } = ruleEffect(result);
   const formatOrigin = ({ layer, file, line, column }) => `${layer} ${file}:${line}:${column}`;

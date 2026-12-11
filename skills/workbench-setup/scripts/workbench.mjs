@@ -11,7 +11,7 @@ import { isDeepStrictEqual } from "node:util";
 import { runOps, opsHelp } from "./ops.mjs";
 import { runOnceCommand, validOneShotJob, validOneShotThermalHosts } from "./run-once.mjs";
 import { showLanes } from "./lanes.mjs";
-import { Conflict, homeEnvironment, inspect, isRelativeTo, isSymlink, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, operatorConfigPath, present, readOperatorConfig, runFixedCommand, shellSplit, whichAll, workbenchStateDir } from "./cli.mjs";
+import { Conflict, homeEnvironment, inspect, isRelativeTo, isSymlink, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, present, runFixedCommand, shellSplit, warnLegacyConfig, whichAll, workbenchStateDir } from "./cli.mjs";
 import { runPrune } from "./prune.mjs";
 import { isChiefRoutingEntry, validateChiefRouting } from "./chief-routing.mjs";
 import { escalateHelp, isEscalationAddress, runEscalate } from "./escalate.mjs";
@@ -19,6 +19,10 @@ import { runShare, shareHelp } from "./share.mjs";
 import { composeSourceRules, runRulesTest } from "./rules-test.mjs";
 import { CLAUDE_T3_SEND_MATCHER } from "./claude-hook-matchers.mjs";
 import { runDecide } from "./decide.mjs";
+import { inspectConfigFile, legacyConfigAvailable, migrationMarker, readConfig, readUserConfig,
+  selectedPersonalSkill, userConfigDirectory } from "./config-source.mjs";
+import { planConfigMigration } from "./config-migration.mjs";
+import { sourceRules, validateLayer } from "./shared-config.mjs";
 import { runTriageReport, triageHelp } from "./prompt-triage.mjs";
 import { validateRules } from "./typed-rules.mjs";
 import { readPolicyExceptions } from "./policy-exceptions.mjs";
@@ -195,7 +199,7 @@ function workerYamlValue(document, node, key) {
   return found;
 }
 
-function readWorkerRuleSource(file) {
+export function readWorkerRuleSource(file) {
   const lines = new LineCounter();
   let config;
   let document;
@@ -767,39 +771,52 @@ export function validateWorkerProfiles(config) {
   }
 }
 
-export function workerBundle(distributed, overlays = [], home = null, { personal, fragments = [], localOverride } = {}) {
-  const load = (file, { fragment = false, distributedBase = false, config } = {}) => {
-    if (config === undefined) {
-      try {
-        config = parseWorkersYaml(utf8(read(file)));
-      } catch (error) {
-        throw new Conflict(`invalid YAML in ${file}: ${error.message}; correct the file and rerun the command`);
-      }
+function loadWorkerConfig(file, { fragment = false, distributedBase = false, config, modern = false } = {}) {
+  if (modern) return validateLayer(readConfig(file), distributedBase ? "shipped" : fragment ? "fragment" : "team");
+  if (config === undefined) {
+    try {
+      config = parseWorkersYaml(utf8(read(file)));
+    } catch (error) {
+      throw new Conflict(`invalid YAML in ${file}: ${error.message}; correct the file and rerun the command`);
     }
-    if (fragment) {
-      try {
-        keys(config, ["version", "policy"], "workers fragment");
-        keys(config.policy, FRAGMENT_POLICY_KEYS, "fragment policy");
-        validateWorkerShape(config);
-      } catch (error) {
-        if (!(error instanceof Conflict)) throw error;
-        throw new Conflict(`${file}: ${error.message}`);
-      }
-    } else validateWorkerShape(config, { allowRules: distributedBase });
-    if (has(config, "version") && config.version !== 2) throw new Conflict(`${file}: version must be 2; correct the file and rerun the command`);
-    validateWorkerProfiles(config);
-    return config;
-  };
-  const localSource = localOverride && present(localOverride) ? readWorkerRuleSource(localOverride) : null;
-  const distributedSource = localSource?.layer.rules.length ? readWorkerRuleSource(distributed) : null;
-  if (distributedSource) composeSourceRules({ distributed: distributedSource.layer, personal: localSource.layer });
-  // Only the designated local override may declare dry-run rules. Keep its other settings.
-  if (localSource?.config.policy) delete localSource.config.policy.rules;
-  let config = load(distributed, { distributedBase: true, config: distributedSource?.config });
-  if (personal) config = mergeWorkers(config, mergePersonalWorkerFragments(present(personal) ? load(personal) : {}, personal, fragments, load));
-  for (const overlay of overlays) if (present(overlay)) config = mergeWorkers(config, load(overlay));
-  if (localSource) config = mergeWorkers(config, load(localOverride, { config: localSource.config }));
-  if (config.version !== 2) throw new Conflict("workers version must be 2; update workers.yml");
+  }
+  if (fragment) {
+    try {
+      keys(config, ["version", "policy"], "workers fragment");
+      keys(config.policy, FRAGMENT_POLICY_KEYS, "fragment policy");
+      validateWorkerShape(config);
+    } catch (error) {
+      if (!(error instanceof Conflict)) throw error;
+      throw new Conflict(`${file}: ${error.message}`);
+    }
+  } else validateWorkerShape(config, { allowRules: distributedBase });
+  if (has(config, "version") && config.version !== 2) throw new Conflict(`${file}: version must be 2; correct the file and rerun the command`);
+  validateWorkerProfiles(config);
+  return config;
+}
+
+export function workerBundle(distributed, overlays = [], home = null, {
+  personal, fragments = [], localOverride, userLayer, team, modernBase = false,
+} = {}) {
+  const local = userLayer
+    ? { config: validateLayer(userLayer, "user"), layer: sourceRules(userLayer) }
+    : localOverride && present(localOverride) ? readWorkerRuleSource(localOverride) : null;
+  let distributedSource;
+  if (local?.layer.rules.length) {
+    distributedSource = modernBase ? { layer: sourceRules(readConfig(distributed)) } : readWorkerRuleSource(distributed);
+    composeSourceRules({ distributed: distributedSource.layer, personal: local.layer });
+  }
+  // User rules are evaluated by the dry run. The existing hook bundle uses distributed rules.
+  if (local?.config.policy) {
+    local.config.policy = { ...local.config.policy };
+    delete local.config.policy.rules;
+  }
+  let config = loadWorkerConfig(distributed, { distributedBase: true, modern: modernBase, config: distributedSource?.config });
+  if (config.version !== (modernBase ? 3 : 2)) throw new Conflict(`${distributed}: invalid distributed Worker configuration version`);
+  if (personal) config = mergeWorkers(config, mergePersonalWorkerFragments(present(personal) ? loadWorkerConfig(personal) : {}, personal, fragments, loadWorkerConfig));
+  if (team) config = mergeWorkers(config, team);
+  for (const overlay of overlays) if (present(overlay)) config = mergeWorkers(config, loadWorkerConfig(overlay));
+  if (local) config = mergeWorkers(config, userLayer ? local.config : loadWorkerConfig(localOverride, { config: local.config }));
   return resolveWorkerBundle(config, home);
 }
 
@@ -1150,7 +1167,7 @@ function syncDir(directory) {
 
 const temporaryName = (directory) => path.join(directory, `.agent-workbench-${crypto.randomBytes(6).toString("hex")}`);
 
-function atomic(target, data, mode = 0o600, publish = null) {
+export function atomic(target, data, mode = 0o600, publish = null) {
   if (!publish && present(target) && !isSymlink(target) && read(target).equals(data)) return false;
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const name = temporaryName(path.dirname(target));
@@ -1354,8 +1371,11 @@ function claudeSettingParent(settings, segments, { create = false } = {}) {
 }
 
 export class Setup {
-  constructor(home, { antigravity = false } = {}) {
+  constructor(home, { antigravity = false, explicitHome = true, uninstall = false } = {}) {
     this.home = path.resolve(home);
+    this.explicitHome = explicitHome;
+    this.isRealHome = path.relative(this.home, os.homedir()) === "";
+    this.configDirectory = userConfigDirectory(explicitHome ? this.home : undefined);
     this.antigravity = antigravity;
     const at = (...parts) => path.join(this.home, ...parts);
     this.shared = at(".agents/AGENTS.md");
@@ -1374,24 +1394,26 @@ export class Setup {
     this.claudeSettings = at(".claude/settings.json");
     this.codexSettings = at(".codex/config.toml");
     this.codexHooks = at(".codex/hooks.json");
-    this.models = path.join(orchestration, "workers.yml");
-    this.personalName = readOperatorConfig(this.home).personalSkill;
-    if (this.personalName) {
-      this.personal = at(".agents", "skills", this.personalName);
-      this.personalWorkers = path.join(this.personal, "workers.yml");
-      this.personalWorkersDir = path.join(this.personal, "workers.d");
-      this.personalInstructions = path.join(this.personal, "AGENTS.md");
-    }
+    this.legacyModels = path.join(orchestration, "workers.yml");
+    const modernModels = path.join(orchestration, "config.yml");
+    this.models = present(modernModels) ? modernModels : this.legacyModels;
+    this.userConfig = uninstall ? null : readUserConfig(this.configDirectory, this.home);
+    this.selectPersonal(uninstall ? undefined : selectedPersonalSkill(this.home, this.userConfig));
     this.gemini = at(".gemini/AGENTS.md");
     this.workersPath = path.join(this.root, "workers.json");
     this.worker = path.join(orchestration, "references/worker.md");
     this.policyHook = path.join(orchestration, "scripts/policy-hook");
     this.nativePolicyHook = windows ? this.policyHook + ".mjs" : this.policyHook;
     this.lockPath = path.join(this.root, "lock.d");
-    this.isRealHome = path.relative(this.home, os.homedir()) === "";
     const xdg = process.env.XDG_CONFIG_HOME ?? "";
     const config = this.isRealHome && xdg && path.isAbsolute(xdg) ? xdg : at(".config");
     this.override = path.join(config, "agent-workbench/workers.yml");
+  }
+
+  selectPersonal(name) {
+    this.personalName = name;
+    this.personal = name ? path.join(this.home, ".agents", "skills", name) : undefined;
+    this.personalInstructions = this.personal ? path.join(this.personal, "AGENTS.md") : undefined;
   }
 
   launcherBytes() {
@@ -1399,11 +1421,11 @@ export class Setup {
       const [node, script, home] = [process.execPath, this.script, this.home].map((file) => '"' + file.replaceAll("%", "%%") + '"');
       return Buffer.from(["@echo off", "setlocal DisableDelayedExpansion",
         "rem Managed by agent-workbench; ownership is recorded in state.json.",
-        [node, script, "--home", home, "%*"].join(" "), ""].join("\r\n"));
+        [node, script, ...(this.isRealHome ? [] : ["--home", home]), "%*"].join(" "), ""].join("\r\n"));
     }
     return Buffer.from("#!/bin/sh\n" +
       "# Managed by agent-workbench; ownership is recorded in state.json.\n" +
-      `exec node ${shellQuote(this.script)} --home ${shellQuote(this.home)} "$@"\n`);
+      `exec node ${shellQuote(this.script)}${this.isRealHome ? "" : " --home " + shellQuote(this.home)} "$@"\n`);
   }
 
   awbLauncherKind(state) {
@@ -1451,41 +1473,79 @@ export class Setup {
     return path.join(this.agents, name + ".md");
   }
 
-  personalWorkerFragments() {
-    if (!this.personalWorkersDir) return [];
-    inspect(this.personalWorkersDir, this.home, { directory: true });
-    if (!present(this.personalWorkersDir)) return [];
-    const files = fs.readdirSync(this.personalWorkersDir, { withFileTypes: true })
-      .filter((entry) => entry.name.endsWith(".yml") && !entry.isDirectory())
-      .map((entry) => path.join(this.personalWorkersDir, entry.name)).sort();
-    for (const file of files) inspect(file, this.home);
-    return files;
+  personalWorkerLayout() {
+    if (!this.personal) return null;
+    const layout = (modern) => {
+      const stem = modern ? "config" : "workers";
+      const file = path.join(this.personal, stem + ".yml");
+      const dir = path.join(this.personal, stem + ".d");
+      inspect(file, this.home);
+      inspect(dir, this.home, { directory: true });
+      const fragments = present(dir) ? fs.readdirSync(dir, { withFileTypes: true })
+        .filter((entry) => entry.name.endsWith(".yml") && !entry.isDirectory())
+        .map((entry) => path.join(dir, entry.name)).sort() : [];
+      const files = present(file) ? [file, ...fragments] : fragments;
+      const load = () => {
+        if (!modern) for (const source of files) warnLegacyConfig(source);
+        for (const fragment of fragments) inspect(fragment, this.home);
+        const { version, ...base } = present(file) ? loadWorkerConfig(file, { modern }) : {};
+        return mergePersonalWorkerFragments(base, file, fragments,
+          (source) => loadWorkerConfig(source, { fragment: true, modern }));
+      };
+      return { file, dir, files, load };
+    };
+    const modern = layout(true);
+    const legacy = layout(false);
+    const selected = modern.files.length ? modern : legacy;
+    const config = selected.load();
+    if (selected === modern && legacy.files.length && !isDeepStrictEqual(config, legacy.load())) {
+      throw new Conflict(`${modern.file} and ${legacy.file}: conflicting team configuration layouts`);
+    }
+    return { ...selected, config };
   }
 
   inspectWorkerRuleSources() {
     inspect(this.models, this.home);
-    if (present(this.override)) {
-      inspect(this.override, isRelativeTo(this.override, this.home) ? this.home : path.dirname(this.override));
+    if (this.models !== this.legacyModels && present(this.legacyModels)) {
+      inspect(this.legacyModels, this.home);
+      warnLegacyConfig(this.legacyModels);
+      const { version: oldVersion, ...legacy } = loadWorkerConfig(this.legacyModels, { distributedBase: true });
+      const { version: newVersion, ...modern } = loadWorkerConfig(this.models, { distributedBase: true, modern: true });
+      if (oldVersion !== 2 || !isDeepStrictEqual(modern, legacy)) {
+        throw new Conflict(`${this.models} and ${this.legacyModels}: conflicting distributed configuration layouts`);
+      }
     }
+  }
+
+  legacyWorkerOverride() {
+    if (this.userConfig || !legacyConfigAvailable(this.home, this.override)) return undefined;
+    inspectConfigFile(this.override, this.home);
+    warnLegacyConfig(this.override);
+    return this.override;
   }
 
   workerRuleLayers() {
     this.inspectWorkerRuleSources();
-    if (!present(this.models)) throw new Conflict("missing workers.yml; distribute orchestrate-harnesses first");
+    if (!present(this.models)) throw new Conflict("missing Worker configuration; distribute orchestrate-harnesses first");
+    const localOverride = this.legacyWorkerOverride();
+    if (this.userConfig) validateLayer(this.userConfig, "user");
     return {
-      distributed: readWorkerRuleSource(this.models).layer,
-      ...(present(this.override) && { personal: readWorkerRuleSource(this.override).layer }),
+      distributed: this.models === this.legacyModels
+        ? readWorkerRuleSource(this.models).layer : sourceRules(readConfig(this.models)),
+      ...(this.userConfig ? { personal: sourceRules(this.userConfig) }
+        : localOverride ? { personal: readWorkerRuleSource(localOverride).layer } : {}),
     };
   }
 
-  workersBundle({ config = true, fragments } = {}) {
+  workersBundle({ config = true, layout } = {}) {
     this.inspectWorkerRuleSources();
-    if (this.personalWorkers) inspect(this.personalWorkers, this.home);
     if (!config || !present(this.models)) return null;
+    layout ??= this.personalWorkerLayout();
     const bundle = workerBundle(this.models, [], this.home, {
-      localOverride: this.override, personal: this.personalWorkers, fragments: fragments ?? this.personalWorkerFragments(),
+      localOverride: this.legacyWorkerOverride(), userLayer: this.userConfig, team: layout?.config,
+      modernBase: this.models !== this.legacyModels,
     });
-    bundle.personalPolicyPaths = this.personal ? [this.personalWorkers, this.personalWorkersDir,
+    bundle.personalPolicyPaths = layout ? [layout.file, layout.dir,
       path.join(this.personal, "automations.yml"), path.join(this.personal, "automations.d")] : [];
     return bundle;
   }
@@ -1580,9 +1640,9 @@ export class Setup {
   }
 
   checkPersonalBootstrap(state) {
-    if (this.personal || !state) return;
+    if (this.personal || !state || this.userConfig || present(migrationMarker(this.home))) return;
     const missing = () => new Conflict(
-      `set personalSkill in operator.json at ${operatorConfigPath(this.home)} to preserve the installed personal configuration`);
+      `set personal_skill in ${path.join(this.configDirectory, "config.yml")} to preserve the installed personal configuration`);
     if (state.personal_files.length) throw missing();
 
     inspect(this.workersPath, this.home);
@@ -2155,7 +2215,7 @@ export class Setup {
       }
       if (!Array.isArray(need(state, "personal_files"))
           || state.personal_files.some((name) => typeof name !== "string" ||
-            (!["workers.yml", "AGENTS.md"].includes(name) && !/^workers\.d\/[^/]*\.yml$/.test(name)))) {
+            (!["workers.yml", "config.yml", "AGENTS.md"].includes(name) && !/^(workers|config)\.d\/[^/]*\.yml$/.test(name)))) {
         throw invalid("invalid personal file metadata");
       }
       if (has(state, "personal")) {
@@ -2439,7 +2499,7 @@ export class Setup {
   }
 
   install({ skipWorkspace, fromSetup = false, rulesReference } = {}) {
-    this.preflight();
+    this.preflight({ config: false });
     let changed = false;
     let desired;
     let needsTrust = false;
@@ -2448,6 +2508,10 @@ export class Setup {
     let preserveCodex;
     let dependencyWarnings;
     this.withLock(() => {
+      const migration = planConfigMigration({ home: this.home, directory: this.configDirectory, override: this.override,
+        user: readUserConfig(this.configDirectory, this.home) });
+      this.userConfig = migration.user;
+      this.selectPersonal(selectedPersonalSkill(this.home, this.userConfig));
       const [state, oldBlock, private_] = this.preflight();
       let nativeLock;
       try {
@@ -2529,10 +2593,10 @@ export class Setup {
         codexTrustRecord = codexTrustRecord.filter((entry) =>
           trustItems.some((item) => item.key === entry.key && item.hash === entry.hash));
       }
-      desired = this.desiredAgents();
+      const layout = present(this.models) ? this.personalWorkerLayout() : null;
+      const bundle = this.workersBundle({ layout });
+      desired = this.desiredAgents({ bundle });
       this.checkAgents(state, Object.keys(desired));
-      const fragments = present(this.models) ? this.personalWorkerFragments() : [];
-      const bundle = this.workersBundle({ fragments });
       dependencyWarnings = missingRuleDependencies(bundle?.base.policy);
       const workersBytes = bundle ? serializeWorkers(bundle) : null;
       const currentWorkers = present(this.workersPath) ? read(this.workersPath) : null;
@@ -2547,6 +2611,7 @@ export class Setup {
         const timestamp = new Date().toISOString();
         workersAside = `${this.workersPath}.edited-${windows ? timestamp.replaceAll(":", "-") : timestamp}`;
       }
+      migration.publish?.();
       for (const name of ["shared", "codex", "claude", "launcher"]) this.backup(name, this[name]);
       if (installAwb) this.backup("awb_launcher", this.awbLauncher);
       for (const file of nativePlans.keys()) this.backup(this.backupName(file), file);
@@ -2557,8 +2622,7 @@ export class Setup {
         native: nativeRecord, hooks: hookRecord, codex_hooks: codexHookRecord, codex_trust: codexTrustRecord,
         schema: 2, version: VERSION, release: RELEASE, template_hash: digest(template),
         personal_block: personalBlock !== null ? { hash: digest(personalBlock), text: personalBlock.toString("utf8") } : null,
-        personal_files: [...(bundle && present(this.personalWorkers) ? ["workers.yml"] : []),
-          ...fragments.map((file) => `workers.d/${path.basename(file)}`),
+        personal_files: [...(layout?.files ?? []).map((file) => path.relative(this.personal, file).split(path.sep).join("/")),
           ...(personalBlock !== null ? ["AGENTS.md"] : [])],
         block_hash: digest(block), block_text: block.toString("utf8"), target: this.target,
         launcher_hash: maintainAlias ? digest(launcher) : null,
@@ -3127,7 +3191,7 @@ export class Setup {
       this.preflight({ config: false });
     });
     // Fresh process loads the newly distributed code, after releasing our lock.
-    const installed = spawnSync(process.execPath, [this.script, "--home", this.home, "install"], { stdio: "inherit" });
+    const installed = spawnSync(process.execPath, [this.script, ...(this.explicitHome ? ["--home", this.home] : []), "install"], { stdio: "inherit" });
     if (installed.error) throw installed.error;
     return installed.status ?? 1;
   }
@@ -3355,6 +3419,7 @@ function parseArguments(argv) {
       const value = inline ?? argv[++index];
       if (value === undefined) fail(`argument ${flag}: expected one argument`);
       options[flags[flag]] = value;
+      if (flag === "--home") options.explicitHome = true;
     } else if (flag.startsWith("-")) {
       fail(`unrecognized arguments: ${argv[index]}`);
     } else if (options.command === undefined) {
@@ -3438,9 +3503,9 @@ export async function main(argv = process.argv.slice(2)) {
         console.error("awb: rules requires the 'test' subcommand");
         return 2;
       }
-      return runRulesTest(testArgs, () => new Setup(args.home).workerRuleLayers());
+      return runRulesTest(testArgs, () => new Setup(args.home, { explicitHome: Boolean(args.explicitHome) }).workerRuleLayers());
     }
-    if (args.command === "decide") return await runDecide(args.home);
+    if (args.command === "decide") return await runDecide(args.explicitHome ? path.resolve(args.home) : undefined);
     if (args.command === "triage") return runTriageReport(args.subcommandArgs, args.home);
     if (args.command === "ops") {
       const home = path.resolve(args.home);
@@ -3455,10 +3520,10 @@ export async function main(argv = process.argv.slice(2)) {
     }
     if (args.command === "lanes") { showLanes(args); return 0; }
     if (args.workspace !== undefined && args.command === "uninstall") {
-      antigravityWorkspace(args.workspace, new Setup(args.home), true);
+      antigravityWorkspace(args.workspace, new Setup(args.home, { explicitHome: Boolean(args.explicitHome), uninstall: true }), true);
       return 0;
     }
-    const setup = new Setup(args.home, { antigravity: args.antigravity });
+    const setup = new Setup(args.home, { antigravity: args.antigravity, explicitHome: Boolean(args.explicitHome), uninstall: args.command === "uninstall" });
     if (args.command === "setup") {
       const state = setup.load();
       if (!state) throw new Conflict(notInstalled(setup.home));
