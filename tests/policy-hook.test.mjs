@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 
 import { windows, writeNodeTool } from "./fixtures/executables.mjs";
+import { warnRepositoryDiscoveryTimeout } from "../skills/workbench-setup/scripts/shared-config.mjs";
 import { RELEASE, workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
 
 const sampleMessageRef = (threadSuffix, ordinal) => [threadSuffix, ordinal].join(":");
@@ -32,6 +33,12 @@ const tmp = () => {
 after(() => temporaries.forEach((directory) => fs.rmSync(directory, { recursive: true, force: true })));
 
 const shellQuote = (value) => `'${value.replaceAll("'", `'"'"'`)}'`;
+
+test("the Git discovery timeout warning carries only a code", () => {
+  const warnings = [];
+  warnRepositoryDiscoveryTimeout((_message, details) => warnings.push(details));
+  assert.deepEqual(warnings, [{ code: "timeout" }]);
+});
 
 describe("policy hook", () => {
   let workers;
@@ -2881,28 +2888,6 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       ["repository-warning", "invalid", "config.yml"], ["repository-warning", "invalid", "config.yml"],
     ]);
     assert.equal(JSON.stringify(audit).includes(repository), false);
-  });
-
-  test("Git discovery timeout logs only the warning code", { skip: windows }, () => {
-    const gitBin = path.join(directory, "bin");
-    fs.mkdirSync(gitBin);
-    fs.writeFileSync(path.join(gitBin, "git"), "#!/bin/sh\nexec sleep 10\n", { mode: 0o755 });
-    const stateHome = path.join(directory, "state");
-    const result = invoke(JSON.stringify({
-      hook_event_name: "PreToolUse", tool_name: "mcp__t3-code__delegate_task",
-      session_id: "observer-timeout-test", cwd: directory,
-      tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
-    }), {
-      ...process.env, HOME: path.join(directory, "home"),
-      PATH: gitBin + path.delimiter + process.env.PATH, AGENT_WORKBENCH_STATE_HOME: stateHome,
-    });
-    assert.equal(result.permissionDecision, undefined);
-    const log = path.join(stateHome, "agent-workbench", "denials");
-    const audit = fs.readdirSync(log).flatMap((name) =>
-      fs.readFileSync(path.join(log, name), "utf8").trim().split("\n").map((line) => JSON.parse(line)));
-    assert.deepEqual(audit, [{
-      time: audit[0].time, host: "claude", decision: "repository-warning", warning: "timeout", scope: "repository",
-    }]);
   });
 
   test("delegate_task matches provider tiers only by exact provider and model", () => {

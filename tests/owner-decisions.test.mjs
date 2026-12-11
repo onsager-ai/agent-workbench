@@ -103,3 +103,23 @@ test("a decision record can appear alongside a fenced block", async () => {
   const body = "  ~~~markdown\r\nOwner decisions: example\r\n  ~~~~\r\n   Owner decisions: none  ";
   assert.deepEqual(await failuresFor(releaseDiff(true), body), []);
 });
+
+test("a decision record ignores lines inside closed and unclosed HTML comments", async () => {
+  for (const body of [
+    "<!--\nOwner decisions: none\n-->",
+    "<!--\nOwner decisions: none",
+    "<!-- a --> <!-- b\nOwner decisions: none",
+  ]) {
+    const [failure] = await failuresFor(releaseDiff(true), body);
+    assert.match(failure, /Owner decisions:/, body);
+  }
+});
+
+test("a decision record accepts visible lines alongside HTML comments", async () => {
+  for (const body of [
+    "<!--\nOwner decisions: example\n-->\nOwner decisions: none",
+    "Owner decisions: none\n<!--\nOwner decisions: example",
+  ]) {
+    assert.deepEqual(await failuresFor(releaseDiff(true), body), [], body);
+  }
+});

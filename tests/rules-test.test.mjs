@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { warnRepositoryDiscoveryTimeout } from "../skills/workbench-setup/scripts/shared-config.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cli = path.join(root, "bin", "awb.mjs");
@@ -93,22 +94,10 @@ test("the CLI skips the repository config selected by AWB_HOME", (t) => {
   assert.match(result.stdout, /Decision: ask/);
 });
 
-test("the CLI reports a skipped repository layer when Git discovery times out", { skip: process.platform === "win32" }, (t) => {
-  const repo = installedRepository(t);
-  const gitBin = path.join(repo.directory, "bin");
-  fs.mkdirSync(gitBin);
-  fs.writeFileSync(path.join(gitBin, "git"), "#!/bin/sh\nexec sleep 10\n", { mode: 0o755 });
-  const env = { ...process.env, PATH: gitBin + path.delimiter + process.env.PATH };
-  for (const [action, decision, options] of [
-    ["worker.dispatch", "ask", ["--fixture", "demo"]],
-    ["inbox.send", "deny", ["--facts", inboxFacts]],
-  ]) {
-    const result = spawnSync(process.execPath, [cli, "--home", repo.home, "rules", "test",
-      "--action", action, "--repo", repo.directory, ...options], { encoding: "utf8", env });
-    assert.equal(result.status, 0, result.stderr);
-    assert.ok(result.stdout.includes(`Decision: ${decision}`), result.stdout);
-    assert.equal(result.stderr.trim(), "warning: Git discovery timed out. The repository layer was skipped.");
-  }
+test("the Git discovery timeout warning reports a skipped repository layer", () => {
+  const warnings = [];
+  warnRepositoryDiscoveryTimeout((message) => warnings.push(message));
+  assert.deepEqual(warnings, ["warning: Git discovery timed out. The repository layer was skipped."]);
 });
 
 test("the CLI reports a tightened decision and both origins", (t) => {

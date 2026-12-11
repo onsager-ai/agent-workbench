@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { isAlias, isMap, isScalar, isSeq, LineCounter, parseDocument } from "../vendor/yaml/index.js";
 
 const MAX_REPOSITORY_CONFIG_BYTES = 64 * 1024;
+const GIT_DISCOVERY_TIMEOUT_MS = 10_000;
 const repositoryConfigOpenFlags = process.platform === "win32"
   ? fs.constants.O_RDONLY
   : fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
@@ -123,11 +124,11 @@ function validate(file, document, lines) {
   return { version: 1, rules, ...(policy === undefined ? {} : { policy }) };
 }
 
-function canonicalWorktreeRoot(root, allowSubdirectory) {
+function canonicalWorktreeRoot(root, allowSubdirectory, timeoutMs) {
   const env = Object.fromEntries(Object.entries(process.env)
     .filter(([name]) => !gitWorktreeOverrides.has(name.toUpperCase())));
   const result = spawnSync("git", ["-C", root, "rev-parse", "--show-toplevel"], {
-    encoding: "utf8", windowsHide: true, env, timeout: 2000,
+    encoding: "utf8", windowsHide: true, env, timeout: timeoutMs,
   });
   if (result.error?.code === "ETIMEDOUT") return null;
   const reportedRoot = result.stdout?.replace(process.platform === "win32" ? /\r?\n$/ : /\n$/, "");
@@ -204,7 +205,9 @@ function readBoundedRepositoryConfig(file, descriptor, directoryBefore) {
   return bytes.toString("utf8", 0, offset);
 }
 
-export function resolveRepositoryRoot(repositoryRoot, { allowSubdirectory = false } = {}) {
+export function resolveRepositoryRoot(repositoryRoot, {
+  allowSubdirectory = false, timeoutMs = GIT_DISCOVERY_TIMEOUT_MS,
+} = {}) {
   if (typeof repositoryRoot !== "string" || repositoryRoot.length === 0) throw new TypeError("repositoryRoot must be an explicit path");
   let root;
   try {
@@ -213,7 +216,7 @@ export function resolveRepositoryRoot(repositoryRoot, { allowSubdirectory = fals
     throw new RepositoryConfigError(path.resolve(repositoryRoot), "repositoryRoot must name an existing Git worktree directory", { cause });
   }
   if (!fs.statSync(root).isDirectory()) throw new RepositoryConfigError(root, "repositoryRoot must name an existing Git worktree directory");
-  return canonicalWorktreeRoot(root, allowSubdirectory);
+  return canonicalWorktreeRoot(root, allowSubdirectory, timeoutMs);
 }
 
 export function readRepositoryConfigSource(file, directoryBefore) {
