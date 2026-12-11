@@ -1,6 +1,6 @@
 ---
 title: Install and verify
-description: Install Agent Workbench 0.3.1, verify hook status, and roll back the managed setup.
+description: Install Agent Workbench 0.3.2, verify hook status, and roll back the managed setup.
 ---
 
 import Tabs from '@theme/Tabs';
@@ -18,10 +18,10 @@ Check Node.js 22.20+, Git, and that Claude Code or Codex CLI is installed and si
 Before setup, tell me what changes in my home directory and which tools get hooks. Wait for my approval, then run:
 
 ```sh
-npx @onsager/awb@0.3.1 setup
+npx @onsager/awb@0.3.2 setup
 ```
 
-Verify with awb --version and awb status. Expect 0.3.1, setup: applied, and the relevant hooks applied. Use awb status --json if needed. Ask me to review and approve Codex hooks with /hooks or explicitly run awb trust myself. Use /hooks with a custom Codex home. Never auto-approve or bypass trust. Open a new session.
+Verify the npm launcher with npx @onsager/awb@0.3.2 --version. Use awb status --verbose to check setup and the relevant hooks. Ask me to review and approve Codex hooks with /hooks or explicitly run awb trust myself. Use /hooks with a custom Codex home. Never auto-approve or bypass trust. Open a new session.
 
 If I request rollback, follow the guide’s rollback steps in order. Remove only the five named public AWB skills.
 
@@ -37,20 +37,20 @@ If I request rollback, follow the guide’s rollback steps in order. Remove only
 Setup downloads skills, adds shared work rules in your home directory, and registers hooks for installed tools. Your existing instructions stay in place. If you use Codex, open `/hooks` yourself to review and approve the hooks.
 :::
 
-## Install v0.3.1 {#install}
+## Install v0.3.2 {#install}
 
 <Tabs>
 <TabItem value="npx" label="One-shot (npx)">
 
 ```sh
-npx @onsager/awb@0.3.1 setup
+npx @onsager/awb@0.3.2 setup
 ```
 
 </TabItem>
 <TabItem value="npm" label="Global (npm)">
 
 ```sh
-npm install -g @onsager/awb@0.3.1
+npm install -g @onsager/awb@0.3.2
 awb setup
 ```
 
@@ -68,17 +68,17 @@ This copies the skills. Run `awb install` later if you already have the launcher
 </TabItem>
 </Tabs>
 
-`@0.3.1` pins the npm launcher. Both `setup` and skills-only installation fetch skills from the GitHub repository’s default ref.
+`@0.3.2` pins the npm launcher. Both `setup` and skills-only installation fetch skills from the GitHub repository’s default ref.
 
 ## Verify and review hook trust {#verify}
 
 ```sh
 awb --version
-awb status
+awb status --verbose
 awb status --json
 ```
 
-Expect `0.3.1` and `setup: applied`, with relevant hooks applied. Codex should show `trusted` after human approval. Open a new session to pick up changes.
+Check the launcher version and look for the Setup row and the relevant hooks marked `applied`. The global npm command reports its pinned version, and the launcher installed from skills can report the version of those skills. Codex should show `trusted` after human approval. Open a new session to pick up changes. [Read setup status](./troubleshooting.md#status)
 
 :::caution[Codex hook approval stays with you]
 Review and approve hooks yourself in Codex with `/hooks` or explicitly run `awb trust`. Use `/hooks` with a custom Codex home. Never bypass or auto-approve hook trust.

@@ -23,10 +23,10 @@ import {Step, Steps} from '@site/src/components/DocsBlocks';
 | `awb ops thermal` | 查看温度管理命令。`now` 读取温度，`gate` 在温度约束下执行命令，`status` 查看状态，`install` 和 `uninstall` 管理可选的日志记录器。 |
 | `awb ops run-once JOB` | 在启用了用户级 systemd 和 cgroup v2 CPU 配额的 Linux 上执行一次已配置的任务。 |
 | `awb rules test` | 试运行仓库策略规则。 |
-| `awb decide` | 从标准输入读取一个 JSON 对象或数组，输出 JSON 格式的决策建议。 |
-| `awb escalate` | 整理需要上报的决策或阻塞。 |
-| `awb share` | 通过已配置的私有对象存储传输文件。 |
-| `awb triage` | 查看本地 Claude 提示词的分流报告。 |
+| [`awb decide`](./decide-config.md) | 从标准输入读取一个 JSON 对象或数组，输出 JSON 格式的决策建议。 |
+| `awb escalate` | 团队功能，用于上报待决事项或阻塞。 |
+| `awb share` | 团队功能，通过已配置的私有存储传输文件。 |
+| `awb triage` | 团队功能，用于查看本地 Claude 提示词分流报告。 |
 | `awb version` 或 `awb --version` | 显示启动器版本。 |
 
 在子命令前加 `--home <path>` 可指定主目录。通过 npm 启动器执行 `setup` 时，可用 `--skills-cmd <command>` 指定技能管理命令。更新非默认主目录时，须在已安装的 Workbench 脚本（`workbench.mjs`）上显式指定该选项。
