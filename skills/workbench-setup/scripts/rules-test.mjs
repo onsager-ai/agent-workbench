@@ -76,8 +76,8 @@ function runSourceRulesTest(action, repositoryRoot, options, loadLayers) {
     throw new Error("--facts must contain a JSON object");
   }
   const repository = loadRepositoryConfigV04(repositoryRoot);
-  if (repository) warnLegacyConfig(repository.file);
   const { rules, provenance } = composeSourceRules(loadLayers(), repository?.config.rules);
+  if (repository) warnLegacyConfig(repository.file);
   const result = evaluateRules(rules, action, facts);
   const { effect, reason } = ruleEffect(result);
   const formatOrigin = ({ layer, file, line, column }) => `${layer} ${file}:${line}:${column}`;

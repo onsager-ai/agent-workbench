@@ -64,17 +64,18 @@ function fixture(t) {
     XDG_STATE_HOME: "", XDG_CONFIG_HOME: "", CODEX_HOME: "", CLAUDE_CONFIG_DIR: "",
     PATH: path.dirname(process.execPath) + path.delimiter + process.env.PATH,
   };
-  const config = path.join(home, ".config", "agent-workbench");
+  const config = path.join(home, ".awb");
   fs.mkdirSync(config, { recursive: true });
   const state = path.join(home, ".local", "state", "agent-workbench");
   const installer = path.join(skills, "workbench-setup", "scripts", "workbench.mjs");
   function install(enabled) {
-    fs.writeFileSync(path.join(config, "workers.yml"), JSON.stringify({
+    fs.writeFileSync(path.join(config, "config.yml"), JSON.stringify({
+      version: 3,
       policy: { prompt_triage: enabled, chief_pm: { environment: "example-local-environment", thread: CHIEF } },
       profiles: { example: {} },
       profile: "example",
     }));
-    const result = spawnSync(process.execPath, [installer, "install"], { cwd: home, env, encoding: "utf8" });
+    const result = spawnSync(process.execPath, [installer, "--home", home, "install"], { cwd: home, env, encoding: "utf8" });
     assert.equal(result.status, 0, result.stdout + result.stderr);
   }
   async function submit(input, runtime = {}, event = {}) {

@@ -1801,7 +1801,7 @@ describe("workbench setup", () => {
     assert.deepEqual(JSON.parse(f.run("workers").stdout).policy.schedules, a.schedules);
     fs.unlinkSync(personal);
     assert.deepEqual(JSON.parse(f.run("workers").stdout).policy.manager_threads, a.manager_threads);
-    f.write(f.overridePath, JSON.stringify({ policy: { manager_threads: [] } }));
+    f.write(f.userConfig, JSON.stringify({ personal_skill: "example-workbench", policy: { manager_threads: [] } }));
     assert.deepEqual(JSON.parse(f.run("workers").stdout).policy.manager_threads, []);
   });
 
@@ -3449,10 +3449,11 @@ process.stdout.write(${JSON.stringify(stdout)});
   test("install and status warn about Worker tiers sharing a Manager model", () => {
     const f = new Fixture();
     const manager_models = ["claude-opus-5-5", "gateway/gpt-6.2-sol"];
-    f.installOrchestration({
+    f.installOrchestration();
+    f.write(f.userConfig, JSON.stringify({
       policy: { context: { manager_window: 110000, manager_models } },
       profiles: { codex: { tiers: { sol: { claude_route: "gateway/gpt-6.2-sol" } } } },
-    });
+    }));
     const claude = path.join(f.home, ".claude/settings.json");
     for (const command of ["install", "status"]) {
       const warnings = f.run(command).stderr;
@@ -3460,7 +3461,7 @@ process.stdout.write(${JSON.stringify(stdout)});
       assert.equal(warnings.match(/sol tier.*shares the Manager's 110000-token/g)?.length, 1);
     }
     for (const model of manager_models) assert.equal(f.json(claude).modelSettings[model].autoCompactWindow, 110000);
-    f.installOrchestration({ policy: { context: { manager_window: null } } });
+    f.write(f.userConfig, JSON.stringify({ policy: { context: { manager_window: null } } }));
     for (const command of ["install", "status"]) assert.doesNotMatch(f.run(command).stderr, /shares the Manager/);
     for (const model of manager_models) assert.ok(!("autoCompactWindow" in f.json(claude).modelSettings[model]));
     assert.equal(f.json(claude).autoCompactWindow, 300000);
@@ -3873,7 +3874,7 @@ describe("user configuration migration", () => {
       [{ model: undefined }, /requires endpoint, model, and api_key/],
       [{ api_key: undefined }, /requires endpoint, model, and api_key/],
       [{ api_key: " \r\n" }, /key is empty/],
-      [{ api_key: "fixture\nline" }, /key must be on one line/],
+      [{ api_key: ["fixture", "line"].join("\n") }, /key must be on one line/],
       [{ endpoint: "https://api.example.invalid/?secret=example" }, /without credentials, query, or fragment/],
     ]) {
       const f = new Fixture();
