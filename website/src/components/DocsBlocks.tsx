@@ -1,6 +1,5 @@
 import React, {type ReactNode, useRef, useState} from 'react';
 import useDocusaurusContext from '@docusaurus/useDocusaurusContext';
-import useBaseUrl from '@docusaurus/useBaseUrl';
 import {useDoc} from '@docusaurus/plugin-content-docs/client';
 
 export function useChinese() {
@@ -56,19 +55,5 @@ export function Step({number, title, children}: {
       <span className="awb-step-number" aria-hidden="true">{number}</span>
       <div><strong>{title}</strong>{children}</div>
     </li>
-  );
-}
-
-export function EndpointBar() {
-  const chinese = useChinese();
-  const markdown = useMarkdownUrl();
-  const index = useBaseUrl('/llms.txt');
-  const full = useBaseUrl('/llms-full.txt');
-  return (
-    <nav className="awb-endpoints" aria-label={chinese ? 'Agent 接口' : 'Agent access'}>
-      <a href={markdown}>{chinese ? '查看 .md' : 'View .md'}</a>
-      <a href={index}>llms.txt</a>
-      <a href={full}>llms-full.txt</a>
-    </nav>
   );
 }

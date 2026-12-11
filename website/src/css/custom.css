@@ -132,14 +132,6 @@ button, input { font: inherit; }
   background: var(--awb-warning-bg);
 }
 
-.awb-endpoints {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 14px;
-  margin-block: 12px 26px;
-  font-size: .9375rem;
-}
-
 .awb-prompt {
   margin-block: 16px 28px;
   border: 1px solid var(--awb-line);

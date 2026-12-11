@@ -5,11 +5,9 @@ description: 安装 Agent Workbench 0.3.1，验证钩子状态，并按需回滚
 
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
-import {AgentPrompt, EndpointBar, Step, Steps} from '@site/src/components/DocsBlocks';
+import {AgentPrompt, Step, Steps} from '@site/src/components/DocsBlocks';
 
 在 Claude Code 或 Codex 中配置 Agent Workbench。你可以在浏览器里按步骤操作，也可以复制指南到聊天窗口，或直接把 Markdown 地址交给 Agent。
-
-<EndpointBar />
 
 ## Agent 安装提示词 {#agent-prompt}
 

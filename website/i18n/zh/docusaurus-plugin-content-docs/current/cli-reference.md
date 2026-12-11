@@ -3,11 +3,9 @@ title: CLI 参考与回滚
 description: 查询 awb 命令、状态字段、退出码和完整回滚步骤。
 ---
 
-import {EndpointBar, Step, Steps} from '@site/src/components/DocsBlocks';
+import {Step, Steps} from '@site/src/components/DocsBlocks';
 
 用 `awb --help` 查看命令列表，用 `awb help COMMAND` 查看某个命令的选项。也可以用兼容命令 `agent-workbench`。
-
-<EndpointBar />
 
 ## 命令 {#commands}
 

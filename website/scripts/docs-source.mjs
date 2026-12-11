@@ -34,7 +34,6 @@ export function readDocs(siteDir, locale) {
     const markdown = body.split(/(^```[^\n]*\n[\s\S]*?^```[^\n]*$)/gm)
       .map((part, index) => index % 2 ? part : part
         .replace(/^import .*;\n/gm, '')
-        .replace(/^<EndpointBar[^\n]*>\n?/gm, '')
         .replace(/^<AgentPrompt title="([^"]+)"[^\n]*>$/gm, '### $1')
         .replace(/^<Step number=\{(\d+)\} title="([^"]+)">$/gm, '### $1. $2')
         .replace(/^<TabItem value="[^"]+" label="([^"]+)">$/gm, '### $1')
