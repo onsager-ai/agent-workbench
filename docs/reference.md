@@ -153,7 +153,7 @@ Set `policy.manager_result_checkpoint: ostrom` in the base private `workers.yml`
 
 `awb install` and `awb status` report advisory warnings when a configured inbox rule references a tool missing from their own `PATH`. The hook checks the native sender's `PATH` at send time.
 
-Use `awb escalate --json` to prepare routine and non-routine requests, owner matters, blockers, and alerts for the configured Coordinator. Without a Coordinator, the command defaults to the configured Chief PM. The command returns an error if the selected address is missing or invalid. Deliver the message with MCP `t3_thread_send`.
+Use `awb escalate --json` to prepare owner-only and Chief-authority decisions, blockers, and alerts for the configured Chief PM; omit `--scope` for these requests. For routine operations requests, pass `--scope ops` to select the configured Coordinator. If no Coordinator is configured, routine operations requests fall back to the configured Chief PM. The summary text never determines routing. An explicitly selected but missing destination returns an error. Deliver the message with MCP `t3_thread_send`.
 
 Configure the optional Chief routing rule in the same version 2 base `workers.yml` used to install the provider hooks.
 
@@ -196,6 +196,8 @@ When Chief routing is configured, the hook checks it before applying the inbox r
 | `--source-thread <id>` | Defaults to `T3CODE_THREAD_ID`, then `T3_THREAD_ID`, then null. |
 | `--re <id>` | Related WB_MSG ID. Defaults to `none`. |
 | `--to chief` | Select `policy.chief_pm`. Recipient selection alone grants no send authority. |
+| `--to coordinator` | Select `policy.inbox_intake.coordinator`; requires `--scope ops` and a configured Coordinator. |
+| `--scope ops` | Classify a routine operations request for Coordinator routing; without it, the Chief PM is selected. |
 | `--failover` | Mark an intentional failover. Requires `--to chief` and `--reason`. |
 | `--reason <text>` | Required for failover. Use 1–300 characters on one line. |
 | `--home <path>` | Read `.local/state/agent-workbench/workers.json` under the selected home directory when formatting an escalation. |

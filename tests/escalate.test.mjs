@@ -67,8 +67,8 @@ test("decision JSON and plain text have the configured target, payload and match
 test("blocker and alert work with and without optional flags", (t) => {
   const { run, env } = fixture(t);
   const cases = [
-    { kind: "blocker", footerKind: "blocked", options: [], flags: [], sourceThreadId: "thread-native", expected: coordinator },
-    { kind: "blocker", footerKind: "blocked", options: [], flags: [], sourceThreadId: "thread-sender", expected: coordinator },
+    { kind: "blocker", footerKind: "blocked", options: [], flags: ["--scope", "ops"], sourceThreadId: "thread-native", expected: coordinator },
+    { kind: "blocker", footerKind: "blocked", options: [], flags: ["--scope=ops"], sourceThreadId: "thread-sender", expected: coordinator },
     { kind: "alert", footerKind: "alert", options: ["Inspect", "Wait"],
       flags: ["--to=chief", "--option", "Inspect", "--option", "Wait"], sourceThreadId: null, expected: target },
   ];
@@ -144,7 +144,7 @@ test("invalid input fails without a usable envelope", (t) => {
 
 test("only the selected route from installed base policy is accepted", (t) => {
   const { run, workers } = fixture(t);
-  const args = ["--kind", "blocker", ...summary, "--json"];
+  const args = ["--kind", "blocker", ...summary, "--scope", "ops", "--json"];
   const policy = { chief_pm: chiefPolicy, inbox_intake: intakePolicy };
   for (const [config, flags, error] of [
     [{ policy, base: {}, profiles: { sample: { policy } } }, [], /policy\.chief_pm/],
@@ -162,14 +162,50 @@ test("only the selected route from installed base policy is accepted", (t) => {
   }
   for (const inbox_intake of [undefined, false]) {
     fs.writeFileSync(workers, JSON.stringify({ base: { policy: { chief_pm: chiefPolicy, inbox_intake } } }));
-    const chiefOnly = run(...args);
+    const chiefOnly = run("--kind", "blocker", ...summary, "--json");
     assert.equal(chiefOnly.status, 0, chiefOnly.stderr);
     assert.deepEqual(JSON.parse(chiefOnly.stdout).target, target);
+    const opsFallback = run("--kind", "blocker", ...summary, "--scope", "ops", "--json");
+    assert.equal(opsFallback.status, 0, opsFallback.stderr);
+    assert.deepEqual(JSON.parse(opsFallback.stdout).target, target);
   }
   fs.rmSync(workers);
   const missing = run(...args);
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /cannot read installed workers\.json/);
+});
+
+test("explicit Coordinator destination fails when no Coordinator is configured", (t) => {
+  const { run, workers } = fixture(t);
+  fs.writeFileSync(workers, JSON.stringify({ base: { policy: { chief_pm: chiefPolicy } } }));
+  const result = run("--kind", "blocker", ...summary, "--scope", "ops", "--to", "coordinator", "--json");
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /policy\.inbox_intake\.coordinator is not configured/);
+});
+
+test("reserved requests stay with Chief PM and fail closed on incompatible or missing routes", (t) => {
+  const { run, workers } = fixture(t);
+  const chiefReserved = run("--kind", "alert", ...summary, "--json");
+  assert.equal(chiefReserved.status, 0, chiefReserved.stderr);
+  assert.deepEqual(JSON.parse(chiefReserved.stdout).target, target);
+  for (const args of [
+    ["--kind", "blocker", ...summary, "--to", "coordinator"],
+    ["--kind", "blocker", ...summary, "--scope", "owner", "--to", "coordinator"],
+  ]) {
+    const result = run(...args, "--json");
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /--scope|reserved requests/);
+  }
+  fs.writeFileSync(workers, JSON.stringify({ base: { policy: { inbox_intake: intakePolicy } } }));
+  const noChief = run("--kind", "blocker", ...summary, "--json");
+  assert.equal(noChief.status, 1);
+  assert.equal(noChief.stdout, "");
+  assert.match(noChief.stderr, /policy\.chief_pm/);
+  const explicitMissingCoordinator = run("--kind", "blocker", ...summary, "--scope", "ops", "--to", "coordinator", "--json");
+  assert.equal(explicitMissingCoordinator.status, 0);
+  assert.deepEqual(JSON.parse(explicitMissingCoordinator.stdout).target, coordinator);
 });
 
 test("explicit failover keeps the reason and a final footer in the Chief message", (t) => {
