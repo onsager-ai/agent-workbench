@@ -20,4 +20,4 @@ Agent Workbench（AWB）为 Claude Code 和 Codex 提供一套共享工作指令
 
 ## 安装会改哪些文件 {#scope}
 
-安装只在你的主目录里写入 AWB 管理的文件和配置，保留原有的个人指令、钩子和项目文件。撤销步骤见 [CLI 参考与回滚](./cli-reference.md)。
+安装只在你的主目录里写入 AWB 管理的文件和配置，保留原有的个人指令、钩子和项目文件。详情请见 [CLI 参考](./cli-reference.md)和[卸载步骤](./upgrade-rollback.md#uninstall)。
