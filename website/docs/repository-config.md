@@ -3,7 +3,7 @@ title: Repository configuration
 description: Declare tighter repository policy and inspect its effect with a dry run.
 ---
 
-The v3 repository subset lives at `.awb/config.yml` in the Git worktree root. A repository can only tighten the policy from the resolved profile. See [the transition steps](#runtime) for the file that current AWB commands and hooks read.
+The v3 repository subset lives at `.awb/config.yml` in the Git worktree root. A repository can only tighten the policy from the resolved profile. The rule dry run and the dispatch observation hook both read this file.
 
 ## File location and schema {#schema}
 
@@ -26,13 +26,15 @@ policy:
 
 ## Migration and runtime coverage {#runtime}
 
-The two filenames belong to the one-release transition. The v3 shared loader accepts `.awb/config.yml`. Today `awb rules test` and the dispatch observation hook still look only for version 1 at the worktree root as `.awb.yml`. The typed dry run warns when it reads that file. The legacy format supports overrides of existing rule IDs under top-level `rules` and lowering an explicit upstream `policy.max_auto_rework` in the legacy resolver.
+For one release, AWB accepts a version 1 `.awb.yml` at the worktree root when `.awb/config.yml` is absent. The legacy format cannot carry `thread_limits`. If both files describe the same settings, AWB uses `.awb/config.yml`. Both cases produce a warning. Different settings are a conflict, and AWB rejects the repository layer.
 
-Keep the legacy file in place while those entry points need it. When moving to the v3 reader, the repository maintainer sets `version: 3`, moves `rules` under `policy`, and saves the file as `.awb/config.yml`. Install and update leave repository files as they are.
+To migrate, set `version: 3`, move top-level `rules` under `policy`, and commit the file as `.awb/config.yml`. Install and update leave tracked repository files to their maintainers.
 
-Repository rules are observe-only. Dry runs report decisions, and the dispatch hook can log a `would-deny` observation for the built-in demo rule. The existing [policy hooks](./policy-hooks.md) still govern tool calls.
+Repository rules are observe-only. Dry runs report decisions. The dispatch hook records migration warnings, conflicts, and invalid configuration in the local policy log and can log a `would-deny` for the built-in demo rule. The existing policy hooks still govern tool calls. See [policy hooks](./policy-hooks.md).
 
-## Try a rule with the legacy reader {#dry-run}
+Hook write protection for the new configuration paths is pending. This includes the worktree’s `.awb/config.yml` and the user’s `config.yml` and `decide.key` under `~/.awb` or `AWB_HOME`.
+
+## Try a repository rule {#dry-run}
 
 The typed dry run composes distributed rules, user rules, and then repository overrides. User rules can add IDs or tighten existing decisions while preserving the action and equivalent match conditions. Profiles, team files, and fragments stay outside this composition.
 
@@ -50,13 +52,14 @@ policy:
       reason: Ask before a Worker creates a schedule.
 ```
 
-For the current CLI, save this version 1 example as `.awb.yml` at the worktree root.
+Save this example as `.awb/config.yml` at the worktree root.
 
 ```yaml
-version: 1
-rules:
-  - id: example-worker-schedule
-    decide: deny
+version: 3
+policy:
+  rules:
+    - id: example-worker-schedule
+      decide: deny
 ```
 
 ```sh
@@ -74,10 +77,10 @@ The strictest matching decision wins. The default is `allow`, subject to the ins
 
 ### Try the dispatch demonstration {#dispatch-demo}
 
-In a test worktree, add `{id: demo-worker-dispatch, decide: deny}` under `rules` in the same version 1 file and run the demo.
+In a test worktree, add `{id: demo-worker-dispatch, decide: deny}` under `policy.rules` in the same file and run the demo.
 
 ```sh
 awb rules test --action worker.dispatch --fixture demo --repo .
 ```
 
-The demo uses a built-in rule layer. For an otherwise allowed T3 delegation, a matching demo denial can write a `would-deny` record to the local AWB denial log while the existing hook decision still applies. `awb status` excludes these observations from enforcement denial counts.
+The demo uses a built-in rule layer. For an otherwise allowed T3 delegation, a matching demo denial can write a `would-deny` record to the local AWB denial log while the existing hook decision still applies. `awb status` excludes these observations and repository warnings from enforcement denial counts.
