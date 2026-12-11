@@ -2079,6 +2079,7 @@ const GITHUB_API_PREFIX = /^[ \t]*gh[ \t]+api(?=[ \t\r\n<>;|&()]|$)/;
 // Allow query punctuation and jq operators inside quotes on POSIX.
 const GITHUB_API_LITERAL = /^[ \t]*gh[ \t]+api(?:[ \t]+(?:[A-Za-z0-9._/:=,@+-]+|'[^'\\$\x60\x00-\x1f\x7f]*'|"[^"\\$\x60!\x00-\x1f\x7f]*"))+[ \t]*(?![\s\S])/;
 const GITHUB_API_READ_FLAGS = new Set(["--paginate", "--slurp", "--include", "-i", "--silent"]);
+const GITHUB_API_SENSITIVE_JQ = /\b(?:env|input|inputs|debug|stderr|input_filename)\b|\$(?:ENV|__loc__|__prog_args)\b/;
 const GITHUB_API_ACCEPT_TYPES = new Set([
   "application/vnd.github+json",
   "application/vnd.github.raw+json",
@@ -2120,6 +2121,8 @@ function readOnlyGithubApi(command, nativeWindows = false) {
         if (value !== "GET") return false;
         break;
       case "--jq": case "-q":
+        // The shell literal check already excludes backslashes, including jq string escapes.
+        if (GITHUB_API_SENSITIVE_JQ.test(value.replace(/"[^"]*"/g, '""'))) return false;
         break;
       case "--cache":
         if (!/^(?:[0-9]+(?:ns|us|ms|s|m|h))+$/.test(value)) return false;
