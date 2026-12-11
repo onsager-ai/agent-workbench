@@ -56,15 +56,142 @@ test("the CLI reports the original demo decision without facts", (t) => {
   ]);
 });
 
+test("the CLI skips the repository layer when the Git root is the selected home", (t) => {
+  const { home } = installedRepository(t);
+  const initialized = spawnSync("git", ["-C", home, "init", "--quiet"], { encoding: "utf8" });
+  assert.equal(initialized.status, 0, initialized.stderr);
+  const configDirectory = path.join(home, ".awb");
+  const userFile = path.join(configDirectory, "config.yml");
+  fs.mkdirSync(configDirectory);
+  fs.writeFileSync(userFile,
+    "version: 3\npolicy: {chief_pm: {environment: example-env, thread: example-chief}}\n");
+
+  const repo = { directory: home, home };
+  const demo = run(repo);
+  assert.equal(demo.status, 0, demo.stderr);
+  assert.equal(demo.stderr, "");
+  assert.match(demo.stdout, /Decision: ask/);
+
+  fs.linkSync(userFile, path.join(home, ".awb.yml"));
+  const result = typed(repo, "--facts", inboxFacts);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  assert.match(result.stdout, /Decision: deny/);
+});
+
+test("the CLI skips the repository config selected by AWB_HOME", (t) => {
+  const { directory, home } = repository(t);
+  const configDirectory = path.join(directory, ".awb");
+  fs.mkdirSync(configDirectory);
+  fs.writeFileSync(path.join(configDirectory, "config.yml"),
+    "version: 3\npolicy: {chief_pm: {environment: example-env, thread: example-chief}}\n");
+  const env = { ...process.env, HOME: home, USERPROFILE: home, AWB_HOME: configDirectory };
+  const result = spawnSync(process.execPath, [cli, "rules", "test", "--action", "worker.dispatch",
+    "--fixture", "demo", "--repo", directory], { encoding: "utf8", env });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  assert.match(result.stdout, /Decision: ask/);
+});
+
+test("the CLI reports a skipped repository layer when Git discovery times out", { skip: process.platform === "win32" }, (t) => {
+  const repo = installedRepository(t);
+  const gitBin = path.join(repo.directory, "bin");
+  fs.mkdirSync(gitBin);
+  fs.writeFileSync(path.join(gitBin, "git"), "#!/bin/sh\nexec sleep 10\n", { mode: 0o755 });
+  const env = { ...process.env, PATH: gitBin + path.delimiter + process.env.PATH };
+  for (const [action, decision, options] of [
+    ["worker.dispatch", "ask", ["--fixture", "demo"]],
+    ["inbox.send", "deny", ["--facts", inboxFacts]],
+  ]) {
+    const result = spawnSync(process.execPath, [cli, "--home", repo.home, "rules", "test",
+      "--action", action, "--repo", repo.directory, ...options], { encoding: "utf8", env });
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(result.stdout.includes(`Decision: ${decision}`), result.stdout);
+    assert.equal(result.stderr.trim(), "warning: Git discovery timed out. The repository layer was skipped.");
+  }
+});
+
 test("the CLI reports a tightened decision and both origins", (t) => {
   const repo = repository(t, "version: 1\nrules:\n  - id: demo-worker-dispatch\n    decide: deny\n");
   const result = run(repo);
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Decision: deny/);
+  assert.ok(result.stderr.includes(path.join(repo.directory, ".awb.yml")), result.stderr);
+  assert.ok(result.stderr.includes(path.join(repo.directory, ".awb", "config.yml")), result.stderr);
   assert.match(result.stdout, /Rationale: repository policy tightens ask to deny/);
   assert.ok(result.stdout.includes(`Origin: ${path.join(repo.directory, ".awb.yml")}:4:13`), result.stdout);
   assert.match(result.stdout, /Shadowed: ask from built-in demo user layer:1:1/);
   assert.match(result.stdout, /does not authorize or enforce/);
+});
+
+test("the demo CLI uses v3 and rejects conflicting legacy settings", (t) => {
+  const repo = repository(t);
+  const file = path.join(repo.directory, ".awb", "config.yml");
+  const legacy = path.join(repo.directory, ".awb.yml");
+  fs.mkdirSync(path.dirname(file));
+  fs.writeFileSync(file, "version: 3\npolicy:\n  rules:\n    - id: demo-worker-dispatch\n      decide: deny\n");
+  const modern = run(repo);
+  assert.equal(modern.status, 0, modern.stderr);
+  assert.equal(modern.stderr, "");
+  assert.ok(modern.stdout.includes(`Origin: ${file}:5:15`), modern.stdout);
+  assert.match(modern.stdout, /Decision: deny/);
+
+  fs.writeFileSync(legacy, "rules: [{decide: deny, id: demo-worker-dispatch}]\nversion: 1\n");
+  const equivalent = run(repo);
+  assert.equal(equivalent.status, 0, equivalent.stderr);
+  assert.equal(equivalent.stdout, modern.stdout);
+  assert.match(equivalent.stderr, /equivalent legacy repository configuration/);
+  assert.ok(equivalent.stderr.includes(file) && equivalent.stderr.includes(legacy));
+
+  fs.writeFileSync(legacy, "version: 1\nrules: [{id: demo-worker-dispatch, decide: ask}]\n");
+  const conflict = run(repo);
+  assert.equal(conflict.status, 2);
+  assert.equal(conflict.stdout, "");
+  assert.match(conflict.stderr, /conflicting repository configuration/);
+  assert.ok(conflict.stderr.includes(file) && conflict.stderr.includes(legacy));
+
+  fs.rmSync(path.dirname(file), { recursive: true });
+  const displaced = path.join(repo.directory, "displaced");
+  fs.mkdirSync(displaced);
+  try {
+    fs.symlinkSync(displaced, path.dirname(file), "junction");
+  } catch (error) {
+    if (!["EACCES", "EPERM"].includes(error.code)) throw error;
+    t.skip(`Runner disallows symlinks (${error.code})`);
+    return;
+  }
+  const symlink = run(repo);
+  assert.equal(symlink.status, 2);
+  assert.match(symlink.stderr, /without symlinks/);
+  assert.equal(symlink.stdout, "");
+});
+
+test("the typed CLI accepts a v3 deny rule and validates profile caps", (t) => {
+  const repo = installedRepository(t);
+  const file = path.join(repo.directory, ".awb", "config.yml");
+  fs.mkdirSync(path.dirname(file));
+  fs.writeFileSync(repo.override, "profile: codex\nprofiles: {codex: {policy: {max_auto_rework: 1}}}\n");
+  fs.writeFileSync(file, `version: 3
+policy:
+  max_auto_rework: 1
+  rules:
+    - id: repo-schedule
+      action: schedule.write
+      when: {senderRole: worker}
+      decide: deny
+      reason: Repository schedule restriction
+`);
+  const run = () => awb(repo.home, "rules", "test", "--action", "schedule.write", "--repo", repo.directory,
+    "--facts", '{"senderRole":"worker"}', "--show-origin");
+  const valid = run();
+  assert.equal(valid.status, 0, valid.stderr);
+  assert.match(valid.stdout, /Decision: deny/);
+  assert.ok(valid.stdout.includes(`Rule: repo-schedule\nRationale: Repository schedule restriction\nOrigin: repository ${file}:5:11`),
+    valid.stdout);
+  fs.writeFileSync(file, "version: 3\npolicy: {max_auto_rework: 2}\n");
+  const invalid = run();
+  assert.equal(invalid.status, 2);
+  assert.match(invalid.stderr, /exceeds the effective cap of 1/);
 });
 
 test("the CLI reports an unmatched exact action", (t) => {

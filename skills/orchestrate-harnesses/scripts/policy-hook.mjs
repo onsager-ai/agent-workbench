@@ -1674,28 +1674,41 @@ async function appendDenial(host, tool, rule, role, { cwd, rawModel, workers, ev
   }
 }
 
-function appendWouldDeny(host, rule, origin) {
+function appendRepositoryObservation(host, observation) {
   try {
     const time = new Date().toISOString();
-    appendPolicyEvent({ time, host, rule, decision: "would-deny", origin, scope: "repository" });
+    appendPolicyEvent({ time, host, ...observation, scope: "repository" });
   } catch {
     // Observation is best-effort and cannot affect the tool decision.
   }
 }
 
-async function observeWorkerDispatch(host, event, tool) {
+async function observeWorkerDispatch(host, event, tool, workers) {
   const canonicalTool = typeof tool === "string"
     ? tool.replaceAll("-", "_").replace(/^mcp__t3_code_direct__/, "mcp__t3_code__")
     : tool;
   if (!OBSERVED_DISPATCH_TOOLS.has(canonicalTool)) return;
   if (typeof event?.cwd !== "string" || !event.cwd.trim()) return;
+  const warn = (warning, file) => appendRepositoryObservation(host, { decision: "repository-warning", warning, file });
   try {
-    const repositoryRoot = path.resolve(event.cwd);
+    const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
     const { evaluateActionAtRepository } = await import("../../workbench-setup/scripts/rules-test.mjs");
-    const result = evaluateActionAtRepository(repositoryRoot, "worker.dispatch");
-    if (!result.matched || result.rule.decide !== "deny") return;
-    const origin = result.rule.shadowed ? "repository" : "user";
-    appendWouldDeny(host, result.rule.id, origin);
+    const { RepositoryConfigConflict, RepositoryConfigError } = await import("../../workbench-setup/scripts/repository-config.mjs");
+    try {
+      const result = evaluateActionAtRepository(event.cwd, "worker.dispatch", {
+        policy: config.policy, warn: (_message, { code, file }) => warn(code, file), allowSubdirectory: true,
+      });
+      if (!result.matched || result.rule.decide !== "deny") return;
+      const origin = result.rule.shadowed ? "repository" : "user";
+      appendRepositoryObservation(host, { rule: result.rule.id, decision: "would-deny", origin });
+    } catch (error) {
+      if (error instanceof RepositoryConfigError) {
+        if (!error.cause && error.message === `${error.file}: repositoryRoot must name a Git worktree`) return;
+        const file = path.basename(error.file);
+        warn(error instanceof RepositoryConfigConflict ? "conflict" : "invalid",
+          [".awb.yml", "config.yml"].includes(file) ? file : null);
+      }
+    }
   } catch {
     // Observation is best-effort and cannot affect the tool decision.
   }
@@ -3271,7 +3284,7 @@ async function main() {
       const result = checkDelegation(workers, event, input, { stampRole: agy || mainLoop, requireTier: agy, codex, agy });
       if (result.decision) ({ decision, reason, rule } = result);
       else {
-        await observeWorkerDispatch(agy || codex ? host : "claude", event, normalizedTool);
+        await observeWorkerDispatch(agy || codex ? host : "claude", event, normalizedTool, workers);
         if (Object.keys(result).length) {
           emitUpdate({ ...input, ...result }, result);
           return;

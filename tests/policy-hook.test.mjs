@@ -2761,8 +2761,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const repository = path.join(directory, "repository");
     fs.mkdirSync(repository);
     execFileSync("git", ["-C", repository, "init", "--quiet"]);
-    fs.writeFileSync(path.join(repository, ".awb.yml"),
-      "version: 1\nrules:\n  - id: demo-worker-dispatch\n    decide: deny\n");
+    const modern = path.join(repository, ".awb", "config.yml");
+    const legacy = path.join(repository, ".awb.yml");
+    fs.mkdirSync(path.dirname(modern));
+    fs.writeFileSync(modern, "version: 3\npolicy:\n  rules: [{id: demo-worker-dispatch, decide: deny}]\n");
+    const subdirectory = path.join(repository, "src");
+    fs.mkdirSync(subdirectory);
     const installed = path.join(directory, "home", ".agents", "skills");
     fs.mkdirSync(installed, { recursive: true });
     for (const skill of ["workbench-setup", "orchestrate-harnesses"]) {
@@ -2772,13 +2776,14 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const tool = "mcp__t3-code__delegate_task";
     const payload = JSON.stringify({
       hook_event_name: "PreToolUse", tool_name: tool, session_id: "observer-test",
-      cwd: repository,
+      cwd: subdirectory,
       tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
     });
-    const result = run(payload, {
+    const options = {
       hook: path.join(installed, "orchestrate-harnesses/scripts/policy-hook"),
       env: { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome },
-    });
+    };
+    const result = run(payload, options);
     assert.notEqual(result.stdout, "");
     const output = JSON.parse(result.stdout).hookSpecificOutput;
     assert.equal(output.permissionDecision, undefined);
@@ -2786,7 +2791,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
 
     const date = new Date().toISOString().slice(0, 10);
     const audit = path.join(stateHome, "agent-workbench", "denials", `${date}.jsonl`);
-    const entries = fs.readFileSync(audit, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const readEntries = () => fs.readFileSync(audit, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const entries = readEntries();
     assert.deepEqual(entries, [{
       time: entries[0].time, host: "claude", rule: "demo-worker-dispatch",
       decision: "would-deny", origin: "repository", scope: "repository",
@@ -2795,45 +2801,108 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.equal(JSON.stringify(entries[0]).includes(repository), false);
     assert.equal(JSON.stringify(entries[0]).includes("Review the change"), false);
 
+    fs.writeFileSync(legacy, "version: 1\nrules: [{id: demo-worker-dispatch, decide: deny}]\n");
+    assert.equal(run(payload, options).stdout, result.stdout);
+    assert.equal(readEntries()[1].warning, "equivalent");
+    assert.equal(readEntries()[1].file, ".awb.yml");
+
+    fs.unlinkSync(modern);
+    assert.equal(run(payload, options).stdout, result.stdout);
+    const warning = readEntries()[3];
+    assert.equal(warning.decision, "repository-warning");
+    assert.equal(warning.scope, "repository");
+    assert.equal(warning.warning, "legacy-only");
+    assert.equal(warning.file, ".awb.yml");
+    assert.equal(readEntries()[4].decision, "would-deny");
+
+    fs.writeFileSync(modern, "version: 3\npolicy:\n  rules: [{id: demo-worker-dispatch, decide: ask}]\n");
+    assert.equal(run(payload, options).stdout, result.stdout);
+    const allEntries = readEntries();
+    assert.equal(allEntries.length, 6);
+    assert.equal(allEntries[5].decision, "repository-warning");
+    assert.equal(allEntries[5].warning, "conflict");
+    assert.equal(allEntries[5].file, "config.yml");
+    assert.equal(JSON.stringify(allEntries).includes(repository), false);
+
+    fs.unlinkSync(legacy);
+    fs.writeFileSync(modern, "version: 3\npolicy:\n  rules: [{id: demo-worker-dispatch, decide: deny}]\n");
     const unstamped = run(JSON.stringify({
-      hook_event_name: "PreToolUse", tool_name: "mcp__t3_code_direct__delegate_task", session_id: "observer-no-stamp",
-      agent_id: "child-worker", cwd: repository,
-      tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
-    }), {
-      hook: path.join(installed, "orchestrate-harnesses/scripts/policy-hook"),
-      env: { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome },
-    });
+      ...JSON.parse(payload), tool_name: "mcp__t3_code_direct__delegate_task",
+      session_id: "observer-no-stamp", agent_id: "child-worker",
+    }), options);
     assert.equal(unstamped.stdout, "");
-    const allEntries = fs.readFileSync(audit, "utf8").trim().split("\n").map((line) => JSON.parse(line));
-    assert.equal(allEntries.length, 2);
-    assert.deepEqual(allEntries.map(({ decision, rule }) => ({ decision, rule })), [
-      { decision: "would-deny", rule: "demo-worker-dispatch" },
-      { decision: "would-deny", rule: "demo-worker-dispatch" },
-    ]);
+    const last = readEntries().at(-1);
+    assert.equal(last.decision, "would-deny");
+    assert.equal(last.rule, "demo-worker-dispatch");
   });
 
   test("invalid repository observation leaves the worker dispatch decision unchanged", () => {
     const repository = path.join(directory, "repository");
     fs.mkdirSync(repository);
     execFileSync("git", ["-C", repository, "init", "--quiet"]);
-    fs.writeFileSync(path.join(repository, ".awb.yml"), "version: 1\nrules: not-a-sequence\n");
+    const legacy = path.join(repository, ".awb.yml");
+    const modern = path.join(repository, ".awb", "config.yml");
     const stateHome = path.join(directory, "state");
-    const output = invoke(JSON.stringify({
+    const env = { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const dispatch = (cwd) => invoke(JSON.stringify({
       hook_event_name: "PreToolUse", tool_name: "mcp__t3-code__delegate_task",
-      session_id: "observer-error-test", cwd: repository,
+      session_id: "observer-error-test", cwd,
       tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
-    }), { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome });
-    assert.equal(output.permissionDecision, undefined);
-    assert.equal(output.updatedInput.task, "Role: Worker\nReview the change.");
-    assert.equal(fs.existsSync(path.join(stateHome, "agent-workbench", "denials")), false);
+    }), env);
+    const assertAllowed = (cwd) => {
+      const output = dispatch(cwd);
+      assert.equal(output.permissionDecision, undefined);
+      assert.equal(output.updatedInput.task, "Role: Worker\nReview the change.");
+    };
+    const log = path.join(stateHome, "agent-workbench", "denials");
+    assertAllowed(undefined);
+    assert.equal(fs.existsSync(log), false);
+    assertAllowed(directory);
+    assert.equal(fs.existsSync(log), false);
 
-    const noCwd = invoke(JSON.stringify({
+    for (const source of ["version: 1\nrules: not-a-sequence\n",
+      "version: 1\nrules: [{id: unknown-rule, decide: deny}]\n"]) {
+      fs.writeFileSync(legacy, source);
+      assertAllowed(repository);
+    }
+    fs.unlinkSync(legacy);
+    fs.mkdirSync(path.dirname(modern));
+    fs.writeFileSync(modern, " ".repeat(64 * 1024 + 1));
+    assertAllowed(repository);
+    const renamed = path.join(repository, "config-backup");
+    fs.renameSync(path.dirname(modern), renamed);
+    fs.symlinkSync(renamed, path.dirname(modern), "junction");
+    assertAllowed(repository);
+
+    const audit = fs.readdirSync(log).flatMap((name) =>
+      fs.readFileSync(path.join(log, name), "utf8").trim().split("\n").map((line) => JSON.parse(line)));
+    assert.deepEqual(audit.map((entry) => [entry.decision, entry.warning, entry.file]), [
+      ["repository-warning", "invalid", ".awb.yml"], ["repository-warning", "invalid", ".awb.yml"],
+      ["repository-warning", "invalid", "config.yml"], ["repository-warning", "invalid", "config.yml"],
+    ]);
+    assert.equal(JSON.stringify(audit).includes(repository), false);
+  });
+
+  test("Git discovery timeout logs only the warning code", { skip: windows }, () => {
+    const gitBin = path.join(directory, "bin");
+    fs.mkdirSync(gitBin);
+    fs.writeFileSync(path.join(gitBin, "git"), "#!/bin/sh\nexec sleep 10\n", { mode: 0o755 });
+    const stateHome = path.join(directory, "state");
+    const result = invoke(JSON.stringify({
       hook_event_name: "PreToolUse", tool_name: "mcp__t3-code__delegate_task",
-      session_id: "observer-missing-cwd",
+      session_id: "observer-timeout-test", cwd: directory,
       tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
-    }), { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome });
-    assert.equal(noCwd.updatedInput.task, "Role: Worker\nReview the change.");
-    assert.equal(fs.existsSync(path.join(stateHome, "agent-workbench", "denials")), false);
+    }), {
+      ...process.env, HOME: path.join(directory, "home"),
+      PATH: gitBin + path.delimiter + process.env.PATH, AGENT_WORKBENCH_STATE_HOME: stateHome,
+    });
+    assert.equal(result.permissionDecision, undefined);
+    const log = path.join(stateHome, "agent-workbench", "denials");
+    const audit = fs.readdirSync(log).flatMap((name) =>
+      fs.readFileSync(path.join(log, name), "utf8").trim().split("\n").map((line) => JSON.parse(line)));
+    assert.deepEqual(audit, [{
+      time: audit[0].time, host: "claude", decision: "repository-warning", warning: "timeout", scope: "repository",
+    }]);
   });
 
   test("delegate_task matches provider tiers only by exact provider and model", () => {

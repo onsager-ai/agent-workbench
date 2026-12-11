@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { parseConfig, readConfig, userConfigDirectory, validateUserSettings } from "./config-source.mjs";
 export { readDecisionKey } from "./config-source.mjs";
-import { readRepositoryConfigSource, RepositoryConfigError, resolveRepositoryRoot } from "./repository-config.mjs";
+import { parseV04Config, readRepositoryConfigSource, RepositoryConfigConflict, RepositoryConfigError, resolveRepositoryRoot } from "./repository-config.mjs";
 import { composeRules, validateRules } from "./typed-rules.mjs";
 import {
   effectiveWorkers, FRAGMENT_POLICY_KEYS, mergePersonalWorkerFragments, mergeWorkers,
@@ -79,106 +80,178 @@ function teamConfig(home, skill) {
     (fragment) => validateLayer(readConfig(fragment), "fragment"));
 }
 
-function applyRepositoryPolicy(repositoryRoot, policy, ruleLayers) {
-  const thread_limits = Object.fromEntries(Object.entries(THREAD_LIMITS)
-    .map(([key, ceiling]) => [key, Math.min(policy.thread_limits?.[key] ?? ceiling, ceiling)]));
-  const effective = { ...policy, thread_limits };
-  if (repositoryRoot === undefined) return effective;
-
-  const dir = path.join(resolveRepositoryRoot(repositoryRoot), ".awb");
-  const file = path.join(dir, "config.yml");
+function readModernRepositoryConfig(file) {
   let entry;
   try {
-    entry = fs.lstatSync(dir, { bigint: true });
+    entry = fs.lstatSync(path.dirname(file), { bigint: true });
   } catch (error) {
-    if (error.code === "ENOENT") return effective;
+    if (error.code === "ENOENT") return null;
     throw new RepositoryConfigError(file, "could not inspect .awb directory");
   }
   if (entry.isSymbolicLink() || !entry.isDirectory()) {
     throw new RepositoryConfigError(file, ".awb must be a directory without symlinks");
   }
   const source = readRepositoryConfigSource(file, entry);
-  if (source === null) return effective;
-
-  const layer = parseConfig(file, source, { repository: true });
-  const { data, fail, keys } = layer;
-  keys(data, [], ["version", "policy"]);
-  if (data.version !== 3) fail(["version"], "must be 3");
-  if (!Object.hasOwn(data, "policy")) return effective;
-  const overlay = data.policy;
-  keys(overlay, ["policy"], ["rules", "max_auto_rework", "thread_limits"]);
-  const checkCap = (parts, limit, cap, minimum) => {
-    if (!Number.isSafeInteger(limit) || limit < minimum) {
-      fail(parts, `must be a ${minimum === 0 ? "nonnegative" : "positive"} safe integer`);
-    }
-    if (limit > cap) fail(parts, `exceeds the effective cap of ${cap}`);
-  };
-  if (Object.hasOwn(overlay, "max_auto_rework")) {
-    checkCap(["policy", "max_auto_rework"], overlay.max_auto_rework, policy.max_auto_rework, 0);
-    effective.max_auto_rework = overlay.max_auto_rework;
-  }
-  if (Object.hasOwn(overlay, "thread_limits")) {
-    keys(overlay.thread_limits, ["policy", "thread_limits"], Object.keys(THREAD_LIMITS));
-    for (const [key, limit] of Object.entries(overlay.thread_limits)) {
-      checkCap(["policy", "thread_limits", key], limit, thread_limits[key], 1);
-      thread_limits[key] = limit;
-    }
-  }
-  if (Object.hasOwn(overlay, "rules")) effective.rules = repositoryRules(layer, policy.rules ?? [], ruleLayers);
-  return effective;
+  return source === null ? null : parseConfig(file, source, { repository: true });
 }
 
-function repositoryRules(layer, inherited, ruleLayers) {
+function normalizeRepositoryConfig(layer) {
   const { data, fail, keys, location } = layer;
-  const rules = data.policy.rules;
+  keys(data, [], ["version", "policy"]);
+  if (data.version !== 3) fail(["version"], "must be 3");
+  if (!Object.hasOwn(data, "policy")) return { rules: [], policy: {} };
+  const { policy } = data;
+  keys(policy, ["policy"], ["rules", "max_auto_rework", "thread_limits"]);
   const prefix = ["policy", "rules"];
-  if (!Array.isArray(rules)) fail(prefix, "must be a list");
-  const inheritedIds = new Set(inherited.map(({ id }) => id));
+  const sourceRules = Object.hasOwn(policy, "rules") ? policy.rules : [];
+  if (!Array.isArray(sourceRules)) fail(prefix, "must be a list");
   const seen = new Set();
-  const additions = [];
-  const overrides = { rules: [], locations: [] };
-  const overrideIndexes = [];
-  for (const [index, rule] of rules.entries()) {
+  const rules = sourceRules.map((rule, index) => {
     const parts = [...prefix, index];
     if (!record(rule)) fail(parts, "must be a mapping");
+    keys(rule, parts, RULE_FIELDS);
     if (!nonblank(rule.id)) fail([...parts, "id"], "must be a nonblank rule ID");
     if (seen.has(rule.id)) fail([...parts, "id"], "is a duplicate rule ID");
     seen.add(rule.id);
-    if (inheritedIds.has(rule.id)) {
-      keys(rule, parts, ["id", "decide"]);
-      if (!["allow", "ask", "deny"].includes(rule.decide)) {
-        fail([...parts, "decide"], "must be allow, ask, or deny");
+    if (!["allow", "ask", "deny"].includes(rule.decide)) fail([...parts, "decide"], "must be allow, ask, or deny");
+    return { rule, idOrigin: location([...parts, "id"]), origin: location([...parts, "decide"]), parts };
+  });
+  if (Object.hasOwn(policy, "thread_limits")) {
+    keys(policy.thread_limits, ["policy", "thread_limits"], Object.keys(THREAD_LIMITS));
+  }
+  const policyOrigin = location(["policy", "max_auto_rework"]);
+  const threadOrigins = Object.fromEntries(Object.keys(policy.thread_limits ?? {})
+    .map((key) => [key, location(["policy", "thread_limits", key])]));
+  const { rules: _rules, ...limits } = policy;
+  return { rules, policy: limits, policyOrigin, threadOrigins };
+}
+
+function comparableRepositoryConfig({ rules, policy }) {
+  return {
+    rules: new Map(rules.map(({ rule }) => [rule.id, rule])),
+    max_auto_rework: policy.max_auto_rework,
+    thread_limits: policy.thread_limits ?? {},
+  };
+}
+
+const decisionRank = new Map([["allow", 0], ["ask", 1], ["deny", 2]]);
+function failAt({ file, line, column }, message) {
+  throw new RepositoryConfigError(file, message, { position: { line, col: column } });
+}
+
+function checkCap(origin, key, limit, cap, minimum) {
+  if (!Number.isSafeInteger(limit) || limit < minimum) {
+    failAt(origin, `${key} must be a ${minimum === 0 ? "nonnegative" : "positive"} safe integer`);
+  }
+  if (cap === undefined) failAt(origin, "repository retry override requires an explicit user retry limit");
+  if (limit > cap) failAt(origin, `${key} exceeds the effective cap of ${cap}`);
+}
+
+function threadLimits(policy) {
+  return Object.fromEntries(Object.entries(THREAD_LIMITS)
+    .map(([key, ceiling]) => [key, Math.min(policy.thread_limits?.[key] ?? ceiling, ceiling)]));
+}
+
+function sameConfigFile(first, second) {
+  try {
+    const firstPath = fs.realpathSync.native(first);
+    const secondPath = fs.realpathSync.native(second);
+    if (firstPath === secondPath) return true;
+    const firstEntry = fs.statSync(firstPath, { bigint: true });
+    const secondEntry = fs.statSync(secondPath, { bigint: true });
+    return firstEntry.dev === secondEntry.dev && firstEntry.ino === secondEntry.ino;
+  } catch {
+    return false;
+  }
+}
+
+/** Load and validate the worktree layer against the caller's resolved upstream policy. */
+export function loadRepositoryLayer(repositoryRoot, upstream, {
+  warn = (message) => console.warn(message), allowSubdirectory = false, home,
+} = {}) {
+  const root = resolveRepositoryRoot(repositoryRoot, { allowSubdirectory });
+  if (root === null) {
+    warn("warning: Git discovery timed out. The repository layer was skipped.", { code: "timeout" });
+    return null;
+  }
+  const file = path.join(root, ".awb", "config.yml");
+  const legacyFile = path.join(root, ".awb.yml");
+  const userFile = path.join(userConfigDirectory(home), "config.yml");
+  const layer = sameConfigFile(userFile, file) ? null : readModernRepositoryConfig(file);
+  const modern = layer && normalizeRepositoryConfig(layer);
+  const legacySource = sameConfigFile(userFile, legacyFile) ? null : readRepositoryConfigSource(legacyFile);
+  const legacyConfig = legacySource === null ? null : parseV04Config(legacySource, legacyFile);
+  const legacy = legacyConfig && {
+    rules: legacyConfig.rules.map(({ id, decide, idOrigin, origin }) => ({ rule: { id, decide }, idOrigin, origin })),
+    policy: legacyConfig.policy?.max_auto_rework === undefined ? {} : { max_auto_rework: legacyConfig.policy.max_auto_rework },
+    policyOrigin: legacyConfig.policy?.origin,
+  };
+  if (modern && legacy && !isDeepStrictEqual(comparableRepositoryConfig(modern), comparableRepositoryConfig(legacy))) {
+    throw new RepositoryConfigConflict(file, `conflicting repository configuration with ${legacyFile}`);
+  }
+  const selected = modern ?? legacy;
+  if (!selected) return null;
+
+  const inherited = new Map((upstream.rules ?? []).map(({ id, decide }) => [id, decide]));
+  const overrides = [];
+  const additions = [];
+  for (const row of selected.rules) {
+    const { rule, idOrigin, origin, parts } = row;
+    if (inherited.has(rule.id)) {
+      if (layer) layer.keys(rule, parts, ["id", "decide"]);
+      const previous = inherited.get(rule.id);
+      if (decisionRank.get(rule.decide) < decisionRank.get(previous)) {
+        failAt(origin, layer ? `repository rule cannot weaken ${previous} to ${rule.decide}`
+          : "decision weaker than the upstream rule");
       }
-      overrides.rules.push(rule);
-      overrides.locations.push(location([...parts, "decide"]));
-      overrideIndexes.push(index);
+      overrides.push(row);
     } else {
-      keys(rule, parts, RULE_FIELDS);
-      if (rule.decide !== "deny") fail([...parts, "decide"], "must be deny for a new repository rule");
+      if (!layer) failAt(idOrigin, "unknown rule id");
+      if (rule.decide !== "deny") layer.fail([...parts, "decide"], "must be deny for a new repository rule");
       try { validateRules([rule]); }
-      catch (error) { fail(parts, error.message.replace(/^invalid rule at index 0: /, "")); }
-      additions.push(rule);
+      catch (error) { layer.fail(parts, error.message.replace(/^invalid rule at index 0: /, "")); }
+      additions.push(row);
     }
   }
-  let composed;
-  try {
-    composed = composeRules({ ...ruleLayers, repository: overrides });
-  } catch (error) {
-    if (error.cause?.layer !== "repository") throw error;
-    fail([...prefix, overrideIndexes[error.cause.index], "decide"], error.message);
+  const { policy, policyOrigin, threadOrigins } = selected;
+  if (Object.hasOwn(policy, "max_auto_rework")) {
+    checkCap(policyOrigin, "policy.max_auto_rework", policy.max_auto_rework, upstream.max_auto_rework, 0);
   }
-  return [...composed.rules, ...additions];
+  const limits = threadLimits(upstream);
+  for (const [key, limit] of Object.entries(policy.thread_limits ?? {})) {
+    checkCap(threadOrigins[key], `policy.thread_limits.${key}`, limit, limits[key], 1);
+  }
+  if (legacy) warn(modern
+    ? `warning: using ${file}; equivalent legacy repository configuration at ${legacyFile}`
+    : `warning: reading legacy repository configuration at ${legacyFile}; move it to ${file}`,
+  { code: modern ? "equivalent" : "legacy-only", file: path.basename(legacyFile) });
+  return { overrides, additions, policy, policyOrigin };
+}
+
+/** Compose typed rule sources and include new repository rules with their origins. */
+export function composeRepositoryRules(layers, repository) {
+  const overrides = repository?.overrides ?? [];
+  const composed = composeRules({ ...layers, repository: {
+    rules: overrides.map(({ rule }) => rule),
+    locations: overrides.map(({ origin }) => origin),
+  } });
+  const additions = repository?.additions ?? [];
+  return {
+    rules: [...composed.rules, ...additions.map(({ rule }) => rule)],
+    provenance: { ...composed.provenance, ...Object.fromEntries(additions.map(({ rule, idOrigin }) =>
+      [rule.id, { origin: { layer: "repository", ...idOrigin }, shadowed: [] }])) },
+  };
 }
 
 /** Resolve an authored v3 base and optional team, user and Git worktree layers. */
 export function loadSharedConfig({ shippedFile, home, cwd = process.cwd(), repositoryRoot } = {}) {
   const user = readConfig(path.join(userConfigDirectory(home), "config.yml"), { optional: true });
-  home ??= os.homedir();
   const userConfig = user ? validateLayer(user, "user") : {};
   const shipped = readConfig(shippedFile);
   const base = validateLayer(shipped, "shipped");
   const personal_skill = user?.data.personal_skill;
-  const config = mergeWorkers(mergeWorkers(base, teamConfig(home, personal_skill)), userConfig);
+  const effectiveHome = home ?? os.homedir();
+  const config = mergeWorkers(mergeWorkers(base, teamConfig(effectiveHome, personal_skill)), userConfig);
   const ruleLayers = { distributed: sourceRules(shipped), personal: sourceRules(user) };
   if (Object.hasOwn(base.policy ?? {}, "rules") || Object.hasOwn(userConfig.policy ?? {}, "rules")) {
     try {
@@ -188,8 +261,15 @@ export function loadSharedConfig({ shippedFile, home, cwd = process.cwd(), repos
       user.fail(["policy", "rules", error.cause.index, "decide"], error.message);
     }
   }
-  const bundle = resolveWorkerBundle(config, home);
+  const bundle = resolveWorkerBundle(config, effectiveHome);
   const effective = effectiveWorkers(bundle, cwd);
-  effective.policy = applyRepositoryPolicy(repositoryRoot, effective.policy, ruleLayers);
+  const policy = effective.policy;
+  const repository = repositoryRoot === undefined ? null : loadRepositoryLayer(repositoryRoot, policy, { home });
+  effective.policy = {
+    ...policy, ...repository?.policy,
+    thread_limits: { ...threadLimits(policy), ...repository?.policy.thread_limits },
+    ...(repository && (repository.overrides.length > 0 || repository.additions.length > 0) &&
+      { rules: composeRepositoryRules(ruleLayers, repository).rules }),
+  };
   return { bundle, effective, ...(personal_skill && { personal_skill }), ...(user?.data.decide && { decide: user.data.decide }) };
 }

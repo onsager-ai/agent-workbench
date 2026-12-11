@@ -1,18 +1,18 @@
-import { warnLegacyConfig } from "./cli.mjs";
 import { resolveRepositoryPolicy } from "./policy-resolver.mjs";
-import { loadRepositoryConfigV04, RepositoryConfigError } from "./repository-config.mjs";
+import { RepositoryConfigError } from "./repository-config.mjs";
+import { composeRepositoryRules, loadRepositoryLayer } from "./shared-config.mjs";
 import { composeRules, evaluateRules, ruleEffect } from "./typed-rules.mjs";
 
 export const rulesTestHelp = `Usage: awb rules test --action <name> --repo <path> [--facts <json-object>] [--show-origin]
        awb rules test --action <name> --fixture demo --repo <path>
 
 Evaluate one action against the installed distributed rules, local user rules,
-and optional .awb.yml at the supplied repository root. This is a dry run only.
+and optional .awb/config.yml at the supplied repository root. This is a dry run only.
 
 Options:
   --action <name>   One exact harness-neutral action name
   --fixture demo    Use the built-in trusted demonstration user layer
-  --repo <path>     Git worktree root containing the optional .awb.yml
+  --repo <path>     Git worktree root containing the optional .awb/config.yml
   --facts <json>    Fact object for the typed rules (default: {})
   --show-origin     Show winning rule locations and their full shadow chains`;
 
@@ -40,44 +40,37 @@ export function evaluateAction(resolvedPolicy, action) {
 }
 
 /** Resolve the built-in exact-action demo layer and evaluate it for a repository. */
-export function evaluateActionAtRepository(repositoryRoot, action) {
-  const resolvedPolicy = resolveRepositoryPolicy(repositoryRoot, userLayer);
+export function evaluateActionAtRepository(repositoryRoot, action, { policy, ...options } = {}) {
+  const resolvedPolicy = resolveRepositoryPolicy(repositoryRoot, {
+    ...userLayer, policy: { ...policy, ...userLayer.policy },
+  }, options);
   return evaluateAction(resolvedPolicy, action);
 }
 
-export function composeSourceRules(layers, repository = []) {
+export function composeSourceRules(layers) {
   try {
-    return composeRules({ ...layers, repository: {
-      rules: repository.map(({ id, decide }) => ({ id, decide })),
-      locations: repository.map(({ origin }) => origin),
-    } });
+    return composeRules(layers);
   } catch (error) {
-    const failure = error.cause;
-    if (!failure) throw error;
-    const { layer, index, code } = failure;
-    const row = repository[index];
-    const origin = layer === "repository"
-      ? (code === "unknown-id" ? row.idOrigin : row.origin)
-      : layers[layer].locations[index];
-    const message = {
-      "unknown-id": "unknown rule id",
-      "changed-match": "personal rule must preserve its action and conditions",
-      "weaker-decision": "decision weaker than the upstream rule",
-    }[code];
-    throw new RepositoryConfigError(origin.file, message, { position: { line: origin.line, col: origin.column } });
+    if (!error.cause) throw error;
+    const { layer, index, code } = error.cause;
+    const { file, line, column } = layers[layer].locations[index];
+    const message = code === "changed-match" ? "personal rule must preserve its action and conditions"
+      : "decision weaker than the upstream rule";
+    throw new RepositoryConfigError(file, message, { position: { line, col: column } });
   }
 }
 
-function runSourceRulesTest(action, repositoryRoot, options, loadLayers) {
+function runSourceRulesTest(action, repositoryRoot, options, loadLayers, home) {
   let facts;
   try {
     facts = JSON.parse(options.get("--facts") ?? "{}");
   } catch {
     throw new Error("--facts must contain a JSON object");
   }
-  const repository = loadRepositoryConfigV04(repositoryRoot);
-  const { rules, provenance } = composeSourceRules(loadLayers(), repository?.config.rules);
-  if (repository) warnLegacyConfig(repository.file);
+  const { layers, policy } = loadLayers(repositoryRoot);
+  const upstream = composeSourceRules(layers);
+  const repository = loadRepositoryLayer(repositoryRoot, { ...policy, rules: upstream.rules }, { home });
+  const { rules, provenance } = repository ? composeRepositoryRules(layers, repository) : upstream;
   const result = evaluateRules(rules, action, facts);
   const { effect, reason } = ruleEffect(result);
   const formatOrigin = ({ layer, file, line, column }) => `${layer} ${file}:${line}:${column}`;
@@ -98,7 +91,7 @@ function runSourceRulesTest(action, repositoryRoot, options, loadLayers) {
   return 0;
 }
 
-export function runRulesTest(args, loadLayers) {
+export function runRulesTest(args, loadLayers, { home } = {}) {
   if (args.length === 1 && ["--help", "-h"].includes(args[0])) {
     console.log(rulesTestHelp);
     return 0;
@@ -120,11 +113,11 @@ export function runRulesTest(args, loadLayers) {
     if (!action) throw new Error("--action is required");
     const repositoryRoot = options.get("--repo");
     if (!repositoryRoot) throw new Error("--repo is required");
-    if (!options.has("--fixture")) return runSourceRulesTest(action, repositoryRoot, options, loadLayers);
+    if (!options.has("--fixture")) return runSourceRulesTest(action, repositoryRoot, options, loadLayers, home);
     if (options.get("--fixture") !== "demo") throw new Error("--fixture must be demo");
     if (options.has("--facts") || options.has("--show-origin")) throw new Error("--facts and --show-origin apply only to typed rules");
 
-    const result = evaluateActionAtRepository(repositoryRoot, action);
+    const result = evaluateActionAtRepository(repositoryRoot, action, { home });
     if (!result.matched) {
       console.log(`Unmatched action: ${JSON.stringify(action)} (no rule in fixture '${options.get("--fixture")}')`);
       return 0;
