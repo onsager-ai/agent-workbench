@@ -39,7 +39,8 @@ function nodePath(parents, key) {
 function parseConfig(file, source, { repository = false } = {}) {
   const lines = new LineCounter();
   const document = parseDocument(source, {
-    version: "1.2", intAsBigInt: true, uniqueKeys: false, prettyErrors: false, lineCounter: lines,
+    version: "1.2", schema: "core", resolveKnownTags: false, intAsBigInt: true,
+    uniqueKeys: false, prettyErrors: false, lineCounter: lines,
   });
   const position = (node) => {
     const result = lines.linePos(node?.range?.[0] ?? 0);
@@ -59,6 +60,7 @@ function parseConfig(file, source, { repository = false } = {}) {
     },
     Map(index, node, parents) {
       const parts = nodePath(parents, index);
+      if (node.tag) fail(parts, "must not use a YAML collection tag", node);
       const names = new Set();
       for (const pair of node.items) {
         const key = pair.key?.value;
@@ -74,6 +76,9 @@ function parseConfig(file, source, { repository = false } = {}) {
           fail([...parts, key], "must be an integer", pair.value);
         }
       }
+    },
+    Seq(key, node, parents) {
+      if (node.tag) fail(nodePath(parents, key), "must not use a YAML collection tag", node);
     },
     Scalar(key, node, parents) {
       if (repository && node.value === null) fail(nodePath(parents, key), "must not be null", node);
@@ -191,7 +196,7 @@ function applyRepositoryPolicy(repositoryRoot, policy, ruleLayers) {
   const file = path.join(dir, "config.yml");
   let entry;
   try {
-    entry = fs.lstatSync(dir);
+    entry = fs.lstatSync(dir, { bigint: true });
   } catch (error) {
     if (error.code === "ENOENT") return effective;
     throw new RepositoryConfigError(file, "could not inspect .awb directory");
@@ -199,7 +204,7 @@ function applyRepositoryPolicy(repositoryRoot, policy, ruleLayers) {
   if (entry.isSymbolicLink() || !entry.isDirectory()) {
     throw new RepositoryConfigError(file, ".awb must be a directory without symlinks");
   }
-  const source = readRepositoryConfigSource(file);
+  const source = readRepositoryConfigSource(file, entry);
   if (source === null) return effective;
 
   const layer = parseConfig(file, source, { repository: true });

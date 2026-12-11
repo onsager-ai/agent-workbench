@@ -229,6 +229,7 @@ test("repository schema errors include the file, line, column, key and reason", 
     ...["tiers", "routing", "profile", "profiles", "select", "decide", "personal_skill", "exceptions", "includes", "include", "extends", "rules"]
       .map((key) => [`version: 3\n${key}: {}\n`, 2, 1, new RegExp(`${key} is not allowed`)]),
     ["version: 3\npolicy: {routing: []}\n", 2, 10, /policy.routing is not allowed/],
+    ["version: 3\npolicy: {<<: {max_auto_rework: 0}}\n", 2, 10, /policy\.<< is not supported/],
     ["version: 3\npolicy:\n  max_auto_rework: 2\n", 3, 20, /policy.max_auto_rework exceeds the effective cap of 1/],
     ["version: 3\npolicy:\n  max_auto_rework: -1\n", 3, 20, /max_auto_rework must be a nonnegative safe integer/],
     ["version: 3\npolicy:\n  max_auto_rework: 1.0\n", 3, 20, /max_auto_rework must be an integer/],
@@ -243,7 +244,9 @@ test("repository schema errors include the file, line, column, key and reason", 
     ["version: 3\npolicy:\n  rules:\n    - {id: schedule-changes, decide: allow}\n", 4, 38, /cannot weaken ask to allow/],
     ["version: 3\npolicy:\n  rules:\n    - {id: message, decide: ask, when: {toChief: true}}\n", 4, 34, /when is not allowed/],
     ["version: 3\npolicy:\n  rules:\n    - {id: message, decide: null}\n", 4, 29, /decide must not be null/],
-    ["version: 3\npolicy:\n  rules:\n    - {id: new, decide: ask}\n", 4, 25, /decide must be deny for a new repository rule/],
+    ...["ask", "allow"].map((decision) =>
+      [`version: 3\npolicy:\n  rules:\n    - {id: new, decide: ${decision}}\n`,
+        4, 25, /decide must be deny for a new repository rule/]),
     ["version: 3\npolicy:\n  rules:\n    - {id: new, decide: deny}\n", 4, 7, /expected id, action, when, decide, and reason/],
     ["version: 3\npolicy:\n  rules:\n    - {id: new, decide: deny, action: bad, when: {toChief: true}, reason: Test}\n", 4, 7, /unknown action/],
     ["version: 3\npolicy:\n  rules:\n    - {id: new, decide: deny, action: inbox.send, when: {toChief: maybe}, reason: Test}\n", 4, 7, /invalid condition value for toChief/],
@@ -262,6 +265,20 @@ test("repository schema errors include the file, line, column, key and reason", 
   }
 });
 
+test("repository config rejects tagged YAML collections", (t) => {
+  const { repository, write, load } = fixture(t, { repo: true });
+  for (const [policy, message] of [
+    ["!!omap [{max_auto_rework: 0}]", /invalid YAML/],
+    ["!!set {max_auto_rework}", /invalid YAML/],
+    ["{rules: !!pairs [{id: chief-inbox}]}", /invalid YAML/],
+    ["!other {max_auto_rework: 0}", /invalid YAML/],
+    ["{thread_limits: !!map {read_limit: 1}}", /policy.thread_limits must not use a YAML collection tag/],
+  ]) {
+    write(repository, `version: 3\npolicy: ${policy}\n`);
+    assert.throws(() => load(), { name: "RepositoryConfigError", file: repository, line: 2, message });
+  }
+});
+
 test("repository config must be a bounded regular file in the canonical Git worktree", (t) => {
   const { home, repository, repositoryRoot, write, load } = fixture(t, { repo: true });
   const child = path.join(repositoryRoot, "child");
@@ -277,6 +294,27 @@ test("repository config must be a bounded regular file in the canonical Git work
   fs.mkdirSync(repository);
   assert.throws(() => load(), /must be a regular file/);
 });
+
+for (const directory of [true, false]) {
+  const changed = directory ? ".awb directory" : "repository config file";
+  test(`repository rejects a different inode for the ${changed} after opening`, (t) => {
+    const { repository, write, load } = fixture(t, { repo: true });
+    write(repository, "version: 3\n");
+    const target = directory ? path.dirname(repository) : repository;
+    const lstatSync = fs.lstatSync;
+    let inspections = 0;
+    t.mock.method(fs, "lstatSync", (requested, options) => {
+      const entry = lstatSync(requested, options);
+      if (requested === target && ++inspections === 2) entry.ino += 1n;
+      return entry;
+    });
+    assert.throws(() => load(), {
+      name: "RepositoryConfigError",
+      file: repository,
+      message: `${repository}: ${changed} changed while opening${directory ? " repository config" : ""}`,
+    });
+  });
+}
 
 for (const directory of [true, false]) {
   test(`repository rejects symlinks at ${directory ? ".awb" : "config.yml"}`, (t) => {

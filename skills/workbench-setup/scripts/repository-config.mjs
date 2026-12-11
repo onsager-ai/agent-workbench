@@ -157,9 +157,29 @@ function parseV04Config(source, file) {
   return validate(file, document, lines);
 }
 
-function readBoundedRepositoryConfig(file, descriptor) {
-  const entry = fs.fstatSync(descriptor);
+function verifyRepositoryConfigPath(file, entry, directoryBefore) {
+  let currentFile;
+  let currentDirectory;
+  try {
+    currentFile = fs.lstatSync(file, { bigint: true });
+    currentDirectory = fs.lstatSync(path.dirname(file), { bigint: true });
+  } catch (cause) {
+    throw new RepositoryConfigError(file, "could not verify repository config path after opening", { cause });
+  }
+  if (!currentFile.isFile() || currentFile.dev !== entry.dev || currentFile.ino !== entry.ino) {
+    throw new RepositoryConfigError(file, "repository config file changed while opening");
+  }
+  if (!currentDirectory.isDirectory() || currentDirectory.dev !== directoryBefore.dev ||
+      currentDirectory.ino !== directoryBefore.ino) {
+    throw new RepositoryConfigError(file, ".awb directory changed while opening repository config");
+  }
+}
+
+function readBoundedRepositoryConfig(file, descriptor, directoryBefore) {
+  const entry = fs.fstatSync(descriptor, { bigint: true });
   if (!entry.isFile()) throw new RepositoryConfigError(file, "repository config must be a regular file");
+  // Node lacks openat. Recheck both paths before reading. The repository layer can only tighten policy.
+  if (directoryBefore) verifyRepositoryConfigPath(file, entry, directoryBefore);
   const tooLarge = "repository config exceeds 64 KiB";
   if (entry.size > MAX_REPOSITORY_CONFIG_BYTES) throw new RepositoryConfigError(file, tooLarge);
 
@@ -190,7 +210,7 @@ export function resolveRepositoryRoot(repositoryRoot) {
   return root;
 }
 
-export function readRepositoryConfigSource(file) {
+export function readRepositoryConfigSource(file, directoryBefore) {
   let entry;
   try {
     entry = fs.lstatSync(file);
@@ -204,14 +224,14 @@ export function readRepositoryConfigSource(file) {
   try {
     descriptor = fs.openSync(file, repositoryConfigOpenFlags);
   } catch (cause) {
-    if (cause.code === "ENOENT") return null;
+    if (cause.code === "ENOENT" && !directoryBefore) return null;
     if (cause.code === "ELOOP") throw new RepositoryConfigError(file, "repository config must not be a symbolic link");
     throw new RepositoryConfigError(file, "could not open repository config");
   }
   let source;
   try {
     try {
-      source = readBoundedRepositoryConfig(file, descriptor);
+      source = readBoundedRepositoryConfig(file, descriptor, directoryBefore);
     } finally {
       fs.closeSync(descriptor);
     }
