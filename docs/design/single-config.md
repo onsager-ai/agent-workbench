@@ -109,6 +109,11 @@ while preserving inherited matches. Team files and profiles cannot supply rules.
 Read only from the canonical Git worktree. Keep the existing 64 KiB limit,
 regular-file check and source locations in errors. Reject symlinks at both
 `.awb` and `config.yml` to keep the lookup inside the worktree.
+Identity checks around open catch persistent swaps, but a transient parent
+directory swap between path lookups can still pass because Node lacks
+dirfd-relative open. This residual race is accepted: an attacker needs write
+access to the worktree, and repository config only tightens policy. Windows
+opens without `O_NOFOLLOW` and relies on the same identity checks.
 [repository-config.mjs:124–221](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/workbench-setup/scripts/repository-config.mjs#L124-L221)
 
 | Allowed key | Acceptance rule |
@@ -198,3 +203,6 @@ The owner made four decisions on 2026-12-11.
   files, and readers warn on old paths for one release.
 - Check only that the Windows key is a regular file. Document owner-private
   permissions and defer automatic ACL verification.
+- Accept the residual transient parent-directory swap race in repository config
+  reads because an attacker needs worktree write access; Node lacks dirfd-relative
+  open. Owner decision, 2026-12-11.

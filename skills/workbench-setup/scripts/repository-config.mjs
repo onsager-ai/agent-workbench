@@ -178,7 +178,10 @@ function verifyRepositoryConfigPath(file, entry, directoryBefore) {
 function readBoundedRepositoryConfig(file, descriptor, directoryBefore) {
   const entry = fs.fstatSync(descriptor, { bigint: true });
   if (!entry.isFile()) throw new RepositoryConfigError(file, "repository config must be a regular file");
-  // Node lacks openat. Recheck both paths before reading. The repository layer can only tighten policy.
+  // Identity checks before and after open catch persistent swaps of .awb and config.yml.
+  // A transient parent-directory swap between path lookups can still pass: Node lacks dirfd-relative open.
+  // This is accepted because an attacker needs worktree write access; this layer only tightens policy.
+  // Windows omits O_NOFOLLOW and relies on these same identity checks.
   if (directoryBefore) verifyRepositoryConfigPath(file, entry, directoryBefore);
   const tooLarge = "repository config exceeds 64 KiB";
   if (entry.size > MAX_REPOSITORY_CONFIG_BYTES) throw new RepositoryConfigError(file, tooLarge);
