@@ -157,7 +157,7 @@ function parseV04Config(source, file) {
   return validate(file, document, lines);
 }
 
-function readV04ConfigSource(file, descriptor) {
+function readBoundedRepositoryConfig(file, descriptor) {
   const entry = fs.fstatSync(descriptor);
   if (!entry.isFile()) throw new RepositoryConfigError(file, "repository config must be a regular file");
   const tooLarge = "repository config exceeds 64 KiB";
@@ -177,8 +177,7 @@ function readV04ConfigSource(file, descriptor) {
   return bytes.toString("utf8", 0, offset);
 }
 
-/** Load normalized v0.4 repository entries from an explicitly supplied canonical Git worktree root. */
-export function loadRepositoryConfigV04(repositoryRoot) {
+export function resolveRepositoryRoot(repositoryRoot) {
   if (typeof repositoryRoot !== "string" || repositoryRoot.length === 0) throw new TypeError("repositoryRoot must be an explicit path");
   let root;
   try {
@@ -188,8 +187,10 @@ export function loadRepositoryConfigV04(repositoryRoot) {
   }
   if (!fs.statSync(root).isDirectory()) throw new RepositoryConfigError(root, "repositoryRoot must name an existing Git worktree directory");
   canonicalWorktreeRoot(root);
+  return root;
+}
 
-  const file = path.join(root, ".awb.yml");
+export function readRepositoryConfigSource(file) {
   let entry;
   try {
     entry = fs.lstatSync(file);
@@ -210,7 +211,7 @@ export function loadRepositoryConfigV04(repositoryRoot) {
   let source;
   try {
     try {
-      source = readV04ConfigSource(file, descriptor);
+      source = readBoundedRepositoryConfig(file, descriptor);
     } finally {
       fs.closeSync(descriptor);
     }
@@ -218,5 +219,12 @@ export function loadRepositoryConfigV04(repositoryRoot) {
     if (cause instanceof RepositoryConfigError) throw cause;
     throw new RepositoryConfigError(file, "could not read repository config");
   }
-  return { file, config: parseV04Config(source, file) };
+  return source;
+}
+
+/** Load normalized v0.4 repository entries from an explicitly supplied canonical Git worktree root. */
+export function loadRepositoryConfigV04(repositoryRoot) {
+  const file = path.join(resolveRepositoryRoot(repositoryRoot), ".awb.yml");
+  const source = readRepositoryConfigSource(file);
+  return source === null ? null : { file, config: parseV04Config(source, file) };
 }

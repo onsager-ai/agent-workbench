@@ -401,7 +401,7 @@ function keys(value, allowed, where) {
 const positive = (value) => typeof value === "number" && Number.isFinite(value) && value > 0;
 const nonEmptyString = (value) => typeof value === "string" && value !== "";
 
-function validateWorkerShape(config, { profile = false, allowRules = false } = {}) {
+export function validateWorkerShape(config, { profile = false, allowRules = false } = {}) {
   keys(config, profile ? ["defaults", "tiers", "ladder", "policy", "routing"] :
     ["version", "defaults", "tiers", "ladder", "policy", "routing", "profiles", "profile", "select"], "workers");
   if (has(config, "defaults")) keys(config.defaults, ["effort", "timeout_s", "budget_usd"], "defaults");
@@ -707,10 +707,9 @@ export function resolveWorkerConfig(config, { allowRules = false } = {}) {
   return result;
 }
 
-const FRAGMENT_POLICY_KEYS = ["schedules", "manager_threads", "manager_model_pairs"];
+export const FRAGMENT_POLICY_KEYS = ["schedules", "manager_threads", "manager_model_pairs"];
 
-function personalWorkerConfig(personal, fragments, load) {
-  const config = present(personal) ? load(personal) : {};
+export function mergePersonalWorkerFragments(config, personal, fragments, load) {
   if (!fragments.length) return config;
   const sources = [[personal, config.policy ?? {}], ...fragments.map((file) => [file, load(file, { fragment: true }).policy])];
   config.policy ??= {};
@@ -745,6 +744,29 @@ function personalWorkerConfig(personal, fragments, load) {
   return config;
 }
 
+export function validateWorkerProfiles(config) {
+  const profiles = has(config, "profiles") ? config.profiles : {};
+  keys(profiles, profiles, "profiles");
+  for (const [name, profile] of Object.entries(profiles)) {
+    if (!name) throw new Conflict("profile name must be a nonempty string; assign a name in workers.yml");
+    validateWorkerShape(profile, { profile: true });
+    if (isDict(profile.routing) && Object.entries(profile.routing).some(([key, value]) => isChiefRoutingEntry(key, value))) {
+      throw new Conflict("Chief routing belongs in base routing in workers.yml");
+    }
+    for (const key of ["one_shot_jobs", "one_shot_thermal_hosts", "inbox_intake", "manager_result_checkpoint"]) {
+      if (profile.policy && has(profile.policy, key)) {
+        throw new Conflict(`policy.${key} belongs in the base policy; move it out of the profile in workers.yml`);
+      }
+    }
+    if (profile.policy && has(profile.policy, "chief_pm")) {
+      throw new Conflict("policy.chief_pm belongs in the base policy; move it out of the profile in workers.yml");
+    }
+    if (profile.policy && has(profile.policy, "prompt_triage")) {
+      throw new Conflict("policy.prompt_triage belongs in the base policy; move it out of the profile in workers.yml");
+    }
+  }
+}
+
 export function workerBundle(distributed, overlays = [], home = null, { personal, fragments = [], localOverride } = {}) {
   const load = (file, { fragment = false, distributedBase = false, config } = {}) => {
     if (config === undefined) {
@@ -765,26 +787,7 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
       }
     } else validateWorkerShape(config, { allowRules: distributedBase });
     if (has(config, "version") && config.version !== 2) throw new Conflict(`${file}: version must be 2; correct the file and rerun the command`);
-    const profiles = has(config, "profiles") ? config.profiles : {};
-    keys(profiles, profiles, "profiles");
-    for (const [name, profile] of Object.entries(profiles)) {
-      if (!name) throw new Conflict("profile name must be a nonempty string; assign a name in workers.yml");
-      validateWorkerShape(profile, { profile: true });
-      if (isDict(profile.routing) && Object.entries(profile.routing).some(([key, value]) => isChiefRoutingEntry(key, value))) {
-        throw new Conflict("Chief routing belongs in base routing in workers.yml");
-      }
-      for (const key of ["one_shot_jobs", "one_shot_thermal_hosts", "inbox_intake", "manager_result_checkpoint"]) {
-        if (profile.policy && has(profile.policy, key)) {
-          throw new Conflict(`policy.${key} belongs in the base policy; move it out of the profile in workers.yml`);
-        }
-      }
-      if (profile.policy && has(profile.policy, "chief_pm")) {
-        throw new Conflict("policy.chief_pm belongs in the base policy; move it out of the profile in workers.yml");
-      }
-      if (profile.policy && has(profile.policy, "prompt_triage")) {
-        throw new Conflict("policy.prompt_triage belongs in the base policy; move it out of the profile in workers.yml");
-      }
-    }
+    validateWorkerProfiles(config);
     return config;
   };
   const localSource = localOverride && present(localOverride) ? readWorkerRuleSource(localOverride) : null;
@@ -793,10 +796,14 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
   // Only the designated local override may declare dry-run rules. Keep its other settings.
   if (localSource?.config.policy) delete localSource.config.policy.rules;
   let config = load(distributed, { distributedBase: true, config: distributedSource?.config });
-  if (personal) config = mergeWorkers(config, personalWorkerConfig(personal, fragments, load));
+  if (personal) config = mergeWorkers(config, mergePersonalWorkerFragments(present(personal) ? load(personal) : {}, personal, fragments, load));
   for (const overlay of overlays) if (present(overlay)) config = mergeWorkers(config, load(overlay));
   if (localSource) config = mergeWorkers(config, load(localOverride, { config: localSource.config }));
   if (config.version !== 2) throw new Conflict("workers version must be 2; update workers.yml");
+  return resolveWorkerBundle(config, home);
+}
+
+export function resolveWorkerBundle(config, home) {
   const base = {};
   for (const key of ["defaults", "tiers", "ladder", "policy", "routing"]) if (has(config, key)) base[key] = config[key];
   const { chief_pm: chief, inbox_intake: intake } = base.policy ?? {};

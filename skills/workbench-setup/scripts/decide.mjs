@@ -22,6 +22,15 @@ function validateItems(value) {
   });
 }
 
+export function validateDecisionEndpoint(value) {
+  let endpoint;
+  try { endpoint = new URL(value); } catch { throw new Error("decision config endpoint must be an absolute URL"); }
+  if (!/^https?:$/.test(endpoint.protocol) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+    throw new Error("decision config endpoint must be an HTTP(S) URL without credentials, query, or fragment");
+  }
+  return endpoint.toString();
+}
+
 function readConfig(home) {
   const file = path.join(home, ".config/agent-workbench/decide.json");
   let stat;
@@ -40,13 +49,9 @@ function readConfig(home) {
       typeof config.api_key !== "string" || !config.api_key) {
     throw new Error("decision config requires endpoint, model, and api_key strings");
   }
-  let endpoint;
-  try { endpoint = new URL(config.endpoint); } catch { throw new Error("decision config endpoint must be an absolute URL"); }
-  if (!/^https?:$/.test(endpoint.protocol) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
-    throw new Error("decision config endpoint must be an HTTP(S) URL without credentials, query, or fragment");
-  }
+  const endpoint = validateDecisionEndpoint(config.endpoint);
   if (!config.model.trim()) throw new Error("decision config model must be nonblank");
-  return { endpoint: endpoint.toString(), model: config.model, apiKey: config.api_key };
+  return { endpoint, model: config.model, apiKey: config.api_key };
 }
 
 function shuffled(items, draw = Math.random) {
