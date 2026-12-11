@@ -19,8 +19,7 @@ The exception and automation registries keep their own formats and locations.
 The generated `workers.json` stays under `.local/state/agent-workbench` in the
 selected home. Hook denial and Manager state keep their existing parent lookup
 (`AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`) with
-the `agent-workbench` suffix. Keeping state under `agent-workbench` and putting
-authored settings under `awb` is an accepted naming tradeoff.
+the `agent-workbench` suffix.
 [cli.mjs:13](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/workbench-setup/scripts/cli.mjs#L13)
 [workbench.mjs:1350–1361](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/workbench-setup/scripts/workbench.mjs#L1350-L1361)
 [policy-hook.mjs:1614–1625](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/orchestrate-harnesses/scripts/policy-hook.mjs#L1614-L1625)
@@ -28,10 +27,11 @@ authored settings under `awb` is an accepted naming tradeoff.
 
 ## Proposed schema
 
-Use `$XDG_CONFIG_HOME/awb/config.yml` for user settings (default
-`~/.config/awb/config.yml`), `config.yml` for the shipped base, and `config.yml`
-plus `config.d/*.yml` in the selected personal or team skill. A Git worktree may
-use the repository subset of the same schema at `<worktree>/.awb/config.yml`.
+Use `~/.awb/config.yml` for user settings. Set `AWB_HOME` to an absolute directory
+to override `~/.awb`. An explicit `--home HOME` selects `HOME/.awb`.
+Use `config.yml` for the shipped base and `config.yml` plus `config.d/*.yml` in
+the selected personal or team skill. A Git worktree may use the repository
+subset of the same schema at `<worktree>/.awb/config.yml`.
 
 This outline inventories the keys. Braces in comments name existing child keys.
 Omit unused settings. `version: 3` identifies the proposed shared format.
@@ -109,6 +109,11 @@ while preserving inherited matches. Team files and profiles cannot supply rules.
 Read only from the canonical Git worktree. Keep the existing 64 KiB limit,
 regular-file check and source locations in errors. Reject symlinks at both
 `.awb` and `config.yml` to keep the lookup inside the worktree.
+Identity checks around open catch persistent swaps, but a transient parent
+directory swap between path lookups can still pass because Node lacks
+dirfd-relative open. This residual race is accepted: an attacker needs write
+access to the worktree, and repository config only tightens policy. Windows
+opens without `O_NOFOLLOW` and relies on the same identity checks.
 [repository-config.mjs:124–221](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/workbench-setup/scripts/repository-config.mjs#L124-L221)
 
 | Allowed key | Acceptance rule |
@@ -152,8 +157,8 @@ path and the correction, without echoing config source or provider response bodi
 ## Upgrade and rollback
 
 - `awb install` and `awb update` convert only user-owned `workers.yml`,
-  `operator.json` and `decide.json` into `~/.config/awb/config.yml` (or its XDG
-  location) and `decide.key`. Read the old Worker override from its XDG path
+  `operator.json` and `decide.json` into `config.yml` and `decide.key` in the
+  selected user config directory. Read the old Worker override from its XDG path
   and the JSON files from `~/.config/agent-workbench`. Validate before writing.
   Prefer the new config and import missing sections on first conversion. Report
   conflicts or invalid credentials by path and leave files intact. Write the
@@ -188,13 +193,17 @@ path and the correction, without echoing config source or provider response bodi
 
 ## Decisions
 
-The owner made four decisions on 2026-12-11.
+The owner made these decisions on 2026-12-11.
 
-- Keep the existing state paths and generated `workers.json`, accepting the
-  `awb` config and `agent-workbench` state directory names.
+- Keep the existing state paths and generated `workers.json`.
+- Put user config in `~/.awb` with an absolute `AWB_HOME` override. Owner decision,
+  2026-12-11.
 - Observe repository rules in the first release and approve enforcement later
   for each action separately.
 - Convert only user config-home files automatically. Maintainers rename tracked
   files, and readers warn on old paths for one release.
 - Check only that the Windows key is a regular file. Document owner-private
   permissions and defer automatic ACL verification.
+- Accept the residual transient parent-directory swap race in repository config
+  reads because an attacker needs worktree write access; Node lacks dirfd-relative
+  open. Owner decision, 2026-12-11.
