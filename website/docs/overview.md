@@ -20,4 +20,4 @@ The agent you talk to is the **Manager**. It keeps your goal and acceptance crit
 
 ## Where changes go {#scope}
 
-Setup writes managed files and configuration in your home directory. It preserves existing personal instructions and hooks. It leaves project files in place. See [CLI reference and rollback](./cli-reference.md) for how to undo the managed setup.
+Setup writes managed files and configuration in your home directory. It preserves existing personal instructions and hooks. It leaves project files in place. See the [CLI reference](./cli-reference.md) and [uninstall steps](./upgrade-rollback.md#uninstall) for details.

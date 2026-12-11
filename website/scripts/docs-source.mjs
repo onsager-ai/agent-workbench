@@ -4,10 +4,10 @@ import {parse, postprocess, preprocess} from 'micromark';
 import {decodeString} from 'micromark-util-decode-string';
 
 export const docSections = [
-  {label: 'Getting started', items: ['overview', 'install', 'first-delegated-task', 'cli-reference']},
+  {label: 'Getting started', items: ['overview', 'install', 'first-delegated-task']},
   {label: 'Guides', items: ['worker-provider-setup', 'upgrade-rollback', 'troubleshooting']},
   {label: 'Configuration', items: ['workers-config', 'repository-config', 'decide-config']},
-  {label: 'Reference', items: ['policy-hooks']},
+  {label: 'Reference', items: ['cli-reference', 'policy-hooks']},
 ];
 export const pageIds = docSections.flatMap(({items}) => items);
 export const locales = ['en', 'zh'];

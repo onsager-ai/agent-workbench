@@ -1,6 +1,6 @@
 ---
-title: CLI 参考与回滚
-description: 查询 awb 命令、状态字段、退出码和完整回滚步骤。
+title: CLI 参考
+description: 查询 awb 命令、状态字段和退出码。
 ---
 
 import {Step, Steps} from '@site/src/components/DocsBlocks';
@@ -44,41 +44,4 @@ import {Step, Steps} from '@site/src/components/DocsBlocks';
 - `2` 表示用法有误，例如子命令不存在或缺少选项值。
 - 温度管理依赖 Linux、受支持的 sysfs 温度传感器、`flock` 和 `setsid`。可选日志记录器依赖用户级 systemd。相关退出码包括 `64`（用法错误）、`69`（平台或传感器不受支持）、`75`（超过温度阈值或温度读取失败）和 `124`（执行超时）。受监控的命令正常结束时，返回该命令的退出码。
 
-## 回滚安装 {#rollback}
-
-<Steps>
-<Step number={1} title="移除可选的 Linux 温度日志记录器">
-
-仅在启用了记录器时执行。已有的温度日志会保留。
-
-```sh
-awb ops thermal uninstall
-```
-
-</Step>
-<Step number={2} title="移除 AWB 管理的配置">
-
-回滚受管理的指令、设置和钩子，保留你自己的编辑。
-
-```sh
-awb uninstall
-```
-
-</Step>
-<Step number={3} title="移除 AWB 分发的技能">
-
-```sh
-npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup
-```
-
-</Step>
-<Step number={4} title="卸载全局 npm 包">
-
-仅在全局安装过该 npm 包时执行。
-
-```sh
-npm uninstall -g @onsager/awb
-```
-
-</Step>
-</Steps>
+如需卸载 AWB，请按[卸载步骤](./upgrade-rollback.md#uninstall)操作。
