@@ -1848,6 +1848,40 @@ describe("workbench setup", () => {
     assert.throws(() => load({ policy: { chief_pm: chief }, routing: { ...routing, failover: { audit: "true" } } }), /failover.audit/);
   });
 
+  test("install checks the installed hook's Chief routing evaluator before publishing workers", () => {
+    const chief = { environment: "example-env", thread: "example-chief" };
+    const routing = { chief: { allowed_senders: [{ environment: "example-env", thread: "example-coordinator" }] } };
+    const f = new Fixture();
+    f.installOrchestration({ policy: { chief_pm: chief }, routing });
+    f.run("install");
+    assert.ok(exists(path.join(f.state, "workers.json")));
+
+    if (!windows) {
+      const hookModule = f.hook + ".mjs";
+      const evaluator = path.join(f.skill, "scripts/chief-routing.mjs");
+      for (const module of [hookModule, evaluator]) {
+        const target = module.replace(/\.mjs$/, ".installed.mjs");
+        fs.renameSync(module, target);
+        fs.symlinkSync(path.basename(target), module);
+      }
+      f.run("install");
+    }
+
+    const broken = new Fixture();
+    broken.installOrchestration();
+    broken.run("install");
+    const workers = path.join(broken.state, "workers.json");
+    const previous = fs.readFileSync(workers);
+    broken.write(broken.overridePath, JSON.stringify({ policy: { chief_pm: chief }, routing }));
+    // Run setup from the checkout so its own imports still resolve, while
+    // the installed hook in the selected home has no evaluator beside it.
+    broken.script = path.join(SKILL, "scripts/workbench.mjs");
+    fs.rmSync(path.join(broken.skill, "scripts/chief-routing.mjs"));
+    const result = broken.run("install", [], false);
+    assert.match(result.stderr, /cannot resolve its Chief routing evaluator/);
+    assert.deepEqual(fs.readFileSync(workers), previous);
+  });
+
   test("install and status report missing tools for configured inbox rules", () => {
     const f = new Fixture();
     const noTool = path.join(f.temporary, "no-tool");

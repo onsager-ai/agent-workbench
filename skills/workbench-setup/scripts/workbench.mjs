@@ -1483,6 +1483,34 @@ export class Setup {
     return bundle;
   }
 
+  checkChiefRoutingHook(bundle) {
+    const routing = bundle?.base?.routing;
+    if (!routing || !Object.entries(routing).some(([key, value]) => isChiefRoutingEntry(key, value))) return;
+    try {
+      // policy-hook.mjs is the Node entry point on POSIX and the native entry
+      // point on Windows. Resolve module links as Node does, and apply the
+      // installer's path checks to both the installed entries and their targets.
+      const hookModule = windows ? this.nativePolicyHook : this.nativePolicyHook + ".mjs";
+      inspect(hookModule, this.home, { link: !windows });
+      const realHook = fs.realpathSync(hookModule);
+      inspect(realHook, this.home);
+      const evaluator = path.resolve(path.dirname(realHook), "../../workbench-setup/scripts/chief-routing.mjs");
+      inspect(evaluator, this.home, { link: true });
+      const realEvaluator = fs.realpathSync(evaluator);
+      inspect(realEvaluator, this.home);
+      const load = "import { pathToFileURL } from 'node:url'; " +
+        "const module = await import(pathToFileURL(process.argv[1])); " +
+        "if (typeof module.validateChiefRouting !== 'function' || typeof module.chiefFailoverReason !== 'function') process.exit(2); " +
+        "module.validateChiefRouting(JSON.parse(await new Promise(resolve => { let data = ''; process.stdin.setEncoding('utf8'); process.stdin.on('data', chunk => data += chunk); process.stdin.on('end', () => resolve(data)); })));";
+      const loaded = spawnSync(process.execPath, ["--input-type=module", "-e", load, realEvaluator], {
+        encoding: "utf8", input: JSON.stringify(routing), maxBuffer: LIMIT,
+      });
+      if (loaded.error || loaded.status !== 0) throw loaded.error ?? new Error("incompatible evaluator");
+    } catch {
+      throw new Conflict(`installed policy hook cannot resolve its Chief routing evaluator from ${this.nativePolicyHook}; restore the matching workbench-setup and orchestrate-harnesses skill locations, then rerun awb install`);
+    }
+  }
+
   resolvedWorkersDrift(state, current) {
     const ownedHash = state?.workers_hash;
     if (current === null) return ownedHash ? "missing" : null;
@@ -2526,6 +2554,7 @@ export class Setup {
       this.checkAgents(state, Object.keys(desired));
       const fragments = present(this.models) ? this.personalWorkerFragments() : [];
       const bundle = this.workersBundle({ fragments });
+      this.checkChiefRoutingHook(bundle);
       dependencyWarnings = missingRuleDependencies(bundle?.base.policy);
       const workersBytes = bundle ? serializeWorkers(bundle) : null;
       const currentWorkers = present(this.workersPath) ? read(this.workersPath) : null;
