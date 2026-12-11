@@ -11,7 +11,7 @@ Use this reference to find which actions AWB checks and when a user must approve
 | --- | --- |
 | Protected branches | Blocks recognized shell commands that check out, commit to, or push local `main` or `master`. Work on a task branch. |
 | GitHub polling | Blocks recognized polling such as GitHub CLI watch calls, `while` or `until` loops with `sleep`, and `for` loops with both `sleep` and `gh`. |
-| Worker model and isolation | Checks the active [Worker ladder](./workers-config.md#tiers), required model selection, and tier isolation. T3 provider tiers use the configured provider instance and exact model. Read-only Workers are blocked from recognized edits and shell writes. |
+| Worker model and isolation | Checks the active [Worker ladder](./workers-config.md#default-tiers), required model selection, and tier isolation. T3 provider tiers use the configured provider instance and exact model. Read-only Workers are blocked from recognized edits and shell writes. |
 | Approval-gated dispatch | L3 and other approval-required tiers need task-specific approval. For a denied dispatch, obtain approval and cite it on its own line in the brief as `L3 approval: <link to the approval>`. |
 | Manager work | An unapproved Claude Manager or enrolled Codex Manager has a five-call limit on counted work per turn. The hook also blocks direct edits and recognized writes without Manager work approval. Delegate implementation to a Worker. |
 | T3 observation | Bounds thread lists and reads using `policy.thread_limits`. Lists need `settled: false` or a nonempty `statuses` filter. Broad lists need `titleContains` or `statuses`, and subagent lists need `projectId`. Reads require `limit`. |
