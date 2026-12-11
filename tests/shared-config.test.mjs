@@ -279,7 +279,7 @@ test("repository config rejects tagged YAML collections", (t) => {
   }
 });
 
-test("repository config must be a bounded regular file in the canonical Git worktree", (t) => {
+test("repository config reads legacy .awb.yml and requires a bounded regular file in the canonical Git worktree", (t) => {
   const { home, repository, repositoryRoot, write, load } = fixture(t, { repo: true });
   const child = path.join(repositoryRoot, "child");
   write(path.join(child, ".awb", "config.yml"), "version: 1\n");

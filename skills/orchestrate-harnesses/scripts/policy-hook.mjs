@@ -1703,6 +1703,7 @@ async function observeWorkerDispatch(host, event, tool, workers) {
       appendRepositoryObservation(host, { rule: result.rule.id, decision: "would-deny", origin });
     } catch (error) {
       if (error instanceof RepositoryConfigError) {
+        if (!error.cause && error.message === `${error.file}: repositoryRoot must name a Git worktree`) return;
         const file = path.basename(error.file);
         warn(error instanceof RepositoryConfigConflict ? "conflict" : "invalid",
           [".awb.yml", "config.yml"].includes(file) ? file : null);

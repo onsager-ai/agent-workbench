@@ -2857,6 +2857,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const log = path.join(stateHome, "agent-workbench", "denials");
     assertAllowed(undefined);
     assert.equal(fs.existsSync(log), false);
+    assertAllowed(directory);
+    assert.equal(fs.existsSync(log), false);
 
     for (const source of ["version: 1\nrules: not-a-sequence\n",
       "version: 1\nrules: [{id: unknown-rule, decide: deny}]\n"]) {
@@ -2891,7 +2893,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       session_id: "observer-timeout-test", cwd: directory,
       tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
     }), {
-      ...process.env, PATH: gitBin + path.delimiter + process.env.PATH, AGENT_WORKBENCH_STATE_HOME: stateHome,
+      ...process.env, HOME: path.join(directory, "home"),
+      PATH: gitBin + path.delimiter + process.env.PATH, AGENT_WORKBENCH_STATE_HOME: stateHome,
     });
     assert.equal(result.permissionDecision, undefined);
     const log = path.join(stateHome, "agent-workbench", "denials");
