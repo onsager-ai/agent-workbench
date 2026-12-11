@@ -152,9 +152,22 @@ function threadLimits(policy) {
     .map(([key, ceiling]) => [key, Math.min(policy.thread_limits?.[key] ?? ceiling, ceiling)]));
 }
 
+function sameConfigFile(first, second) {
+  try {
+    const firstPath = fs.realpathSync.native(first);
+    const secondPath = fs.realpathSync.native(second);
+    if (firstPath === secondPath) return true;
+    const firstEntry = fs.statSync(firstPath, { bigint: true });
+    const secondEntry = fs.statSync(secondPath, { bigint: true });
+    return firstEntry.dev === secondEntry.dev && firstEntry.ino === secondEntry.ino;
+  } catch {
+    return false;
+  }
+}
+
 /** Load and validate the worktree layer against the caller's resolved upstream policy. */
 export function loadRepositoryLayer(repositoryRoot, upstream, {
-  warn = (message) => console.warn(message), allowSubdirectory = false,
+  warn = (message) => console.warn(message), allowSubdirectory = false, home,
 } = {}) {
   const root = resolveRepositoryRoot(repositoryRoot, { allowSubdirectory });
   if (root === null) {
@@ -163,9 +176,10 @@ export function loadRepositoryLayer(repositoryRoot, upstream, {
   }
   const file = path.join(root, ".awb", "config.yml");
   const legacyFile = path.join(root, ".awb.yml");
-  const layer = readModernRepositoryConfig(file);
+  const userFile = path.join(userConfigDirectory(home), "config.yml");
+  const layer = sameConfigFile(userFile, file) ? null : readModernRepositoryConfig(file);
   const modern = layer && normalizeRepositoryConfig(layer);
-  const legacySource = readRepositoryConfigSource(legacyFile);
+  const legacySource = sameConfigFile(userFile, legacyFile) ? null : readRepositoryConfigSource(legacyFile);
   const legacyConfig = legacySource === null ? null : parseV04Config(legacySource, legacyFile);
   const legacy = legacyConfig && {
     rules: legacyConfig.rules.map(({ id, decide, idOrigin, origin }) => ({ rule: { id, decide }, idOrigin, origin })),
@@ -232,12 +246,12 @@ export function composeRepositoryRules(layers, repository) {
 /** Resolve an authored v3 base and optional team, user and Git worktree layers. */
 export function loadSharedConfig({ shippedFile, home, cwd = process.cwd(), repositoryRoot } = {}) {
   const user = readConfig(path.join(userConfigDirectory(home), "config.yml"), { optional: true });
-  home ??= os.homedir();
   const userConfig = user ? validateLayer(user, "user") : {};
   const shipped = readConfig(shippedFile);
   const base = validateLayer(shipped, "shipped");
   const personal_skill = user?.data.personal_skill;
-  const config = mergeWorkers(mergeWorkers(base, teamConfig(home, personal_skill)), userConfig);
+  const effectiveHome = home ?? os.homedir();
+  const config = mergeWorkers(mergeWorkers(base, teamConfig(effectiveHome, personal_skill)), userConfig);
   const ruleLayers = { distributed: sourceRules(shipped), personal: sourceRules(user) };
   if (Object.hasOwn(base.policy ?? {}, "rules") || Object.hasOwn(userConfig.policy ?? {}, "rules")) {
     try {
@@ -247,10 +261,10 @@ export function loadSharedConfig({ shippedFile, home, cwd = process.cwd(), repos
       user.fail(["policy", "rules", error.cause.index, "decide"], error.message);
     }
   }
-  const bundle = resolveWorkerBundle(config, home);
+  const bundle = resolveWorkerBundle(config, effectiveHome);
   const effective = effectiveWorkers(bundle, cwd);
   const policy = effective.policy;
-  const repository = repositoryRoot === undefined ? null : loadRepositoryLayer(repositoryRoot, policy);
+  const repository = repositoryRoot === undefined ? null : loadRepositoryLayer(repositoryRoot, policy, { home });
   effective.policy = {
     ...policy, ...repository?.policy,
     thread_limits: { ...threadLimits(policy), ...repository?.policy.thread_limits },

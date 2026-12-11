@@ -60,7 +60,7 @@ export function composeSourceRules(layers) {
   }
 }
 
-function runSourceRulesTest(action, repositoryRoot, options, loadLayers) {
+function runSourceRulesTest(action, repositoryRoot, options, loadLayers, home) {
   let facts;
   try {
     facts = JSON.parse(options.get("--facts") ?? "{}");
@@ -69,7 +69,7 @@ function runSourceRulesTest(action, repositoryRoot, options, loadLayers) {
   }
   const { layers, policy } = loadLayers(repositoryRoot);
   const upstream = composeSourceRules(layers);
-  const repository = loadRepositoryLayer(repositoryRoot, { ...policy, rules: upstream.rules });
+  const repository = loadRepositoryLayer(repositoryRoot, { ...policy, rules: upstream.rules }, { home });
   const { rules, provenance } = repository ? composeRepositoryRules(layers, repository) : upstream;
   const result = evaluateRules(rules, action, facts);
   const { effect, reason } = ruleEffect(result);
@@ -91,7 +91,7 @@ function runSourceRulesTest(action, repositoryRoot, options, loadLayers) {
   return 0;
 }
 
-export function runRulesTest(args, loadLayers) {
+export function runRulesTest(args, loadLayers, { home } = {}) {
   if (args.length === 1 && ["--help", "-h"].includes(args[0])) {
     console.log(rulesTestHelp);
     return 0;
@@ -113,11 +113,11 @@ export function runRulesTest(args, loadLayers) {
     if (!action) throw new Error("--action is required");
     const repositoryRoot = options.get("--repo");
     if (!repositoryRoot) throw new Error("--repo is required");
-    if (!options.has("--fixture")) return runSourceRulesTest(action, repositoryRoot, options, loadLayers);
+    if (!options.has("--fixture")) return runSourceRulesTest(action, repositoryRoot, options, loadLayers, home);
     if (options.get("--fixture") !== "demo") throw new Error("--fixture must be demo");
     if (options.has("--facts") || options.has("--show-origin")) throw new Error("--facts and --show-origin apply only to typed rules");
 
-    const result = evaluateActionAtRepository(repositoryRoot, action);
+    const result = evaluateActionAtRepository(repositoryRoot, action, { home });
     if (!result.matched) {
       console.log(`Unmatched action: ${JSON.stringify(action)} (no rule in fixture '${options.get("--fixture")}')`);
       return 0;

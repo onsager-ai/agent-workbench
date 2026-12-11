@@ -3505,7 +3505,9 @@ export async function main(argv = process.argv.slice(2)) {
         console.error("awb: rules requires the 'test' subcommand");
         return 2;
       }
-      return runRulesTest(testArgs, (cwd) => new Setup(args.home, { explicitHome: Boolean(args.explicitHome) }).workerRuleInputs(cwd));
+      const explicitHome = Boolean(args.explicitHome);
+      return runRulesTest(testArgs, (cwd) => new Setup(args.home, { explicitHome }).workerRuleInputs(cwd),
+        { home: explicitHome ? path.resolve(args.home) : undefined });
     }
     if (args.command === "decide") return await runDecide(args.explicitHome ? path.resolve(args.home) : undefined);
     if (args.command === "triage") return runTriageReport(args.subcommandArgs, args.home);

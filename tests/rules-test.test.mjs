@@ -56,6 +56,43 @@ test("the CLI reports the original demo decision without facts", (t) => {
   ]);
 });
 
+test("the CLI skips the repository layer when the Git root is the selected home", (t) => {
+  const { home } = installedRepository(t);
+  const initialized = spawnSync("git", ["-C", home, "init", "--quiet"], { encoding: "utf8" });
+  assert.equal(initialized.status, 0, initialized.stderr);
+  const configDirectory = path.join(home, ".awb");
+  const userFile = path.join(configDirectory, "config.yml");
+  fs.mkdirSync(configDirectory);
+  fs.writeFileSync(userFile,
+    "version: 3\npolicy: {chief_pm: {environment: example-env, thread: example-chief}}\n");
+
+  const repo = { directory: home, home };
+  const demo = run(repo);
+  assert.equal(demo.status, 0, demo.stderr);
+  assert.equal(demo.stderr, "");
+  assert.match(demo.stdout, /Decision: ask/);
+
+  fs.linkSync(userFile, path.join(home, ".awb.yml"));
+  const result = typed(repo, "--facts", inboxFacts);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  assert.match(result.stdout, /Decision: deny/);
+});
+
+test("the CLI skips the repository config selected by AWB_HOME", (t) => {
+  const { directory, home } = repository(t);
+  const configDirectory = path.join(directory, ".awb");
+  fs.mkdirSync(configDirectory);
+  fs.writeFileSync(path.join(configDirectory, "config.yml"),
+    "version: 3\npolicy: {chief_pm: {environment: example-env, thread: example-chief}}\n");
+  const env = { ...process.env, HOME: home, USERPROFILE: home, AWB_HOME: configDirectory };
+  const result = spawnSync(process.execPath, [cli, "rules", "test", "--action", "worker.dispatch",
+    "--fixture", "demo", "--repo", directory], { encoding: "utf8", env });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  assert.match(result.stdout, /Decision: ask/);
+});
+
 test("the CLI reports a skipped repository layer when Git discovery times out", { skip: process.platform === "win32" }, (t) => {
   const repo = installedRepository(t);
   const gitBin = path.join(repo.directory, "bin");
