@@ -56,6 +56,24 @@ test("the CLI reports the original demo decision without facts", (t) => {
   ]);
 });
 
+test("the CLI reports a skipped repository layer when Git discovery times out", { skip: process.platform === "win32" }, (t) => {
+  const repo = installedRepository(t);
+  const gitBin = path.join(repo.directory, "bin");
+  fs.mkdirSync(gitBin);
+  fs.writeFileSync(path.join(gitBin, "git"), "#!/bin/sh\nexec sleep 10\n", { mode: 0o755 });
+  const env = { ...process.env, PATH: gitBin + path.delimiter + process.env.PATH };
+  for (const [action, decision, options] of [
+    ["worker.dispatch", "ask", ["--fixture", "demo"]],
+    ["inbox.send", "deny", ["--facts", inboxFacts]],
+  ]) {
+    const result = spawnSync(process.execPath, [cli, "--home", repo.home, "rules", "test",
+      "--action", action, "--repo", repo.directory, ...options], { encoding: "utf8", env });
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(result.stdout.includes(`Decision: ${decision}`), result.stdout);
+    assert.equal(result.stderr.trim(), "warning: Git discovery timed out. The repository layer was skipped.");
+  }
+});
+
 test("the CLI reports a tightened decision and both origins", (t) => {
   const repo = repository(t, "version: 1\nrules:\n  - id: demo-worker-dispatch\n    decide: deny\n");
   const result = run(repo);

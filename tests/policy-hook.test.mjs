@@ -2881,6 +2881,27 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.equal(JSON.stringify(audit).includes(repository), false);
   });
 
+  test("Git discovery timeout logs only the warning code", { skip: windows }, () => {
+    const gitBin = path.join(directory, "bin");
+    fs.mkdirSync(gitBin);
+    fs.writeFileSync(path.join(gitBin, "git"), "#!/bin/sh\nexec sleep 10\n", { mode: 0o755 });
+    const stateHome = path.join(directory, "state");
+    const result = invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", tool_name: "mcp__t3-code__delegate_task",
+      session_id: "observer-timeout-test", cwd: directory,
+      tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
+    }), {
+      ...process.env, PATH: gitBin + path.delimiter + process.env.PATH, AGENT_WORKBENCH_STATE_HOME: stateHome,
+    });
+    assert.equal(result.permissionDecision, undefined);
+    const log = path.join(stateHome, "agent-workbench", "denials");
+    const audit = fs.readdirSync(log).flatMap((name) =>
+      fs.readFileSync(path.join(log, name), "utf8").trim().split("\n").map((line) => JSON.parse(line)));
+    assert.deepEqual(audit, [{
+      time: audit[0].time, host: "claude", decision: "repository-warning", warning: "timeout", scope: "repository",
+    }]);
+  });
+
   test("delegate_task matches provider tiers only by exact provider and model", () => {
     bundle.profile = null; // This fixture adds its tier to the base profile.
     bundle.base.tiers.remote = { provider: "example-provider", model: "catalog/example-model", access: "read-only" };
@@ -4051,9 +4072,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       }
       assert.deepEqual(shell("mv a .."), { decision: "allow" });
       for (const command of ["mv .awb x", "rm -rf .awb", "mv evil .awb/config.yml",
-        "mv config.yml .awb/", "cp -r .awb .", "cp --target-directory=.awb config.yml"]) {
+        "mv config.yml .awb/", "cp -r .awb .", "cp --target-directory=.awb config.yml",
+        "cp -rt . /tmp/x/.awb", "mv -ft . /tmp/x/.awb", "cp -t. src",
+        "cp --target=. src", "cp --target-dir . src", "cp -rt", "cp --target= src"]) {
         assert.match(shell(command, repo).reason, expected, command);
       }
+      assert.deepEqual(shell("cp -t /tmp/out a.txt", repo), { decision: "allow" });
       for (const flag of ["-Ei", "-ni", "-si", "--in-place"]) {
         assert.match(shell(`sed ${flag} 's/x/y/' .awb/config.yml`, repo).reason, expected, flag);
       }

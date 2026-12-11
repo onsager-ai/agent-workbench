@@ -157,7 +157,10 @@ export function loadRepositoryLayer(repositoryRoot, upstream, {
   warn = (message) => console.warn(message), allowSubdirectory = false,
 } = {}) {
   const root = resolveRepositoryRoot(repositoryRoot, { allowSubdirectory });
-  if (!root) return null;
+  if (root === null) {
+    warn("warning: Git discovery timed out. The repository layer was skipped.", { code: "timeout" });
+    return null;
+  }
   const file = path.join(root, ".awb", "config.yml");
   const legacyFile = path.join(root, ".awb.yml");
   const layer = readModernRepositoryConfig(file);

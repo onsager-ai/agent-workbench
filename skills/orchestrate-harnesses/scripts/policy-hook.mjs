@@ -2059,8 +2059,9 @@ function matchProtectedPaths(files) {
 }
 
 const FILE_MUTATIONS = new Set(["chmod", "chown", "chgrp", "mkdir", "mv", "rm", "rmdir", "tee", "touch", "truncate", "unlink"]);
+const NON_LITERAL_COPY_PATH = /[*?\[\]{}$\x60%\r\n]/;
 function literalFileCopyDestination(args, cwd) {
-  if (args.length !== 2 || args.some((arg) => arg.startsWith("-") || /[*?\[\]{}$\x60%\r\n]/.test(arg))) return null;
+  if (args.length !== 2 || args.some((arg) => arg.startsWith("-") || NON_LITERAL_COPY_PATH.test(arg))) return null;
   const [source, directory] = args.map((arg) => {
     const file = expandHome(arg);
     return path.isAbsolute(file) ? file : cwd + path.sep + file;
@@ -2078,22 +2079,34 @@ function literalFileCopyDestination(args, cwd) {
 function writesConfigByCopyOrMove(name, args, cwd, isProtected) {
   const endOfOptions = args.indexOf("--");
   const options = endOfOptions === -1 ? args : args.slice(0, endOfOptions);
-  const directoryFlag = options.findIndex((arg) => /^(?:-t|--target-directory)(?:=|$)/.test(arg));
-  const targetOption = options[directoryFlag];
-  const equals = targetOption?.indexOf("=");
-  const directoryOperand = equals === -1 ? directoryFlag + 1 : -1;
-  const sources = options.filter((arg, index) => index !== directoryOperand && !arg.startsWith("-"));
+  const sources = [];
+  let hasTargetDirectory = false;
+  for (let index = 0; index < options.length; index++) {
+    const option = options[index];
+    // In a short cluster, the first t consumes the rest of the argument.
+    const shortTarget = /^-[A-Za-z]*?t/.exec(option);
+    const longTarget = option.startsWith("--t");
+    if (!shortTarget && !longTarget) {
+      if (!option.startsWith("-")) sources.push(option);
+      continue;
+    }
+    hasTargetDirectory = true;
+    const attachedAt = shortTarget ? shortTarget[0].length : option.indexOf("=") + 1;
+    const attached = shortTarget ? attachedAt < option.length : attachedAt > 0;
+    const target = attached ? option.slice(attachedAt) : options[++index];
+    if (!target || target.startsWith("-") || target.includes("\0") || NON_LITERAL_COPY_PATH.test(target) ||
+        isProtected(target, cwd, true)) return true;
+  }
   if (endOfOptions !== -1) sources.push(...args.slice(endOfOptions + 1));
-  const destination = directoryFlag === -1 ? sources.pop()
-    : directoryOperand !== -1 ? options[directoryOperand] : targetOption.slice(equals + 1);
+  const destination = hasTargetDirectory ? null : sources.pop();
   if (name === "mv" && sources.some((source) => isProtected(source, cwd, true))) return true;
   if (!destination) return false;
   const protectedDestination = isProtected(destination, cwd, true);
   const noTargetDirectory = options.some((arg) => arg === "--no-target-directory" || /^-[a-zA-Z]*T/.test(arg));
   const resolved = resolveJobPath(expandHome(destination), cwd);
   if (noTargetDirectory || !resolved ||
-      (directoryFlag === -1 && !fs.statSync(resolved, { throwIfNoEntry: false })?.isDirectory())) return protectedDestination;
-  return sources.some((source) => /[*?\[\]{}$\x60%\r\n]/.test(source) ? protectedDestination
+      !fs.statSync(resolved, { throwIfNoEntry: false })?.isDirectory()) return protectedDestination;
+  return sources.some((source) => NON_LITERAL_COPY_PATH.test(source) ? protectedDestination
     : isProtected(destination + path.sep + path.basename(expandHome(source)), cwd, true));
 }
 
