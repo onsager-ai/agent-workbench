@@ -2257,7 +2257,7 @@ process.exitCode = ${exit};
     const directory = path.join(stateRoot, "agent-workbench", "denials");
     const entries = [
       { time: new Date(now - 23 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "protect-main", lane: "lane-one", reason: "private reason", transcript: "private transcript" },
-      { time: new Date(now - 2 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "protect-main", lane: "lane-two" },
+      { time: new Date(now - 2 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "protect-main", lane: "lane-two", call_id: "call_example", awb_version: "1.2.3" },
       { time: new Date(now - 60 * 60 * 1000).toISOString(), host: "claude", rule: "protect-main", config: "private config" },
       { time: new Date(now - 60 * 1000).toISOString(), host: "codex", rule: "waived-rule", decision: "exception-used", origin: "user", scope: "host" },
       { time: new Date(now - 60 * 1000).toISOString(), host: "codex", rule: "observed-rule", decision: "would-deny", origin: "repository", scope: "repository" },
@@ -2283,7 +2283,7 @@ process.exitCode = ${exit};
     assert.match(verbose.stdout, /lane lane-one: 1 denial/);
     assert.match(verbose.stdout, /lane lane-two: 1 denial/);
     assert.match(verbose.stdout, /unlabeled lane: 1 denial/);
-    assert.doesNotMatch(verbose.stdout, /too-old|future|waived-rule|observed-rule|private reason|private transcript|private config/);
+    assert.doesNotMatch(verbose.stdout, /too-old|future|waived-rule|observed-rule|private reason|private transcript|private config|call_example|1\.2\.3/);
     const json = JSON.parse(f.run("status", [], true, { AGENT_WORKBENCH_STATE_HOME: stateRoot }).stdout);
     assert.equal(Object.hasOwn(json, "recent_denials"), false);
   });

@@ -1649,7 +1649,7 @@ async function promptTriageContext(workers, thread, prompt) {
 const isSessionId = (value) => typeof value === "string" && /^[A-Za-z0-9_-]+$/.test(value);
 const isT3ThreadId = (value) => typeof value === "string" && value.length > 0 && value === value.trim();
 
-function appendDenial(host, tool, rule, role, { cwd, rawModel, workers, event }) {
+async function appendDenial(host, tool, rule, role, { cwd, rawModel, workers, event, callId }) {
   try {
     let model = denialModel(rawModel);
     if (model === null && typeof rawModel === "string" && workers) {
@@ -1662,7 +1662,13 @@ function appendDenial(host, tool, rule, role, { cwd, rawModel, workers, event })
     }
     const lane = denialLane(cwd, os.homedir());
     const time = new Date().toISOString();
-    appendPolicyEvent({ time, host, tool: typeof tool === "string" ? tool : "unknown", rule, role, model, lane });
+    // Standalone skill installs may omit package.json. Read the setup release without loading the CLI.
+    const awbVersion = await fs.promises.readFile(new URL("../../workbench-setup/scripts/workbench.mjs", import.meta.url), "utf8")
+      .then((source) => /^export const RELEASE = "(\d+\.\d+\.\d+)";\r?$/m.exec(source)?.[1] ?? null, () => null);
+    appendPolicyEvent({
+      time, host, tool: typeof tool === "string" ? tool : "unknown", rule, role, model, lane,
+      call_id: typeof callId === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(callId) ? callId : null, awb_version: awbVersion,
+    });
   } catch {
     // A logging failure must never affect a tool decision.
   }
@@ -2069,6 +2075,9 @@ function shellWritesProtectedPath(command, cwd, isProtected, nativeWindows = fal
   }
 }
 
+const GITHUB_API_PREFIX = /^[ \t]*gh[ \t]+api(?=[ \t\r\n<>;|&()]|$)/;
+// Allow query punctuation and jq operators inside quotes on POSIX.
+const GITHUB_API_LITERAL = /^[ \t]*gh[ \t]+api(?:[ \t]+(?:[A-Za-z0-9._/:=,@+-]+|'[^'\\$\x60\x00-\x1f\x7f]*'|"[^"\\$\x60!\x00-\x1f\x7f]*"))+[ \t]*(?![\s\S])/;
 const GITHUB_API_READ_FLAGS = new Set(["--paginate", "--slurp", "--include", "-i", "--silent"]);
 const GITHUB_API_ACCEPT_TYPES = new Set([
   "application/vnd.github+json",
@@ -2080,24 +2089,22 @@ const GITHUB_API_ACCEPT_TYPES = new Set([
 ]);
 
 function readOnlyGithubApiHeader(header) {
-  const match = /^([A-Za-z-]+): ?(\S+)$/.exec(header);
-  if (!match) return false;
-  const [, name, value] = match;
-  switch (name.toLowerCase()) {
-    case "accept": return GITHUB_API_ACCEPT_TYPES.has(value);
-    case "x-github-api-version": return /^\d{4}-\d{2}-\d{2}$/.test(value);
-    default: return false;
-  }
+  const match = /^accept: ?(\S+)$/i.exec(header);
+  return Boolean(match && GITHUB_API_ACCEPT_TYPES.has(match[1]));
 }
 
-function readOnlyGithubApi(args) {
-  if (args.includes("--")) return false;
+function readOnlyGithubApi(command, nativeWindows = false) {
+  // cmd.exe can interpret operators inside single quotes.
+  if (!GITHUB_API_LITERAL.test(command) || (nativeWindows && /[&|<>()^%‘’“”]/.test(command))) return false;
+  const args = shlex(command, true).slice(2);
   let hasPath = false;
   for (let index = 0; index < args.length; index++) {
     const word = args[index];
     if (!word.startsWith("-")) {
-      if (hasPath || !/^\/?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/.test(word) ||
-          word.split("/").some((segment) => segment === "." || segment === "..")) return false;
+      const endpoint = word.split("?", 1)[0];
+      if (hasPath || !/^\/?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*(?:\?[A-Za-z0-9._~/%?:=,@+&-]*)?$/.test(word) ||
+          /^\/?graphql$/i.test(endpoint) ||
+          endpoint.split("/").some((segment) => segment === "." || segment === "..")) return false;
       hasPath = true;
       continue;
     }
@@ -2112,15 +2119,12 @@ function readOnlyGithubApi(args) {
       case "-X": case "--method":
         if (value !== "GET") return false;
         break;
-      case "--jq": case "-q": case "--template": case "-t":
-        break;
-      case "--hostname":
-        if (!/^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(value)) return false;
+      case "--jq": case "-q":
         break;
       case "--cache":
         if (!/^(?:[0-9]+(?:ns|us|ms|s|m|h))+$/.test(value)) return false;
         break;
-      case "-H": case "--header":
+      case "-H":
         if (!readOnlyGithubApiHeader(value)) return false;
         break;
       default:
@@ -2130,12 +2134,12 @@ function readOnlyGithubApi(args) {
   return hasPath;
 }
 
-function isOneShotGithubRead(command) {
+function isOneShotGithubRead(command, nativeWindows, defaultShell) {
+  if (GITHUB_API_PREFIX.test(command)) return defaultShell && readOnlyGithubApi(command, nativeWindows);
   // Accept only plain words and quoted literals so the shell and shlex see the same arguments.
   if (!/^[ \t]*gh(?:[ \t]+(?:[A-Za-z0-9._/:=,@+-]+|'[A-Za-z0-9 ._/:=,@+-]*'|"[A-Za-z0-9 ._/:=,@+-]*"))+[ \t]*(?![\s\S])/.test(command)) return false;
   try {
     const [, group, operation, ...args] = shlex(command, true);
-    if (group === "api") return readOnlyGithubApi([operation, ...args].filter((word) => word !== undefined));
     for (const [index, word] of args.entries()) {
       if (word === "--") {
         // A preceding option can consume `--` as its value, leaving later flags active.
@@ -2190,6 +2194,7 @@ function isReadOnlyWorkbenchCommand(command, nativeWindows) {
 const SHARE_LITERAL = String.raw`(?:~?[A-Za-z0-9_./+@-][A-Za-z0-9_./+=@-]*|'[^'\\\r\n\x00]*'|"[^"\\$\x60!\r\n\x00]*")`;
 const STANDALONE_SHARE = new RegExp(String.raw`^[ \t]*(?:awb|agent-workbench)[ \t]+share(?:[ \t]+${SHARE_LITERAL})+[ \t]*(?![\s\S])`);
 const SHARE_HELP = /^[ \t]*(?:awb|agent-workbench)[ \t]+(?:help[ \t]+share|share(?:[ \t]+(?:help|--help|-h))?)[ \t]*(?![\s\S])/;
+const SHARE_TRANSFER_HELP = /^[ \t]*(?:awb|agent-workbench)[ \t]+share[ \t]+(?:put|get)[ \t]+--help[ \t]*(?![\s\S])/;
 const SHARE_COMMAND_REASON = "Use one canonical standalone `awb share put|get` command with literal arguments.";
 const READ_ONLY_WRITE_REASON = "Read-only Workers cannot edit files or run shell commands that change files or state.";
 const SHARE_PATH_REASON = "Use a literal path to an existing regular file for put, or an unoccupied destination under " +
@@ -2313,6 +2318,7 @@ function checkpointValue(quotedChar = String.raw`(?:${MANAGER_LITERAL_CHAR}| )`,
 }
 
 const CHECKPOINT_ADD_PREFIX = String.raw`^[ \t]*ostrom[ \t]+checkpoint[ \t]+add`;
+const CHECKPOINT_ADD_HELP = new RegExp(CHECKPOINT_ADD_PREFIX + String.raw`[ \t]+--help[ \t]*(?![\s\S])`);
 const CHECKPOINT_ADD_SUFFIX = String.raw`[ \t]*(?![\s\S])`;
 const CHECKPOINT_ADD_COMMON = String.raw`(?:[ \t]+(?:--json|--(?:lane|kind|evidence|ref)${checkpointValue()}))`;
 const CHECKPOINT_ADD_LITERAL = new RegExp(CHECKPOINT_ADD_PREFIX +
@@ -2400,7 +2406,8 @@ const CHECKPOINT_ADDRESS = new RegExp(
   String.raw`${OSTROM_ADDRESS}(?:[ \t]+|[ \t]*(?:&>|\d*[<>]\|?|[ \t]-)[^;\r\n|()\x60]*?[ \t]+)` +
   String.raw`['"]?checkpoint(?=[ \t\r\n'";&|()<>\x60]|$)`, "i");
 
-function mutatingBash(command, allowMemoryRedirect = false) {
+function mutatingBash(command, allowMemoryRedirect = false, defaultShell = true) {
+  if (GITHUB_API_PREFIX.test(command)) return !defaultShell || !readOnlyGithubApi(command, windows);
   let commands;
   try {
     if (hasOutputRedirect(shlex(command, true, true), allowMemoryRedirect)) return true;
@@ -2560,6 +2567,8 @@ async function main() {
   let logTool;
   let logCwd;
   let logModel;
+  let logCallId;
+  let denialLog;
   let role = "unknown";
   let enrolmentHint;
   const emitPreToolUse = (decision, reason, rule) => {
@@ -2569,7 +2578,9 @@ async function main() {
       if (codex) reason += " Get the user's approval, then retry.";
     }
     if (decision === "deny") {
-      appendDenial(agy || codex ? host : "claude", logTool, rule, role, { cwd: logCwd, rawModel: logModel, workers, event });
+      denialLog = appendDenial(agy || codex ? host : "claude", logTool, rule, role, {
+        cwd: logCwd, rawModel: logModel, workers, event, callId: logCallId,
+      });
       if (enrolmentHint) reason += ` ${enrolmentHint}`;
     }
     emit(agy ? { decision, ...(reason ? { reason } : {}) } : {
@@ -2589,6 +2600,7 @@ async function main() {
     if (!isDict(event)) return;
     logCwd = typeof event.cwd === "string" ? event.cwd : undefined;
     logModel = event.model;
+    logCallId = agy ? event.toolCall?.id : event.tool_use_id;
     const thread = process.env.T3CODE_THREAD_ID?.trim();
     let agyManager = false;
     let agyThread;
@@ -2754,7 +2766,13 @@ async function main() {
     const command = agy && !powerShell ? shellInput.CommandLine
       : codex && tool === "exec_command" ? shellInput.command ?? shellInput.cmd : shellInput.command;
     const shellCommand = typeof command === "string" ? command : "";
-    const defaultPosix = !windows && !nativeWindowsShell && shellInput.shell === undefined && shellInput.login === undefined;
+    const defaultShell = shellInput.shell === undefined && shellInput.login === undefined;
+    const defaultPosix = !windows && !nativeWindowsShell && defaultShell;
+    const conflictingCommands = codex && tool === "exec_command" && shellInput.command != null &&
+      shellInput.cmd != null && shellInput.command !== shellInput.cmd;
+    const githubDefaultShell = defaultShell && !conflictingCommands;
+    const literalHelp = shellTool && githubDefaultShell &&
+      (CHECKPOINT_ADD_HELP.test(shellCommand) || SHARE_TRANSFER_HELP.test(shellCommand));
     const checkpoint = shellTool && (CHECKPOINT_READ.test(shellCommand) || (defaultPosix
       ? CHECKPOINT_ADD_POSIX.test(shellCommand) || CHECKPOINT_WITH_OWNER_COMMA.test(shellCommand)
       : CHECKPOINT_ADD_LITERAL.test(shellCommand)));
@@ -2762,8 +2780,6 @@ async function main() {
     const windowsBookkeepingShell = nativeWindowsShell || (windows && agy && tool === "run_command");
     const ostromBookkeepingCandidate = shellTool && shellInput.shell === undefined && shellInput.login === undefined &&
       isOstromBookkeeping(shellCommand, checkpoint, windowsBookkeepingShell, powerShell);
-    const conflictingCommands = codex && tool === "exec_command" && shellInput.command != null &&
-      shellInput.cmd != null && shellInput.command !== shellInput.cmd;
     const managerShellException = (checkpoint || escalationJson || ostromBookkeepingCandidate) && mainLoop && !workerContext &&
       !conflictingCommands && event.agent_id == null && event.agent_type == null &&
       typeof managerState.turn === "string" && codexTurnMatches() &&
@@ -2775,7 +2791,7 @@ async function main() {
       emitPreToolUse("deny", "Only an enrolled Manager in the current turn can run standalone Ostrom checkpoint commands.", RULE.ostromCheckpoint);
       return;
     }
-    if ((!checkpoint && !escalationJson && shellTool && CHECKPOINT_ADDRESS.test(shellCommand)) ||
+    if ((!checkpoint && !escalationJson && !literalHelp && shellTool && CHECKPOINT_ADDRESS.test(shellCommand)) ||
         (conflictingCommands && typeof shellInput.cmd === "string" && CHECKPOINT_ADDRESS.test(shellInput.cmd))) {
       const connect = ostromConnectReason(shellCommand, nativeWindowsShell);
       if (connect) emitPreToolUse("deny", connect, RULE.ostromConnect);
@@ -2785,7 +2801,7 @@ async function main() {
     const suppliedCwd = shellInput.workdir ?? shellInput.Cwd ?? event.cwd;
     const callCwd = typeof suppliedCwd === "string" ? suppliedCwd : process.cwd();
     let share;
-    if (shellTool && mentionsShareTransfer(shellCommand, nativeWindowsShell)) {
+    if (shellTool && !literalHelp && mentionsShareTransfer(shellCommand, nativeWindowsShell)) {
       if (windows || nativeWindowsShell) {
         emitPreToolUse("deny", SHARE_WINDOWS_REASON, RULE.managerSharePath);
         return;
@@ -2843,10 +2859,11 @@ async function main() {
     const managerGoalCommand = mainLoop && !workerContext && standaloneProgram === "ostrom-goal";
     const managerShareCommand = mainLoop && !workerContext && isShell &&
       (Boolean(share) || (!windows && !nativeWindowsShell && SHARE_HELP.test(shellCommand)));
-    const managerGithubRead = mainLoop && !workerContext && isShell && isOneShotGithubRead(shellCommand);
+    const managerGithubRead = mainLoop && !workerContext && isShell &&
+      isOneShotGithubRead(shellCommand, windows || nativeWindowsShell, githubDefaultShell);
     if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand && !managerGithubRead &&
         !managerCheckpointCommand && !managerOstromBookkeepingCommand && !managerEscalationCommand &&
-        !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) && !managerShareCommand && !localRead) {
+        !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) && !managerShareCommand && !literalHelp && !localRead) {
       const [shellReason, shellRule] = classifyBash(shellCommand, shellEvent, false, nativeWindowsShell);
       if (shellReason) emitPreToolUse("deny", shellReason, shellRule);
       else emitPreToolUse("deny", "Enrolled Codex Managers need `Manager work approval: <link>` at the start " +
@@ -2868,10 +2885,11 @@ async function main() {
     const agyManagementWrite = agyManagementTool && !agyManagementRead;
     const agyStateWrite = agyManagementWrite;
     const isPatch = codex && tool === "apply_patch";
-    const shellWrite = shellTool && !cleanCodexReview && (nativeWindowsShell
+    const shellWrite = shellTool && !cleanCodexReview && !literalHelp && (nativeWindowsShell
       ? !localRead && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) &&
-        !(/^[ \t]*gh[ \t]+(?:pr|issue|run)[ \t]/.test(shellCommand) && isOneShotGithubRead(shellCommand))
-      : mutatingBash(shellCommand));
+        !((GITHUB_API_PREFIX.test(shellCommand) || /^[ \t]*gh[ \t]+(?:pr|issue|run)[ \t]/.test(shellCommand)) &&
+          isOneShotGithubRead(shellCommand, nativeWindowsShell, githubDefaultShell))
+      : mutatingBash(shellCommand, false, githubDefaultShell));
     if ((isEdit || agyStateWrite || isPatch || shellWrite) &&
         await readOnlyWorker(workers, event, agy, agyManager, workerThread)) {
       emitPreToolUse("deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker);
@@ -3046,7 +3064,7 @@ async function main() {
     if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand && !managerGithubRead &&
         !managerOstromBookkeepingCommand &&
         !managerCheckpointCommand && !managerEscalationCommand && !managerShareCommand &&
-        (host !== "claude" || nativeWindowsShell || mutatingBash(shellCommand, true))) {
+        (host !== "claude" || nativeWindowsShell || mutatingBash(shellCommand, true, githubDefaultShell))) {
       decision = "deny";
       rule = RULE.managerShellWrite;
       reason = managerGateReason(nativeWindowsShell ? "A shell command outside the Windows read allowlist" :
@@ -3280,11 +3298,12 @@ async function main() {
       [reason, rule] = classifyBash(shellCommand, shellEvent, mainLoop, nativeWindowsShell);
       if (reason) decision = "deny";
     }
+    if (decision || agy) emitPreToolUse(decision ?? "allow", reason, rule);
   } catch {
     if (agyRoleResolved) emitPreToolUse("deny", "Could not evaluate the Antigravity tool policy.", RULE.policyError);
-    return;
+  } finally {
+    await denialLog;
   }
-  if (decision || agy) emitPreToolUse(decision ?? "allow", reason, rule);
 }
 
 main();
