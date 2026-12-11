@@ -308,7 +308,7 @@ function recentDenialSummary(now = Date.now()) {
       const time = typeof entry?.time === "string" ? Date.parse(entry.time) : NaN;
       if (!Number.isFinite(time)) { incomplete = true; continue; }
       if (time < cutoff || time > now) continue;
-      if (entry?.decision === "would-deny" || entry?.decision === "exception-used") continue;
+      if (["would-deny", "repository-warning", "exception-used"].includes(entry?.decision)) continue;
       if (!isDict(entry) || typeof entry.rule !== "string" || !entry.rule.trim() || typeof entry.host !== "string" || !entry.host.trim()) {
         incomplete = true;
         continue;
@@ -1524,25 +1524,27 @@ export class Setup {
     return this.override;
   }
 
-  workerRuleLayers() {
+  workerRuleInputs(cwd) {
     this.inspectWorkerRuleSources();
     if (!present(this.models)) throw new Conflict("missing Worker configuration; distribute orchestrate-harnesses first");
     const localOverride = this.legacyWorkerOverride();
     if (this.userConfig) validateLayer(this.userConfig, "user");
-    return {
+    const layers = {
       distributed: this.models === this.legacyModels
         ? readWorkerRuleSource(this.models).layer : sourceRules(readConfig(this.models)),
       ...(this.userConfig ? { personal: sourceRules(this.userConfig) }
         : localOverride ? { personal: readWorkerRuleSource(localOverride).layer } : {}),
     };
+    const { policy } = effectiveWorkers(this.workersBundle({ localOverride }), cwd);
+    return { layers, policy };
   }
 
-  workersBundle({ config = true, layout } = {}) {
+  workersBundle({ config = true, layout, localOverride } = {}) {
     this.inspectWorkerRuleSources();
     if (!config || !present(this.models)) return null;
     layout ??= this.personalWorkerLayout();
     const bundle = workerBundle(this.models, [], this.home, {
-      localOverride: this.legacyWorkerOverride(), userLayer: this.userConfig, team: layout?.config,
+      localOverride: localOverride ?? this.legacyWorkerOverride(), userLayer: this.userConfig, team: layout?.config,
       modernBase: this.models !== this.legacyModels,
     });
     bundle.personalPolicyPaths = layout ? [layout.file, layout.dir,
@@ -3503,7 +3505,7 @@ export async function main(argv = process.argv.slice(2)) {
         console.error("awb: rules requires the 'test' subcommand");
         return 2;
       }
-      return runRulesTest(testArgs, () => new Setup(args.home, { explicitHome: Boolean(args.explicitHome) }).workerRuleLayers());
+      return runRulesTest(testArgs, (cwd) => new Setup(args.home, { explicitHome: Boolean(args.explicitHome) }).workerRuleInputs(cwd));
     }
     if (args.command === "decide") return await runDecide(args.explicitHome ? path.resolve(args.home) : undefined);
     if (args.command === "triage") return runTriageReport(args.subcommandArgs, args.home);

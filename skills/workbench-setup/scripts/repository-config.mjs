@@ -35,6 +35,8 @@ export class RepositoryConfigError extends Error {
   }
 }
 
+export class RepositoryConfigConflict extends RepositoryConfigError {}
+
 function fail(file, lines, message, node) {
   const position = node?.range ? lines.linePos(node.range[0]) : undefined;
   throw new RepositoryConfigError(file, message, { position });
@@ -121,7 +123,7 @@ function validate(file, document, lines) {
   return { version: 1, rules, ...(policy === undefined ? {} : { policy }) };
 }
 
-function canonicalWorktreeRoot(root) {
+function canonicalWorktreeRoot(root, allowSubdirectory) {
   const env = Object.fromEntries(Object.entries(process.env)
     .filter(([name]) => !gitWorktreeOverrides.has(name.toUpperCase())));
   const result = spawnSync("git", ["-C", root, "rev-parse", "--show-toplevel"], {
@@ -138,10 +140,11 @@ function canonicalWorktreeRoot(root) {
     throw new RepositoryConfigError(root, "could not resolve the canonical Git worktree root", { cause });
   }
   const samePath = process.platform === "win32" ? actual.toLowerCase() === root.toLowerCase() : actual === root;
-  if (!samePath) throw new RepositoryConfigError(root, "repositoryRoot must be the canonical Git worktree root");
+  if (!allowSubdirectory && !samePath) throw new RepositoryConfigError(root, "repositoryRoot must be the canonical Git worktree root");
+  return actual;
 }
 
-function parseV04Config(source, file) {
+export function parseV04Config(source, file) {
   const lines = new LineCounter();
   let document;
   try {
@@ -200,7 +203,7 @@ function readBoundedRepositoryConfig(file, descriptor, directoryBefore) {
   return bytes.toString("utf8", 0, offset);
 }
 
-export function resolveRepositoryRoot(repositoryRoot) {
+export function resolveRepositoryRoot(repositoryRoot, { allowSubdirectory = false } = {}) {
   if (typeof repositoryRoot !== "string" || repositoryRoot.length === 0) throw new TypeError("repositoryRoot must be an explicit path");
   let root;
   try {
@@ -209,8 +212,7 @@ export function resolveRepositoryRoot(repositoryRoot) {
     throw new RepositoryConfigError(path.resolve(repositoryRoot), "repositoryRoot must name an existing Git worktree directory", { cause });
   }
   if (!fs.statSync(root).isDirectory()) throw new RepositoryConfigError(root, "repositoryRoot must name an existing Git worktree directory");
-  canonicalWorktreeRoot(root);
-  return root;
+  return canonicalWorktreeRoot(root, allowSubdirectory);
 }
 
 export function readRepositoryConfigSource(file, directoryBefore) {
@@ -243,11 +245,4 @@ export function readRepositoryConfigSource(file, directoryBefore) {
     throw new RepositoryConfigError(file, "could not read repository config");
   }
   return source;
-}
-
-/** Load normalized v0.4 repository entries from an explicitly supplied canonical Git worktree root. */
-export function loadRepositoryConfigV04(repositoryRoot) {
-  const file = path.join(resolveRepositoryRoot(repositoryRoot), ".awb.yml");
-  const source = readRepositoryConfigSource(file);
-  return source === null ? null : { file, config: parseV04Config(source, file) };
 }

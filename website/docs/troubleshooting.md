@@ -37,6 +37,12 @@ Codex CLI 0.141 or newer can run the AWB hooks. Setup registers them when the de
 
 Open `/hooks` in Codex and approve the intended entries yourself, or run `awb trust` in a terminal and review its prompt. Use `/hooks` for a custom Codex home or to inspect a `modified` trust entry. Start a new session after setup or configuration changes.
 
+## Repository configuration warnings
+
+The rule dry run and dispatch observation hook read `.awb/config.yml` at the Git worktree root. During the one-release transition, AWB warns when using `.awb.yml` by itself or when both files contain equivalent settings. If the settings differ, AWB rejects the repository layer and reports both paths. Reconcile the settings in `.awb/config.yml` and remove the legacy file in a repository commit. See the [repository migration steps](./repository-config.md#runtime).
+
+The dry run prints these diagnostics in the terminal. The hook records them as `repository-warning` events in the local denial log. These events leave tool decisions and the denial count unchanged.
+
 ## Resolve a denial {#denials}
 
 Read the exact hook message first. AWB also records denials by UTC date under `agent-workbench/denials/YYYY-MM-DD.jsonl` in its state root. It uses `AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`. Use the `rule` field to identify the check.

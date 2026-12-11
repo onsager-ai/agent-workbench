@@ -2261,6 +2261,7 @@ process.exitCode = ${exit};
       { time: new Date(now - 60 * 60 * 1000).toISOString(), host: "claude", rule: "protect-main", config: "private config" },
       { time: new Date(now - 60 * 1000).toISOString(), host: "codex", rule: "waived-rule", decision: "exception-used", origin: "user", scope: "host" },
       { time: new Date(now - 60 * 1000).toISOString(), host: "codex", rule: "observed-rule", decision: "would-deny", origin: "repository", scope: "repository" },
+      { time: new Date(now - 60 * 1000).toISOString(), host: "codex", decision: "repository-warning", scope: "repository", warning: "legacy path" },
       { time: new Date(now - 25 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "too-old" },
       { time: new Date(now + 60 * 1000).toISOString(), host: "codex", rule: "future" },
     ];

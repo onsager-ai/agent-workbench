@@ -37,6 +37,12 @@ Codex CLI 0.141 及以上版本可以运行 AWB 钩子。默认 Codex 配置目�
 
 在 Codex 中打开 `/hooks`，亲自查看并批准对应条目。也可以在终端运行 `awb trust`，看过提示后再确认。如果使用自定义 Codex 主目录，或信任状态显示 `modified`，请通过 `/hooks` 检查。应用安装或配置更改后，新开一个会话。
 
+## 仓库配置警告
+
+规则试算和记录委派观察结果的钩子都读取 Git 工作树根目录下的 `.awb/config.yml`。在一个版本的过渡期内，如果只有旧文件 `.awb.yml`，或者两个文件的设置一致，AWB 都会发出警告。如果设置不同，AWB 会报告两个路径，并拒绝加载这一层仓库配置。请在 `.awb/config.yml` 中保留正确的设置，并提交删除旧文件的变更。具体步骤见[仓库配置迁移](./repository-config.md#runtime)。
+
+试算会在终端输出诊断信息。钩子会在本地拒绝日志中写入 `repository-warning` 事件。这类事件不会改变工具调用的决定，也不会计入拒绝次数。
+
 ## 处理常见拒绝 {#denials}
 
 先读钩子返回的原始提示。AWB 还会按 UTC 日期在状态根目录下的 `agent-workbench/denials/YYYY-MM-DD.jsonl` 记录拒绝事件。状态根目录依次取 `AGENT_WORKBENCH_STATE_HOME`、`XDG_STATE_HOME`、`~/.local/state`。通过记录中的 `rule` 字段定位检查项。

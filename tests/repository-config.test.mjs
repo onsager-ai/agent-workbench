@@ -4,8 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
-import { loadRepositoryConfigV04, RepositoryConfigError } from "../skills/workbench-setup/scripts/repository-config.mjs";
+import { parseV04Config, readRepositoryConfigSource, RepositoryConfigError, resolveRepositoryRoot } from "../skills/workbench-setup/scripts/repository-config.mjs";
 import { resolveRepositoryPolicy } from "../skills/workbench-setup/scripts/policy-resolver.mjs";
+
+function loadLegacyFixture(repositoryRoot) {
+  const file = path.join(resolveRepositoryRoot(repositoryRoot), ".awb.yml");
+  const source = readRepositoryConfigSource(file);
+  return source === null ? null : { file, config: parseV04Config(source, file) };
+}
 
 function tempDirectory(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "awb-repository-config-"));
@@ -39,7 +45,7 @@ test("loads only a canonical worktree root, including a linked worktree", (t) =>
   const root = worktreeFixture(t, path.dirname(child));
   const file = path.join(root, ".awb.yml");
   fs.writeFileSync(file, "version: 1\nrules:\n  - id: demo-worker-dispatch\n    decide: ask\n");
-  assert.deepEqual(loadRepositoryConfigV04(root), {
+  assert.deepEqual(loadLegacyFixture(root), {
     file,
     config: {
       version: 1,
@@ -50,8 +56,8 @@ test("loads only a canonical worktree root, including a linked worktree", (t) =>
       }],
     },
   });
-  assert.throws(() => loadRepositoryConfigV04(child), /canonical Git worktree root/);
-  assert.throws(() => loadRepositoryConfigV04(parent), /Git worktree/);
+  assert.throws(() => loadLegacyFixture(child), /canonical Git worktree root/);
+  assert.throws(() => loadLegacyFixture(parent), /Git worktree/);
 
   const committed = spawnSync("git", [
     "-C", root, "-c", "user.name=AWB tests", "-c", "user.email=awb@example.invalid",
@@ -61,9 +67,9 @@ test("loads only a canonical worktree root, including a linked worktree", (t) =>
   const linked = path.join(parent, "linked");
   const added = spawnSync("git", ["-C", root, "worktree", "add", "--detach", linked, "HEAD"], { encoding: "utf8" });
   assert.equal(added.status, 0, added.stderr);
-  assert.equal(loadRepositoryConfigV04(linked), null);
+  assert.equal(loadLegacyFixture(linked), null);
   fs.writeFileSync(path.join(linked, ".awb.yml"), "version: 1\n");
-  assert.deepEqual(loadRepositoryConfigV04(linked), { file: path.join(linked, ".awb.yml"), config: { version: 1, rules: [] } });
+  assert.deepEqual(loadLegacyFixture(linked), { file: path.join(linked, ".awb.yml"), config: { version: 1, rules: [] } });
 });
 
 test("v0.4 determines the worktree from the explicit root despite inherited Git overrides", (t) => {
@@ -86,19 +92,19 @@ test("v0.4 determines the worktree from the explicit root despite inherited Git 
     }
   });
   Object.assign(process.env, overrides);
-  assert.equal(loadRepositoryConfigV04(root), null);
+  assert.equal(loadLegacyFixture(root), null);
   process.env.GIT_WORK_TREE = ordinary;
-  assert.throws(() => loadRepositoryConfigV04(ordinary), /Git worktree/);
+  assert.throws(() => loadLegacyFixture(ordinary), /Git worktree/);
 });
 
 test("v0.4 rejects invalid, missing and non-directory roots", (t) => {
   for (const invalid of [undefined, "", 42]) {
-    assert.throws(() => loadRepositoryConfigV04(invalid), { name: "TypeError", message: /explicit path/ });
+    assert.throws(() => loadLegacyFixture(invalid), { name: "TypeError", message: /explicit path/ });
   }
 
   const parent = worktreeFixture(t);
   const missing = path.join(parent, "missing");
-  assert.throws(() => loadRepositoryConfigV04(missing), (error) => {
+  assert.throws(() => loadLegacyFixture(missing), (error) => {
     assert.ok(error instanceof RepositoryConfigError);
     assert.equal(error.file, missing);
     assert.match(error.message, /existing Git worktree directory/);
@@ -107,7 +113,7 @@ test("v0.4 rejects invalid, missing and non-directory roots", (t) => {
   });
   const file = path.join(parent, "regular-file");
   fs.writeFileSync(file, "");
-  assert.throws(() => loadRepositoryConfigV04(file), {
+  assert.throws(() => loadLegacyFixture(file), {
     name: "RepositoryConfigError",
     file,
     message: /existing Git worktree directory/,
@@ -118,7 +124,7 @@ test("v0.4 rejects a directory at the config path", (t) => {
   const root = worktreeFixture(t);
   const file = path.join(root, ".awb.yml");
   fs.mkdirSync(file);
-  assert.throws(() => loadRepositoryConfigV04(root), {
+  assert.throws(() => loadLegacyFixture(root), {
     name: "RepositoryConfigError",
     file,
     message: /must be a regular file/,
@@ -138,7 +144,7 @@ for (const dangling of [false, true]) {
       t.skip(`The host forbids creating file symlinks (${error.code})`);
       return;
     }
-    assert.throws(() => loadRepositoryConfigV04(root), {
+    assert.throws(() => loadLegacyFixture(root), {
       name: "RepositoryConfigError",
       file,
       message: /must not be a symbolic link/,
@@ -154,7 +160,7 @@ test("ignores nearby configs when the optional root config is absent", (t) => {
   for (const directory of [parent, child]) {
     fs.writeFileSync(path.join(directory, ".awb.yml"), "version: 1\n");
   }
-  assert.equal(loadRepositoryConfigV04(path.join(child, "..")), null);
+  assert.equal(loadLegacyFixture(path.join(child, "..")), null);
 });
 
 test("v0.4 opens without blocking and checks that the opened entry is regular on POSIX", { skip: process.platform === "win32" }, (t) => {
@@ -168,7 +174,7 @@ test("v0.4 opens without blocking and checks that the opened entry is regular on
     assert.equal(flags & fs.constants.O_NONBLOCK, fs.constants.O_NONBLOCK);
     return openSync(root, flags, ...args);
   });
-  assert.throws(() => loadRepositoryConfigV04(root), {
+  assert.throws(() => loadLegacyFixture(root), {
     name: "RepositoryConfigError",
     file,
     message: /must be a regular file/,
@@ -181,11 +187,11 @@ test("v0.4 loads exactly 64 KiB and rejects a larger file before reading", (t) =
   const limit = 64 * 1024;
   const source = "version: 1\n#".padEnd(limit, " ");
   fs.writeFileSync(file, source);
-  assert.deepEqual(loadRepositoryConfigV04(root), { file, config: { version: 1, rules: [] } });
+  assert.deepEqual(loadLegacyFixture(root), { file, config: { version: 1, rules: [] } });
 
   fs.appendFileSync(file, " ");
   const read = t.mock.method(fs, "readSync");
-  assert.throws(() => loadRepositoryConfigV04(root), {
+  assert.throws(() => loadLegacyFixture(root), {
     name: "RepositoryConfigError",
     file,
     message: `${file}: repository config exceeds 64 KiB`,
@@ -208,7 +214,7 @@ test("v0.4 bounds descriptor reads if the file grows after the size check", (t) 
     total += count;
     return count;
   });
-  assert.throws(() => loadRepositoryConfigV04(root), {
+  assert.throws(() => loadLegacyFixture(root), {
     name: "RepositoryConfigError",
     file,
     message: `${file}: repository config exceeds 64 KiB`,
@@ -220,7 +226,7 @@ test("reports YAML duplicate-key locations", (t) => {
   const root = worktreeFixture(t);
   const file = path.join(root, ".awb.yml");
   fs.writeFileSync(file, "version: 1\nrules: []\nrules: []\n");
-  assertDiagnostic(file, 3, 1, /duplicate mapping key$/, () => loadRepositoryConfigV04(root));
+  assertDiagnostic(file, 3, 1, /duplicate mapping key$/, () => loadLegacyFixture(root));
 });
 
 test("rejects unknown keys, includes, and exceptions at their source positions", (t) => {
@@ -235,7 +241,7 @@ test("rejects unknown keys, includes, and exceptions at their source positions",
     ["version: 1\npolicy: {other: 1}\n", 2, 10, /unknown policy key$/],
   ]) {
     fs.writeFileSync(file, source);
-    assertDiagnostic(file, line, column, message, () => loadRepositoryConfigV04(root));
+    assertDiagnostic(file, line, column, message, () => loadLegacyFixture(root));
   }
 });
 
@@ -243,7 +249,7 @@ test("keeps provenance on normalized rule and policy values", (t) => {
   const root = worktreeFixture(t);
   const file = path.join(root, ".awb.yml");
   fs.writeFileSync(file, "version: 1\nrules:\n  - id: demo-worker-dispatch\n    decide: deny\npolicy:\n  max_auto_rework: 1\n");
-  assert.deepEqual(loadRepositoryConfigV04(root), {
+  assert.deepEqual(loadLegacyFixture(root), {
     file,
     config: {
       version: 1,
@@ -261,9 +267,9 @@ test("rejects duplicate rule IDs and invalid versions", (t) => {
   const root = worktreeFixture(t);
   const file = path.join(root, ".awb.yml");
   fs.writeFileSync(file, "version: 1\nrules:\n  - id: x\n    decide: ask\n  - id: x\n    decide: deny\n");
-  assertDiagnostic(file, 5, 9, /duplicate rule id$/, () => loadRepositoryConfigV04(root));
+  assertDiagnostic(file, 5, 9, /duplicate rule id$/, () => loadLegacyFixture(root));
   fs.writeFileSync(file, "version: 2\n");
-  assertDiagnostic(file, 1, 10, /version must be 1/, () => loadRepositoryConfigV04(root));
+  assertDiagnostic(file, 1, 10, /version must be 1/, () => loadLegacyFixture(root));
 });
 
 test("v0.4 diagnostics omit source text, unknown keys, values and parser details", (t) => {
@@ -276,7 +282,7 @@ test("v0.4 diagnostics omit source text, unknown keys, values and parser details
     ['version: 1\nrules: "\\qprivate-marker"\n', "invalid YAML"],
   ]) {
     fs.writeFileSync(file, source);
-    assert.throws(() => loadRepositoryConfigV04(root), (error) => {
+    assert.throws(() => loadLegacyFixture(root), (error) => {
       assert.ok(error instanceof RepositoryConfigError);
       assert.equal(error.file, file);
       assert.ok(error.line > 0 && error.column > 0);
@@ -353,7 +359,7 @@ test("rejects loosening, unsupported decisions, and raised retry limits at exact
     ["version: 1\nrules:\n  - id: synthetic-block\n    decide: allow\n", 4, 13, /decision weaker than the upstream rule$/],
     ["version: 1\nrules:\n  - id: synthetic-shell\n    decide: allow\n", 4, 13, /decision weaker than the upstream rule$/],
     ["version: 1\nrules:\n  - id: synthetic-block\n    decide: warn\n", 4, 13, /rule decide must be allow, ask, or deny$/],
-    ["version: 1\npolicy:\n  max_auto_rework: 3\n", 3, 20, /cannot exceed/],
+    ["version: 1\npolicy:\n  max_auto_rework: 3\n", 3, 20, /exceeds the effective cap/],
   ];
   for (const [source, line, column, message] of cases) {
     fs.writeFileSync(file, source);

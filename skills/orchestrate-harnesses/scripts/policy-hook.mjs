@@ -25,6 +25,7 @@ const POLLING = "Blocking GitHub waits are disabled. Use watch_pull_request for 
   "for status or logs (see orchestrate-harnesses' GitHub API budget section).";
 const SLEEP_LOOP = "Sleep loops are disabled. Use t3_background_wait or Monitor.";
 const CI_DOWNLOAD = "Artifact downloads write files. Send this step to the branch Worker.";
+const CONFIG_WRITE_REASON = "Agent tools cannot change protected AWB configuration files.";
 const EXCEPTION_WRITE_REASON = "Agent tools cannot change the AWB exception configuration or claims.";
 const ONE_SHOT_CALL = /^[ \t]*agent-workbench[ \t]+ops[ \t]+run-once[ \t]+([a-z][a-z0-9-]{0,63})[ \t]*(?![\s\S])/;
 const ONE_SHOT_LAUNCHERS = new Set(["agent-workbench", "awb", "workbench.mjs", "workbench.py", "awb.mjs"]);
@@ -42,7 +43,7 @@ const RULE = {
   readOnlyWorker: "read-only-worker", workerSecret: "worker-secret", prWatchTarget: "pr-watch-target", workerAutomation: "worker-automation",
   workerEnvironmentLink: "worker-environment-link",
   unknownAutomation: "unknown-automation", oneShotJob: "one-shot-job", oneShotState: "one-shot-state", policyError: "policy-error",
-  exceptionState: "exception-state",
+  exceptionState: "exception-state", configState: "config-state",
   chiefInbox: "chief-inbox", chiefRouting: "chief-routing", chiefFailover: "chief-routing-failover", workerSendMode: "worker-send-mode",
   deferredSendInput: "deferred-send-input", wbMsgFooter: "wb-msg-footer",
   antigravityAskQuestion: "antigravity-ask-question",
@@ -1674,28 +1675,36 @@ async function appendDenial(host, tool, rule, role, { cwd, rawModel, workers, ev
   }
 }
 
-function appendWouldDeny(host, rule, origin) {
+function appendRepositoryObservation(host, observation) {
   try {
     const time = new Date().toISOString();
-    appendPolicyEvent({ time, host, rule, decision: "would-deny", origin, scope: "repository" });
+    appendPolicyEvent({ time, host, ...observation, scope: "repository" });
   } catch {
     // Observation is best-effort and cannot affect the tool decision.
   }
 }
 
-async function observeWorkerDispatch(host, event, tool) {
+async function observeWorkerDispatch(host, event, tool, workers) {
   const canonicalTool = typeof tool === "string"
     ? tool.replaceAll("-", "_").replace(/^mcp__t3_code_direct__/, "mcp__t3_code__")
     : tool;
   if (!OBSERVED_DISPATCH_TOOLS.has(canonicalTool)) return;
   if (typeof event?.cwd !== "string" || !event.cwd.trim()) return;
+  const warn = (warning) => appendRepositoryObservation(host, { decision: "repository-warning", warning });
   try {
-    const repositoryRoot = path.resolve(event.cwd);
+    const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
     const { evaluateActionAtRepository } = await import("../../workbench-setup/scripts/rules-test.mjs");
-    const result = evaluateActionAtRepository(repositoryRoot, "worker.dispatch");
-    if (!result.matched || result.rule.decide !== "deny") return;
-    const origin = result.rule.shadowed ? "repository" : "user";
-    appendWouldDeny(host, result.rule.id, origin);
+    const { RepositoryConfigConflict } = await import("../../workbench-setup/scripts/repository-config.mjs");
+    try {
+      const result = evaluateActionAtRepository(event.cwd, "worker.dispatch", {
+        policy: config.policy, warn, allowSubdirectory: true,
+      });
+      if (!result.matched || result.rule.decide !== "deny") return;
+      const origin = result.rule.shadowed ? "repository" : "user";
+      appendRepositoryObservation(host, { rule: result.rule.id, decision: "would-deny", origin });
+    } catch (error) {
+      if (error instanceof RepositoryConfigConflict) warn(error.message);
+    }
   } catch {
     // Observation is best-effort and cannot affect the tool decision.
   }
@@ -1955,6 +1964,25 @@ function resolveJobPath(file, cwd = process.cwd()) {
   }
 }
 
+function repositoryConfigPaths(directory) {
+  for (let root = directory; ; root = path.dirname(root)) {
+    const dotGit = fs.lstatSync(path.join(root, ".git"), { throwIfNoEntry: false });
+    if (dotGit?.isDirectory() || dotGit?.isFile()) {
+      return [path.join(root, ".awb", "config.yml"), path.join(root, ".awb.yml")];
+    }
+    if (root === path.dirname(root)) return [];
+  }
+}
+
+function matchesRepositoryConfig(file, cwd, includeAncestor) {
+  if (typeof file !== "string" || !file || file.includes("\0")) return false;
+  const targets = [path.resolve(cwd, expandHome(file)), resolveJobPath(expandHome(file), cwd)].filter(Boolean);
+  const roots = new Set([resolveJobPath(cwd), ...targets.map((target) => path.dirname(target))].filter(Boolean));
+  if (includeAncestor) for (const target of targets) roots.add(target);
+  const files = [...roots].flatMap(repositoryConfigPaths);
+  return matchProtectedPaths(files)(file, cwd, includeAncestor);
+}
+
 function protectedPolicyPaths(workers) {
   const realHome = path.resolve(os.homedir());
   const statePath = path.join(".local", "state", "agent-workbench");
@@ -1985,6 +2013,9 @@ function protectedPolicyPaths(workers) {
       path.join(skills, "orchestrate-harnesses/workers.yml"), ...personalPaths,
       path.join(defaultConfig, "operator.json"), path.join(defaultConfig, "workers.yml"),
       path.relative(home, realHome) === "" && customConfig && path.join(customConfig, "workers.yml")]),
+    config: matchProtectedPaths([path.join(home, ".awb"), path.join(realHome, ".awb"), process.env.AWB_HOME]
+      .filter((directory) => directory && path.isAbsolute(directory))
+      .flatMap((directory) => ["config.yml", "decide.key"].map((file) => path.join(directory, file)))),
     exceptions: matchProtectedPaths([
       path.join(defaultConfig, "exceptions.yml"),
       customConfig && path.join(customConfig, "exceptions.yml"),
@@ -2276,7 +2307,10 @@ function sharePathDenial({ operation, source, destination }, cwd, manager, worke
     const id = defaultGet ? shareId(source) : undefined;
     if (defaultGet && !id) return invalidPath;
     const filename = defaultGet ? path.join(shareDownloadRoot(home, manager), id) : path.resolve(workingDirectory, destination);
-    const { jobs, exceptions } = protectedPolicyPaths(workers);
+    const { jobs, exceptions, config } = protectedPolicyPaths(workers);
+    if (config(filename, workingDirectory) || matchesRepositoryConfig(filename, workingDirectory)) {
+      return [CONFIG_WRITE_REASON, RULE.configState];
+    }
     if (exceptions(filename, workingDirectory)) return [EXCEPTION_WRITE_REASON, RULE.exceptionState];
     if (jobs(filename, workingDirectory)) {
       return ["Share downloads cannot change the installed one-shot job policy, registry, or claims.", RULE.oneShotState];
@@ -2901,13 +2935,18 @@ async function main() {
     }
     let protectedPaths;
     const writesProtectedPath = (kind) => {
-      const matches = (...values) => (protectedPaths ??= protectedPolicyPaths(workers))[kind](...values);
+      const matches = (...values) => (protectedPaths ??= protectedPolicyPaths(workers))[kind](...values) ||
+        (kind === "config" && matchesRepositoryConfig(...values));
       return isPatch
         ? patchPaths(typeof args === "string" ? args : shellInput.command)?.some((file) => matches(file, callCwd))
         : isEdit ? [shellInput.file_path, shellInput.notebook_path, shellInput.TargetFile, shellInput.Path, shellInput.path]
           .some((file) => matches(file, callCwd, true))
-          : shellTool && shellWritesProtectedPath(shellCommand, callCwd, matches, nativeWindowsShell, kind === "exceptions");
+          : shellTool && shellWritesProtectedPath(shellCommand, callCwd, matches, nativeWindowsShell, kind !== "jobs");
     };
+    if (writesProtectedPath("config")) {
+      emitPreToolUse("deny", CONFIG_WRITE_REASON, RULE.configState);
+      return;
+    }
     if (writesProtectedPath("exceptions")) {
       emitPreToolUse("deny", EXCEPTION_WRITE_REASON, RULE.exceptionState);
       return;
@@ -3271,7 +3310,7 @@ async function main() {
       const result = checkDelegation(workers, event, input, { stampRole: agy || mainLoop, requireTier: agy, codex, agy });
       if (result.decision) ({ decision, reason, rule } = result);
       else {
-        await observeWorkerDispatch(agy || codex ? host : "claude", event, normalizedTool);
+        await observeWorkerDispatch(agy || codex ? host : "claude", event, normalizedTool, workers);
         if (Object.keys(result).length) {
           emitUpdate({ ...input, ...result }, result);
           return;

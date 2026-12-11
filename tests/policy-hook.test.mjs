@@ -2761,8 +2761,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const repository = path.join(directory, "repository");
     fs.mkdirSync(repository);
     execFileSync("git", ["-C", repository, "init", "--quiet"]);
-    fs.writeFileSync(path.join(repository, ".awb.yml"),
-      "version: 1\nrules:\n  - id: demo-worker-dispatch\n    decide: deny\n");
+    const modern = path.join(repository, ".awb", "config.yml");
+    const legacy = path.join(repository, ".awb.yml");
+    fs.mkdirSync(path.dirname(modern));
+    fs.writeFileSync(modern, "version: 3\npolicy:\n  rules: [{id: demo-worker-dispatch, decide: deny}]\n");
+    const subdirectory = path.join(repository, "src");
+    fs.mkdirSync(subdirectory);
     const installed = path.join(directory, "home", ".agents", "skills");
     fs.mkdirSync(installed, { recursive: true });
     for (const skill of ["workbench-setup", "orchestrate-harnesses"]) {
@@ -2772,13 +2776,14 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const tool = "mcp__t3-code__delegate_task";
     const payload = JSON.stringify({
       hook_event_name: "PreToolUse", tool_name: tool, session_id: "observer-test",
-      cwd: repository,
+      cwd: subdirectory,
       tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
     });
-    const result = run(payload, {
+    const options = {
       hook: path.join(installed, "orchestrate-harnesses/scripts/policy-hook"),
       env: { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome },
-    });
+    };
+    const result = run(payload, options);
     assert.notEqual(result.stdout, "");
     const output = JSON.parse(result.stdout).hookSpecificOutput;
     assert.equal(output.permissionDecision, undefined);
@@ -2786,7 +2791,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
 
     const date = new Date().toISOString().slice(0, 10);
     const audit = path.join(stateHome, "agent-workbench", "denials", `${date}.jsonl`);
-    const entries = fs.readFileSync(audit, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const readEntries = () => fs.readFileSync(audit, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const entries = readEntries();
     assert.deepEqual(entries, [{
       time: entries[0].time, host: "claude", rule: "demo-worker-dispatch",
       decision: "would-deny", origin: "repository", scope: "repository",
@@ -2795,21 +2801,36 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.equal(JSON.stringify(entries[0]).includes(repository), false);
     assert.equal(JSON.stringify(entries[0]).includes("Review the change"), false);
 
+    fs.writeFileSync(legacy, "version: 1\nrules: [{id: demo-worker-dispatch, decide: deny}]\n");
+    assert.equal(run(payload, options).stdout, result.stdout);
+    assert.match(readEntries()[1].warning, /equivalent legacy repository configuration/);
+
+    fs.unlinkSync(modern);
+    assert.equal(run(payload, options).stdout, result.stdout);
+    const warning = readEntries()[3];
+    assert.equal(warning.decision, "repository-warning");
+    assert.equal(warning.scope, "repository");
+    assert.ok(warning.warning.includes(legacy) && warning.warning.includes(modern));
+    assert.equal(readEntries()[4].decision, "would-deny");
+
+    fs.writeFileSync(modern, "version: 3\npolicy:\n  rules: [{id: demo-worker-dispatch, decide: ask}]\n");
+    assert.equal(run(payload, options).stdout, result.stdout);
+    const allEntries = readEntries();
+    assert.equal(allEntries.length, 6);
+    assert.equal(allEntries[5].decision, "repository-warning");
+    assert.match(allEntries[5].warning, /conflicting repository configuration/);
+    assert.ok(allEntries[5].warning.includes(legacy) && allEntries[5].warning.includes(modern));
+
+    fs.unlinkSync(legacy);
+    fs.writeFileSync(modern, "version: 3\npolicy:\n  rules: [{id: demo-worker-dispatch, decide: deny}]\n");
     const unstamped = run(JSON.stringify({
-      hook_event_name: "PreToolUse", tool_name: "mcp__t3_code_direct__delegate_task", session_id: "observer-no-stamp",
-      agent_id: "child-worker", cwd: repository,
-      tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
-    }), {
-      hook: path.join(installed, "orchestrate-harnesses/scripts/policy-hook"),
-      env: { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome },
-    });
+      ...JSON.parse(payload), tool_name: "mcp__t3_code_direct__delegate_task",
+      session_id: "observer-no-stamp", agent_id: "child-worker",
+    }), options);
     assert.equal(unstamped.stdout, "");
-    const allEntries = fs.readFileSync(audit, "utf8").trim().split("\n").map((line) => JSON.parse(line));
-    assert.equal(allEntries.length, 2);
-    assert.deepEqual(allEntries.map(({ decision, rule }) => ({ decision, rule })), [
-      { decision: "would-deny", rule: "demo-worker-dispatch" },
-      { decision: "would-deny", rule: "demo-worker-dispatch" },
-    ]);
+    const last = readEntries().at(-1);
+    assert.equal(last.decision, "would-deny");
+    assert.equal(last.rule, "demo-worker-dispatch");
   });
 
   test("invalid repository observation leaves the worker dispatch decision unchanged", () => {
@@ -3977,6 +3998,36 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       fs.writeFileSync(workers, JSON.stringify(legacyBundle));
       assert.match(shell(`cd ${shellQuote(personal)} && printf x > workers.yml`).reason, expected);
       assert.match(shell(`cd ${shellQuote(personal)} && rm automations.d/*.yml`).reason, expected);
+    });
+
+    test("agent edits cannot write the user or worktree configuration", () => {
+      const home = path.join(directory, "home");
+      const awbHome = path.join(directory, "custom-awb");
+      const repo = path.join(directory, "repository");
+      const nested = path.join(repo, "src");
+      fs.mkdirSync(nested, { recursive: true });
+      execFileSync("git", ["-C", repo, "init", "--quiet"]);
+      const hookEnv = { ...env, HOME: home, USERPROFILE: home, AWB_HOME: awbHome, T3CODE_THREAD_ID: writer };
+      const shell = (CommandLine, Cwd = nested) => antigravity({ name: "run_command", args: { CommandLine, Cwd } }, hookEnv);
+      const expected = /cannot change protected AWB configuration/;
+      const targets = [path.join(repo, ".awb", "config.yml"), path.join(repo, ".awb.yml"),
+        ...[path.join(home, ".awb"), awbHome].flatMap((folder) =>
+          ["config.yml", "decide.key"].map((file) => path.join(folder, file)))];
+      for (const target of targets) {
+        assert.match(shell(`printf x > ${shellQuote(target)}`).reason, expected, target);
+        assert.match(antigravity(edit("write_to_file", target), hookEnv).reason, expected, target);
+      }
+      assert.match(shell("rm -rf ../.awb").reason, expected);
+      assert.match(shell("touch ../.awb/config.yml").reason, expected);
+      assert.deepEqual(shell("cat ../.awb/config.yml"), { decision: "allow" });
+      assert.deepEqual(shell("touch ../unrelated.yml"), { decision: "allow" });
+
+      const patch = "*** Begin Patch\n*** Add File: ../.awb/config.yml\n+version: 3\n*** End Patch";
+      const result = run(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "apply_patch",
+        session_id: "config-patch", cwd: nested, tool_input: { command: patch } }), {
+        env: { ...process.env, ...hookEnv }, args: ["--host", "codex", "--workers", workers],
+      });
+      assert.match(JSON.parse(result.stdout).hookSpecificOutput.permissionDecisionReason, expected);
     });
 
     test("Workers can read exception files but cannot write any known exception or claims path", () => {

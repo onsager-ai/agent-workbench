@@ -3,7 +3,7 @@ title: 仓库配置
 description: 为仓库声明更严格的策略，并通过试算查看规则结果。
 ---
 
-v3 仓库配置放在 Git 工作树根目录的 `.awb/config.yml`，只能在已选档案的生效策略上继续收紧。当前 AWB 命令和钩子具体读取哪个文件，见[迁移与生效范围](#runtime)。
+v3 仓库配置放在 Git 工作树根目录的 `.awb/config.yml`，只能在已选档案的生效策略上继续收紧。规则试算和记录委派观察结果的钩子都读取这个文件。
 
 ## 文件位置与字段 {#schema}
 
@@ -26,13 +26,13 @@ policy:
 
 ## 迁移与生效范围 {#runtime}
 
-新旧文件名并存一个版本。v3 共享加载器接受 `.awb/config.yml`。目前 `awb rules test` 和记录委派观察结果的钩子仍只读取工作树根目录下的 v1 文件 `.awb.yml`。结构化规则试算读取旧文件时会打印警告。旧版格式可在顶层 `rules` 中覆盖已有规则 ID，旧版策略解析器也允许调低上游显式设置的 `policy.max_auto_rework`。
+在一个版本的过渡期内，如果工作树根目录下没有 `.awb/config.yml`，AWB 会读取旧版 v1 文件 `.awb.yml`。如果两个文件的设置一致，AWB 会使用 `.awb/config.yml`。这两种情况都会提示迁移。如果设置不同，AWB 会报告两个文件的路径，并拒绝加载这一层仓库配置。
 
-只要还在用这些命令或钩子，就保留旧文件。切换到 v3 读取方式时，由仓库维护者把版本改成 `version: 3`，将 `rules` 移到 `policy` 下，再保存为 `.awb/config.yml`。安装和更新都不会改写仓库文件。
+迁移时，把版本改为 `version: 3`，将顶层的 `rules` 移到 `policy` 下，再将文件保存为 `.awb/config.yml` 并提交。仓库里的受版本控制文件由维护者修改，安装和更新不会改写它们。
 
-仓库规则目前只用于观察。试算会输出规则决定，委派钩子在命中内置演示规则时可以记录 `would-deny`。工具调用仍由现有的[策略钩子](./policy-hooks.md)处理。
+仓库规则目前只用于观察。试算会输出规则决定。委派钩子会在本地策略日志中记录迁移警告和冲突，命中内置演示规则时也可以记录 `would-deny`。工具调用仍由现有的[策略钩子](./policy-hooks.md)处理。
 
-## 用旧版读取方式试算规则 {#dry-run}
+## 试算仓库规则 {#dry-run}
 
 试算依次合并随包规则、用户规则和仓库覆盖项。用户规则可以新增 ID，也可以在操作和匹配条件保持等效的前提下收紧已有决定。配置档案、团队配置和片段不参与规则合并。
 
@@ -50,13 +50,14 @@ policy:
       reason: 创建计划任务前先征得同意。
 ```
 
-要用当前 CLI 试算，在工作树根目录下将以下 v1 示例保存为 `.awb.yml`。
+在工作树根目录下，将以下示例保存为 `.awb/config.yml`。
 
 ```yaml
-version: 1
-rules:
-  - id: example-worker-schedule
-    decide: deny
+version: 3
+policy:
+  rules:
+    - id: example-worker-schedule
+      decide: deny
 ```
 
 ```sh
@@ -74,10 +75,10 @@ awb rules test --action schedule.write --repo . \
 
 ### 试跑委派规则演示 {#dispatch-demo}
 
-在测试工作树中，把 `{id: demo-worker-dispatch, decide: deny}` 加到同一份 v1 文件的 `rules` 下，再运行以下命令。
+在测试工作树中，把 `{id: demo-worker-dispatch, decide: deny}` 加到同一份文件的 `policy.rules` 下，再运行以下命令。
 
 ```sh
 awb rules test --action worker.dispatch --fixture demo --repo .
 ```
 
-演示使用内置的一组规则。原本允许的 T3 委派如果命中演示中的拒绝规则，AWB 可能会在本机拒绝日志中写入一条 `would-deny` 记录，钩子仍按原有决定执行。`awb status` 不会把这类观察记录计入实际拒绝次数。
+演示使用内置的一组规则。原本允许的 T3 委派如果命中演示中的拒绝规则，AWB 可能会在本机拒绝日志中写入一条 `would-deny` 记录，钩子仍按原有决定执行。`awb status` 不会把这类观察记录和仓库配置警告计入实际拒绝次数。
