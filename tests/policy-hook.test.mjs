@@ -1171,20 +1171,29 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   const githubApiReads = [
     "repos/owner/repo",
     "repos/o/r/issues --paginate",
+    "repos/o/r/issues --paginate --slurp",
+    "repos/o/r --include",
+    "repos/o/r -i",
+    "repos/o/r --silent",
+    "repos/o/r --cache 60s",
+    "repos/o/r --cache=1h",
     "repos/o/r/collaborators/u/permission --jq .permission",
     "repos/o/r --jq .name",
     "repos/o/r --jq=.name",
     "repos/o/r --jq then",
     "repos/o/r -q .name",
     "-X GET repos/o/r --jq '.x'",
-    'repos/o/r -q ".items[] | .name"',
     "'repos/o/r/contents/f?ref=abc'",
-    '"repos/o/r/issues?per_page=1&state=open" --paginate',
     "repos/o/r -H Accept:application/vnd.github+json",
     'repos/o/r -H "accept: application/vnd.github.raw+json"',
     "-X GET /repos/o/r",
     "--method GET repos/o/r",
     "--method=GET repos/o/r",
+  ].map((args) => `gh api ${args}`);
+  const posixOnlyGithubApiReads = [
+    'repos/o/r -q ".items[] | .name"',
+    '"repos/o/r/issues?per_page=1&state=open" --paginate',
+    "'repos/o/r/issues?per_page=1&state=open'",
   ].map((args) => `gh api ${args}`);
   const rejectedGithubApiCommands = [
     "-- repos/o/r",
@@ -1197,10 +1206,6 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     "repos/o/r -iX POST",
     "repos/o/r -iq .name",
     "repos/o/r --include=true",
-    "repos/o/r --include",
-    "repos/o/r -i",
-    "repos/o/r --silent",
-    "repos/o/r --paginate --slurp",
     "repos/o/r -X POST",
     "repos/o/r -XPOST",
     "repos/o/r -XGET",
@@ -1228,7 +1233,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     "repos/o/r -q -name",
     "repos/o/r --template .name",
     "repos/o/r -t .name",
-    "repos/o/r --cache 5m",
+    "repos/o/r --cache forever",
+    "repos/o/r --cache",
     "repos/o/r --hostname api.github.com",
     "repos/o/r then",
     "repos/o/r then -X POST",
@@ -1339,7 +1345,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(call("Bash", { command }, "fast").permissionDecisionReason, readOnlyDenial);
       assert.equal(call("Bash", { command }, "standard"), null, command);
     }
-    for (const command of [...shellReads, ...githubApiReads, ...exactHelpCommands]) {
+    for (const command of [...shellReads, ...githubApiReads, ...exactHelpCommands,
+      ...(windows ? [] : posixOnlyGithubApiReads)]) {
       assert.equal(call("Bash", { command }, "fast"), null, command);
     }
     for (const command of [
@@ -1383,9 +1390,11 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       bundle.profiles.codex.policy.manager_models = ["catalog/example-manager"];
       fs.writeFileSync(workers, JSON.stringify(bundle));
       const cases = [
-        { model: " CATALOG/Example-Manager ", cwd: path.join(directory, "--Mixed Case__"), expectedModel: "catalog/example-manager", lane: "mixed-case", call_id: "call_example-1" },
+        { model: " CATALOG/Example-Manager ", cwd: path.join(directory, "--Mixed Case__"), expectedModel: "catalog/example-manager", lane: "mixed-case", call_id: "call_example-1.2:3", expectedCallId: "call_example-1.2:3" },
         { model: "  GPT-6.2-Sol ", cwd: path.parse(directory).root, expectedModel: "gpt-6.2-sol", lane: null },
         { model: "secret-token-12345", cwd: os.homedir(), expectedModel: null, lane: null, call_id: false },
+        { expectedModel: null, lane: null, call_id: "example/path" },
+        { expectedModel: null, lane: null, call_id: "a".repeat(129) },
       ];
       for (const [index, { model, cwd, call_id }] of cases.entries()) {
         const session_id = `denial-${host}-${index}`;
@@ -1397,8 +1406,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         const output = JSON.parse(result.stdout);
         assert.equal(host === "antigravity" ? output.decision : output.hookSpecificOutput.permissionDecision, "deny");
       }
-      assert.deepEqual(denialEntries(), cases.map(({ expectedModel, lane, call_id }) => ({
-        ...defaultDenialMetadata, host, tool, rule, role, model: expectedModel, lane, call_id: call_id || null,
+      assert.deepEqual(denialEntries(), cases.map(({ expectedModel, lane, expectedCallId = null }) => ({
+        ...defaultDenialMetadata, host, tool, rule, role, model: expectedModel, lane, call_id: expectedCallId,
       })));
     });
   }
@@ -5330,6 +5339,10 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         prompt("manager");
         assert.equal(bash("manager", command), null, command);
         assert.equal(bash("outside", command), null, command);
+        for (const runtime of [{ shell: "sh" }, { login: true }]) {
+          const result = tool("manager", "exec_command", { command, ...runtime });
+          assert.equal(result.permissionDecision, "deny", command);
+        }
       }
       for (const command of [
         "ostrom checkpoint add --kind status --summary example --help",
@@ -5910,6 +5923,16 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       }
       for (const command of rejectedGithubApiCommands) {
         assert.match(bash("manager", command).permissionDecisionReason, /Manager work approval/, command);
+      }
+    });
+
+    test("GitHub API quoting allows shell metacharacters only on POSIX", () => {
+      enrol("manager");
+      for (const command of posixOnlyGithubApiReads) {
+        prompt("manager");
+        const result = tool("manager", "exec_command", { command });
+        if (windows) assert.match(result.permissionDecisionReason, /Manager work approval/, command);
+        else assert.equal(result, null, command);
       }
     });
 

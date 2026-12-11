@@ -1662,12 +1662,12 @@ async function appendDenial(host, tool, rule, role, { cwd, rawModel, workers, ev
     }
     const lane = denialLane(cwd, os.homedir());
     const time = new Date().toISOString();
-    // The setup skill is optional. Its existing release identifies the installed AWB skills.
-    const awbVersion = await import("../../workbench-setup/scripts/workbench.mjs")
-      .then(({ RELEASE }) => RELEASE ?? null, () => null);
+    // Standalone skill installs may omit package.json. Read the setup release without loading the CLI.
+    const awbVersion = await fs.promises.readFile(new URL("../../workbench-setup/scripts/workbench.mjs", import.meta.url), "utf8")
+      .then((source) => /^export const RELEASE = "(\d+\.\d+\.\d+)";\r?$/m.exec(source)?.[1] ?? null, () => null);
     appendPolicyEvent({
       time, host, tool: typeof tool === "string" ? tool : "unknown", rule, role, model, lane,
-      call_id: typeof callId === "string" && /^\S+$/.test(callId) ? callId : null, awb_version: awbVersion,
+      call_id: typeof callId === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(callId) ? callId : null, awb_version: awbVersion,
     });
   } catch {
     // A logging failure must never affect a tool decision.
@@ -2076,8 +2076,9 @@ function shellWritesProtectedPath(command, cwd, isProtected, nativeWindows = fal
 }
 
 const GITHUB_API_PREFIX = /^[ \t]*gh[ \t]+api(?=[ \t\r\n<>;|&()]|$)/;
-// Allow query punctuation and jq operators inside quotes, where they are literal.
+// Allow query punctuation and jq operators inside quotes on POSIX.
 const GITHUB_API_LITERAL = /^[ \t]*gh[ \t]+api(?:[ \t]+(?:[A-Za-z0-9._/:=,@+-]+|'[^'\\$\x60\x00-\x1f\x7f]*'|"[^"\\$\x60!\x00-\x1f\x7f]*"))+[ \t]*(?![\s\S])/;
+const GITHUB_API_READ_FLAGS = new Set(["--paginate", "--slurp", "--include", "-i", "--silent"]);
 const GITHUB_API_ACCEPT_TYPES = new Set([
   "application/vnd.github+json",
   "application/vnd.github.raw+json",
@@ -2093,7 +2094,8 @@ function readOnlyGithubApiHeader(header) {
 }
 
 function readOnlyGithubApi(command, nativeWindows = false) {
-  if (!GITHUB_API_LITERAL.test(command) || (nativeWindows && /[%‘’“”]/.test(command))) return false;
+  // cmd.exe can interpret operators inside single quotes.
+  if (!GITHUB_API_LITERAL.test(command) || (nativeWindows && /[&|<>()^%‘’“”]/.test(command))) return false;
   const args = shlex(command, true).slice(2);
   let hasPath = false;
   for (let index = 0; index < args.length; index++) {
@@ -2106,7 +2108,7 @@ function readOnlyGithubApi(command, nativeWindows = false) {
       hasPath = true;
       continue;
     }
-    if (word === "--paginate") continue;
+    if (GITHUB_API_READ_FLAGS.has(word)) continue;
 
     // Only long options may use the --flag=value form.
     const equals = word.startsWith("--") ? word.indexOf("=") : -1;
@@ -2118,6 +2120,9 @@ function readOnlyGithubApi(command, nativeWindows = false) {
         if (value !== "GET") return false;
         break;
       case "--jq": case "-q":
+        break;
+      case "--cache":
+        if (!/^(?:[0-9]+(?:ns|us|ms|s|m|h))+$/.test(value)) return false;
         break;
       case "-H":
         if (!readOnlyGithubApiHeader(value)) return false;
@@ -2766,7 +2771,7 @@ async function main() {
     const conflictingCommands = codex && tool === "exec_command" && shellInput.command != null &&
       shellInput.cmd != null && shellInput.command !== shellInput.cmd;
     const githubDefaultShell = defaultShell && !conflictingCommands;
-    const literalHelp = shellTool && !conflictingCommands &&
+    const literalHelp = shellTool && githubDefaultShell &&
       (CHECKPOINT_ADD_HELP.test(shellCommand) || SHARE_TRANSFER_HELP.test(shellCommand));
     const checkpoint = shellTool && (CHECKPOINT_READ.test(shellCommand) || (defaultPosix
       ? CHECKPOINT_ADD_POSIX.test(shellCommand) || CHECKPOINT_WITH_OWNER_COMMA.test(shellCommand)
