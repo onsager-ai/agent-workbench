@@ -2079,6 +2079,7 @@ const GITHUB_API_PREFIX = /^[ \t]*gh[ \t]+api(?=[ \t\r\n<>;|&()]|$)/;
 // Allow query punctuation and jq operators inside quotes on POSIX.
 const GITHUB_API_LITERAL = /^[ \t]*gh[ \t]+api(?:[ \t]+(?:[A-Za-z0-9._/:=,@+-]+|'[^'\\$\x60\x00-\x1f\x7f]*'|"[^"\\$\x60!\x00-\x1f\x7f]*"))+[ \t]*(?![\s\S])/;
 const GITHUB_API_READ_FLAGS = new Set(["--paginate", "--slurp", "--include", "-i", "--silent"]);
+const GITHUB_API_SENSITIVE_JQ = /(?<![.\w$])(?:env|input|inputs|debug|stderr|input_filename|input_line_number|halt_error|halt|import|include|get_search_list)\b|\$(?:\s*ENV|__loc__|__prog_args)\b/;
 const GITHUB_API_ACCEPT_TYPES = new Set([
   "application/vnd.github+json",
   "application/vnd.github.raw+json",
@@ -2120,6 +2121,9 @@ function readOnlyGithubApi(command, nativeWindows = false) {
         if (value !== "GET") return false;
         break;
       case "--jq": case "-q":
+        // GITHUB_API_LITERAL rejects backslashes, dollar signs (including shell expansion), and newlines.
+        // Skip jq strings and single-field shorthand like {env}, which reads .env.
+        if (GITHUB_API_SENSITIVE_JQ.test(value.replace(/"[^"]*"|\{[ \t]*[A-Za-z_]\w*[ \t]*\}/g, '""'))) return false;
         break;
       case "--cache":
         if (!/^(?:[0-9]+(?:ns|us|ms|s|m|h))+$/.test(value)) return false;
