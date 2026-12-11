@@ -2886,7 +2886,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   test("Git discovery timeout logs only the warning code", { skip: windows }, () => {
     const gitBin = path.join(directory, "bin");
     fs.mkdirSync(gitBin);
-    fs.writeFileSync(path.join(gitBin, "git"), "#!/bin/sh\nexec sleep 10\n", { mode: 0o755 });
+    fs.writeFileSync(path.join(gitBin, "git"), "#!/bin/sh\nexec sleep 60\n", { mode: 0o755 });
     const stateHome = path.join(directory, "state");
     const result = invoke(JSON.stringify({
       hook_event_name: "PreToolUse", tool_name: "mcp__t3-code__delegate_task",

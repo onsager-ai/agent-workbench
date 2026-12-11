@@ -97,7 +97,7 @@ test("the CLI reports a skipped repository layer when Git discovery times out", 
   const repo = installedRepository(t);
   const gitBin = path.join(repo.directory, "bin");
   fs.mkdirSync(gitBin);
-  fs.writeFileSync(path.join(gitBin, "git"), "#!/bin/sh\nexec sleep 10\n", { mode: 0o755 });
+  fs.writeFileSync(path.join(gitBin, "git"), "#!/bin/sh\nexec sleep 60\n", { mode: 0o755 });
   const env = { ...process.env, PATH: gitBin + path.delimiter + process.env.PATH };
   for (const [action, decision, options] of [
     ["worker.dispatch", "ask", ["--fixture", "demo"]],

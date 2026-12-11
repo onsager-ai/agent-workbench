@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { isAlias, isMap, isScalar, isSeq, LineCounter, parseDocument } from "../vendor/yaml/index.js";
 
 const MAX_REPOSITORY_CONFIG_BYTES = 64 * 1024;
+const GIT_DISCOVERY_TIMEOUT_MS = 10_000;
 const repositoryConfigOpenFlags = process.platform === "win32"
   ? fs.constants.O_RDONLY
   : fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
@@ -127,7 +128,7 @@ function canonicalWorktreeRoot(root, allowSubdirectory) {
   const env = Object.fromEntries(Object.entries(process.env)
     .filter(([name]) => !gitWorktreeOverrides.has(name.toUpperCase())));
   const result = spawnSync("git", ["-C", root, "rev-parse", "--show-toplevel"], {
-    encoding: "utf8", windowsHide: true, env, timeout: 2000,
+    encoding: "utf8", windowsHide: true, env, timeout: GIT_DISCOVERY_TIMEOUT_MS,
   });
   if (result.error?.code === "ETIMEDOUT") return null;
   const reportedRoot = result.stdout?.replace(process.platform === "win32" ? /\r?\n$/ : /\n$/, "");
