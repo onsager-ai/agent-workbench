@@ -27,17 +27,17 @@ function fixture(t, { repo = false, rules = false } = {}) {
   const shippedFile = path.join(home, "shipped", "config.yml");
   const user = path.join(home, ".awb", "config.yml");
   const team = path.join(home, ".agents", "skills", "test-team", "config.yml");
-  const repositoryRoot = path.join(home, "repo");
+  const repositoryRoot = path.join(home, "work", "repo");
   const repository = path.join(repositoryRoot, ".awb", "config.yml");
   const fragment = (name) => path.join(path.dirname(team), "config.d", name + ".yml");
-  const base = fs.readFileSync(legacyBase, "utf8").replace("version: 2", "version: 3");
+  const base = fs.readFileSync(legacyBase, "utf8").replace(/\r\n/g, "\n").replace("version: 2", "version: 3");
   function write(file, contents, options) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, contents, options);
   }
   write(shippedFile, rules ? base.replace("  rules:\n", "  rules:\n" + extraRules) : base);
   if (repo) {
-    fs.mkdirSync(repositoryRoot);
+    fs.mkdirSync(repositoryRoot, { recursive: true });
     const git = spawnSync("git", ["-C", repositoryRoot, "init", "--quiet"], { encoding: "utf8" });
     assert.equal(git.status, 0, git.stderr);
   }
@@ -283,7 +283,7 @@ test("repository config must be a bounded regular file in the canonical Git work
   const { home, repository, repositoryRoot, write, load } = fixture(t, { repo: true });
   const child = path.join(repositoryRoot, "child");
   write(path.join(child, ".awb", "config.yml"), "version: 1\n");
-  write(path.join(home, ".awb", "config.yml"), "version: 1\n");
+  write(path.join(path.dirname(repositoryRoot), ".awb", "config.yml"), "version: 1\n");
   write(path.join(repositoryRoot, ".awb.yml"), "version: 1\npolicy: {max_auto_rework: 0}\n");
   assert.equal(load({ cwd: child }).effective.policy.max_auto_rework, 2);
   assert.throws(() => load({ repositoryRoot: child }), /canonical Git worktree root/);
