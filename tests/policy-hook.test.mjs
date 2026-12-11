@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 
 import { windows, writeNodeTool } from "./fixtures/executables.mjs";
-import { workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
+import { RELEASE, workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
 
 const sampleMessageRef = (threadSuffix, ordinal) => [threadSuffix, ordinal].join(":");
 
@@ -1113,7 +1113,6 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     `${doubleQuotedCheckpointAdd} >out`,
     `${doubleQuotedCheckpointAdd}; pwd`,
     `${doubleQuotedCheckpointAdd} && pwd`,
-    "ostrom checkpoint add --help",
     'ostrom checkpoint add --kind status --summary "$(date)"',
     'ostrom checkpoint add --kind status --summary "Weekly status" --owner-line "$OWNER"',
     "ostrom checkpoint add --kind status --summary 'Use ; and | as text'",
@@ -1170,27 +1169,30 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   ];
   const githubApiReads = [
     "repos/owner/repo",
+    "repos/o/r/issues --paginate",
     "repos/o/r/issues --paginate --slurp",
     "repos/o/r --include",
     "repos/o/r -i",
     "repos/o/r --silent",
+    "repos/o/r --cache 60s",
+    "repos/o/r --cache=1h",
+    "repos/o/r/collaborators/u/permission --jq .permission",
     "repos/o/r --jq .name",
     "repos/o/r --jq=.name",
     "repos/o/r --jq then",
     "repos/o/r -q .name",
-    "repos/o/r --template .name",
-    "repos/o/r --template=.name",
-    "repos/o/r -t .name",
+    "-X GET repos/o/r --jq '.x'",
+    "'repos/o/r/contents/f?ref=abc'",
     "repos/o/r -H Accept:application/vnd.github+json",
-    'repos/o/r --header "accept: application/vnd.github.raw+json"',
-    "repos/o/r --header=X-GitHub-Api-Version:2022-11-28",
+    'repos/o/r -H "accept: application/vnd.github.raw+json"',
     "-X GET /repos/o/r",
     "--method GET repos/o/r",
     "--method=GET repos/o/r",
-    "repos/o/r --cache 5m",
-    "repos/o/r --cache=1h30m",
-    "repos/o/r --hostname api.github.com",
-    "repos/o/r --hostname=api.github.com",
+  ].map((args) => `gh api ${args}`);
+  const posixOnlyGithubApiReads = [
+    'repos/o/r -q ".items[] | .name"',
+    '"repos/o/r/issues?per_page=1&state=open" --paginate',
+    "'repos/o/r/issues?per_page=1&state=open'",
   ].map((args) => `gh api ${args}`);
   const rejectedGithubApiCommands = [
     "-- repos/o/r",
@@ -1218,6 +1220,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     "repos/o/r --field a=b --method GET",
     "repos/o/r --raw-field a=b",
     "repos/o/r --input file",
+    "repos/o/r --input=file",
+    "graphql",
+    "-X GET '/graphql?query=example'",
     "repos/o/r -H Authorization:token",
     "repos/o/r -H X-Custom:1",
     "repos/o/r --header=Accept:text/plain",
@@ -1225,12 +1230,11 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     'repos/o/r --header "Accept:  application/json"',
     "repos/o/r --jq",
     "repos/o/r -q -name",
-    "repos/o/r --template=",
-    "repos/o/r -t ''",
-    "repos/o/r --cache 5",
-    "repos/o/r --cache=2d",
-    "repos/o/r --hostname https://example.test",
-    "repos/o/r --hostname=example.test:443",
+    "repos/o/r --template .name",
+    "repos/o/r -t .name",
+    "repos/o/r --cache forever",
+    "repos/o/r --cache",
+    "repos/o/r --hostname api.github.com",
     "repos/o/r then",
     "repos/o/r then -X POST",
     "then -X POST",
@@ -1241,12 +1245,19 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     "repos/o/r elif",
     'repos/o/r "|" -X POST',
     'repos/o/r --jq "$(touch x)"',
-    'repos/o/r --template "`touch x`"',
+    'repos/o/r --jq "`touch x`"',
     "repos/o/r --jq .name#$(touch x)",
     "repos/o/r --jq {.name,-X,POST}",
-    "repos/o/r --template *",
+    "repos/o/r --jq *",
     "repos/o/r --jq '$(touch x)'",
-    "repos/o/r --template '`touch x`'",
+    "repos/o/r --jq '`touch x`'",
+    'repos/o/r --jq "$FILTER"',
+    '"repos/o/r/contents/f?ref=$REF"',
+    "repos/o/r/contents/f?ref=abc",
+    "repos/o/r > out.txt",
+    "repos/o/r < in.txt",
+    "< in.txt repos/o/r",
+    "repos/o/r | tee out.txt",
     "repos/o/r --jq '.name\n.name'",
     "repos/o/r --jq .name\r",
     "--paginate",
@@ -1255,6 +1266,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     "https://example.test/repos/o/r",
     "repos/../rate_limit",
   ].map((args) => `gh api ${args}`);
+  const exactHelpCommands = ["ostrom checkpoint add --help", "awb share get --help", "awb share put --help",
+    "agent-workbench share get --help"];
+  const defaultDenialMetadata = { call_id: null, awb_version: RELEASE };
   const readOnlyTask = "Role: Worker\nThis Worker is read-only: no file writes or edits (including write_file and edit_file), commits, pushes, PRs, or other state changes. " +
     "Do not use heredocs, python3 or node scripts, git fetch, or shell redirections. " +
     "Use native read tools or simple read-only commands. Return drafted text or reports in your reply without writing them to disk.\nReview this change.";
@@ -1330,10 +1344,13 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(call("Bash", { command }, "fast").permissionDecisionReason, readOnlyDenial);
       assert.equal(call("Bash", { command }, "standard"), null, command);
     }
-    for (const command of shellReads) assert.equal(call("Bash", { command }, "fast"), null, command);
+    for (const command of [...shellReads, ...githubApiReads, ...exactHelpCommands,
+      ...(windows ? [] : posixOnlyGithubApiReads)]) {
+      assert.equal(call("Bash", { command }, "fast"), null, command);
+    }
     for (const command of [
-      ...githubApiReads,
       ...rejectedGithubApiCommands,
+      "gh api<in.txt repos/o/r",
       "if gh api repos/o/r; then gh api rate_limit; fi",
       "for repo in example; do gh api repos/o/r; done",
       "if false; then pwd; else gh api repos/o/r; fi",
@@ -1372,21 +1389,25 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       bundle.profiles.codex.policy.manager_models = ["catalog/example-manager"];
       fs.writeFileSync(workers, JSON.stringify(bundle));
       const cases = [
-        { model: " CATALOG/Example-Manager ", cwd: path.join(directory, "--Mixed Case__"), expectedModel: "catalog/example-manager", lane: "mixed-case" },
+        { model: " CATALOG/Example-Manager ", cwd: path.join(directory, "--Mixed Case__"), expectedModel: "catalog/example-manager", lane: "mixed-case", call_id: "call_example-1.2:3", expectedCallId: "call_example-1.2:3" },
         { model: "  GPT-6.2-Sol ", cwd: path.parse(directory).root, expectedModel: "gpt-6.2-sol", lane: null },
-        { model: "secret-token-12345", cwd: os.homedir(), expectedModel: null, lane: null },
+        { model: "secret-token-12345", cwd: os.homedir(), expectedModel: null, lane: null, call_id: false },
+        { expectedModel: null, lane: null, call_id: "example/path" },
+        { expectedModel: null, lane: null, call_id: "a".repeat(129) },
       ];
-      for (const [index, { model, cwd }] of cases.entries()) {
+      for (const [index, { model, cwd, call_id }] of cases.entries()) {
         const session_id = `denial-${host}-${index}`;
         const event = host === "antigravity"
-          ? { toolCall: { name: tool, args: input }, conversationId: session_id }
-          : { hook_event_name: "PreToolUse", tool_name: tool, tool_input: input };
+          ? { toolCall: { name: tool, args: input, id: call_id }, conversationId: session_id }
+          : { hook_event_name: "PreToolUse", tool_name: tool, tool_input: input, tool_use_id: call_id };
         const env = { ...process.env, ...t3Env(session_id), AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
         const result = run(JSON.stringify({ ...event, session_id, model, cwd }), { env, args: ["--workers", workers, "--host", host] });
         const output = JSON.parse(result.stdout);
         assert.equal(host === "antigravity" ? output.decision : output.hookSpecificOutput.permissionDecision, "deny");
       }
-      assert.deepEqual(denialEntries(), cases.map(({ expectedModel, lane }) => ({ host, tool, rule, role, model: expectedModel, lane })));
+      assert.deepEqual(denialEntries(), cases.map(({ expectedModel, lane, expectedCallId = null }) => ({
+        ...defaultDenialMetadata, host, tool, rule, role, model: expectedModel, lane, call_id: expectedCallId,
+      })));
     });
   }
 
@@ -3780,7 +3801,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         { host: "antigravity", tool: "mcp_t3-code_t3_thread_launch", rule: "thread-launch", role: "unknown", model: writerModel, lane: null },
         { host: "antigravity", tool: "swarm", rule: "native-subagent", role: "unknown", model: writerModel, lane: null },
         { host: "antigravity", tool: "write_to_file", rule: "read-only-worker", role: "worker", model: readerModel, lane: null },
-      ]);
+      ].map((entry) => ({ ...defaultDenialMetadata, ...entry })));
     });
 
     test("lineage database errors and missing database fall back to Worker", () => {
@@ -4584,6 +4605,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }, t3Env("denial-antigravity-command"), { cwd: path.join(directory, "Workspace Checkout") });
     assert.equal(result.decision, "deny");
     assert.deepEqual(denialEntries(), [{
+      ...defaultDenialMetadata,
       host: "antigravity", tool: "run_command", rule: "github-polling", role: "unknown", model: null, lane: "workspace-checkout",
     }]);
   });
@@ -4594,6 +4616,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       decision: "deny", reason: "Blocking GitHub waits are disabled. Use watch_pull_request for waiting and single-call reads for status or logs (see orchestrate-harnesses' GitHub API budget section).",
     });
     assert.deepEqual(antigravity({ name: "run_command", args: { CommandLine: "git status --short" } }), { decision: "allow" });
+    for (const CommandLine of exactHelpCommands) {
+      assert.deepEqual(antigravity({ name: "run_command", args: { CommandLine } }), { decision: "allow" });
+    }
     assert.deepEqual(antigravity({ name: "run_command", args: { CommandLine: "gh run watch --help" } }), {
       decision: "deny", reason: "Blocking GitHub waits are disabled. Use watch_pull_request for waiting and single-call reads for status or logs (see orchestrate-harnesses' GitHub API budget section).",
     });
@@ -5307,6 +5332,27 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(reason, /without pipes or &&.*rg or git.*L1\/L2 Worker/);
     });
 
+    test("Codex allows only exact checkpoint and share help without applying write rules", () => {
+      enrol("manager");
+      for (const command of exactHelpCommands) {
+        prompt("manager");
+        assert.equal(bash("manager", command), null, command);
+        assert.equal(bash("outside", command), null, command);
+        for (const runtime of [{ shell: "sh" }, { login: true }]) {
+          const result = tool("manager", "exec_command", { command, ...runtime });
+          assert.equal(result.permissionDecision, "deny", command);
+        }
+      }
+      for (const command of [
+        "ostrom checkpoint add --kind status --summary example --help",
+        "ostrom checkpoint add --help && pwd",
+        "awb share get --help | tee out.txt",
+        "awb share put report.txt --help",
+      ]) {
+        assert.equal(bash("manager", command).permissionDecision, "deny", command);
+      }
+    });
+
     test("Codex checkpoint commands are Manager-only, standalone, and normally counted", () => {
       enrol("manager");
       const [checkpoint] = checkpointCommands;
@@ -5579,6 +5625,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         "awb share get ID | cat",
         "awb share put test\npwd",
         "awb share put test extra",
+        "awb share put 'report (draft).txt' --help",
+        `awb share get ${SHARE_ID} --out report.txt --help`,
       ]) {
         prompt("manager", "Manager work approval: https://example.invalid/approved");
         for (const session of ["manager", "unenrolled"]) {
@@ -5832,7 +5880,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.deepEqual(entries.map(({ lane, ...entry }) => entry), [
         { host: "codex", tool: name, rule: "unknown-automation", role: "unknown", model: null },
         { host: "codex", tool: name, rule: "worker-automation", role: "worker", model: null },
-      ]);
+      ].map((entry) => ({ ...defaultDenialMetadata, ...entry })));
       assert.equal(entries[0].lane, "test-lane");
     });
 
@@ -5861,8 +5909,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       prompt("manager");
       for (const command of ["gh pr list --label foo#bar --web", "gh issue view 1 # comment",
         "gh pr list --label bug --web", "gh pr list\n", "gh issue view 1\ngh pr list", "gh pr list\r",
-        "gh pr list --label $LABEL", 'gh pr list --label "$LABEL"', "gh pr list --label `pwd`",
-        "gh api 'repos/o/r/issues?per_page=1'"]) {
+        "gh pr list --label $LABEL", 'gh pr list --label "$LABEL"', "gh pr list --label `pwd`"]) {
         assert.match(bash("manager", command).permissionDecisionReason, /Manager work approval/, command);
       }
     });
@@ -5875,6 +5922,16 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       }
       for (const command of rejectedGithubApiCommands) {
         assert.match(bash("manager", command).permissionDecisionReason, /Manager work approval/, command);
+      }
+    });
+
+    test("GitHub API quoting allows shell metacharacters only on POSIX", () => {
+      enrol("manager");
+      for (const command of posixOnlyGithubApiReads) {
+        prompt("manager");
+        const result = tool("manager", "exec_command", { command });
+        if (windows) assert.match(result.permissionDecisionReason, /Manager work approval/, command);
+        else assert.equal(result, null, command);
       }
     });
 

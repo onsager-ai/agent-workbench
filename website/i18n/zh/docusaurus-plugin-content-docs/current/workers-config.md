@@ -1,9 +1,9 @@
 ---
-title: Worker 配置（workers.yml）
+title: Worker 配置
 description: 为 Worker 选择模型、设置档位限制，并按工作目录启用配置档案。
 ---
 
-通过 `workers.yml` 指定委派任务使用的模型，并给每个 Worker 档位设置运行限制。
+通过 `~/.awb/config.yml` 指定委派任务使用的模型，并给每个 Worker 档位设置运行限制。
 
 ## 默认档位与适用场景 {#default-tiers}
 
@@ -38,21 +38,25 @@ ladder:
 
 ## 配置文件与优先顺序 {#files}
 
-AWB 按以下顺序读取配置。
+用户配置保存在 `~/.awb/config.yml`。如果要换目录，把 `AWB_HOME` 设为绝对路径，AWB 就会从该目录读取 `config.yml` 和默认的 `decide.key`。相对路径会报错。显式指定 `awb --home PATH` 时，直接使用 `PATH/.awb`。安装状态和生成的 `workers.json` 仍保存在所选主目录下的 `~/.local/state/agent-workbench`。
 
-1. 随技能分发的 `~/.agents/skills/orchestrate-harnesses/workers.yml` 提供版本 2 的默认配置。
-2. 如果在 `~/.config/agent-workbench/operator.json` 中设置了 `personalSkill`，AWB 会读取 `~/.agents/skills/<skill-name>/workers.yml` 及该技能下受支持的 `workers.d/*.yml` 片段。
-3. 本机配置放在 `~/.config/agent-workbench/workers.yml`。使用当前用户主目录时，如果 `XDG_CONFIG_HOME` 是非空的绝对路径，则改用 `$XDG_CONFIG_HOME/agent-workbench/workers.yml`。通过 `awb --home PATH` 指定其他主目录时，使用该目录下的 `.config`。
+AWB 按以下顺序合并 Worker 配置。
+
+1. 已安装的 `orchestrate-harnesses` 技能提供默认配置。
+2. 在用户文件中设置 `personal_skill: example-team`，即可选用 `~/.agents/skills/example-team`。AWB 读取该技能的 `config.yml`，再按文件名顺序读取 `config.d/` 中的 `*.yml` 片段。这些文件由团队维护者管理。
+3. 用户文件里的 Worker 设置覆盖团队配置和默认配置。
 4. 最后将选中的配置档案叠加到合并后的基础配置上。AWB 会解析路径并展开 `~`，按顺序选取 `select` 中第一个包含当前工作目录的 `path`。没有匹配项时使用 `profile` 指定的档案，随包默认值为 `codex`。设为 `profile: null` 即可在没有匹配项时直接使用基础配置。
 
-映射按键合并，列表整组替换，把某个档位设为 `null` 会在解析时删除它。`policy.thread_limits` 在多层配置中取更小的上限。个人技能的配置片段只会追加 `policy.schedules`、`policy.manager_threads` 和 `policy.manager_model_pairs`，同一条目不能重复声明。
+用户文件支持 `defaults`、`tiers`、`ladder`、`routing`、`profiles`、`profile`、`select` 和 `policy`，也可以设置 `personal_skill` 和 [`decide`](./decide-config.md)。映射按键合并，列表整组替换。将档位设为 `null` 会删除该档位。多层配置中的 `policy.thread_limits` 取较小值。团队配置片段只能追加 `policy.schedules`、`policy.manager_threads` 和 `policy.manager_model_pairs`，同一条目不能重复声明。结构化规则按 ID 合并。[仓库限制](./repository-config.md)不会写入生成的 Worker 配置。
+
+旧版用户文件和团队配置的处理方式见[升级指南](./upgrade-rollback.md#config-migration)。
 
 ## 为工作目录创建自定义档案 {#example}
 
-把下面的配置保存到本机 `workers.yml`。将示例模型换成 Codex 客户端实际可用的完整 ID，再把路径换成你的工作目录。其他目录仍走默认配置。
+把下面的配置加入用户目录里的 `config.yml`。将示例模型换成 Codex 客户端实际可用的完整 ID，再把路径换成你的工作目录。其他目录仍走默认配置。
 
 ```yaml
-version: 2
+version: 3
 profiles:
   example-work:
     tiers:
@@ -79,7 +83,7 @@ awb install
 
 ## 默认值、档位与路由 {#tiers}
 
-`version` 如有填写，必须为 `2`。`profiles` 下的档案可以设置 `defaults`、`tiers`、`ladder`、`policy` 和 `routing`，其中部分策略字段只能在基础配置里设置。
+用户文件里的 `version` 如有填写，必须为 `3`。`profiles` 下的档案可以设置 `defaults`、`tiers`、`ladder`、`policy` 和 `routing`，其中部分策略字段只能在基础配置里设置。
 
 | 档位字段 | 取值和作用 |
 | --- | --- |
@@ -127,4 +131,4 @@ awb install
 | `policy.browser.profiles` | 为专用浏览器档案配置 `urls`，列出其可访问的 HTTPS 地址前缀。默认未启用任何专用档案。 |
 | `policy.one_shot_jobs`、`policy.one_shot_thermal_hosts` | 为符合条件的 Worker 登记可在前台执行的一次性任务，并指定执行前须通过温度检查的主机。 |
 
-本机文件也可以声明结构化的 `policy.rules`，用来校验和试算规则。规则优先级和生效范围见[仓库策略](./repository-config.md)。
+用户文件也可以声明结构化的 `policy.rules`，用来校验和试算规则。规则优先级和生效范围见[仓库策略](./repository-config.md)。

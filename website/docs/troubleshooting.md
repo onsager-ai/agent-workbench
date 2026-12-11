@@ -23,6 +23,14 @@ awb status --json
 
 If `awb` resolves to another tool, use the `agent-workbench` launcher. Follow the PATH hint shown during setup if neither launcher resolves.
 
+## Resolve configuration errors {#config-errors}
+
+| Error | What to do |
+| --- | --- |
+| `AWB_HOME must be an absolute path` | Set it to an absolute directory or unset it to use `~/.awb`. An explicit `--home PATH` selects `PATH/.awb`. |
+| `conflicting setting` or `conflicting decision keys` during install or update | Reconcile the values or move the superseded legacy file aside after checking its contents. See [migration](./upgrade-rollback.md#config-migration). |
+| `could not open decision key` or a key ownership or mode error | Restore the file named in the error. On POSIX it must belong to the current user and have mode `0600`. On Windows, [restrict access with icacls](./decide-config.md#config). Rerun the command that failed. |
+
 ## Review Codex hook trust {#codex-trust}
 
 Codex CLI 0.141 or newer can run the AWB hooks. Setup registers them when the default Codex directory exists. A hook can be `applied` in `codex_hooks` and still need your review in `codex_trust`.

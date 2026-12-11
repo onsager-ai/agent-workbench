@@ -23,6 +23,14 @@ awb status --json
 
 如果 `awb` 指向别的工具，使用 `agent-workbench` 启动器。如果两个命令都找不到，按安装时提示检查 PATH。
 
+## 处理配置错误 {#config-errors}
+
+| 报错 | 处理方法 |
+| --- | --- |
+| `AWB_HOME must be an absolute path` | 将变量设为绝对路径，或取消设置以使用 `~/.awb`。显式传入 `--home PATH` 时使用 `PATH/.awb`。 |
+| 安装或更新时出现 `conflicting setting` 或 `conflicting decision keys` | 将两边的值改为一致，或确认旧文件里已无需要导入的内容后将它移走。见[迁移说明](./upgrade-rollback.md#config-migration)。 |
+| `could not open decision key`，或密钥所有者、权限报错 | 恢复报错中指定的文件。在 POSIX 系统上，文件须归当前用户所有，权限须为 `0600`。在 Windows 上，[用 icacls 限制访问](./decide-config.md#config)。修好后重跑失败的命令。 |
+
 ## 检查 Codex 钩子的信任状态 {#codex-trust}
 
 Codex CLI 0.141 及以上版本可以运行 AWB 钩子。默认 Codex 配置目录存在时，安装过程会登记钩子。`codex_hooks` 中显示 `applied` 的钩子，仍可能需要在 `codex_trust` 中确认。
