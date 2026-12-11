@@ -33,17 +33,42 @@ The hook owns role, enrollment, turn and work-count policy. Match the exact
 server and tool, validate the argument object, and apply the same Manager
 exception as for the CLI. The server validates inputs at execution, checks
 that the feature is enabled, and requires evidence from the trusted adapter
-that this call passed the hook. Bind that evidence to the session, current
-turn, tool and arguments, and accept it once. Missing, stale or mismatched
-evidence denies before any write. A model-supplied role, an MCP server name,
-or a plain stdio connection carries no authority. This addresses calls that
-miss the hook, altered arguments and reuse after the turn. For the pilot,
-check whether Claude's hook input update can pass an opaque reference to a
-local authorization record that the server can consume once. Use this route
-only if the client preserves the checked arguments and the server can verify
-the session and active turn independently. The same-user
-hook remains a cooperative policy guard. Ostrom retains its own authorization.
+that this call passed the hook. A model-supplied role, an MCP server name,
+or a plain stdio connection carries no authority. The same-user hook remains
+a cooperative policy guard. Ostrom retains its own authorization.
 [Existing normalization](https://github.com/onsager-ai/agent-workbench/blob/6922c0d5e478db29650d53db0cd8a7ec1a6dfd00/skills/orchestrate-harnesses/scripts/policy-hook.mjs#L2898-L2910) · [Guard limits](https://github.com/onsager-ai/agent-workbench/blob/6922c0d5e478db29650d53db0cd8a7ec1a6dfd00/docs/reference.md#L311) · [Ostrom caller validation](https://github.com/onsager-ai/ostrom/blob/381da802c1a0822ff028b2eccf6a2792ecd2d5bb/src/platform/checkpoint-validation.ts#L54-L71)
+
+1. Declare `auth_token` as an optional string in the tool schema so the model
+   can omit it on the initial call. Claude Code's docs leave forwarding of
+   undeclared fields unspecified. [PreToolUse decision control](https://code.claude.com/docs/en/hooks#pretooluse-decision-control)
+2. Run `PreToolUse` synchronously by leaving `async` unset, so Claude Code waits
+   for the hook before executing the call. After the policy check passes, the
+   hook writes a short-lived local record keyed by a fresh random nonce. The
+   record binds `session_id`, `tool_use_id`, `tool_name` and a canonical hash of
+   the arguments excluding `auth_token`. The hook returns
+   `permissionDecision: "allow"` in `hookSpecificOutput` and sets
+   `hookSpecificOutput.updatedInput` to the full argument object with
+   `auth_token` set to the nonce. Tools marked with
+   `_meta["anthropic/requiresUserInteraction"]` still prompt.
+   [PreToolUse](https://code.claude.com/docs/en/hooks#pretooluse) · [Hook input](https://code.claude.com/docs/en/hooks#pretooluse-input) · [Decision control](https://code.claude.com/docs/en/hooks#pretooluse-decision-control) · [Tool approval](https://code.claude.com/docs/en/mcp#require-approval-for-a-specific-tool)
+3. The server requires the token, looks up the record, and checks its expiry,
+   tool name and argument hash. It recomputes the canonical hash with
+   `auth_token` excluded. Before writing, it must atomically consume the record
+   by renaming or unlinking it. A missing, stale, mismatched or reused token
+   denies the write. A token supplied by the model without a matching record
+   also fails. The fresh nonce distinguishes calls with identical arguments.
+4. The server can compare the record's `session_id` with the
+   `CLAUDE_CODE_SESSION_ID` it received at launch as a weak additional check.
+   The environment value is fixed at server launch and can retain the startup
+   ID after `/clear`, `--continue` or `--resume` without an explicit session ID.
+   The primary binding is the nonce and its record.
+   [Claude Code environment variables](https://code.claude.com/docs/en/env-vars)
+5. Optionally, use `PostToolUse` and `PostToolUseFailure` to confirm the outcome
+   for audit by matching `tool_use_id`.
+   [PostToolUse](https://code.claude.com/docs/en/hooks#posttooluse) · [PostToolUseFailure](https://code.claude.com/docs/en/hooks#posttoolusefailure)
+
+Codex and Antigravity also require per-call authorization. Keep the server
+disabled in each harness until it has a verified equivalent.
 
 A Codex MCP process can write or use the network outside Codex's read-only
 shell sandbox. Keep `awb` disabled in read-only Codex launches with
@@ -105,8 +130,9 @@ disabled there. Apply the per-call check even when a client hides the tool.
 
 1. Approve a write pilot? Start with checkpoint add on one managed Claude Code
    setup, subject to Ostrom maintainer agreement and verified per-call enforcement.
-2. What authority should an MCP call carry? Keep the existing Manager and turn
-   rules, require a checked call at execution, and expose no writing server
-   to read-only sessions.
+2. Decided. Keep the existing Manager and turn rules, require a single-use
+   token for each call at execution, and expose no writing server to read-only
+   sessions. The Claude Code docs verify the hook mechanism. End-to-end
+   enforcement remains a pilot check.
 3. When should the pilot expand? Review the denial sample and existing usage
    first. Add an adapter or a second command only if the evidence justifies it.
