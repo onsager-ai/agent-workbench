@@ -22,7 +22,8 @@ PR #411 addresses some GET and help cases and adds denial correlation fields.
 
 ## Tool and authorization
 
-Use one opt-in local stdio server named `awb`, initially with one tool.
+Use one opt-in local stdio server named `awb`, initially with one tool when
+the install and pilot conditions below are met.
 One registration makes the pilot easy to remove. Keeping the registered tool
 set small controls schema costs. Use the supported Ostrom operation with its
 normal validation. If the server invokes the CLI, pass a fixed executable and
@@ -83,15 +84,25 @@ disabled there. Apply the per-call check even when a client hides the tool.
 
 | Harness | Registration, inputs and approval |
 | --- | --- |
-| Claude Code | Register `awb` as a native stdio server for the pilot scope. `PreToolUse` already matches all tools and receives `tool_name` and `tool_input`. Add the exact `mcp__awb__ostrom_checkpoint_add` policy case. Keep native tool permissions and the hook's ability to ask. A native tool permission alone grants no Manager authority. [Setup](https://github.com/onsager-ai/agent-workbench/blob/6922c0d5e478db29650d53db0cd8a7ec1a6dfd00/skills/workbench-setup/SKILL.md#L45-L51) · [Decision](https://github.com/onsager-ai/agent-workbench/blob/6922c0d5e478db29650d53db0cd8a7ec1a6dfd00/skills/orchestrate-harnesses/scripts/policy-hook.mjs#L2565-L2581) |
+| Claude Code | Register `awb` as a native stdio server for eligible pilot setups. `PreToolUse` already matches all tools and receives `tool_name` and `tool_input`. Add the exact `mcp__awb__ostrom_checkpoint_add` policy case. Keep native tool permissions and the hook's ability to ask. A native tool permission alone grants no Manager authority. [Setup](https://github.com/onsager-ai/agent-workbench/blob/6922c0d5e478db29650d53db0cd8a7ec1a6dfd00/skills/workbench-setup/SKILL.md#L45-L51) · [Decision](https://github.com/onsager-ai/agent-workbench/blob/6922c0d5e478db29650d53db0cd8a7ec1a6dfd00/skills/orchestrate-harnesses/scripts/policy-hook.mjs#L2565-L2581) |
 | Codex | Later, register through `[mcp_servers.awb]` for eligible sessions and append an exact matcher to `hooks.json`. `PreToolUse` receives `tool_name`, `tool_input` and native turn context. Review the new hook with `/hooks` or `awb trust`. The hook converts asks to denials, so get any required approval through the normal user and turn flow. Existing T3 matchers do not cover AWB. [Matchers](https://github.com/onsager-ai/agent-workbench/blob/6922c0d5e478db29650d53db0cd8a7ec1a6dfd00/skills/workbench-setup/scripts/workbench.mjs#L73-L79) · [Trust](https://github.com/onsager-ai/agent-workbench/blob/6922c0d5e478db29650d53db0cd8a7ec1a6dfd00/skills/workbench-setup/SKILL.md#L53-L57) · [Turn check](https://github.com/onsager-ai/agent-workbench/blob/6922c0d5e478db29650d53db0cd8a7ec1a6dfd00/skills/orchestrate-harnesses/scripts/policy-hook.mjs#L2745-L2770) |
 | Antigravity | Later, register a native stdio MCP server where the operator enables and selects the workspace hook. Add the observed direct name to its explicit matcher and normalize `toolCall.name` and `toolCall.args`. The generic `call_mcp_tool` path currently allows non-T3 servers early. If AWB is reachable that way, check the exact `ServerName`, `ToolName` and structured `Arguments` before the early return. The hook returns allow or deny, with no approval prompt. [Setup](https://github.com/onsager-ai/agent-workbench/blob/6922c0d5e478db29650d53db0cd8a7ec1a6dfd00/skills/workbench-setup/SKILL.md#L33-L37) · [Matcher](https://github.com/onsager-ai/agent-workbench/blob/6922c0d5e478db29650d53db0cd8a7ec1a6dfd00/skills/workbench-setup/scripts/workbench.mjs#L3145-L3155) · [Adapter](https://github.com/onsager-ai/agent-workbench/blob/6922c0d5e478db29650d53db0cd8a7ec1a6dfd00/skills/orchestrate-harnesses/scripts/policy-hook.mjs#L2596-L2637) |
 | T3 | For a native harness in T3, start with that harness's registration and approval flow. If T3 supplies the server, use its environment or project MCP registration and restrict it to eligible callers. Verify the provider's actual direct and deferred payloads. The current deferred adapter unwraps T3 sends only. Leave T3-managed exposure off until the approval and verified caller and turn context reach the executor on all supported routes, including dispatch paths the native hook cannot see. Register through one path per session. [Deferred send adapter](https://github.com/onsager-ai/agent-workbench/blob/6922c0d5e478db29650d53db0cd8a7ec1a6dfd00/skills/orchestrate-harnesses/scripts/policy-hook.mjs#L422-L438) · [Harness coverage](https://github.com/onsager-ai/agent-workbench/blob/6922c0d5e478db29650d53db0cd8a7ec1a6dfd00/docs/reference.md#L83-L91) |
 
 ## Install and pilot
 
-- Put the pilot behind a default-off `awb install` option. Start the process
-  with the client and exit with its stdio connection. Use the existing Node
+- `awb install` and `awb update` register `ostrom_checkpoint_add` only when
+  the default-off pilot flag is on and the installed `ostrom` CLI resolves
+  and passes a version check against the version agreed with the Ostrom
+  maintainer. If either condition fails, setup omits the tool and removes
+  any AWB-owned registration for the tool. The client shows no unavailable
+  tool and spends no context tokens on its schema. Register `awb` only if it
+  has at least one eligible tool. `awb status` reports whether the tool is
+  registered and why.
+- On each call, the server checks that the supported `ostrom` CLI is still
+  available. If it was removed or can no longer be used, return a clear error
+  and make no write.
+- Start the process with the client and exit with its stdio connection. Use the existing Node
   runtime, with no daemon or network listener. Have setup own only the
   registration it adds and report conflicts. `awb uninstall` removes that entry
   and any pilot-owned hook additions while preserving user configuration.
@@ -120,8 +131,8 @@ disabled there. Apply the per-call check even when a client hides the tool.
   for the one schema until usage confirms the cost. Use existing usage data and account
   for lazy loading and caching where the client reports them.
   [Denial log](https://github.com/onsager-ai/agent-workbench/blob/6922c0d5e478db29650d53db0cd8a7ec1a6dfd00/docs/reference.md#L228-L240) · [PR #411](https://github.com/onsager-ai/agent-workbench/pull/411)
-- Roll back by turning off the flag, removing the pilot registration through
-  setup, and restarting affected sessions so they drop the server and its
+- Roll back by turning off the flag, running setup to remove the pilot
+  registration, and restarting affected sessions so they drop the server and its
   cached schema. The execution check honors the disabled flag, and users
   resume the existing CLI workflow. Roll back on an unauthorized write,
   duplicate write, missing enforcement path or insufficient evidence of benefit.
