@@ -23,9 +23,12 @@ const nonblank = (value) => typeof value === "string" && value.trim() !== "";
 const label = (parts) => parts.reduce((name, part) =>
   typeof part === "number" ? `${name}[${part}]` : name ? `${name}.${part}` : part, "");
 
-function userConfigPath(home, xdgConfigHome) {
-  const directory = xdgConfigHome && path.isAbsolute(xdgConfigHome) ? xdgConfigHome : path.join(home, ".config");
-  return path.join(directory, "awb", "config.yml");
+function userConfigDirectory(home) {
+  if (home !== undefined) return path.join(home, ".awb");
+  const awbHome = process.env.AWB_HOME;
+  if (awbHome === undefined) return path.join(os.homedir(), ".awb");
+  if (!path.isAbsolute(awbHome)) throw new Error("AWB_HOME must be an absolute path");
+  return awbHome;
 }
 
 function nodePath(parents, key) {
@@ -278,9 +281,9 @@ function repositoryRules(layer, inherited, ruleLayers) {
 }
 
 /** Resolve an authored v3 base and optional team, user and Git worktree layers. */
-export function loadSharedConfig({ shippedFile, home = os.homedir(), xdgConfigHome = process.env.XDG_CONFIG_HOME,
-  cwd = process.cwd(), repositoryRoot } = {}) {
-  const user = readConfig(userConfigPath(home, xdgConfigHome), { optional: true });
+export function loadSharedConfig({ shippedFile, home, cwd = process.cwd(), repositoryRoot } = {}) {
+  const user = readConfig(path.join(userConfigDirectory(home), "config.yml"), { optional: true });
+  home ??= os.homedir();
   const userConfig = user ? validateLayer(user, "user") : {};
   const shipped = readConfig(shippedFile);
   const base = validateLayer(shipped, "shipped");
@@ -302,8 +305,8 @@ export function loadSharedConfig({ shippedFile, home = os.homedir(), xdgConfigHo
 }
 
 /** Read the credential only for a caller that needs to make a decision request. */
-export function readDecisionKey({ home = os.homedir(), xdgConfigHome = process.env.XDG_CONFIG_HOME, decide } = {}) {
-  const file = path.resolve(path.dirname(userConfigPath(home, xdgConfigHome)), decide?.api_key_file ?? "decide.key");
+export function readDecisionKey({ home, decide } = {}) {
+  const file = path.resolve(userConfigDirectory(home), decide?.api_key_file ?? "decide.key");
   const windows = process.platform === "win32";
   const flags = fs.constants.O_RDONLY | (windows ? 0 : fs.constants.O_NONBLOCK);
   let descriptor;

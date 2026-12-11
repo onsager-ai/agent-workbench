@@ -25,7 +25,7 @@ function fixture(t, { repo = false, rules = false } = {}) {
   const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "awb-shared-config-")));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const shippedFile = path.join(home, "shipped", "config.yml");
-  const user = path.join(home, ".config", "awb", "config.yml");
+  const user = path.join(home, ".awb", "config.yml");
   const team = path.join(home, ".agents", "skills", "test-team", "config.yml");
   const repositoryRoot = path.join(home, "repo");
   const repository = path.join(repositoryRoot, ".awb", "config.yml");
@@ -42,7 +42,7 @@ function fixture(t, { repo = false, rules = false } = {}) {
     assert.equal(git.status, 0, git.stderr);
   }
   function load(options) {
-    return loadSharedConfig({ home, shippedFile, cwd: repositoryRoot, xdgConfigHome: "",
+    return loadSharedConfig({ home, shippedFile, cwd: repositoryRoot,
       ...(repo && { repositoryRoot }), ...options });
   }
   return { home, shippedFile, user, team, repository, repositoryRoot, fragment, write, load };
@@ -334,33 +334,50 @@ for (const directory of [true, false]) {
   });
 }
 
-test("XDG selects user settings and relative, absolute and default key paths are lazy", (t) => {
+test("user config and the decision key use ~/.awb, AWB_HOME or the explicit launcher home", (t) => {
   const { home, user, write, load } = fixture(t);
-  const xdgConfigHome = path.join(home, "xdg");
-  const xdgUser = path.join(xdgConfigHome, "awb", "config.yml");
-  const options = { home, xdgConfigHome };
-  const key = "test-key-bytes-check";
+  const oldAwbHome = process.env.AWB_HOME;
+  t.after(() => {
+    if (oldAwbHome === undefined) delete process.env.AWB_HOME;
+    else process.env.AWB_HOME = oldAwbHome;
+  });
+  t.mock.method(os, "homedir", () => home);
+  delete process.env.AWB_HOME;
+
   write(user, "profile: null\n");
-  write(xdgUser, "decide: {endpoint: https://example.invalid/decide, model: model, api_key_file: keys/provider.key}\n");
-  const loaded = load(options);
+  write(path.join(path.dirname(user), "decide.key"), "default-key\n", { mode: 0o600 });
+  assert.equal(load({ home: undefined }).effective.profile, null);
+  assert.equal(readDecisionKey(), "default-key");
+
+  const awbHome = path.join(home, "override");
+  process.env.AWB_HOME = awbHome;
+  const key = "test-key-bytes-check";
+  write(path.join(awbHome, "config.yml"),
+    "decide: {endpoint: https://example.invalid/decide, model: model, api_key_file: keys/provider.key}\n");
+  const loaded = load({ home: undefined });
   assert.equal(loaded.effective.profile, "codex");
   assert.doesNotMatch(JSON.stringify(loaded), new RegExp(key));
-  assert.throws(() => readDecisionKey({ ...options, decide: loaded.decide }), /could not open decision key/);
-  const relativeKey = path.join(path.dirname(xdgUser), "keys", "provider.key");
+  assert.throws(() => readDecisionKey({ decide: loaded.decide }), /could not open decision key/);
+  const relativeKey = path.join(awbHome, "keys", "provider.key");
   write(relativeKey, key + "\r\n", { mode: 0o600 });
-  assert.equal(readDecisionKey({ ...options, decide: loaded.decide }), key);
-  assert.equal(readDecisionKey({ ...options, decide: { api_key_file: relativeKey } }), key);
-  write(path.join(path.dirname(user), "decide.key"), key + "\n", { mode: 0o600 });
-  assert.equal(readDecisionKey({ home, xdgConfigHome: "relative" }), key);
-  assert.equal(load({ xdgConfigHome: "relative" }).effective.profile, null);
+  assert.equal(readDecisionKey({ decide: loaded.decide }), key);
+  assert.equal(readDecisionKey({ decide: { api_key_file: relativeKey } }), key);
+  write(path.join(awbHome, "decide.key"), "override-key\n", { mode: 0o600 });
+  assert.equal(readDecisionKey(), "override-key");
+
+  assert.equal(load().effective.profile, null);
+  assert.equal(readDecisionKey({ home }), "default-key");
+
+  process.env.AWB_HOME = "relative";
+  assert.throws(() => load({ home: undefined }), /AWB_HOME must be an absolute path/);
+  assert.throws(() => readDecisionKey(), /AWB_HOME must be an absolute path/);
 });
 
 test("the decision key loader reports corrective errors without key bytes", (t) => {
   const { home, user, write, load } = fixture(t);
   const file = path.join(path.dirname(user), "decide.key");
   const key = "test-secret-do-not-print";
-  const options = { home, xdgConfigHome: "" };
-  const diagnostic = (message, run = () => readDecisionKey(options)) => assert.throws(run, (error) => {
+  const diagnostic = (message, run = () => readDecisionKey({ home })) => assert.throws(run, (error) => {
     assert.match(error.message, message);
     assert.doesNotMatch(error.stack, new RegExp(key));
     return true;
