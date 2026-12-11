@@ -3,11 +3,9 @@ title: CLI reference and rollback
 description: Look up awb commands, status fields, exit codes, and the full rollback procedure.
 ---
 
-import {EndpointBar, Step, Steps} from '@site/src/components/DocsBlocks';
+import {Step, Steps} from '@site/src/components/DocsBlocks';
 
 Use `awb --help` for the command list and `awb help COMMAND` for command-specific options. The compatibility launcher is `agent-workbench`.
-
-<EndpointBar />
 
 ## Commands {#commands}
 

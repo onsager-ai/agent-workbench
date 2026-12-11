@@ -3,11 +3,7 @@ title: Overview
 description: See how Agent Workbench gives coding agents shared instructions, skills, and policy hooks.
 ---
 
-import {EndpointBar} from '@site/src/components/DocsBlocks';
-
 Agent Workbench (AWB) gives Claude Code and Codex the same working instructions, reusable skills, and policy hooks. Its setup applies to your user account, so you can use the same workflow across repositories.
-
-<EndpointBar />
 
 ## What you get {#what-you-get}
 

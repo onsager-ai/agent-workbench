@@ -3,11 +3,7 @@ title: 概览
 description: 了解 Agent Workbench 如何为编程 Agent 提供共享指令、技能与策略钩子。
 ---
 
-import {EndpointBar} from '@site/src/components/DocsBlocks';
-
 Agent Workbench（AWB）为 Claude Code 和 Codex 提供一套共享工作指令、可复用的技能和策略钩子。配置在用户级生效，换个仓库也能沿用同一套工作流程。
-
-<EndpointBar />
 
 ## 安装后有哪些能力 {#what-you-get}
 

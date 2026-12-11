@@ -3,11 +3,9 @@ title: 首次委派任务
 description: 委派一个小改动，然后检查 Worker 的 diff 和验证结果。
 ---
 
-import {AgentPrompt, EndpointBar, Step, Steps} from '@site/src/components/DocsBlocks';
+import {AgentPrompt, Step, Steps} from '@site/src/components/DocsBlocks';
 
 先选一个一眼就能看完 diff 的小改动。在你有权修改的仓库里新开 Claude Code 或 Codex 会话，并确保工具自带的子 Agent 功能可用。
-
-<EndpointBar />
 
 ## 首次委派提示词 {#prompt}
 

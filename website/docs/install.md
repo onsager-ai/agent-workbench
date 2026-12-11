@@ -5,11 +5,9 @@ description: Install Agent Workbench 0.3.2, verify hook status, and roll back th
 
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
-import {AgentPrompt, EndpointBar, Step, Steps} from '@site/src/components/DocsBlocks';
+import {AgentPrompt, Step, Steps} from '@site/src/components/DocsBlocks';
 
 Set up Agent Workbench in Claude Code or Codex. Follow this guide in your browser, paste it into chat, or give an agent the Markdown URL.
-
-<EndpointBar />
 
 ## Agent install prompt {#agent-prompt}
 
