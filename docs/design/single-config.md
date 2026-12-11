@@ -16,9 +16,12 @@ The exception and automation registries keep their own formats and locations.
 | `<worktree>/.awb.yml` | YAML v1 | Repository loader, typed rule inspection and the repository policy resolver | `rules` entries target existing IDs with a stricter or equal decision. `policy.max_auto_rework` can lower an explicit upstream limit. The hook's repository dispatch check is best-effort observation. [repository-config.mjs:76–121](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/workbench-setup/scripts/repository-config.mjs#L76-L121) [repository-config.mjs:180–221](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/workbench-setup/scripts/repository-config.mjs#L180-L221) [typed-rules.mjs:172–200](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/workbench-setup/scripts/typed-rules.mjs#L172-L200) [policy-resolver.mjs:27–71](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/workbench-setup/scripts/policy-resolver.mjs#L27-L71) [rules-test.mjs:70–80](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/workbench-setup/scripts/rules-test.mjs#L70-L80) [policy-hook.mjs:1680–1695](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/orchestrate-harnesses/scripts/policy-hook.mjs#L1680-L1695) |
 | `~/.local/state/agent-workbench/workers.json` | Generated JSON | Hooks via `--workers`, and setup status | Resolved base and profiles, selection and protected personal policy paths. Install publishes the bundle as a managed file. Status compares the stored hash and the current sources to detect changes or a stale bundle. [cli.mjs:13](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/workbench-setup/scripts/cli.mjs#L13) [workbench.mjs:1379](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/workbench-setup/scripts/workbench.mjs#L1379) [workbench.mjs:1474–1483](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/workbench-setup/scripts/workbench.mjs#L1474-L1483) [workbench.mjs:2618–2656](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/workbench-setup/scripts/workbench.mjs#L2618-L2656) [workbench.mjs:2720–2740](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/workbench-setup/scripts/workbench.mjs#L2720-L2740) [policy-hook.mjs:1479–1484](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/orchestrate-harnesses/scripts/policy-hook.mjs#L1479-L1484) [policy-hook.mjs:1952–1989](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/orchestrate-harnesses/scripts/policy-hook.mjs#L1952-L1989) [policy-hook.mjs:2556](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/orchestrate-harnesses/scripts/policy-hook.mjs#L2556) |
 
-The setup state path is fixed relative to the selected home. Hook denial and Manager
-state use `AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`,
-with an `agent-workbench` suffix. [cli.mjs:13](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/workbench-setup/scripts/cli.mjs#L13)
+The generated `workers.json` stays under `.local/state/agent-workbench` in the
+selected home. Hook denial and Manager state keep their existing parent lookup
+(`AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`) with
+the `agent-workbench` suffix. Keeping state under `agent-workbench` and putting
+authored settings under `awb` is an accepted naming tradeoff.
+[cli.mjs:13](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/workbench-setup/scripts/cli.mjs#L13)
 [workbench.mjs:1350–1361](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/workbench-setup/scripts/workbench.mjs#L1350-L1361)
 [policy-hook.mjs:1614–1625](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/orchestrate-harnesses/scripts/policy-hook.mjs#L1614-L1625)
 [policy-hook.mjs:1715–1732](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/orchestrate-harnesses/scripts/policy-hook.mjs#L1715-L1732)
@@ -120,12 +123,12 @@ validation. This includes model and routing settings, profile selectors, secrets
 exceptions, and includes. Also reject duplicate keys, aliases, attempts to
 replace a rule match, and attempts to raise a cap. Report the file, line, column,
 key and reason, for example `.awb/config.yml:4:20: policy.max_auto_rework exceeds
-the effective cap of 2`. Reject the entire repository layer on error. At an
-enforcement entry point, an invalid file blocks the action governed by that layer.
-An absent file uses upstream policy.
+the effective cap of 2`. Reject the entire repository layer on error. An absent
+file uses upstream policy.
 
-Keep the existing typed rule rollout state during the path migration. Any later
-enforcement uses the existing guard plus the repository restriction. Repository
+Repository rules are observation-only in the first release. `awb rules test`
+runs a dry run and the dispatch hook records `would-deny`. Enforcement requires
+separate approval for each action and must preserve the existing guard. Repository
 rules grant no authority, and `ask` requires an adapter that can deliver approval.
 [typed-rules.mjs:210–257](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/workbench-setup/scripts/typed-rules.mjs#L210-L257)
 [policy-hook.mjs:1680–1695](https://github.com/onsager-ai/agent-workbench/blob/6f6dd48b2fc66e8c3b8128ec71a5a1735079cc01/skills/orchestrate-harnesses/scripts/policy-hook.mjs#L1680-L1695)
@@ -136,8 +139,10 @@ rules grant no authority, and `ask` requires an adapter that can deliver approva
 relative paths from that directory. An absolute path also works. Read the key only
 when `awb decide` needs it or when migrating a legacy credential. On POSIX, check
 the opened file is a regular file owned by the current user with exactly mode
-0600 before reading it. On Windows, check for a regular file and document how
-users must set an owner-private ACL. POSIX mode bits do not validate Windows ACLs.
+0600 before reading it. On Windows, check only that the key is a regular file.
+To make it owner-private, open the file's Properties → Security → Advanced,
+disable inheritance, and keep access only for the owning account. Automatic ACL
+verification is deferred.
 Reject an empty key and permit one trailing line ending. Keep endpoint validation.
 
 Never include key bytes in YAML, generated state, arguments, status, migration
@@ -146,50 +151,26 @@ path and the correction, without echoing config source or provider response bodi
 
 ## Upgrade and rollback
 
-- In the compatibility release, `awb install` and `awb update` convert legacy
-  user files as one operation. Read the Worker override from its current XDG
-  path and read the two JSON files from their fixed home paths. Validate each
-  input before publishing anything. Publish the key before the YAML that
-  references it, using atomic writes. Report paths and counts, never values.
-- Read the new format first. Before the first conversion, import missing sections
-  from valid legacy input and keep identical values once. Stop on overlapping
-  differences, a different existing key, or invalid or incomplete legacy
-  credentials. Name the conflicting keys or paths and leave files intact. A
-  key file left by an interrupted run can be reused if its contents and
-  permissions match. A published config with a missing key requires repair.
-  Record completed conversion in state retained across uninstall so rollback
-  copies cannot refill intentionally deleted settings. During this release, warn when reading
-  a legacy path. The following release drops the old readers.
-- Team and repository maintainers commit the path renames in their own source
-  trees. Install/update reads the old team layout with a warning until then.
-  Repository conversion is a worktree change: move `rules` under `policy` and
-  update `version`. In those scopes, either use the new files or fall back to the
-  old layout as a whole. If both exist, accept equivalent normalized settings
-  with a warning and require the maintainer to resolve differences. Never
-  satisfy an error in a new file by silently loading the old one.
-- Move state to `$XDG_STATE_HOME/awb` (default `~/.local/state/awb`). Keep
-  `AGENT_WORKBENCH_STATE_HOME` as the higher-priority parent for real-home
-  installs. Preserving the variable avoids breaking existing service
-  environments. Explicit `--home` uses that home's default state path.
-- Pause affected harness sessions and AWB state writers for the cutover. Under
-  the install lock, stage ownership records and copy durable hook state,
-  including enrolments and consumed claims, before changing hook commands.
-  Check both legacy roots if setup and the hooks used different locations.
-  Stop on differing durable state already at the destination.
-  Generate and validate the new `workers.json` first. Retain the old state and
-  bundle until setup has committed the new hook paths and trust records.
-  Failure restores the previous registration. For legacy registrations, the
-  compatibility hook uses the explicit old `--workers` path and legacy state
-  resolution. Protect both path sets. Resume only with the new registrations.
-  Use `awb status` and existing hook audit events to verify the cutover before
-  resuming work.
-- `awb uninstall` removes the managed installation using its new ownership
-  record and keeps authored config and the key. To downgrade, quiesce writers,
-  uninstall with the new release, restore the legacy layout and compatible state,
-  and reinstall the older release. Preserve claims consumed since cutover or
-  disable affected one-shot grants before resuming. Legacy credentials retained
-  for rollback must stay private. Later releases stop reading old files and leave
-  deletion to the operator or source owner.
+- `awb install` and `awb update` convert only user-owned `workers.yml`,
+  `operator.json` and `decide.json` into `~/.config/awb/config.yml` (or its XDG
+  location) and `decide.key`. Read the old Worker override from its XDG path
+  and the JSON files from `~/.config/agent-workbench`. Validate before writing.
+  Prefer the new config and import missing sections on first conversion. Report
+  conflicts or invalid credentials by path and leave files intact. Write the
+  key before its YAML reference using atomic writes. Reuse a key left by an
+  interrupted write only when contents and permissions match. A published
+  config with a missing key requires repair. Record successful conversion
+  across uninstall so stale files cannot refill settings the user later removes.
+- Maintainers rename version-controlled inputs in their own commits. For
+  `.awb.yml`, move `rules` under `policy` and update `version` as part of the
+  rename. For team skills, rename `workers.yml` and `workers.d/` to `config.yml`
+  and `config.d/`. Read old paths with a warning for one release. Choose one
+  layout per scope, prefer the new layout when both normalize to the same
+  settings, and report conflicts or errors in new files.
+- `awb uninstall` keeps authored config and the key. To downgrade, uninstall
+  with the new release, restore the legacy config files and reinstall the older
+  release. Keep legacy credentials private. Maintainers can revert their own
+  renames if they still need to support the older release.
 
 ## Implementation PRs
 
@@ -197,21 +178,23 @@ path and the correction, without echoing config source or provider response bodi
    tighter-only composition and secret loading. Exercise examples from v1 and v2
    in GitHub-hosted CI.
 2. Install/update migration. Cover repeat runs, conflicts, interrupted writes,
-   invalid credentials, uninstall and downgrade. Preserve existing paths until
-   the hook cutover is available.
-3. Hook and state paths. Update registrations, trust hashes, protected paths and
-   every state reader and writer together. Verify the old and new paths through
-   the existing hook and install checks. Requires Chief of Staff merge approval.
+   invalid credentials, uninstall and downgrade.
+3. Repository hook path. Update the repository reader used by `policy-hook.mjs`
+   from `.awb.yml` to `.awb/config.yml` and add the new protected-path entry.
+   Hooks continue reading the same generated `workers.json`. Exercise the path
+   and its one-release compatibility in CI. Requires Chief of Staff merge approval.
 4. English and Chinese docs site updates. Document the shared schema, the
    repository subset, credential setup and upgrade and downgrade steps.
 
-## Open questions
+## Decisions
 
-- Should repository-authored rules enforce immediately? Keep the current
-  observation behavior for the compatibility release and approve enforcement
-  separately for each supported action.
-- Should automatic migration touch version-controlled inputs? Keep path
-  renames in maintainer-owned commits so users can review and roll them back.
-- Should Windows require ACL verification by AWB? Start with documented private
-  ACL setup and defer automatic ACL verification until it can be tested across
-  supported Windows installations.
+The owner made four decisions on 2026-12-11.
+
+- Keep the existing state paths and generated `workers.json`, accepting the
+  `awb` config and `agent-workbench` state directory names.
+- Observe repository rules in the first release and approve enforcement later
+  for each action separately.
+- Convert only user config-home files automatically. Maintainers rename tracked
+  files, and readers warn on old paths for one release.
+- Check only that the Windows key is a regular file. Document owner-private
+  permissions and defer automatic ACL verification.
