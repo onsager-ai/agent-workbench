@@ -3,7 +3,7 @@ import {docSections} from './scripts/docs-source.mjs';
 
 const sidebars: SidebarsConfig = {
   docs: docSections.map(({label, items}: {label: string; items: string[]}) =>
-    ({type: 'category', label, collapsible: false, items})),
+    ({type: 'category' as const, label, collapsible: false, items})),
 };
 
 export default sidebars;
