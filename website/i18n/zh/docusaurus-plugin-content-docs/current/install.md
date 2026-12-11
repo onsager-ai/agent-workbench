@@ -70,6 +70,10 @@ npx skills add onsager-ai/agent-workbench -g -a codex -a claude-code --skill '*'
 
 `@0.3.2` 固定的是 npm 启动器版本。`setup` 和仅安装技能都会从 GitHub 仓库的默认引用获取技能。
 
+## 用户配置 {#user-config}
+
+首次安装可以直接使用默认配置。如需修改，请编辑 [`~/.awb/config.yml`](./workers-config.md#files)。如果是从旧版升级，请查看[哪些配置会自动迁移](./upgrade-rollback.md#config-migration)。
+
 ## 验证安装与钩子信任 {#verify}
 
 ```sh
@@ -98,7 +102,7 @@ awb ops thermal uninstall
 </Step>
 <Step number={2} title="回滚 AWB 管理的配置">
 
-你的个人指令和编辑会保留。
+卸载会保留个人指令、手动修改、用户配置和决策密钥。
 
 ```sh
 awb uninstall

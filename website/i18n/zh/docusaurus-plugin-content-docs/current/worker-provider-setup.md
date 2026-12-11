@@ -17,7 +17,7 @@ description: 用现成的 Worker 预设接入 Claude Pro 或 Max、ChatGPT Plus 
 ## 应用并验证 {#apply}
 
 1. 首次使用请先[安装 AWB](./install.md)。
-2. 打开预设的原始 YAML，保存为[本机的 workers.yml](./workers-config.md#files)。如已有配置，先留一份副本。
+2. 打开预设的原始 YAML，把 Worker 设置复制到[用户 config.yml](./workers-config.md#files)。用户文件使用 `version: 3`，按键合并预设，保留还需要的设置。
 3. 运行下面的命令，核对输出中的档案名和模型 ID。新开一个编码会话，[委派一个小任务](./first-delegated-task.md)，确认实际调用成功。
 
 ```sh

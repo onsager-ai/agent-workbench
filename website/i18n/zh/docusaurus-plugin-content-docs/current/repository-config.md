@@ -1,25 +1,42 @@
 ---
-title: 仓库配置（.awb.yml）
+title: 仓库配置
 description: 为仓库声明更严格的策略，并通过试算查看规则结果。
 ---
 
-把 `.awb.yml` 放在 Git 工作树根目录，就可以为仓库声明更严格的策略，并试算哪些规则会命中。
+v3 仓库配置放在 Git 工作树根目录的 `.awb/config.yml`，只能在已选档案的生效策略上继续收紧。当前 AWB 命令和钩子具体读取哪个文件，见[迁移与生效范围](#runtime)。
 
 ## 文件位置与字段 {#schema}
 
-每个 Git 工作树只读取根目录下的一份配置，链接工作树也一样。读取器要求显式传入目录，向 Git 确认它是工作树根目录，然后从普通文件中读取最多 64 KiB。配置不允许使用符号链接、重复的键或规则 ID、未知字段、引入其他文件的指令，以及例外条款。
+v3 加载器从 Git 确认的工作树根目录读取普通文件，支持链接工作树，文件大小上限为 64 KiB。`.awb` 和 `config.yml` 都不能是符号链接。重复的键或规则 ID、YAML 别名、空值以及下表之外的字段都会报错。没有文件时沿用上游策略。
 
 | 字段 | 允许的值 |
 | --- | --- |
-| `version` | 必填，整数 `1`。 |
-| `rules` | 可选，由 `{id, decide}` 条目组成。每个 ID 必须已在上游定义。规则可以保持原决定，也可以从 `allow` 到 `ask` 再到 `deny` 逐步收紧。 |
-| `policy.max_auto_rework` | 可选，非负整数。仓库策略解析器要求上游显式设置重试上限，仓库的值不能超过该上限。 |
+| `version` | 必填，整数 `3`。 |
+| `policy.rules` | 对于已有 ID，只填写 `{id, decide}`。决定可以保持原样，也可以按 `allow`、`ask`、`deny` 的顺序收紧。新增 ID 时必须提供完整规则，包括 `id`、`action`、`when`、`decide: deny` 和 `reason`。 |
+| `policy.max_auto_rework` | 非负整数，不能超过当前生效的上限。设为 0 可关闭自动返工。 |
+| `policy.thread_limits` | 支持 `list_limit`、`read_limit` 和 `run_limit`。取值必须为正整数，且不能超过上游生效的上限，包括内置上限。省略的字段沿用上游值。 |
 
-试算结构化规则时，AWB 依次叠加随包规则、本机 `workers.yml` 中的规则，以及仓库覆盖项。本机规则包含 `id`、`action`、`when`、`decide` 和 `reason`。可以新增规则 ID，也可以收紧已有 ID 的决定，操作和匹配条件须保持等效。配置档案、个人技能文件和 Worker 配置片段不参与规则合并。
+例如，v3 加载器读取以下配置后，该仓库的自动返工次数上限为 0。
 
-## 在工作树根目录试算 {#dry-run}
+```yaml
+version: 3
+policy:
+  max_auto_rework: 0
+```
 
-在[本机 workers.yml](./workers-config.md#files) 的 `policy.rules` 下加入这条规则。
+## 迁移与生效范围 {#runtime}
+
+新旧文件名并存一个版本。v3 共享加载器接受 `.awb/config.yml`。目前 `awb rules test` 和记录委派观察结果的钩子仍只读取工作树根目录下的 v1 文件 `.awb.yml`。结构化规则试算读取旧文件时会打印警告。旧版格式可在顶层 `rules` 中覆盖已有规则 ID，旧版策略解析器也允许调低上游显式设置的 `policy.max_auto_rework`。
+
+只要还在用这些命令或钩子，就保留旧文件。切换到 v3 读取方式时，由仓库维护者把版本改成 `version: 3`，将 `rules` 移到 `policy` 下，再保存为 `.awb/config.yml`。安装和更新都不会改写仓库文件。
+
+仓库规则目前只用于观察。试算会输出规则决定，委派钩子在命中内置演示规则时可以记录 `would-deny`。工具调用仍由现有的[策略钩子](./policy-hooks.md)处理。
+
+## 用旧版读取方式试算规则 {#dry-run}
+
+试算依次合并随包规则、用户规则和仓库覆盖项。用户规则可以新增 ID，也可以在操作和匹配条件保持等效的前提下收紧已有决定。配置档案、团队配置和片段不参与规则合并。
+
+在[用户 config.yml](./workers-config.md#files) 的 `policy.rules` 下加入以下规则。
 
 ```yaml
 policy:
@@ -30,10 +47,10 @@ policy:
         senderRole: worker
         scheduleOperation: create
       decide: ask
-      reason: Ask before a Worker creates a schedule.
+      reason: 创建计划任务前先征得同意。
 ```
 
-在工作树根目录保存以下 `.awb.yml`。
+要用当前 CLI 试算，在工作树根目录下将以下 v1 示例保存为 `.awb.yml`。
 
 ```yaml
 version: 1
@@ -47,11 +64,7 @@ awb rules test --action schedule.write --repo . \
   --facts '{"senderRole":"worker","scheduleOperation":"create"}' --show-origin
 ```
 
-预期结果为 `deny`。加上 `--show-origin` 后，AWB 会列出命中规则的位置及被覆盖的上游决定。
-
-## 实际生效范围 {#runtime}
-
-试算命令会输出[规则决定和执行效果](#rule-contract)，不授予权限。已安装的[策略钩子](./policy-hooks.md)继续执行原有检查，仓库重试上限也仍由单独的逻辑计算。日常 Worker 选型和返工上限请在 [workers.yml](./workers-config.md) 中设置。
+预期决定为 `deny`。`--show-origin` 会显示生效规则的位置以及被覆盖的上游决定。
 
 ## 规则如何匹配与生效 {#rule-contract}
 
@@ -61,7 +74,7 @@ awb rules test --action schedule.write --repo . \
 
 ### 试跑委派规则演示 {#dispatch-demo}
 
-在测试工作树中，把 `{id: demo-worker-dispatch, decide: deny}` 加到 `.awb.yml` 的 `rules` 下，再运行以下命令。
+在测试工作树中，把 `{id: demo-worker-dispatch, decide: deny}` 加到同一份 v1 文件的 `rules` 下，再运行以下命令。
 
 ```sh
 awb rules test --action worker.dispatch --fixture demo --repo .

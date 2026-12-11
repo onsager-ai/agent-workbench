@@ -1,9 +1,9 @@
 ---
-title: Worker configuration (workers.yml)
+title: Worker configuration
 description: Choose Worker models, set tier limits, and select a profile for each workspace.
 ---
 
-Use `workers.yml` to choose the models AWB uses for delegated work and set the limits each Worker should run under.
+Use the Worker settings in `~/.awb/config.yml` to choose the models AWB uses for delegated work and set the limits each Worker should run under.
 
 ## Default tiers and when each is used {#default-tiers}
 
@@ -38,21 +38,25 @@ Run `awb workers` from your workspace to see the effective profile, tiers, and l
 
 ## Where to put overrides {#files}
 
-AWB reads configuration in this order.
+Put user settings in `~/.awb/config.yml`. Set `AWB_HOME` to an absolute directory to use its `config.yml` and default `decide.key`. AWB rejects a relative `AWB_HOME`. An explicit `awb --home PATH` uses `PATH/.awb` in place of `AWB_HOME`. The setup state and generated `workers.json` still live under `~/.local/state/agent-workbench` for the selected home.
 
-1. The distributed `~/.agents/skills/orchestrate-harnesses/workers.yml` provides version 2 defaults.
-2. If you set `personalSkill` in `~/.config/agent-workbench/operator.json`, AWB reads `~/.agents/skills/<skill-name>/workers.yml` and that skill's supported `workers.d/*.yml` fragments.
-3. The machine-local override is `~/.config/agent-workbench/workers.yml`. For your current home, a nonempty absolute `XDG_CONFIG_HOME` changes this path to `$XDG_CONFIG_HOME/agent-workbench/workers.yml`. An alternate `awb --home PATH` uses that home's `.config`.
+AWB resolves Worker settings in this order.
+
+1. The installed `orchestrate-harnesses` skill supplies the distributed defaults.
+2. Set `personal_skill: example-team` in the user file to select `~/.agents/skills/example-team`. AWB loads that skill's `config.yml` and the `*.yml` fragments in `config.d/` in filename order. The team maintainer manages these files.
+3. Worker settings in the user file overlay the team and distributed settings.
 4. The selected profile overlays the merged base. The first entry in `select` whose `path` contains the working directory wins after path resolution. AWB expands `~` in the path. Otherwise AWB uses `profile` (shipped default `codex`). Set `profile: null` to use the base when no entry matches.
 
-Mappings merge by key, lists replace whole lists, and setting a tier to `null` removes it from the resolved configuration. `policy.thread_limits` keeps the smaller cap when layers overlap. The personal skill's fragments combine only `policy.schedules`, `policy.manager_threads`, and `policy.manager_model_pairs` with that skill's base entries and reject duplicate identities.
+The user file accepts the Worker keys `defaults`, `tiers`, `ladder`, `routing`, `profiles`, `profile`, `select`, and `policy`. The user file also accepts `personal_skill` and the [`decide` settings](./decide-config.md). Mappings merge by key, lists replace whole lists, and setting a tier to `null` removes it. `policy.thread_limits` keeps the smaller cap when layers overlap. Team fragments append only `policy.schedules`, `policy.manager_threads`, and `policy.manager_model_pairs`, with duplicate identities rejected. Typed rules are composed by ID. [Repository restrictions](./repository-config.md) stay out of the generated Worker bundle.
+
+See the [upgrade guide](./upgrade-rollback.md#config-migration) for legacy user files and team layouts.
 
 ## Set up a custom workspace profile {#example}
 
-Save this partial override in your local `workers.yml`. Replace the example model with an exact ID available in your Codex client and the path with your workspace. This profile leaves the default routes in place elsewhere.
+Add this partial override to your user `config.yml`. Replace the example model with an exact ID available in your Codex client and the path with your workspace. This profile leaves the default routes in place elsewhere.
 
 ```yaml
-version: 2
+version: 3
 profiles:
   example-work:
     tiers:
@@ -79,7 +83,7 @@ Check the selected profile and resolved tiers in the first command's JSON output
 
 ## Defaults, tiers, and routing {#tiers}
 
-`version` is `2` when supplied. Each entry of `profiles` can set `defaults`, `tiers`, `ladder`, `policy`, and `routing`, subject to base-only policy fields.
+In the user file, `version` is `3` when supplied. Each entry of `profiles` can set `defaults`, `tiers`, `ladder`, `policy`, and `routing`, subject to base-only policy fields.
 
 | Key in a tier | Value and behavior |
 | --- | --- |
@@ -127,4 +131,4 @@ These settings are for teams using T3 with AWB's policy hooks. See [hook coverag
 | `policy.browser.profiles` | Maps dedicated browser profile IDs to their permitted HTTPS URL prefixes in `urls`. No dedicated profiles are enabled by default. |
 | `policy.one_shot_jobs`, `policy.one_shot_thermal_hosts` | Register exact foreground jobs for eligible Workers and identify hosts that must pass a thermal check before running them. |
 
-The machine-local file can declare typed `policy.rules` for validation and dry runs. See [repository policy](./repository-config.md) for precedence and runtime coverage.
+The user file can declare typed `policy.rules` for validation and dry runs. See [repository policy](./repository-config.md) for precedence and runtime coverage.
