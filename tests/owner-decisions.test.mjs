@@ -71,9 +71,11 @@ test("a decision record rejects unsupported references and mixed none lines", as
     link.replace("https://", "t3-thread://"),
     link.replace("https://", "http://"),
     "Owner decisions: change approval process",
+    "Owner decisions: change [owner approval](https://example.com/decision)",
     "Owner decisions: change (recorded 2026-12-11)",
     "Owner decisions: drop old process (recorded 2026-2-09)",
     "Owner decisions: drop old process (recorded 2026-02-29)",
+    "Owner decisions: drop old process (recorded 2026-02-30)",
     "Owner decisions: drop old process (recorded 2026-04-31)",
     "Owner decisions: drop old process (recorded 2026-13-01)",
     `Owner decisions: none\n${link}`,
@@ -81,4 +83,23 @@ test("a decision record rejects unsupported references and mixed none lines", as
     const [failure] = await failuresFor(releaseDiff(true), body);
     assert.match(failure, /Owner decisions:/, body);
   }
+});
+
+test("a decision record ignores fenced and indented code", async () => {
+  for (const body of [
+    "```\nOwner decisions: none\n```",
+    "~~~markdown\nOwner decisions: none\n~~~",
+    "````\n```\nOwner decisions: none\n````",
+    "~~~\n```\nOwner decisions: none\n~~~",
+    "```\nOwner decisions: none",
+    "    Owner decisions: none",
+  ]) {
+    const [failure] = await failuresFor(releaseDiff(true), body);
+    assert.match(failure, /Owner decisions:/, body);
+  }
+});
+
+test("a decision record can appear alongside a fenced block", async () => {
+  const body = "  ~~~markdown\r\nOwner decisions: example\r\n  ~~~~\r\n   Owner decisions: none  ";
+  assert.deepEqual(await failuresFor(releaseDiff(true), body), []);
 });
