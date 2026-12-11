@@ -74,16 +74,26 @@ jobs:
               }
             }
 
-            const body = (pr.body ?? "").replace(/<!--[\s\S]*?-->/g, "");
-            const decisions = body.split(/\r?\n/).map((line) => line.trim())
-              .filter((line) => /^Owner decisions:/i.test(line));
-            const change = /^Owner decisions: (?:change|drop) (\S.*?)\s+\[[^\]\r\n]+\]\(((?:https:\/\/|t3-thread:\/\/)[^\s)<>]+)\)(?:\s+.*)?$/i;
+            // A closing fence must use the same character and at least as many markers.
+            // Backtick fences cannot have backticks in their info string.
+            const ignoredMarkdown = /<!--[\s\S]*?-->|^ {0,3}(?=`{3,}[^`\r\n]*\r?$|~{3,})((`|~)\2{2,})(?!\2)[^\r\n]*(?:\r?\n|$)[\s\S]*?(?:^ {0,3}\1\2*[ \t]*\r?$|(?![\s\S]))/gm;
+            const body = (pr.body ?? "").replace(ignoredMarkdown, "");
+            const decisions = body.split(/\r?\n/).map((line) => line.trimEnd())
+              .filter((line) => /^ {0,3}Owner decisions:/i.test(line));
+            const linkedDecision = /^ {0,3}Owner decisions: (?:change|drop) \S.*?\s+\[[^\]\r\n]+\]\((https:\/\/[^\s)<>]+)\)(?:\s+.*)?$/i;
+            const datedDecision = /^ {0,3}Owner decisions: (?:change|drop) \S.*?\s+\(recorded (\d{4}-\d{2}-\d{2})\)$/i;
             const validChange = (line) => {
-              const match = change.exec(line);
+              const recorded = datedDecision.exec(line)?.[1];
+              if (recorded) {
+                const date = new Date(`${recorded}T00:00:00Z`);
+                return !recorded.startsWith("0000-") && Number.isFinite(date.getTime()) &&
+                  date.toISOString().slice(0, 10) === recorded;
+              }
+              const match = linkedDecision.exec(line);
               if (!match) return false;
-              try { return Boolean(new URL(match[2]).hostname); }
+              try { return Boolean(new URL(match[1]).hostname); }
               catch { return false; }
             };
-            if (decisions.length === 1 && /^Owner decisions: none$/i.test(decisions[0])) return;
+            if (decisions.length === 1 && /^ {0,3}Owner decisions: none$/i.test(decisions[0])) return;
             if (decisions.length && decisions.every(validChange)) return;
-            core.setFailed("Add 'Owner decisions: none' or one 'Owner decisions: change/drop <description> [owner approval](<link>)' line per decision. Chief PM verifies the linked answer.");
+            core.setFailed("Add 'Owner decisions: none' or one line per decision in either form: 'Owner decisions: change/drop <description> [owner approval](https://...)' or 'Owner decisions: change/drop <description> (recorded YYYY-MM-DD)' with a valid date. Chief PM verifies the cited decision.");

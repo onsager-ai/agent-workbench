@@ -56,3 +56,50 @@ test("a release bump requires a decision record when the raw diff cannot be veri
     assert.match((await failuresFor(diff)).join("\n"), /Owner decisions:/);
   }
 });
+
+test("a decision record accepts HTTPS links and valid recording dates", async () => {
+  const link = "Owner decisions: change approval process [owner approval](https://example.com/decision)";
+  const recorded = "Owner decisions: drop the old process (recorded 2024-02-29)";
+  for (const body of [link, recorded, `${link}\n${recorded}`]) {
+    assert.deepEqual(await failuresFor(releaseDiff(true), body), []);
+  }
+});
+
+test("a decision record rejects unsupported references and mixed none lines", async () => {
+  const link = "Owner decisions: change approval process [owner approval](https://example.com/decision)";
+  for (const body of [
+    link.replace("https://", "t3-thread://"),
+    link.replace("https://", "http://"),
+    "Owner decisions: change approval process",
+    "Owner decisions: change [owner approval](https://example.com/decision)",
+    "Owner decisions: change (recorded 2026-12-11)",
+    "Owner decisions: drop old process (recorded 2026-2-09)",
+    "Owner decisions: drop old process (recorded 2026-02-29)",
+    "Owner decisions: drop old process (recorded 2026-02-30)",
+    "Owner decisions: drop old process (recorded 2026-04-31)",
+    "Owner decisions: drop old process (recorded 2026-13-01)",
+    `Owner decisions: none\n${link}`,
+  ]) {
+    const [failure] = await failuresFor(releaseDiff(true), body);
+    assert.match(failure, /Owner decisions:/, body);
+  }
+});
+
+test("a decision record ignores fenced and indented code", async () => {
+  for (const body of [
+    "```\nOwner decisions: none\n```",
+    "~~~markdown\nOwner decisions: none\n~~~",
+    "````\n```\nOwner decisions: none\n````",
+    "~~~\n```\nOwner decisions: none\n~~~",
+    "```\nOwner decisions: none",
+    "    Owner decisions: none",
+  ]) {
+    const [failure] = await failuresFor(releaseDiff(true), body);
+    assert.match(failure, /Owner decisions:/, body);
+  }
+});
+
+test("a decision record can appear alongside a fenced block", async () => {
+  const body = "  ~~~markdown\r\nOwner decisions: example\r\n  ~~~~\r\n   Owner decisions: none  ";
+  assert.deepEqual(await failuresFor(releaseDiff(true), body), []);
+});
