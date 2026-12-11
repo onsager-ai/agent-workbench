@@ -3,7 +3,13 @@ import {join} from 'node:path';
 import {parse, postprocess, preprocess} from 'micromark';
 import {decodeString} from 'micromark-util-decode-string';
 
-export const pageIds = ['overview', 'install', 'first-delegated-task', 'cli-reference'];
+export const docSections = [
+  {label: 'Getting started', items: ['overview', 'install', 'first-delegated-task', 'cli-reference']},
+  {label: 'Guides', items: ['worker-provider-setup', 'upgrade-rollback', 'troubleshooting']},
+  {label: 'Configuration', items: ['workers-config', 'repository-config', 'decide-config']},
+  {label: 'Reference', items: ['policy-hooks']},
+];
+export const pageIds = docSections.flatMap(({items}) => items);
 export const locales = ['en', 'zh'];
 
 export function markdownLinks(markdown) {

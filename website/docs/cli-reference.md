@@ -25,10 +25,10 @@ Use `awb --help` for the command list and `awb help COMMAND` for command-specifi
 | `awb ops thermal` | Shows thermal operations. `now` checks temperature, `gate` runs a command under thermal limits, `status` reports status, and `install` or `uninstall` manages the optional logger. |
 | `awb ops run-once JOB` | Runs a configured operation once on Linux with user systemd and a cgroup v2 CPU quota. |
 | `awb rules test` | Evaluates repository policy rules as a dry run. |
-| `awb decide` | Reads a JSON item or array on stdin and returns advisory choices as JSON. |
-| `awb escalate` | Prepares a decision or blocker for escalation. |
-| `awb share` | Transfers files using configured private object storage. |
-| `awb triage` | Reports local Claude prompt triage. |
+| [`awb decide`](./decide-config.md) | Reads a JSON item or array on stdin and returns advisory choices as JSON. |
+| `awb escalate` | Team feature for reporting a decision or blocker. |
+| `awb share` | Team feature for transferring files through configured private storage. |
+| `awb triage` | Team feature for reporting local Claude prompt triage. |
 | `awb version` or `awb --version` | Prints the launcher version. |
 
 Place `--home <path>` before the command to select a home directory. The npm launcher accepts `--skills-cmd <command>` for `setup`. An alternate-home update requires that option on the installed Workbench script (`workbench.mjs`).
