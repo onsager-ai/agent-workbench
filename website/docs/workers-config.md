@@ -5,6 +5,37 @@ description: Choose Worker models, set tier limits, and select a profile for eac
 
 Use `workers.yml` to choose the models AWB uses for delegated work and set the limits each Worker should run under.
 
+## Default tiers and when each is used {#default-tiers}
+
+The five built-in Claude tiers are `haiku`, `haiku-review`, `sonnet`, `sonnet-review`, and `opus`. The default `codex` profile adds `luna`, `sol`, and `terra`.
+
+| Tier | Model | Harness | Access | Typical use |
+| --- | --- | --- | --- | --- |
+| `luna` | `gpt-6-luna` | Codex | Write | L1 bounded implementation |
+| `haiku` | `claude-haiku-5-5` | Claude Code | Write | L1 bounded implementation in Claude Code |
+| `haiku-review` | `claude-haiku-5-5` | Claude Code | Read-only | L1 review of a small, focused change |
+| `sol` | `gpt-6.2-sol` | Codex | Write | L2 technical exploration, research, or architecture |
+| `sonnet` | `claude-sonnet-5-5` | Claude Code | Write | L2 technical exploration, research, or architecture in Claude Code |
+| `sonnet-review` | `claude-sonnet-5-5` | Claude Code | Read-only | L2 review of a complex change or design |
+| `opus` | `claude-opus-5-5` | Claude Code | Write | L3 work that needs the strongest model, with approval |
+| `terra` | `gpt-6.1-terra` | Codex | Write | Explicitly assigned bounded work |
+
+The `-review` tiers are read-only reviewers. Terra is opt-in and sits outside the ladder. The default `codex` ladder tries tiers in this order when no route is configured for the job kind.
+
+```yaml
+ladder:
+  - {level: L1, tiers: [luna, haiku, haiku-review]}
+  - {level: L2, tiers: [sol, sonnet, sonnet-review], start_for: [spike, research, architecture]}
+  - {level: L3, tiers: [opus], approval: required}
+```
+
+- Start at **L1** for a bounded, well-specified change.
+- Start at **L2** for a spike (a time-boxed technical investigation), research, or architecture work. The `start_for` list names the task kinds that can start at this level.
+- If a failed attempt or rework shows you need a more capable model, move up one level. Count automatic reworks across tiers after the initial attempt. At `policy.max_auto_rework` (default `2`), return the task to the Manager.
+- Get task-specific user approval before dispatching at **L3**. See [Worker approval](./policy-hooks.md#tool-checks) for how to cite it in the brief.
+
+Run `awb workers` from your workspace to see the effective profile, tiers, and ladder. Use `awb workers --cwd PATH` to inspect a different workspace.
+
 ## Where to put overrides {#files}
 
 AWB reads configuration in this order.
@@ -16,7 +47,7 @@ AWB reads configuration in this order.
 
 Mappings merge by key, lists replace whole lists, and setting a tier to `null` removes it from the resolved configuration. `policy.thread_limits` keeps the smaller cap when layers overlap. The personal skill's fragments combine only `policy.schedules`, `policy.manager_threads`, and `policy.manager_model_pairs` with that skill's base entries and reject duplicate identities.
 
-## Set up a workspace profile {#example}
+## Set up a custom workspace profile {#example}
 
 Save this partial override in your local `workers.yml`. Replace the example model with an exact ID available in your Codex client and the path with your workspace. This profile leaves the default routes in place elsewhere.
 
@@ -31,6 +62,7 @@ profiles:
         effort: medium
         timeout_s: 1800
     ladder:
+      # Tiers in this ladder that the profile does not define come from the built-in base.
       - {level: L1, tiers: [example-fast, haiku-review]}
       - {level: L2, tiers: [sonnet, sonnet-review], start_for: [spike, research, architecture]}
       - {level: L3, tiers: [opus], approval: required}
@@ -64,7 +96,7 @@ Check the selected profile and resolved tiers in the first command's JSON output
 
 `defaults` supplies `effort`, `timeout_s`, and `budget_usd` to every tier unless overridden. The harness determines which controls it can enforce. Use native permissions for isolation and check your provider's usage for actual charges.
 
-`ladder` is an ordered list of entries with a unique `level` and an ordered `tiers` list. Each tier can occur once. Optional `start_for` lists task kinds that may start at that level, and `approval: required` gates dispatch. The base uses Haiku at L1 for bounded work, Sonnet at L2 for spikes, research, and architecture, and Opus at L3 with approval. The `codex` profile adds Luna at L1 and Sol at L2. Terra is opt-in.
+`ladder` is an ordered list of entries with a unique `level` and an ordered `tiers` list. Each tier can occur once. Optional `start_for` lists task kinds that may start at that level, and `approval: required` gates dispatch.
 
 `routing` maps job kinds to ordered lists of configured tiers for Manager fallback. It guides tier selection. Ladder and approval checks still apply. Keep the model, route, effort, and access consistent for a tier name across profiles, or use distinct names.
 
@@ -83,8 +115,16 @@ Check the selected profile and resolved tiers in the first command's JSON output
 
 Context settings use the merged base policy because native settings apply across directories. Compaction shortens conversation history in the same session. Native context and request limits still apply.
 
-### Advanced team policy {#team-policy}
+## Advanced policy {#team-policy}
 
-`policy.manager_models`, `policy.manager_threads`, `policy.manager_model_pairs`, and `policy.observer_threads` govern narrowly scoped T3 capabilities. `policy.browser`, `policy.schedules`, `policy.one_shot_jobs`, and `policy.one_shot_thermal_hosts` configure team browser access, registered schedules, and host operations. Team messaging, prompt triage, and checkpoints also have base policy settings. Keep these settings in reviewed configuration for the team using them. [Advanced policy reference](https://github.com/onsager-ai/agent-workbench/blob/main/skills/orchestrate-harnesses/references/configuration.md)
+These settings are for teams using T3 with AWB's policy hooks. See [hook coverage](./policy-hooks.md#coverage) for installation and trust requirements.
+
+| Setting | What it controls |
+| --- | --- |
+| `policy.manager_models` | Exact T3 model IDs eligible for Manager thread creation with a task-specific approval citation. Defaults to an empty list. |
+| `policy.manager_threads`, `policy.manager_model_pairs` | Targets a Manager can configure. A model pair grants a configure-only exception for one exact `thread` and `model` combination. |
+| `policy.schedules` | Registers recurring tasks by `name`, `thread`, and exact `schedule`. An optional `task_id` identifies an existing task for supported updates or re-enabling. A supplied fresh-session flag must match the entry's `fresh_session`, which defaults to `false`. |
+| `policy.browser.profiles` | Maps dedicated browser profile IDs to their permitted HTTPS URL prefixes in `urls`. No dedicated profiles are enabled by default. |
+| `policy.one_shot_jobs`, `policy.one_shot_thermal_hosts` | Register exact foreground jobs for eligible Workers and identify hosts that must pass a thermal check before running them. |
 
 The machine-local file can declare typed `policy.rules` for validation and dry runs. See [repository policy](./repository-config.md) for precedence and runtime coverage.

@@ -5,6 +5,37 @@ description: 为 Worker 选择模型、设置档位限制，并按工作目录�
 
 通过 `workers.yml` 指定委派任务使用的模型，并给每个 Worker 档位设置运行限制。
 
+## 默认档位与适用场景 {#default-tiers}
+
+基础配置自带五个 Claude 档位，分别是 `haiku`、`haiku-review`、`sonnet`、`sonnet-review` 和 `opus`。默认启用的 `codex` 档案在此基础上加入 `luna`、`sol` 和 `terra`。
+
+| 档位 | 模型 | 客户端 | 权限 | 适用场景 |
+| --- | --- | --- | --- | --- |
+| `luna` | `gpt-6-luna` | Codex | 可写 | L1，范围明确的实现任务 |
+| `haiku` | `claude-haiku-5-5` | Claude Code | 可写 | L1，用 Claude Code 完成范围明确的实现任务 |
+| `haiku-review` | `claude-haiku-5-5` | Claude Code | 只读 | L1，审查范围明确的小改动 |
+| `sol` | `gpt-6.2-sol` | Codex | 可写 | L2，技术探索、研究或架构工作 |
+| `sonnet` | `claude-sonnet-5-5` | Claude Code | 可写 | L2，用 Claude Code 做技术探索、研究或架构工作 |
+| `sonnet-review` | `claude-sonnet-5-5` | Claude Code | 只读 | L2，审查复杂改动或设计方案 |
+| `opus` | `claude-opus-5-5` | Claude Code | 可写 | L3，经批准后处理需要最强模型的任务 |
+| `terra` | `gpt-6.1-terra` | Codex | 可写 | 显式指定的、范围明确的任务 |
+
+以 `-review` 结尾的档位用于只读审查。Terra 需要显式选择，不在默认阶梯里。任务类型没有配置专门的路由时，默认的 `codex` 档案按以下顺序选用档位。
+
+```yaml
+ladder:
+  - {level: L1, tiers: [luna, haiku, haiku-review]}
+  - {level: L2, tiers: [sol, sonnet, sonnet-review], start_for: [spike, research, architecture]}
+  - {level: L3, tiers: [opus], approval: required}
+```
+
+- 改动范围和要求都明确时，从 **L1** 开始。
+- 限时技术探索（spike）、研究和架构工作从 **L2** 开始。可以直接从这一级起步的任务类型列在 `start_for` 中。
+- 如果一次尝试或返工失败，且问题确实需要更强的模型，就升一级。从首次尝试之后开始累计自动返工次数，换档也继续累计。达到 `policy.max_auto_rework`（默认 `2`）后，把任务交回 Manager。
+- 使用 **L3** 前，必须取得用户对本次任务的批准。如何在任务说明里引用批准，见 [Worker 审批规则](./policy-hooks.md#tool-checks)。
+
+在工作目录运行 `awb workers`，即可查看实际生效的档案、档位和阶梯。要查看其他目录，运行 `awb workers --cwd PATH`。
+
 ## 配置文件与优先顺序 {#files}
 
 AWB 按以下顺序读取配置。
@@ -16,7 +47,7 @@ AWB 按以下顺序读取配置。
 
 映射按键合并，列表整组替换，把某个档位设为 `null` 会在解析时删除它。`policy.thread_limits` 在多层配置中取更小的上限。个人技能的配置片段只会追加 `policy.schedules`、`policy.manager_threads` 和 `policy.manager_model_pairs`，同一条目不能重复声明。
 
-## 为工作目录指定配置档案 {#example}
+## 为工作目录创建自定义档案 {#example}
 
 把下面的配置保存到本机 `workers.yml`。将示例模型换成 Codex 客户端实际可用的完整 ID，再把路径换成你的工作目录。其他目录仍走默认配置。
 
@@ -31,6 +62,7 @@ profiles:
         effort: medium
         timeout_s: 1800
     ladder:
+      # 阶梯中凡是本档案没有定义的档位，都来自内置基础配置。
       - {level: L1, tiers: [example-fast, haiku-review]}
       - {level: L2, tiers: [sonnet, sonnet-review], start_for: [spike, research, architecture]}
       - {level: L3, tiers: [opus], approval: required}
@@ -64,7 +96,7 @@ awb install
 
 `defaults` 为各档位提供 `effort`、`timeout_s` 和 `budget_usd`，档位可分别覆盖。实际能执行哪些限制取决于客户端。用客户端的原生权限实现隔离，实际费用以服务商用量为准。
 
-`ladder` 按顺序列出各级，每项包含唯一的 `level` 和有序的 `tiers`。同一档位只能出现一次。`start_for` 可指定哪些任务能从该级起步，`approval: required` 要求委派前取得批准。基础配置用 L1 Haiku 处理范围明确的任务，L2 Sonnet 处理技术探索、研究和架构工作，L3 Opus 需经批准。`codex` 档案在 L1 加入 Luna，在 L2 加入 Sol，Terra 需要显式选择。
+`ladder` 按顺序列出各级，每项包含唯一的 `level` 和有序的 `tiers`。同一档位只能出现一次。`start_for` 可指定哪些任务能从该级起步，`approval: required` 要求委派前取得批准。
 
 `routing` 按任务类型指定有序的备选档位，供 Manager 选择，仍受档位和审批规则约束。同名档位在不同档案中的模型、路由、推理强度和访问权限必须一致。有差异就使用不同的档位名。
 
@@ -83,8 +115,16 @@ awb install
 
 客户端设置跨目录生效，因此上下文采用合并后的基础策略。压缩会在原会话内缩短历史记录，请求长度和实际上下文容量仍由客户端和模型限制。
 
-### 团队策略进阶设置 {#team-policy}
+## 进阶策略 {#team-policy}
 
-`policy.manager_models`、`policy.manager_threads`、`policy.manager_model_pairs` 和 `policy.observer_threads` 控制特定范围内的 T3 能力。`policy.browser`、`policy.schedules`、`policy.one_shot_jobs` 和 `policy.one_shot_thermal_hosts` 用于团队浏览器访问、已登记的定时任务和主机操作。团队消息、提示词分流和进度记录也有各自的基础策略。启用这些功能时，请通过团队评审维护相关配置。[进阶策略参考](https://github.com/onsager-ai/agent-workbench/blob/main/skills/orchestrate-harnesses/references/configuration.md)
+这些设置适用于在 T3 中使用 AWB 策略钩子的团队。安装和信任要求见[钩子的适用范围](./policy-hooks.md#coverage)。
+
+| 字段 | 作用 |
+| --- | --- |
+| `policy.manager_models` | 列出 Manager 经本次任务批准后可用于创建 T3 会话的完整模型 ID。默认为空列表。 |
+| `policy.manager_threads`、`policy.manager_model_pairs` | 指定 Manager 可以配置的会话。模型配对只允许配置指定的 `thread` 和 `model` 组合。 |
+| `policy.schedules` | 按 `name`、`thread` 和完整的 `schedule` 登记周期任务。可通过 `task_id` 指定已有任务，以执行受支持的更新或重新启用操作。如果调用时指定了是否新开会话，必须和登记项的 `fresh_session` 一致，该字段默认为 `false`。 |
+| `policy.browser.profiles` | 为专用浏览器档案配置 `urls`，列出其可访问的 HTTPS 地址前缀。默认未启用任何专用档案。 |
+| `policy.one_shot_jobs`、`policy.one_shot_thermal_hosts` | 为符合条件的 Worker 登记可在前台执行的一次性任务，并指定执行前须通过温度检查的主机。 |
 
 本机文件也可以声明结构化的 `policy.rules`，用来校验和试算规则。规则优先级和生效范围见[仓库策略](./repository-config.md)。

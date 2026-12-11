@@ -11,7 +11,7 @@ description: 查看哪些操作受到限制、哪些委派需要批准，以及�
 | --- | --- |
 | 受保护分支 | 拦截可识别的 shell 命令，禁止检出本地 `main` 或 `master`、在其上提交，或推送这些分支。请用任务分支工作。 |
 | GitHub 轮询 | 拦截可识别的轮询形式，例如 GitHub CLI 的监听命令、含 `sleep` 的 `while` 或 `until` 循环，以及同时含 `sleep` 和 `gh` 的 `for` 循环。 |
-| Worker 模型和隔离 | 核对当前 [Worker 档位](./workers-config.md#tiers)、所选模型和隔离方式。T3 服务商档位使用配置中指定的服务商实例和完整模型 ID。只读 Worker 的文件编辑和可识别的 shell 写操作会被拦截。 |
+| Worker 模型和隔离 | 核对当前 [Worker 档位](./workers-config.md#default-tiers)、所选模型和隔离方式。T3 服务商档位使用配置中指定的服务商实例和完整模型 ID。只读 Worker 的文件编辑和可识别的 shell 写操作会被拦截。 |
 | 委派审批 | L3 及其他要求审批的档位需逐任务批准。被拒绝后，先取得批准，然后在任务说明中单独加一行 `L3 approval: <link to the approval>`。 |
 | Manager 工作限制 | 未取得直接工作批准的 Claude Manager 或已登记的 Codex Manager，每轮最多进行五次计入额度的调用。钩子也会拦截未经批准的直接编辑和可识别的写操作。请将实施工作委派给 Worker。 |
 | T3 会话查询 | 列表和读取受 `policy.thread_limits` 限制。列出会话时需提供 `settled: false` 或非空 `statuses`，大范围查询需要 `titleContains` 或 `statuses`，包含子代理时需要 `projectId`。读取会话需提供 `limit`。 |

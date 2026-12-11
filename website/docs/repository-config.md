@@ -51,4 +51,20 @@ Expect a `deny` decision. With `--show-origin`, AWB prints the location of the w
 
 ## Runtime coverage {#runtime}
 
-The typed rule command checks decisions. It grants no permissions and does not evaluate the repository retry limit. The installed hooks keep their current guards. In the separate demonstration path, a matching `demo-worker-dispatch` rule can log a `would-deny` observation for an otherwise allowed T3 delegation. For everyday Worker selection and rework limits, use [workers.yml](./workers-config.md). [Rule contract and rollout](https://github.com/onsager-ai/agent-workbench/blob/main/docs/v0.3-policy-contract.md)
+The typed dry run reports [rule decisions and effects](#rule-contract). It grants no permissions. The installed [policy hooks](./policy-hooks.md) still apply, and the repository retry limit uses its own resolver. For everyday Worker selection and rework limits, use [workers.yml](./workers-config.md).
+
+## Rule contract and rollout {#rule-contract}
+
+All conditions in a rule's `when` must match. A scalar checks equality, and a nonempty list checks whether the fact is one of its values. Each action accepts a defined set of facts and types. Validation rejects unknown fields or values, duplicate IDs, and empty condition maps or lists.
+
+The strictest matching decision wins. The default is `allow`, subject to the installed guards. The dry run reports the decision and its effect separately. It reports the effect as `unenforced` if missing facts could make the decision stricter or if a matching `ask` depends on reaching a human. Use `--show-origin` to see the file location and decisions overridden by each winning rule.
+
+### Try the dispatch demonstration {#dispatch-demo}
+
+In a test worktree, add `{id: demo-worker-dispatch, decide: deny}` under `rules` in `.awb.yml` and run the demo.
+
+```sh
+awb rules test --action worker.dispatch --fixture demo --repo .
+```
+
+The demo uses a built-in rule layer. For an otherwise allowed T3 delegation, a matching demo denial can write a `would-deny` record to the local AWB denial log while the existing hook decision still applies. `awb status` excludes these observations from enforcement denial counts.

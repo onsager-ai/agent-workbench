@@ -51,4 +51,20 @@ awb rules test --action schedule.write --repo . \
 
 ## 实际生效范围 {#runtime}
 
-结构化规则命令只试算决定，不授予权限，也不计算仓库重试上限。已安装的钩子仍执行现行检查。在单独的演示路径中，原本允许的 T3 委派如果命中 `demo-worker-dispatch` 的拒绝规则，可能写入一条 `would-deny` 观察记录。日常 Worker 选型和返工上限请在 [workers.yml](./workers-config.md) 中设置。[规则约定与上线方式](https://github.com/onsager-ai/agent-workbench/blob/main/docs/v0.3-policy-contract.md)
+试算命令会输出[规则决定和执行效果](#rule-contract)，不授予权限。已安装的[策略钩子](./policy-hooks.md)继续执行原有检查，仓库重试上限也仍由单独的逻辑计算。日常 Worker 选型和返工上限请在 [workers.yml](./workers-config.md) 中设置。
+
+## 规则如何匹配与生效 {#rule-contract}
+
+一条规则的 `when` 中所有条件都要满足才算命中。单个值要求相等，非空列表则要求实际值在列表里。每种操作都有自己接受的事实字段和类型。校验会拒绝未知字段或取值、重复 ID，以及空的条件映射或列表。
+
+多条规则命中时，以最严格的决定为准。默认决定为 `allow`，仍受已安装的钩子限制。试算会分别显示规则决定和执行效果。如果缺失的事实可能使决定更严格，或命中的 `ask` 需要向人发起确认，执行效果会标为 `unenforced`。用 `--show-origin` 可以查看每条胜出规则的文件位置，以及它覆盖的决定。
+
+### 试跑委派规则演示 {#dispatch-demo}
+
+在测试工作树中，把 `{id: demo-worker-dispatch, decide: deny}` 加到 `.awb.yml` 的 `rules` 下，再运行以下命令。
+
+```sh
+awb rules test --action worker.dispatch --fixture demo --repo .
+```
+
+演示使用内置的一组规则。原本允许的 T3 委派如果命中演示中的拒绝规则，AWB 可能会在本机拒绝日志中写入一条 `would-deny` 记录，钩子仍按原有决定执行。`awb status` 不会把这类观察记录计入实际拒绝次数。
