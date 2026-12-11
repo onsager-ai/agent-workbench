@@ -3,34 +3,52 @@ title: 为 awb decide 配置模型
 description: 指定用于选项评分的 System One 接口、模型和凭证。
 ---
 
-为 `awb decide` 指定服务商的 System One 接口和完整模型 ID，即可让模型对备选项打分。`workers.yml` 中的 [Worker 配置](./workers-config.md) 不影响这个命令。
+为 `awb decide` 指定服务商的 System One 接口和完整模型 ID，即可让模型对备选项打分。
 
-## 创建配置文件 {#config}
+## 配置接口和密钥 {#config}
 
-将配置保存为 `~/.config/agent-workbench/decide.json`。使用 `awb --home PATH decide` 时，从指定主目录下的同一相对路径读取。这个命令不读取 `XDG_CONFIG_HOME`。
+在[用户配置文件](./workers-config.md#files)中加入以下内容。默认路径为 `~/.awb/config.yml`。
 
-在 macOS 或 Linux 上，首次配置时可用以下命令创建目录和私有文件。
+```yaml
+version: 3
+decide:
+  endpoint: https://example-gateway.example/v1/systemone
+  model: example-decision-model
+  api_key_file: decide.key
+```
+
+- `endpoint` 是发送 System One POST 请求的完整 HTTP(S) 地址。远程服务请用 HTTPS。地址里不能带认证信息、查询参数或片段。
+- `model` 填该接口实际提供的完整模型 ID。
+- `api_key_file` 默认为与 `config.yml` 同目录的 `decide.key`。相对路径以配置目录为准，也可以填写绝对路径。
+
+把 Bearer 密钥单独写在密钥文件里，只写一行，内容不能为空。文件末尾可以有一个 LF 或 CRLF 换行。密钥不要写进 YAML，也不要提交到 Git。
+
+### macOS 和 Linux
+
+密钥必须是当前用户拥有的普通文件，权限必须为 `0600`。下面以默认路径为例，先创建文件，再用编辑器填入密钥。
 
 ```sh
-mkdir -p ~/.config/agent-workbench
-chmod 700 ~/.config/agent-workbench
-(umask 077; touch ~/.config/agent-workbench/decide.json)
-chmod 600 ~/.config/agent-workbench/decide.json
+mkdir -p ~/.awb
+(umask 077; touch ~/.awb/decide.key)
+chmod 600 ~/.awb/decide.key
 ```
 
-编辑文件，把下面的三个值全部换成服务商提供的配置。在 Windows 上，请将文件放在访问权限受限的用户目录中。
+### Windows
 
-```json
-{
-  "endpoint": "https://example-gateway.example/v1/systemone",
-  "model": "example-decision-model",
-  "api_key": "replace-with-your-private-key"
-}
+AWB 只检查密钥是不是普通文件。要让文件仅对所有者开放，请用自己的账号新建空文件，给该账号读写权限，再移除继承的权限。下面是在 PowerShell 中操作默认路径的示例。
+
+```powershell
+$awbKeyDir = Join-Path $env:USERPROFILE '.awb'
+New-Item -ItemType Directory -Path $awbKeyDir -Force | Out-Null
+$awbKey = Join-Path $awbKeyDir 'decide.key'
+New-Item -ItemType File -Path $awbKey
+$awbOwner = whoami
+icacls $awbKey /grant:r "${awbOwner}:(R,W)"
+icacls $awbKey /inheritance:r
+icacls $awbKey
 ```
 
-- `endpoint` 填写 System One POST 接口的完整 HTTP(S) URL。连接远程服务时使用 HTTPS。URL 中不能包含凭证、查询参数或片段。
-- `model` 填写该接口实际提供的完整模型名。
-- `api_key` 填写该接口的非空 Bearer 凭证。凭证只保存在私有文件中，勿提交到 Git。
+确认输出中只有自己的账号有访问权限，再用编辑器填入密钥。对于已有的文件，可用 `icacls $awbKey /remove:g "<账号>"` 删除授予其他账号的显式权限，然后再检查一遍。
 
 ## 请求一条决策建议 {#example}
 

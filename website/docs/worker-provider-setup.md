@@ -17,7 +17,7 @@ Choose a preset for your coding client and account, then confirm which models AW
 ## Apply and verify {#apply}
 
 1. Complete [AWB setup](./install.md) if this is your first install.
-2. Open the preset's raw YAML and save it as your [local workers.yml override](./workers-config.md#files). Save a copy of any existing override before replacing it.
+2. Open the preset's raw YAML and copy the Worker settings into your [user config.yml](./workers-config.md#files). Use `version: 3` in the user file and merge the preset by key to keep any existing settings you need.
 3. Run the commands below. Check the profile and model IDs in the output. Start a new coding session and [try a small delegation](./first-delegated-task.md) to verify the provider accepts the route.
 
 ```sh

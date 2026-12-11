@@ -20,11 +20,37 @@ With an npx setup, you can run `npx @onsager/awb@0.3.2 setup` again to fetch AWB
 
 If you already refreshed the skills yourself or changed a local Worker override, run `awb install` to apply the files on disk. Reopen your coding session and [review Codex hook trust](./troubleshooting.md#codex-trust) if needed.
 
+## Migrate older configuration {#config-migration}
+
+`awb install` and `awb update` migrate user-owned settings to [the user config directory](./workers-config.md#files), normally `~/.awb`. For the selected home, they look for these files.
+
+| Legacy source | What is imported |
+| --- | --- |
+| `~/.config/agent-workbench/workers.yml` | Worker settings. For the current home, an absolute `XDG_CONFIG_HOME` changes this source to `$XDG_CONFIG_HOME/agent-workbench/workers.yml`. |
+| `~/.config/agent-workbench/operator.json` | `personalSkill` becomes `personal_skill`. If the old file still has `thermalHosts`, move those values to `policy.one_shot_thermal_hosts` in the user YAML and remove the obsolete JSON field before retrying. |
+| `~/.config/agent-workbench/decide.json` | The endpoint and model go into `config.yml`. The key goes into `decide.key` for a new `decide` section. |
+
+On the first migration, AWB fills missing settings and accepts matching values. If settings differ, migration stops before writing the config or key and reports the two paths and the conflicting setting. Back up both files and reconcile the named value, or move the legacy file aside if the new file already has all the settings you want from that source. For a key conflict, check which credential you intend to use and make the retained source and the referenced key agree, or move the legacy decision file aside. Then rerun the command. The legacy files stay available for downgrade.
+
+AWB writes a new key before publishing the YAML. If interrupted after writing the key, the next run reuses it when its contents and file checks match. If the YAML already has a `decide` section and the referenced key is missing, restore the key at the reported path with the [required permissions](./decide-config.md#config), then rerun install or update. When legacy decision settings are still being imported, the restored key must match the legacy credential.
+
+After a successful import, AWB records completion in `~/.local/state/agent-workbench/config-v3-migrated` for the selected home. Future installs and updates skip the legacy files even if you remove settings from the YAML. Uninstall keeps `config.yml`, the key, and the completion record.
+
+### Migrate a team or repository config {#tracked-config}
+
+Team maintainers rename `workers.yml` to `config.yml` and `workers.d/` to `config.d/`, and change any supplied `version: 2` to `version: 3`. Setup reads the old team layout with a warning for one release. If both layouts contain config files, setup compares their merged settings, uses the new layout when they match, and reports a conflict when they differ. Keep the files and their fragments together in one layout. Repository maintainers follow the [repository transition steps](./repository-config.md#runtime).
+
 ## Recover an earlier configuration {#recover}
 
-For a bad Worker configuration change, restore your previous local `workers.yml` and run `awb install`. For a failed skill update, read the error and run `awb status --json` before retrying. Use [the reported status and paths](./troubleshooting.md#status) to find a missing file, invalid setting, or conflict.
+For a bad Worker configuration change, restore the previous Worker settings in your user `config.yml` and run `awb install`. For a failed skill update, read the error and run `awb status --json` before retrying. Use [the reported status and paths](./troubleshooting.md#status) to find a missing file, invalid setting, or conflict.
 
-`awb uninstall` rolls back AWB-managed setup and retains private edits and backups. Backups are historical snapshots. Recover individual settings from them after reviewing their contents. Installing an older npm launcher changes the launcher only. Skill revisions and managed configuration have their own update and apply steps.
+`awb uninstall` rolls back AWB-managed setup and retains private edits and backups. Backups are historical snapshots. Recover individual settings from them after reviewing their contents.
+
+## Downgrade to the legacy configuration format {#downgrade}
+
+1. Run `awb uninstall` with the new release while its skills are still installed. Keep `config.yml`, `decide.key` (or your configured key file), and the migration record.
+2. Restore any legacy files you moved. Use the default or absolute XDG legacy location listed [above](#config-migration) for `workers.yml` and the selected home's `~/.config/agent-workbench` for `operator.json` and `decide.json`. On POSIX set `decide.json` to mode `0600`. On Windows, give only the owning account access, using the [Windows key steps](./decide-config.md#config) for that file.
+3. Reinstall the older CLI and its matching skills. An npm version pin selects the launcher, so use the matching release or revision when installing the skills. Carry back any changes you made after migration that you still need. Team and repository maintainers can revert their file renames where the older release requires them.
 
 ## Remove AWB {#uninstall}
 

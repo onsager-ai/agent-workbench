@@ -20,11 +20,37 @@ awb status
 
 如果已经自行更新了技能，或刚修改本机的 Worker 配置，运行 `awb install` 应用磁盘上的文件。之后新开编码会话，必要时[检查 Codex 钩子的信任状态](./troubleshooting.md#codex-trust)。
 
+## 迁移旧版配置 {#config-migration}
+
+`awb install` 和 `awb update` 会将用户设置迁移到[用户配置目录](./workers-config.md#files)，默认为 `~/.awb`。命令会在所选主目录中查找以下旧文件。
+
+| 旧版文件 | 迁移内容 |
+| --- | --- |
+| `~/.config/agent-workbench/workers.yml` | Worker 设置。如果使用当前用户主目录，且 `XDG_CONFIG_HOME` 是绝对路径，则从 `$XDG_CONFIG_HOME/agent-workbench/workers.yml` 读取。 |
+| `~/.config/agent-workbench/operator.json` | 将 `personalSkill` 改为 `personal_skill`。如果旧文件中还有 `thermalHosts`，先把它的值移到用户 YAML 的 `policy.one_shot_thermal_hosts`，再删除旧 JSON 中的这个字段并重试。 |
+| `~/.config/agent-workbench/decide.json` | 接口和模型写入 `config.yml`。新建 `decide` 段时，密钥写入 `decide.key`。 |
+
+首次迁移时，AWB 会补齐缺少的设置，并接受两边相同的值。值不一致时会停止迁移，报出两个文件的路径和冲突字段，配置和密钥都不会写入。先备份两份文件，再把冲突的值改成一致。如果新文件已经包含这个旧文件里需要保留的所有设置，也可以把旧文件移到别处。密钥冲突时，先确认要用哪一个密钥，再让旧文件和新配置引用的密钥一致，也可以移走旧决策文件。处理完再重跑命令。保留旧文件，降级时还会用到。
+
+AWB 先写入新密钥，再发布 YAML。如果写完密钥后中断，重跑时只要内容一致且文件通过检查，就会复用该文件。如果 YAML 已有 `decide` 段，但引用的密钥丢了，请在报错路径恢复密钥，按[密钥配置说明](./decide-config.md#config)设置权限，再运行安装或更新命令。如果这次仍要导入旧决策配置，恢复的密钥必须和旧文件中的一致。
+
+导入成功后，AWB 会在所选主目录的 `~/.local/state/agent-workbench/config-v3-migrated` 中记录迁移完成。以后安装或更新会跳过旧文件，即使你从 YAML 中删掉某项设置，也不会重新导入。卸载会保留 `config.yml`、密钥和迁移记录。
+
+### 迁移团队或仓库配置 {#tracked-config}
+
+团队维护者负责将 `workers.yml` 改名为 `config.yml`，将 `workers.d/` 改名为 `config.d/`。文件中如有 `version: 2`，改为 `version: 3`。安装程序会继续读取旧布局一个版本，并打印警告。新旧布局都有配置文件时，安装程序会比较两边合并后的结果，一致则使用新布局，有差异则报冲突。主文件和片段请成套使用同一套命名。仓库维护者按[仓库配置迁移步骤](./repository-config.md#runtime)操作。
+
 ## 恢复之前的配置 {#recover}
 
-改坏了 Worker 配置时，恢复上一份本机 `workers.yml`，再运行 `awb install`。技能更新失败时，先读报错并运行 `awb status --json`，根据[输出中的状态和路径](./troubleshooting.md#status)找到缺失文件、无效设置或冲突，再重试。
+改坏了 Worker 配置时，在用户 `config.yml` 中恢复之前的 Worker 设置，再运行 `awb install`。技能更新失败时，先读报错并运行 `awb status --json`，根据[输出中的状态和路径](./troubleshooting.md#status)找到缺失文件、无效设置或冲突，再重试。
 
-`awb uninstall` 会回滚 AWB 托管的配置，保留个人修改和备份。备份是历史快照，查看内容后只恢复所需的设置。安装旧版 npm 包只会切换启动器版本，技能版本和托管配置需要分别更新和应用。
+`awb uninstall` 会回滚 AWB 托管的配置，保留个人修改和备份。备份是历史快照，查看内容后只恢复所需的设置。
+
+## 降级到使用旧配置的版本 {#downgrade}
+
+1. 趁新版技能还在，用新版运行 `awb uninstall`。保留 `config.yml`、`decide.key`（或你指定的密钥文件）和迁移记录。
+2. 如果移走过旧文件，先放回原处。`workers.yml` 使用[上面列出的默认路径或绝对 XDG 路径](#config-migration)，`operator.json` 和 `decide.json` 放回所选主目录下的 `~/.config/agent-workbench`。在 POSIX 系统上，将 `decide.json` 的权限设为 `0600`。在 Windows 上，参照[密钥配置中的 Windows 步骤](./decide-config.md#config)，只给文件所有者访问权限。
+3. 重新安装旧版 CLI 和配套技能。npm 版本号只固定启动器，安装技能时也要选对应的版本或提交。迁移后如果改过仍需保留的设置，把这些改动同步回旧文件。旧版本如果依赖团队或仓库的旧文件名，由相应维护者恢复。
 
 ## 卸载 AWB {#uninstall}
 

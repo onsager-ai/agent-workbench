@@ -3,34 +3,52 @@ title: Configure the model for awb decide
 description: Set the System One endpoint, model, and credentials used to score advisory choices.
 ---
 
-Configure `awb decide` with your provider's System One endpoint and exact model ID to score a list of choices. Your Worker settings in [workers.yml](./workers-config.md) are independent of this command.
+Configure `awb decide` with your provider's System One endpoint and exact model ID to score a list of choices.
 
-## Create the config file {#config}
+## Configure the endpoint and key {#config}
 
-Save `decide.json` at `~/.config/agent-workbench/decide.json`. The command uses this path under the selected home, including with `awb --home PATH decide`. It does not use `XDG_CONFIG_HOME`.
+Add this section to [your user config](./workers-config.md#files), normally `~/.awb/config.yml`.
 
-On macOS and Linux, create the directory and a private file if you're setting it up for the first time.
-
-```sh
-mkdir -p ~/.config/agent-workbench
-chmod 700 ~/.config/agent-workbench
-(umask 077; touch ~/.config/agent-workbench/decide.json)
-chmod 600 ~/.config/agent-workbench/decide.json
-```
-
-Edit the file and replace all three values with your provider's settings. On Windows, keep the file in a private user directory with restricted access.
-
-```json
-{
-  "endpoint": "https://example-gateway.example/v1/systemone",
-  "model": "example-decision-model",
-  "api_key": "replace-with-your-private-key"
-}
+```yaml
+version: 3
+decide:
+  endpoint: https://example-gateway.example/v1/systemone
+  model: example-decision-model
+  api_key_file: decide.key
 ```
 
 - `endpoint` is the full HTTP(S) URL for the System One POST. Use HTTPS for a remote provider. The URL cannot contain credentials, a query string, or a fragment.
-- `model` is the provider's exact model name. Use the ID served by this endpoint.
-- `api_key` is the nonempty bearer credential for that endpoint. Keep it in the private file and out of Git.
+- `model` is the exact model ID served by that endpoint.
+- `api_key_file` defaults to `decide.key` beside `config.yml`. Relative paths are resolved from the config directory. An absolute file path also works.
+
+Save the bearer key as one nonempty line in the key file. AWB accepts one trailing LF or CRLF. Keep the key out of YAML and Git.
+
+### macOS and Linux
+
+AWB requires a regular file owned by the current user with mode `0600`. For the default path, create the file before adding the key in an editor.
+
+```sh
+mkdir -p ~/.awb
+(umask 077; touch ~/.awb/decide.key)
+chmod 600 ~/.awb/decide.key
+```
+
+### Windows
+
+AWB checks that the key is a regular file. For owner-only access, create a new empty file as your own account, grant that account read and write access, and remove inherited permissions. In PowerShell, for the default path:
+
+```powershell
+$awbKeyDir = Join-Path $env:USERPROFILE '.awb'
+New-Item -ItemType Directory -Path $awbKeyDir -Force | Out-Null
+$awbKey = Join-Path $awbKeyDir 'decide.key'
+New-Item -ItemType File -Path $awbKey
+$awbOwner = whoami
+icacls $awbKey /grant:r "${awbOwner}:(R,W)"
+icacls $awbKey /inheritance:r
+icacls $awbKey
+```
+
+Verify that the displayed permissions grant access only to your account before adding the key in an editor. For an existing file, remove any other explicit grant with `icacls $awbKey /remove:g "<account>"` and check the permissions again.
 
 ## Request a decision {#example}
 

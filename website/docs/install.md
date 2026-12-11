@@ -70,6 +70,10 @@ This copies the skills. Run `awb install` later if you already have the launcher
 
 `@0.3.2` pins the npm launcher. Both `setup` and skills-only installation fetch skills from the GitHub repository’s default ref.
 
+## User configuration {#user-config}
+
+You can use the shipped defaults on a fresh install. For overrides, use [`~/.awb/config.yml`](./workers-config.md#files). If you're upgrading an existing installation, see [which configuration files AWB migrates](./upgrade-rollback.md#config-migration).
+
 ## Verify and review hook trust {#verify}
 
 ```sh
@@ -98,7 +102,7 @@ awb ops thermal uninstall
 </Step>
 <Step number={2} title="Roll back managed setup">
 
-This preserves your personal instructions and edits.
+This preserves your personal instructions, edits, user config and decision key.
 
 ```sh
 awb uninstall
