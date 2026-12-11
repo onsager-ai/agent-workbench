@@ -1,6 +1,14 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { inspect, warnLegacyConfig } from "./cli.mjs";
+import {
+  checkDecisionKey, decisionKeyPath, legacyConfigAvailable, normalizeDecisionKey,
+  readUserConfig, userConfigDirectory, validateDecisionEndpoint,
+} from "./config-source.mjs";
+
+export { validateDecisionEndpoint };
 
 const DEFAULT_OPTIONS = ["prune", "ignore", "reply", "prioritize"];
 
@@ -22,36 +30,52 @@ function validateItems(value) {
   });
 }
 
-export function validateDecisionEndpoint(value) {
-  let endpoint;
-  try { endpoint = new URL(value); } catch { throw new Error("decision config endpoint must be an absolute URL"); }
-  if (!/^https?:$/.test(endpoint.protocol) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
-    throw new Error("decision config endpoint must be an HTTP(S) URL without credentials, query, or fragment");
+export function readLegacyDecisionConfig(file, home) {
+  inspect(file, home);
+  warnLegacyConfig(file);
+  let descriptor;
+  try {
+    descriptor = fs.openSync(file, fs.constants.O_RDONLY | (process.platform === "win32" ? 0 : fs.constants.O_NONBLOCK));
+  } catch {
+    throw new Error(`${file}: could not open legacy decision config`);
   }
-  return endpoint.toString();
-}
-
-function readConfig(home) {
-  const file = path.join(home, ".config/agent-workbench/decide.json");
-  let stat;
   let config;
   try {
-    stat = fs.statSync(file);
-    config = JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch {
-    throw new Error(`cannot read decision config at ${file}`);
-  }
-  if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) {
-    throw new Error(`decision config must be private (chmod 600 ${file})`);
+    const stat = fs.fstatSync(descriptor);
+    if (!stat.isFile()) throw new Error(`${file}: legacy decision config must be a regular file`);
+    if (process.platform !== "win32" && (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0)) {
+      throw new Error(`${file}: legacy decision config must be owned by the current user and private (mode 0600)`);
+    }
+    try { config = JSON.parse(fs.readFileSync(descriptor, "utf8")); }
+    catch { throw new Error(`${file}: invalid legacy decision JSON`); }
+  } finally {
+    fs.closeSync(descriptor);
   }
   if (!config || typeof config !== "object" || Array.isArray(config) ||
       typeof config.endpoint !== "string" || typeof config.model !== "string" ||
-      typeof config.api_key !== "string" || !config.api_key) {
-    throw new Error("decision config requires endpoint, model, and api_key strings");
+      typeof config.api_key !== "string") {
+    throw new Error(`${file}: legacy decision config requires endpoint, model, and api_key strings`);
   }
-  const endpoint = validateDecisionEndpoint(config.endpoint);
-  if (!config.model.trim()) throw new Error("decision config model must be nonblank");
-  return { endpoint, model: config.model, apiKey: config.api_key };
+  let endpoint;
+  try { endpoint = validateDecisionEndpoint(config.endpoint); }
+  catch (error) { throw new Error(`${file}: ${error.message}`); }
+  if (!config.model.trim() || config.model.includes("\0")) throw new Error(`${file}: decision config model must be nonblank`);
+  return { endpoint, model: config.model, apiKey: normalizeDecisionKey(config.api_key, file) };
+}
+
+export function readDecisionConfig(selectedHome) {
+  const home = selectedHome ?? os.homedir();
+  const directory = userConfigDirectory(selectedHome);
+  const user = readUserConfig(directory, home);
+  const decide = user?.data.decide;
+  if (decide) {
+    if (!decide.endpoint || !decide.model) throw new Error(`${user.file}: decide requires endpoint and model`);
+    return { endpoint: decide.endpoint, model: decide.model,
+      apiKey: checkDecisionKey(decisionKeyPath(directory, decide), { read: true }) };
+  }
+  const legacy = path.join(home, ".config", "agent-workbench", "decide.json");
+  if (legacyConfigAvailable(home, legacy)) return readLegacyDecisionConfig(legacy, home);
+  throw new Error(`${path.join(directory, "config.yml")}: configure decide.endpoint and decide.model`);
 }
 
 function shuffled(items, draw = Math.random) {
@@ -124,14 +148,14 @@ export async function evaluateItem(item, config, { fetchImpl = fetch, draw = Mat
   };
 }
 
-export async function runDecide(home = process.env.HOME ?? ".", input = process.stdin, output = process.stdout, errorOutput = process.stderr) {
+export async function runDecide(home, input = process.stdin, output = process.stdout, errorOutput = process.stderr) {
   try {
     let raw = "";
     for await (const chunk of input) raw += chunk;
     let request;
     try { request = JSON.parse(raw); } catch { throw new Error("stdin must contain one JSON item or an array of items"); }
     const items = validateItems(request);
-    const config = readConfig(home);
+    const config = readDecisionConfig(home);
     const results = [];
     for (const item of items) results.push(await evaluateItem(item, config));
     output.write(JSON.stringify(results) + "\n");

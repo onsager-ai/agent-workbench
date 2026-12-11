@@ -212,13 +212,14 @@ test("install and status validate local rules while compiling distributed rules 
     "--facts", '{"senderRole":"worker"}', "--show-origin");
   assert.equal(dryRun.status, 0, dryRun.stderr);
   assert.match(dryRun.stdout, /Rule: local-schedule\r?\nRationale: Local schedule policy/);
-  assert.ok(dryRun.stdout.includes(`Origin: personal ${repo.override}:1:21`), dryRun.stdout);
+  const authored = path.join(repo.home, ".awb", "config.yml");
+  assert.ok(dryRun.stdout.includes(`Origin: personal ${authored}:`), dryRun.stdout);
 
   for (const [rules, issue] of [
-    [[{ ...localRule, id: "private-local-marker", decide: "invalid" }], /invalid Worker policy\.rules/],
+    [[{ ...localRule, id: "private-local-marker", decide: "invalid" }], /policy\.rules/],
     [[{ ...compiled.base.policy.rules[0], decide: "ask" }], /decision weaker than the upstream rule/],
   ]) {
-    fs.writeFileSync(repo.override, JSON.stringify({ policy: { rules } }));
+    fs.writeFileSync(authored, JSON.stringify({ version: 3, policy: { rules } }));
     const rejected = awb(repo.home, "install");
     assert.equal(rejected.status, 1);
     assert.match(rejected.stderr, issue);

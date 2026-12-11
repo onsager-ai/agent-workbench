@@ -1,3 +1,4 @@
+import { warnLegacyConfig } from "./cli.mjs";
 import { resolveRepositoryPolicy } from "./policy-resolver.mjs";
 import { loadRepositoryConfigV04, RepositoryConfigError } from "./repository-config.mjs";
 import { composeRules, evaluateRules, ruleEffect } from "./typed-rules.mjs";
@@ -75,6 +76,7 @@ function runSourceRulesTest(action, repositoryRoot, options, loadLayers) {
     throw new Error("--facts must contain a JSON object");
   }
   const repository = loadRepositoryConfigV04(repositoryRoot);
+  if (repository) warnLegacyConfig(repository.file);
   const { rules, provenance } = composeSourceRules(loadLayers(), repository?.config.rules);
   const result = evaluateRules(rules, action, facts);
   const { effect, reason } = ruleEffect(result);
