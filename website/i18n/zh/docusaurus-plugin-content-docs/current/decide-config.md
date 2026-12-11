@@ -9,6 +9,8 @@ description: 指定用于选项评分的 System One 接口、模型和凭证。
 
 在[用户配置文件](./workers-config.md#files)中加入以下内容。默认路径为 `~/.awb/config.yml`。
 
+如果配置了 `decide`，就必须同时填写 `endpoint` 和 `model`。
+
 ```yaml
 version: 3
 decide:
@@ -20,6 +22,8 @@ decide:
 - `endpoint` 是发送 System One POST 请求的完整 HTTP(S) 地址。远程服务请用 HTTPS。地址里不能带认证信息、查询参数或片段。
 - `model` 填该接口实际提供的完整模型 ID。
 - `api_key_file` 默认为与 `config.yml` 同目录的 `decide.key`。相对路径以配置目录为准，也可以填写绝对路径。
+
+如果你还在用旧版 `decide.json`，`awb decide` 会继续读取这个文件，直到你用 `awb install` 或 `awb update` 完成迁移，之后就会改读 `~/.awb/config.yml`。
 
 把 Bearer 密钥单独写在密钥文件里，只写一行，内容不能为空。文件末尾可以有一个 LF 或 CRLF 换行。密钥不要写进 YAML，也不要提交到 Git。
 

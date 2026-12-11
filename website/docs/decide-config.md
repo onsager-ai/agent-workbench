@@ -9,6 +9,8 @@ Configure `awb decide` with your provider's System One endpoint and exact model 
 
 Add this section to [your user config](./workers-config.md#files), normally `~/.awb/config.yml`.
 
+If you include a `decide` section, both `endpoint` and `model` are required.
+
 ```yaml
 version: 3
 decide:
@@ -20,6 +22,8 @@ decide:
 - `endpoint` is the full HTTP(S) URL for the System One POST. Use HTTPS for a remote provider. The URL cannot contain credentials, a query string, or a fragment.
 - `model` is the exact model ID served by that endpoint.
 - `api_key_file` defaults to `decide.key` beside `config.yml`. Relative paths are resolved from the config directory. An absolute file path also works.
+
+If you still use the legacy `decide.json`, `awb decide` reads it until `awb install` or `awb update` migrates the settings to `~/.awb/config.yml`, which `awb decide` then reads.
 
 Save the bearer key as one nonempty line in the key file. AWB accepts one trailing LF or CRLF. Keep the key out of YAML and Git.
 
