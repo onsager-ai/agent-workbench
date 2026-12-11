@@ -165,13 +165,17 @@ function sameConfigFile(first, second) {
   }
 }
 
+export function warnRepositoryDiscoveryTimeout(warn) {
+  warn("warning: Git discovery timed out. The repository layer was skipped.", { code: "timeout" });
+}
+
 /** Load and validate the worktree layer against the caller's resolved upstream policy. */
 export function loadRepositoryLayer(repositoryRoot, upstream, {
   warn = (message) => console.warn(message), allowSubdirectory = false, home,
 } = {}) {
   const root = resolveRepositoryRoot(repositoryRoot, { allowSubdirectory });
   if (root === null) {
-    warn("warning: Git discovery timed out. The repository layer was skipped.", { code: "timeout" });
+    warnRepositoryDiscoveryTimeout(warn);
     return null;
   }
   const file = path.join(root, ".awb", "config.yml");

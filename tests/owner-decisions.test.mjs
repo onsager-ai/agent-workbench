@@ -105,7 +105,11 @@ test("a decision record can appear alongside a fenced block", async () => {
 });
 
 test("a decision record ignores lines inside closed and unclosed HTML comments", async () => {
-  for (const body of ["<!--\nOwner decisions: none\n-->", "<!--\nOwner decisions: none"]) {
+  for (const body of [
+    "<!--\nOwner decisions: none\n-->",
+    "<!--\nOwner decisions: none",
+    "<!-- a --> <!-- b\nOwner decisions: none",
+  ]) {
     const [failure] = await failuresFor(releaseDiff(true), body);
     assert.match(failure, /Owner decisions:/, body);
   }
