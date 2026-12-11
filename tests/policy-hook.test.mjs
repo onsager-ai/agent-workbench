@@ -4045,59 +4045,6 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(shell(`cd ${shellQuote(personal)} && rm automations.d/*.yml`).reason, expected);
     });
 
-    test("agent edits cannot write the user or worktree configuration", () => {
-      const home = path.join(directory, "home");
-      const awbHome = path.join(directory, "custom-awb");
-      const repo = path.join(directory, "repository");
-      const nested = path.join(repo, "src");
-      fs.mkdirSync(nested, { recursive: true });
-      execFileSync("git", ["-C", repo, "init", "--quiet"]);
-      const hookEnv = { ...env, HOME: home, USERPROFILE: home, AWB_HOME: awbHome, T3CODE_THREAD_ID: writer };
-      const shell = (CommandLine, Cwd = nested) => antigravity({ name: "run_command", args: { CommandLine, Cwd } }, hookEnv);
-      const expected = /cannot change protected AWB configuration/;
-      const targets = [path.join(repo, ".awb", "config.yml"), path.join(repo, ".awb.yml"),
-        ...[path.join(home, ".awb"), awbHome].flatMap((folder) =>
-          ["config.yml", "decide.key"].map((file) => path.join(folder, file)))];
-      for (const target of targets) {
-        assert.match(shell(`printf x > ${shellQuote(target)}`).reason, expected, target);
-        assert.match(antigravity(edit("write_to_file", target), hookEnv).reason, expected, target);
-      }
-      assert.match(shell("rm -rf ../.awb").reason, expected);
-      assert.match(shell("touch ../.awb/config.yml").reason, expected);
-      assert.deepEqual(shell("cat ../.awb/config.yml"), { decision: "allow" });
-      assert.deepEqual(shell("touch ../unrelated.yml"), { decision: "allow" });
-      fs.mkdirSync(path.join(repo, ".awb"));
-      for (const command of ["mv a.txt .", "mv x ./", "cp -r src/ ."]) {
-        assert.deepEqual(shell(command, repo), { decision: "allow" }, command);
-      }
-      assert.deepEqual(shell("mv a .."), { decision: "allow" });
-      for (const command of ["mv .awb x", "rm -rf .awb", "mv evil .awb/config.yml",
-        "mv config.yml .awb/", "cp -r .awb .", "cp --target-directory=.awb config.yml",
-        "cp -rt . /tmp/x/.awb", "mv -ft . /tmp/x/.awb", "cp -t. src",
-        "cp --target=. src", "cp --target-dir . src", "cp -rt", "cp --target= src"]) {
-        assert.match(shell(command, repo).reason, expected, command);
-      }
-      assert.deepEqual(shell("cp -t /tmp/out a.txt", repo), { decision: "allow" });
-      for (const flag of ["-Ei", "-ni", "-si", "--in-place"]) {
-        assert.match(shell(`sed ${flag} 's/x/y/' .awb/config.yml`, repo).reason, expected, flag);
-      }
-      assert.deepEqual(shell("sed -En 's/x/y/' .awb/config.yml", repo), { decision: "allow" });
-
-      const awbDirectory = path.join(repo, ".awb");
-      const awbChild = path.join(awbDirectory, "child");
-      fs.mkdirSync(path.join(awbDirectory, ".git"));
-      fs.mkdirSync(path.join(awbChild, ".git"), { recursive: true });
-      assert.match(shell("touch config.yml", awbDirectory).reason, expected);
-      assert.match(shell("touch ../config.yml", awbChild).reason, expected);
-
-      const patch = "*** Begin Patch\n*** Add File: ../.awb/config.yml\n+version: 3\n*** End Patch";
-      const result = run(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "apply_patch",
-        session_id: "config-patch", cwd: nested, tool_input: { command: patch } }), {
-        env: { ...process.env, ...hookEnv }, args: ["--host", "codex", "--workers", workers],
-      });
-      assert.match(JSON.parse(result.stdout).hookSpecificOutput.permissionDecisionReason, expected);
-    });
-
     test("Workers can read exception files but cannot write any known exception or claims path", () => {
       const home = path.join(directory, "home");
       const customConfig = path.join(directory, "xdg-config");

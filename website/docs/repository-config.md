@@ -32,7 +32,7 @@ To migrate, set `version: 3`, move top-level `rules` under `policy`, and commit 
 
 Repository rules are observe-only. Dry runs report decisions. The dispatch hook records migration warnings, conflicts, and invalid configuration in the local policy log and can log a `would-deny` for the built-in demo rule. The existing policy hooks still govern tool calls. See [policy hooks](./policy-hooks.md).
 
-The hook blocks agent file tools and common shell commands from writing these repository files, the user `config.yml`, and the default `decide.key` beside it. This guard covers supported tool calls and provides no sandbox isolation. Custom `decide.api_key_file` paths fall outside the guard. Keep the key at the default path.
+Hook write protection for the new configuration paths is pending. This includes the worktree’s `.awb/config.yml` and the user’s `config.yml` and `decide.key` under `~/.awb` or `AWB_HOME`.
 
 ## Try a repository rule {#dry-run}
 

@@ -284,10 +284,11 @@ test("repository config must be a bounded regular file in the canonical Git work
   const child = path.join(repositoryRoot, "child");
   write(path.join(child, ".awb", "config.yml"), "version: 1\n");
   write(path.join(path.dirname(repositoryRoot), ".awb", "config.yml"), "version: 1\n");
-  write(path.join(repositoryRoot, ".awb.yml"), "version: 1\npolicy: {max_auto_rework: 0}\n");
   assert.equal(load({ cwd: child }).effective.policy.max_auto_rework, 2);
   assert.throws(() => load({ repositoryRoot: child }), /canonical Git worktree root/);
   assert.throws(() => load({ repositoryRoot: home }), /must name a Git worktree/);
+  write(path.join(repositoryRoot, ".awb.yml"), "version: 1\npolicy: {max_auto_rework: 0}\n");
+  assert.equal(load().effective.policy.max_auto_rework, 0);
   write(repository, "version: 3\n#" + "a".repeat(64 * 1024));
   assert.throws(() => load(), /exceeds 64 KiB/);
   fs.rmSync(repository);

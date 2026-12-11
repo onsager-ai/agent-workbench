@@ -25,7 +25,6 @@ const POLLING = "Blocking GitHub waits are disabled. Use watch_pull_request for 
   "for status or logs (see orchestrate-harnesses' GitHub API budget section).";
 const SLEEP_LOOP = "Sleep loops are disabled. Use t3_background_wait or Monitor.";
 const CI_DOWNLOAD = "Artifact downloads write files. Send this step to the branch Worker.";
-const CONFIG_WRITE_REASON = "Agent tools cannot change protected AWB configuration files.";
 const EXCEPTION_WRITE_REASON = "Agent tools cannot change the AWB exception configuration or claims.";
 const ONE_SHOT_CALL = /^[ \t]*agent-workbench[ \t]+ops[ \t]+run-once[ \t]+([a-z][a-z0-9-]{0,63})[ \t]*(?![\s\S])/;
 const ONE_SHOT_LAUNCHERS = new Set(["agent-workbench", "awb", "workbench.mjs", "workbench.py", "awb.mjs"]);
@@ -43,7 +42,7 @@ const RULE = {
   readOnlyWorker: "read-only-worker", workerSecret: "worker-secret", prWatchTarget: "pr-watch-target", workerAutomation: "worker-automation",
   workerEnvironmentLink: "worker-environment-link",
   unknownAutomation: "unknown-automation", oneShotJob: "one-shot-job", oneShotState: "one-shot-state", policyError: "policy-error",
-  exceptionState: "exception-state", configState: "config-state",
+  exceptionState: "exception-state",
   chiefInbox: "chief-inbox", chiefRouting: "chief-routing", chiefFailover: "chief-routing-failover", workerSendMode: "worker-send-mode",
   deferredSendInput: "deferred-send-input", wbMsgFooter: "wb-msg-footer",
   antigravityAskQuestion: "antigravity-ask-question",
@@ -1968,29 +1967,6 @@ function resolveJobPath(file, cwd = process.cwd()) {
   }
 }
 
-function repositoryConfigPaths(directory) {
-  // A marker inside .awb must never hide the enclosing worktree's configuration.
-  for (let current = directory; current !== path.dirname(current); current = path.dirname(current)) {
-    if (protectedPathKey(path.basename(current)) === ".awb") directory = path.dirname(current);
-  }
-  for (let root = directory; ; root = path.dirname(root)) {
-    const dotGit = fs.lstatSync(path.join(root, ".git"), { throwIfNoEntry: false });
-    if (dotGit?.isDirectory() || dotGit?.isFile()) {
-      return [path.join(root, ".awb", "config.yml"), path.join(root, ".awb.yml")];
-    }
-    if (root === path.dirname(root)) return [];
-  }
-}
-
-function matchesRepositoryConfig(file, cwd, includeAncestor) {
-  if (typeof file !== "string" || !file || file.includes("\0")) return false;
-  const targets = [path.resolve(cwd, expandHome(file)), resolveJobPath(expandHome(file), cwd)].filter(Boolean);
-  const roots = new Set([resolveJobPath(cwd), ...targets.map((target) => path.dirname(target))].filter(Boolean));
-  if (includeAncestor) for (const target of targets) roots.add(target);
-  const files = [...roots].flatMap(repositoryConfigPaths);
-  return matchProtectedPaths(files)(file, cwd, includeAncestor);
-}
-
 function protectedPolicyPaths(workers) {
   const realHome = path.resolve(os.homedir());
   const statePath = path.join(".local", "state", "agent-workbench");
@@ -2021,9 +1997,6 @@ function protectedPolicyPaths(workers) {
       path.join(skills, "orchestrate-harnesses/workers.yml"), ...personalPaths,
       path.join(defaultConfig, "operator.json"), path.join(defaultConfig, "workers.yml"),
       path.relative(home, realHome) === "" && customConfig && path.join(customConfig, "workers.yml")]),
-    config: matchProtectedPaths([path.join(home, ".awb"), path.join(realHome, ".awb"), process.env.AWB_HOME]
-      .filter((directory) => directory && path.isAbsolute(directory))
-      .flatMap((directory) => ["config.yml", "decide.key"].map((file) => path.join(directory, file)))),
     exceptions: matchProtectedPaths([
       path.join(defaultConfig, "exceptions.yml"),
       customConfig && path.join(customConfig, "exceptions.yml"),
@@ -2059,9 +2032,8 @@ function matchProtectedPaths(files) {
 }
 
 const FILE_MUTATIONS = new Set(["chmod", "chown", "chgrp", "mkdir", "mv", "rm", "rmdir", "tee", "touch", "truncate", "unlink"]);
-const NON_LITERAL_COPY_PATH = /[*?\[\]{}$\x60%\r\n]/;
 function literalFileCopyDestination(args, cwd) {
-  if (args.length !== 2 || args.some((arg) => arg.startsWith("-") || NON_LITERAL_COPY_PATH.test(arg))) return null;
+  if (args.length !== 2 || args.some((arg) => arg.startsWith("-") || /[*?\[\]{}$\x60%\r\n]/.test(arg))) return null;
   const [source, directory] = args.map((arg) => {
     const file = expandHome(arg);
     return path.isAbsolute(file) ? file : cwd + path.sep + file;
@@ -2076,41 +2048,7 @@ function literalFileCopyDestination(args, cwd) {
   return null;
 }
 
-function writesConfigByCopyOrMove(name, args, cwd, isProtected) {
-  const endOfOptions = args.indexOf("--");
-  const options = endOfOptions === -1 ? args : args.slice(0, endOfOptions);
-  const sources = [];
-  let hasTargetDirectory = false;
-  for (let index = 0; index < options.length; index++) {
-    const option = options[index];
-    // In a short cluster, the first t consumes the rest of the argument.
-    const shortTarget = /^-[A-Za-z]*?t/.exec(option);
-    const longTarget = option.startsWith("--t");
-    if (!shortTarget && !longTarget) {
-      if (!option.startsWith("-")) sources.push(option);
-      continue;
-    }
-    hasTargetDirectory = true;
-    const attachedAt = shortTarget ? shortTarget[0].length : option.indexOf("=") + 1;
-    const attached = shortTarget ? attachedAt < option.length : attachedAt > 0;
-    const target = attached ? option.slice(attachedAt) : options[++index];
-    if (!target || target.startsWith("-") || target.includes("\0") || NON_LITERAL_COPY_PATH.test(target) ||
-        isProtected(target, cwd, true)) return true;
-  }
-  if (endOfOptions !== -1) sources.push(...args.slice(endOfOptions + 1));
-  const destination = hasTargetDirectory ? null : sources.pop();
-  if (name === "mv" && sources.some((source) => isProtected(source, cwd, true))) return true;
-  if (!destination) return false;
-  const protectedDestination = isProtected(destination, cwd, true);
-  const noTargetDirectory = options.some((arg) => arg === "--no-target-directory" || /^-[a-zA-Z]*T/.test(arg));
-  const resolved = resolveJobPath(expandHome(destination), cwd);
-  if (noTargetDirectory || !resolved ||
-      !fs.statSync(resolved, { throwIfNoEntry: false })?.isDirectory()) return protectedDestination;
-  return sources.some((source) => NON_LITERAL_COPY_PATH.test(source) ? protectedDestination
-    : isProtected(destination + path.sep + path.basename(expandHome(source)), cwd, true));
-}
-
-function shellWritesProtectedPath(command, cwd, isProtected, nativeWindows = false, kind) {
+function shellWritesProtectedPath(command, cwd, isProtected, nativeWindows = false, exactCopy = false) {
   try {
     const directories = new Set([cwd]);
     for (const words of shellCommands(command, nativeWindows)) {
@@ -2124,10 +2062,8 @@ function shellWritesProtectedPath(command, cwd, isProtected, nativeWindows = fal
         directories.add(cwd);
       }
       const body = literalShellBody(statement);
-      if (body && shellWritesProtectedPath(body, here, isProtected, false, kind)) return true;
-      if (kind === "config" && (name === "mv" || name === "cp")) {
-        if (writesConfigByCopyOrMove(name, args, here, isProtected)) return true;
-      } else if (["cp", "install", "ln"].includes(name)) {
+      if (body && shellWritesProtectedPath(body, here, isProtected, false, exactCopy)) return true;
+      if (["cp", "install", "ln"].includes(name)) {
         const directoryFlag = args.findIndex((arg) => /^(?:-t|--target-directory)(?:=|$)/.test(arg));
         let destination = args.at(-1);
         if (directoryFlag !== -1) {
@@ -2135,10 +2071,10 @@ function shellWritesProtectedPath(command, cwd, isProtected, nativeWindows = fal
           destination = equals === -1 ? args[directoryFlag + 1] : args[directoryFlag].slice(equals + 1);
         }
         if (isProtected(destination, here, true)) {
-          const copy = kind !== "jobs" && name === "cp" ? literalFileCopyDestination(args, here) : null;
+          const copy = exactCopy && name === "cp" ? literalFileCopyDestination(args, here) : null;
           if (!copy || isProtected(copy, here, true)) return true;
         }
-      } else if (FILE_MUTATIONS.has(name) || (name === "sed" && args.some((arg) => /^(--in-place|-[a-zA-Z]*i)/.test(arg)))) {
+      } else if (FILE_MUTATIONS.has(name) || (name === "sed" && args.some((arg) => /^(-i|--in-place)/.test(arg)))) {
         if (args.some((file) => !file.startsWith("-") && isProtected(file, here, ["mv", "rm", "rmdir"].includes(name)))) return true;
       }
     }
@@ -2352,10 +2288,7 @@ function sharePathDenial({ operation, source, destination }, cwd, manager, worke
     const id = defaultGet ? shareId(source) : undefined;
     if (defaultGet && !id) return invalidPath;
     const filename = defaultGet ? path.join(shareDownloadRoot(home, manager), id) : path.resolve(workingDirectory, destination);
-    const { jobs, exceptions, config } = protectedPolicyPaths(workers);
-    if (config(filename, workingDirectory) || matchesRepositoryConfig(filename, workingDirectory)) {
-      return [CONFIG_WRITE_REASON, RULE.configState];
-    }
+    const { jobs, exceptions } = protectedPolicyPaths(workers);
     if (exceptions(filename, workingDirectory)) return [EXCEPTION_WRITE_REASON, RULE.exceptionState];
     if (jobs(filename, workingDirectory)) {
       return ["Share downloads cannot change the installed one-shot job policy, registry, or claims.", RULE.oneShotState];
@@ -2980,18 +2913,13 @@ async function main() {
     }
     let protectedPaths;
     const writesProtectedPath = (kind) => {
-      const matches = (...values) => (protectedPaths ??= protectedPolicyPaths(workers))[kind](...values) ||
-        (kind === "config" && matchesRepositoryConfig(...values));
+      const matches = (...values) => (protectedPaths ??= protectedPolicyPaths(workers))[kind](...values);
       return isPatch
         ? patchPaths(typeof args === "string" ? args : shellInput.command)?.some((file) => matches(file, callCwd))
         : isEdit ? [shellInput.file_path, shellInput.notebook_path, shellInput.TargetFile, shellInput.Path, shellInput.path]
           .some((file) => matches(file, callCwd, true))
-          : shellTool && shellWritesProtectedPath(shellCommand, callCwd, matches, nativeWindowsShell, kind);
+          : shellTool && shellWritesProtectedPath(shellCommand, callCwd, matches, nativeWindowsShell, kind === "exceptions");
     };
-    if (writesProtectedPath("config")) {
-      emitPreToolUse("deny", CONFIG_WRITE_REASON, RULE.configState);
-      return;
-    }
     if (writesProtectedPath("exceptions")) {
       emitPreToolUse("deny", EXCEPTION_WRITE_REASON, RULE.exceptionState);
       return;

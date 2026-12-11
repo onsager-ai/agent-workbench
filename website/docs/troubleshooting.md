@@ -41,7 +41,7 @@ Open `/hooks` in Codex and approve the intended entries yourself, or run `awb tr
 
 The rule dry run and dispatch observation hook read `.awb/config.yml` at the Git worktree root. During the one-release transition, AWB warns when using `.awb.yml` by itself or when both files contain equivalent settings. Different settings are a conflict and AWB rejects the repository layer. Reconcile the settings in `.awb/config.yml` and remove the legacy file in a repository commit. See the [repository migration steps](./repository-config.md#runtime).
 
-The dry run prints detailed diagnostics in the terminal. The hook records `repository-warning` events in the local denial log with a code and the configuration file's basename when available. The codes are `legacy-only`, `equivalent`, `conflict`, and `invalid`. These events leave tool decisions and the denial count unchanged.
+The dry run prints detailed diagnostics in the terminal. The hook records `repository-warning` events in the local denial log with a code and the configuration file's basename when available. The codes are `legacy-only`, `equivalent`, `conflict`, `invalid`, and `timeout`. If Git takes more than two seconds to locate the worktree root, `awb rules test` reports that it skipped the repository layer. Hook warnings do not affect tool decisions or count as denials.
 
 ## Resolve a denial {#denials}
 

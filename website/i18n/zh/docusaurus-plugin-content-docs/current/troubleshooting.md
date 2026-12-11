@@ -41,7 +41,7 @@ Codex CLI 0.141 及以上版本可以运行 AWB 钩子。默认 Codex 配置目�
 
 规则试算和记录委派观察结果的钩子都读取 Git 工作树根目录下的 `.awb/config.yml`。在一个版本的过渡期内，如果只有旧文件 `.awb.yml`，或者两个文件的设置一致，AWB 都会发出警告。设置不同就视为冲突，AWB 会拒绝加载这一层仓库配置。请在 `.awb/config.yml` 中保留正确的设置，并提交删除旧文件的变更。具体步骤见[仓库配置迁移](./repository-config.md#runtime)。
 
-试算会在终端输出详细的诊断信息。钩子会在本地拒绝日志中写入 `repository-warning` 事件，其中包含警告代码，以及能确定时的配置文件名。警告代码有 `legacy-only`、`equivalent`、`conflict` 和 `invalid`。这类事件不会改变工具调用的决定，也不会计入拒绝次数。
+试算会在终端输出详细的诊断信息。钩子会在本地拒绝日志中写入 `repository-warning` 事件，其中包含警告代码，以及能确定时的配置文件名。警告代码有 `legacy-only`、`equivalent`、`conflict`、`invalid` 和 `timeout`。如果 Git 在两秒内未能找到工作树根目录，`awb rules test` 会提示已跳过仓库配置层。钩子警告不影响工具调用的决定，也不会计入拒绝次数。
 
 ## 处理常见拒绝 {#denials}
 
