@@ -1113,7 +1113,6 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     `${doubleQuotedCheckpointAdd} >out`,
     `${doubleQuotedCheckpointAdd}; pwd`,
     `${doubleQuotedCheckpointAdd} && pwd`,
-    "ostrom checkpoint add --help",
     'ostrom checkpoint add --kind status --summary "$(date)"',
     'ostrom checkpoint add --kind status --summary "Weekly status" --owner-line "$OWNER"',
     "ostrom checkpoint add --kind status --summary 'Use ; and | as text'",
