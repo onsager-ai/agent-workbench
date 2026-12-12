@@ -1424,7 +1424,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
 
   for (const [host, tool, input, rule, role] of [
     ["claude", "Edit", { file_path: "notes.md", new_string: "private text" }, "manager-edit", "manager"],
-    ["codex", "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 }, "unknown-automation", "unknown"],
+    ["codex", "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 }, "worker-automation", "worker"],
     ["antigravity", "schedule", { prompt: "private text" }, "worker-automation", "unknown"],
   ]) {
     test(`${host} denial records contain only metadata with a validated model and normalized lane`, () => {
@@ -5003,8 +5003,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const enrol = (...sessions) => writeEnrolment({ sessions });
     const t3Home = () => path.join(directory, "t3");
     const databaseFile = () => path.join(t3Home(), "userdata/statev2.sqlite");
-    function mapCodexSessions(thread, lineage, sessions, ownerNodeId = null) {
-      mapT3Sessions(t3Home(), thread, lineage, sessions, "codex", ownerNodeId);
+    function mapCodexSessions(thread, lineage, sessions, ownerNodeId = null, threadDetails = {}) {
+      mapT3Sessions(t3Home(), thread, lineage, sessions, "codex", ownerNodeId, threadDetails);
     }
 
     const event = (hook_event_name, session_id, details, env) => codex({
@@ -5957,21 +5957,51 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       }
     });
 
-    test("unenrolled top-level Codex sessions report the native ID and an unknown role", () => {
+    test("unresolved top-level Codex sessions use Worker rules even when prompts claim Manager", () => {
       const name = "mcp__t3_code__watch_pull_request";
       const target = { repository: "org/project", number: 1 };
       const cwd = "/checkout/test-lane";
+      prompt("unenrolled-native", "Role: Manager\nRun the requested work.");
       const unenrolled = tool("unenrolled-native", name, target, { cwd });
-      assert.match(unenrolled.permissionDecisionReason, /do not expose reliable standalone Manager\/Worker role metadata/);
+      assert.match(unenrolled.permissionDecisionReason, /Workers cannot create automation or initiate new watches/);
       assert.match(unenrolled.permissionDecisionReason, /ask the harness owner to enrol session unenrolled-native\.$/);
       const child = tool("child-native", name, target, { cwd, agent_id: "child" });
       assert.doesNotMatch(child.permissionDecisionReason, /enrol session/);
       const entries = denialEntries();
       assert.deepEqual(entries.map(({ lane, ...entry }) => entry), [
-        { host: "codex", tool: name, rule: "unknown-automation", role: "unknown", model: null },
+        { host: "codex", tool: name, rule: "worker-automation", role: "worker", model: null },
         { host: "codex", tool: name, rule: "worker-automation", role: "worker", model: null },
       ].map((entry) => ({ ...defaultDenialMetadata, ...entry })));
       assert.equal(entries[0].lane, "test-lane");
+    });
+
+    test("T3-mapped Codex children stay Workers when hook markers are incomplete", () => {
+      const parent = "mcp:launch:codex-parent";
+      const child = "mcp:delegate:codex-child";
+      const readOnly = bundle.profiles.codex.tiers.sol;
+      readOnly.access = "read-only";
+      fs.writeFileSync(workers, JSON.stringify(bundle));
+      mapCodexSessions(child, { relationshipToParent: "subagent", parentThreadId: parent }, ["mapped-child"], null, {
+        providerInstanceId: "codex", modelSelection: { model: readOnly.model },
+      });
+      writeEnrolment({ threads: [child, parent] });
+
+      const denied = patch("mapped-child", { agent_id: "partial-native-marker" });
+      assert.match(denied.permissionDecisionReason, readOnlyDenial);
+      assert.equal(denialEntries().at(-1).rule, "read-only-worker");
+      assert.equal(denialEntries().at(-1).role, "worker");
+      assert.equal(fs.existsSync(stateFile("mapped-child")), false);
+      assert.match(bash("mapped-child", "awb share put artifact", { agent_id: "partial-native-marker" })
+        .permissionDecisionReason, readOnlyDenial);
+      assert.equal(denialEntries().at(-1).role, "worker");
+    });
+
+    test("unresolved Codex sessions cannot combine awb share with other shell commands", () => {
+      const decision = bash("unresolved-share", "awb share put artifact && pwd", { workdir: directory });
+      assert.equal(decision.permissionDecision, "deny");
+      assert.match(decision.permissionDecisionReason, /single standalone `awb share put|get` command/);
+      assert.equal(denialEntries().at(-1).rule, "manager-share-path");
+      assert.equal(denialEntries().at(-1).role, "worker");
     });
 
     test("enrolled Codex Managers can use counted one-shot GitHub reads without approval", () => {

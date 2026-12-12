@@ -1763,14 +1763,16 @@ async function readOnlyWorker(workers, event, agy, agyManager, workerThread) {
     return !tier || tier.access === "read-only";
   }
   if (event.agent_type != null || event.agent_id != null) {
-    if (typeof event.agent_type !== "string") return false;
-    try {
-      const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
-      const tier = config.tiers[event.agent_type];
-      return !tier?.provider && tier?.access === "read-only";
-    } catch {
-      return false;
+    if (typeof event.agent_type === "string") {
+      try {
+        const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
+        const tier = config.tiers[event.agent_type];
+        if (tier) return !tier.provider && tier.access === "read-only";
+      } catch {
+        return false;
+      }
     }
+    if (!workerThread) return false;
   }
   const row = workerThread ?? await t3Thread(process.env.T3CODE_THREAD_ID?.trim());
   return t3WorkerTier(workers, event, row)?.access === "read-only";
@@ -2671,11 +2673,14 @@ async function main() {
     const sessions = enrolment?.sessions;
     const threads = enrolment?.threads;
     const sessionEnrolled = Array.isArray(sessions) && sessions.every(isSessionId) && sessions.includes(event.session_id);
-    const codexThread = codexTopLevel ? await t3Thread(event.session_id, { sessionDriver: "codex" }) : undefined;
+    // Resolve T3 lineage for every Codex session. Hook marker fields are incomplete on some
+    // delegated calls, while T3's native session mapping provides the trusted parent relation.
+    const codexThread = codex && isSessionId(event.session_id)
+      ? await t3Thread(event.session_id, { sessionDriver: "codex" }) : undefined;
     logModel ??= codexThread?.model;
     const codexWorker = codexThread?.relationship === "subagent";
     const workerThread = agyThread ?? (codexWorker ? codexThread : undefined);
-    const threadEnrolled = topLevelT3Thread(codexThread) && Array.isArray(threads) && threads.every(isT3ThreadId) &&
+    const threadEnrolled = codexTopLevel && topLevelT3Thread(codexThread) && Array.isArray(threads) && threads.every(isT3ThreadId) &&
       threads.includes(codexThread.threadId);
     const codexManager = !codexWorker && (sessionEnrolled || threadEnrolled);
     if (codexTopLevel && !codexManager && (!codexThread || topLevelT3Thread(codexThread))) {
@@ -2754,8 +2759,10 @@ async function main() {
         return;
       }
     }
+    // Only enrolled top-level sessions receive Manager rules. Unknown Codex identity therefore
+    // takes the Worker path; prompt text and partial native role markers cannot grant Manager status.
     const workerContext = (agy && !agyManager) || codexWorker || managerState.worker ||
-      Boolean(event.agent_id) || (codex && event.agent_type != null);
+      Boolean(event.agent_id) || (codex && (event.agent_type != null || !codexManager));
     if (!agy) role = workerContext ? "worker" : mainLoop ? "manager" : "unknown";
     const observationTool = typeof tool === "string" ? tool.replaceAll("-", "_") : "";
     const observationDenial = threadObservationDenial(observationTool, args, workers, event);
