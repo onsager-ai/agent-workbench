@@ -6549,6 +6549,24 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       for (const sendWorker of workers) assertWorkerSendModes(sendWorker, sendParent);
     });
 
+    test("ambiguous Codex mapping still resolves ambient delegated parent for Worker send mode", () => {
+      const { T3CODE_HOME } = t3Env();
+      mapCodexSessions("ambiguous-thread-a", { relationshipToParent: null }, ["ambiguous-native"]);
+      mapCodexSessions("ambiguous-thread-b", { relationshipToParent: null }, ["ambiguous-native"]);
+      mapT3Sessions(T3CODE_HOME, "ambient-child", {
+        relationshipToParent: "subagent", parentThreadId: sendParent,
+      }, [], "codex");
+      const send = (mode) => event("PreToolUse", "ambiguous-native", {
+        tool_name: "mcp__t3_code_direct__t3_thread_send",
+        tool_input: sendInput(sendParent, mode),
+      }, { T3CODE_HOME, T3CODE_THREAD_ID: "ambient-child" });
+
+      for (const mode of [undefined, "auto", "steer"]) {
+        assert.match(send(mode).permissionDecisionReason, /must use mode: "queue"/);
+      }
+      assert.equal(send("queue")?.updatedInput?.mode, "queue");
+    });
+
     test("Codex browsers require a current enrolled non-Worker Manager turn", () => {
       configureBrowser();
       enrol("personal", "bot", "browser-worker");

@@ -3122,9 +3122,10 @@ async function main() {
       const identity = t3Identity();
       const parsed = readFooter(input?.message, enrolledSend);
       if (nativeSend) {
-        caller = agyThread ?? codexThread ?? claudeCaller;
+        caller = agyThread ?? (codexThread?.threadId ? codexThread : undefined) ?? claudeCaller;
         if (codex && !codexTopLevel) {
-          caller = await t3Thread(event.session_id, { sessionDriver: "codex" });
+          const mappedCaller = await t3Thread(event.session_id, { sessionDriver: "codex" });
+          caller = mappedCaller?.threadId ? mappedCaller : undefined;
         }
         if (!agy && host !== "claude" && (!codex || !mainLoop || workerContext)) caller ??= await t3Thread(thread);
         const sendingWorker = !mainLoop || workerContext || caller?.relationship === "subagent";
