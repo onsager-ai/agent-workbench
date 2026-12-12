@@ -12,7 +12,8 @@ import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 
 import { windows, writeNodeTool } from "./fixtures/executables.mjs";
-import { workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
+import { warnRepositoryDiscoveryTimeout } from "../skills/workbench-setup/scripts/shared-config.mjs";
+import { RELEASE, workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
 
 const sampleMessageRef = (threadSuffix, ordinal) => [threadSuffix, ordinal].join(":");
 
@@ -33,6 +34,12 @@ after(() => temporaries.forEach((directory) => fs.rmSync(directory, { recursive:
 
 const shellQuote = (value) => `'${value.replaceAll("'", `'"'"'`)}'`;
 
+test("the Git discovery timeout warning carries only a code", () => {
+  const warnings = [];
+  warnRepositoryDiscoveryTimeout((_message, details) => warnings.push(details));
+  assert.deepEqual(warnings, [{ code: "timeout" }]);
+});
+
 describe("policy hook", () => {
   let workers;
   let bundle;
@@ -44,19 +51,29 @@ describe("policy hook", () => {
     fs.writeFileSync(path.join(agents, `${name}.md`), `---\nname: ${name}\nmodel: ${JSON.stringify(model)}\n---\n`);
   }
 
-  beforeEach(() => {
-    directory = tmp();
-    workers = path.join(directory, "workers.json");
-    bundle = workerBundle(WORKERS);
+  function writeBundle(overlays = []) {
+    bundle = workerBundle(WORKERS, overlays);
     for (const name of ["luna", "sol", "terra"]) {
       const tier = bundle.profiles.codex.tiers[name];
       tier.claude_route = `onsager/codex/${tier.model}`;
-      installClaudeTier(name, tier.claude_route);
     }
+    fs.writeFileSync(workers, JSON.stringify(bundle));
+  }
+
+  function setManagerTurnCapMode(mode) {
+    const overlay = path.join(directory, "manager-turn-cap-workers.yml");
+    fs.writeFileSync(overlay, JSON.stringify({ policy: { manager_turn_cap_mode: mode } }));
+    writeBundle([overlay]);
+  }
+
+  beforeEach(() => {
+    directory = tmp();
+    workers = path.join(directory, "workers.json");
+    writeBundle();
+    for (const name of ["luna", "sol", "terra"]) installClaudeTier(name, bundle.profiles.codex.tiers[name].claude_route);
     for (const name of ["haiku", "haiku-review", "sonnet", "sonnet-review", "opus"]) {
       installClaudeTier(name, bundle.base.tiers[name].model);
     }
-    fs.writeFileSync(workers, JSON.stringify(bundle));
   });
 
   function run(payload, { env, args = ["--workers", workers], hook = HOOK } = {}) {
@@ -1113,7 +1130,6 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     `${doubleQuotedCheckpointAdd} >out`,
     `${doubleQuotedCheckpointAdd}; pwd`,
     `${doubleQuotedCheckpointAdd} && pwd`,
-    "ostrom checkpoint add --help",
     'ostrom checkpoint add --kind status --summary "$(date)"',
     'ostrom checkpoint add --kind status --summary "Weekly status" --owner-line "$OWNER"',
     "ostrom checkpoint add --kind status --summary 'Use ; and | as text'",
@@ -1170,27 +1186,39 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   ];
   const githubApiReads = [
     "repos/owner/repo",
+    "repos/o/r/issues --paginate",
     "repos/o/r/issues --paginate --slurp",
     "repos/o/r --include",
     "repos/o/r -i",
     "repos/o/r --silent",
+    "repos/o/r --cache 60s",
+    "repos/o/r --cache=1h",
+    "repos/o/r/collaborators/u/permission --jq .permission",
     "repos/o/r --jq .name",
     "repos/o/r --jq=.name",
     "repos/o/r --jq then",
     "repos/o/r -q .name",
-    "repos/o/r --template .name",
-    "repos/o/r --template=.name",
-    "repos/o/r -t .name",
+    "repos/o/r --jq .environment",
+    "repos/o/r --jq .env",
+    "repos/o/r --jq .input",
+    "repos/o/r --jq .inputs",
+    "repos/o/r --jq .debug",
+    "repos/o/r --jq .stderr",
+    "repos/o/r --jq '{env}'",
+    "repos/o/r -q .inputs_url",
+    "-X GET repos/o/r --jq '.x'",
+    "'repos/o/r/contents/f?ref=abc'",
     "repos/o/r -H Accept:application/vnd.github+json",
-    'repos/o/r --header "accept: application/vnd.github.raw+json"',
-    "repos/o/r --header=X-GitHub-Api-Version:2022-11-28",
+    'repos/o/r -H "accept: application/vnd.github.raw+json"',
     "-X GET /repos/o/r",
     "--method GET repos/o/r",
     "--method=GET repos/o/r",
-    "repos/o/r --cache 5m",
-    "repos/o/r --cache=1h30m",
-    "repos/o/r --hostname api.github.com",
-    "repos/o/r --hostname=api.github.com",
+  ].map((args) => `gh api ${args}`);
+  const posixOnlyGithubApiReads = [
+    'repos/o/r -q ".items[] | .name"',
+    `repos/o/r --jq '."env" | .name'`,
+    '"repos/o/r/issues?per_page=1&state=open" --paginate',
+    "'repos/o/r/issues?per_page=1&state=open'",
   ].map((args) => `gh api ${args}`);
   const rejectedGithubApiCommands = [
     "-- repos/o/r",
@@ -1218,6 +1246,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     "repos/o/r --field a=b --method GET",
     "repos/o/r --raw-field a=b",
     "repos/o/r --input file",
+    "repos/o/r --input=file",
+    "graphql",
+    "-X GET '/graphql?query=example'",
     "repos/o/r -H Authorization:token",
     "repos/o/r -H X-Custom:1",
     "repos/o/r --header=Accept:text/plain",
@@ -1225,12 +1256,38 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     'repos/o/r --header "Accept:  application/json"',
     "repos/o/r --jq",
     "repos/o/r -q -name",
-    "repos/o/r --template=",
-    "repos/o/r -t ''",
-    "repos/o/r --cache 5",
-    "repos/o/r --cache=2d",
-    "repos/o/r --hostname https://example.test",
-    "repos/o/r --hostname=example.test:443",
+    "repos/o/r --jq env",
+    "repos/o/r --jq=env",
+    "repos/o/r -q 'env'",
+    `repos/o/r --jq '"a" | env'`,
+    "repos/o/r --jq '.[]|env'",
+    "repos/o/r --jq '.[] | env'",
+    "repos/o/r --jq '(env)'",
+    "repos/o/r --jq 'range(0;env)'",
+    "repos/o/r --jq '{name: env}'",
+    "repos/o/r --jq 'input'",
+    'repos/o/r -q "inputs"',
+    'repos/o/r --jq ".name | debug"',
+    "repos/o/r -q '(.name | stderr)'",
+    "repos/o/r --jq '(input_filename)'",
+    "repos/o/r --jq input_line_number",
+    "repos/o/r --jq halt_error",
+    "repos/o/r --jq halt",
+    `repos/o/r --jq 'import "x" as $d; $d'`,
+    `repos/o/r --jq 'import "x" as d; .'`,
+    `repos/o/r --jq 'include "x"'`,
+    "repos/o/r --jq get_search_list",
+    "repos/o/r --jq '$ENV'",
+    "repos/o/r --jq '$ ENV'",
+    'repos/o/r -q "$ENV"',
+    "repos/o/r -q '$__loc__'",
+    "repos/o/r --jq '$__prog_args'",
+    `repos/o/r --jq '."env" | (debug)'`,
+    "repos/o/r --template .name",
+    "repos/o/r -t .name",
+    "repos/o/r --cache forever",
+    "repos/o/r --cache",
+    "repos/o/r --hostname api.github.com",
     "repos/o/r then",
     "repos/o/r then -X POST",
     "then -X POST",
@@ -1241,12 +1298,19 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     "repos/o/r elif",
     'repos/o/r "|" -X POST',
     'repos/o/r --jq "$(touch x)"',
-    'repos/o/r --template "`touch x`"',
+    'repos/o/r --jq "`touch x`"',
     "repos/o/r --jq .name#$(touch x)",
     "repos/o/r --jq {.name,-X,POST}",
-    "repos/o/r --template *",
+    "repos/o/r --jq *",
     "repos/o/r --jq '$(touch x)'",
-    "repos/o/r --template '`touch x`'",
+    "repos/o/r --jq '`touch x`'",
+    'repos/o/r --jq "$FILTER"',
+    '"repos/o/r/contents/f?ref=$REF"',
+    "repos/o/r/contents/f?ref=abc",
+    "repos/o/r > out.txt",
+    "repos/o/r < in.txt",
+    "< in.txt repos/o/r",
+    "repos/o/r | tee out.txt",
     "repos/o/r --jq '.name\n.name'",
     "repos/o/r --jq .name\r",
     "--paginate",
@@ -1255,12 +1319,16 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     "https://example.test/repos/o/r",
     "repos/../rate_limit",
   ].map((args) => `gh api ${args}`);
+  const exactHelpCommands = ["ostrom checkpoint add --help", "awb share get --help", "awb share put --help",
+    "agent-workbench share get --help"];
+  const defaultDenialMetadata = { call_id: null, awb_version: RELEASE };
   const readOnlyTask = "Role: Worker\nThis Worker is read-only: no file writes or edits (including write_file and edit_file), commits, pushes, PRs, or other state changes. " +
     "Do not use heredocs, python3 or node scripts, git fetch, or shell redirections. " +
     "Use native read tools or simple read-only commands. Return drafted text or reports in your reply without writing them to disk.\nReview this change.";
 
   function denialEntries(stateHome = path.join(directory, "state")) {
     const out = path.join(stateHome, "agent-workbench", "denials");
+    if (!fs.existsSync(out)) return [];
     const files = fs.readdirSync(out).sort();
     assert.ok(files.every((name) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name)));
     return files.flatMap((name) => fs.readFileSync(path.join(out, name), "utf8").trimEnd().split("\n").map((line) => {
@@ -1330,10 +1398,13 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(call("Bash", { command }, "fast").permissionDecisionReason, readOnlyDenial);
       assert.equal(call("Bash", { command }, "standard"), null, command);
     }
-    for (const command of shellReads) assert.equal(call("Bash", { command }, "fast"), null, command);
+    for (const command of [...shellReads, ...githubApiReads, ...exactHelpCommands,
+      ...(windows ? [] : posixOnlyGithubApiReads)]) {
+      assert.equal(call("Bash", { command }, "fast"), null, command);
+    }
     for (const command of [
-      ...githubApiReads,
       ...rejectedGithubApiCommands,
+      "gh api<in.txt repos/o/r",
       "if gh api repos/o/r; then gh api rate_limit; fi",
       "for repo in example; do gh api repos/o/r; done",
       "if false; then pwd; else gh api repos/o/r; fi",
@@ -1364,7 +1435,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
 
   for (const [host, tool, input, rule, role] of [
     ["claude", "Edit", { file_path: "notes.md", new_string: "private text" }, "manager-edit", "manager"],
-    ["codex", "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 }, "unknown-automation", "unknown"],
+    ["codex", "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 }, "worker-automation", "worker"],
     ["antigravity", "schedule", { prompt: "private text" }, "worker-automation", "unknown"],
   ]) {
     test(`${host} denial records contain only metadata with a validated model and normalized lane`, () => {
@@ -1372,21 +1443,25 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       bundle.profiles.codex.policy.manager_models = ["catalog/example-manager"];
       fs.writeFileSync(workers, JSON.stringify(bundle));
       const cases = [
-        { model: " CATALOG/Example-Manager ", cwd: path.join(directory, "--Mixed Case__"), expectedModel: "catalog/example-manager", lane: "mixed-case" },
+        { model: " CATALOG/Example-Manager ", cwd: path.join(directory, "--Mixed Case__"), expectedModel: "catalog/example-manager", lane: "mixed-case", call_id: "call_example-1.2:3", expectedCallId: "call_example-1.2:3" },
         { model: "  GPT-6.2-Sol ", cwd: path.parse(directory).root, expectedModel: "gpt-6.2-sol", lane: null },
-        { model: "secret-token-12345", cwd: os.homedir(), expectedModel: null, lane: null },
+        { model: "secret-token-12345", cwd: os.homedir(), expectedModel: null, lane: null, call_id: false },
+        { expectedModel: null, lane: null, call_id: "example/path" },
+        { expectedModel: null, lane: null, call_id: "a".repeat(129) },
       ];
-      for (const [index, { model, cwd }] of cases.entries()) {
+      for (const [index, { model, cwd, call_id }] of cases.entries()) {
         const session_id = `denial-${host}-${index}`;
         const event = host === "antigravity"
-          ? { toolCall: { name: tool, args: input }, conversationId: session_id }
-          : { hook_event_name: "PreToolUse", tool_name: tool, tool_input: input };
+          ? { toolCall: { name: tool, args: input, id: call_id }, conversationId: session_id }
+          : { hook_event_name: "PreToolUse", tool_name: tool, tool_input: input, tool_use_id: call_id };
         const env = { ...process.env, ...t3Env(session_id), AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
         const result = run(JSON.stringify({ ...event, session_id, model, cwd }), { env, args: ["--workers", workers, "--host", host] });
         const output = JSON.parse(result.stdout);
         assert.equal(host === "antigravity" ? output.decision : output.hookSpecificOutput.permissionDecision, "deny");
       }
-      assert.deepEqual(denialEntries(), cases.map(({ expectedModel, lane }) => ({ host, tool, rule, role, model: expectedModel, lane })));
+      assert.deepEqual(denialEntries(), cases.map(({ expectedModel, lane, expectedCallId = null }) => ({
+        ...defaultDenialMetadata, host, tool, rule, role, model: expectedModel, lane, call_id: expectedCallId,
+      })));
     });
   }
 
@@ -1932,6 +2007,209 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.match(afterConfigure.permissionDecisionReason, /sixth counted work call \(Read\)/);
     prompt("Manager work approval: https://example.test/chief-pm-message");
     for (let i = 0; i < 7; i++) assert.equal(call("Read"), null);
+  });
+
+  test("advisory Manager turn caps warn, count approved calls, and log overages", () => {
+    const session = "manager-advisory-cap";
+    const stateHome = path.join(directory, "advisory-state");
+    const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: stateHome, T3CODE_HOME: directory, T3CODE_THREAD_ID: "" };
+    setManagerTurnCapMode("advisory");
+    const prompt = (text) => invoke(JSON.stringify({
+      hook_event_name: "UserPromptSubmit", session_id: session, prompt: text,
+    }), env);
+    const call = (tool_name) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: session, tool_name, tool_input: {},
+    }), env);
+    prompt("Review this turn.");
+    for (let index = 0; index < 5; index++) assert.equal(call("Read"), null);
+    const sixth = call("Read");
+    assert.equal(sixth.permissionDecision, undefined);
+    assert.equal(sixth.permissionDecisionReason, undefined);
+    assert.match(sixth.additionalContext, /6 counted calls; limit 5/);
+    prompt("Manager work approval: https://example.test/approval");
+    for (let index = 0; index < 7; index++) assert.equal(call("Read"), null);
+    const state = JSON.parse(fs.readFileSync(path.join(stateHome, "agent-workbench/manager-turns", `${session}.json`), "utf8"));
+    assert.equal(state.count, 7);
+    const events = fs.readFileSync(path.join(stateHome, "agent-workbench/denials", `${new Date().toISOString().slice(0, 10)}.jsonl`), "utf8");
+    assert.equal((events.match(/manager_turn_cap_exceeded/g) ?? []).length, 3);
+    assert.equal((events.match(/\"decision\":\"would-deny\"/g) ?? []).length, 3);
+    assert.match(events, /"approved":true/);
+  });
+
+  test("advisory cap warnings survive successful direct Claude T3 rewrites", () => {
+    setManagerTurnCapMode("advisory");
+    const stateHome = path.join(directory, "direct-alias-cap-state");
+    const env = { ...t3Env("direct-alias-manager"), AGENT_WORKBENCH_STATE_HOME: stateHome,
+      NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    mapT3Sessions(env.T3CODE_HOME, env.T3CODE_THREAD_ID,
+      { relationshipToParent: null, parentThreadId: null }, [], "claude");
+    const prompt = (session_id) => invoke(JSON.stringify({
+      hook_event_name: "UserPromptSubmit", session_id, prompt: "Review this turn.",
+    }), env);
+    const call = (session_id, tool_name, tool_input = {}) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id, tool_name, tool_input,
+    }), env);
+
+    for (const [session, tool, input, checkUpdatedInput] of [
+      ["direct-send-cap", "mcp__t3_code_direct__t3_thread_send", {
+        threadId: "manager-peer", mode: "auto", message: "Done.\n\n-- WB_MSG kind=alert re=none",
+      }, (updatedInput) => assert.match(updatedInput.message, /from=env-1\/direct-alias-manager kind=alert/)],
+      ["direct-delegate-cap", "mcp__t3_code_direct__delegate_task", {
+        task: "Inspect this issue.", target: { model: "gpt-6-luna" },
+      }, (updatedInput) => assert.equal(updatedInput.task, "Role: Worker\nInspect this issue.")],
+    ]) {
+      prompt(session);
+      for (let index = 0; index < 5; index++) assert.equal(call(session, "Read"), null);
+      const response = call(session, tool, input);
+      assert.ok(response.updatedInput, tool);
+      checkUpdatedInput(response.updatedInput);
+      assert.match(response.additionalContext, /6 counted calls; limit 5/, tool);
+      assert.equal(response.permissionDecision, undefined, tool);
+    }
+  });
+
+  test("advisory cap warnings reach unchanged standalone Claude direct sends", () => {
+    setManagerTurnCapMode("advisory");
+    const stateHome = path.join(directory, "standalone-direct-send-state");
+    const thread = "standalone-direct-send";
+    const env = { ...t3Env(thread), AGENT_WORKBENCH_STATE_HOME: stateHome,
+      NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    mapT3Sessions(env.T3CODE_HOME, thread, { relationshipToParent: "other", parentThreadId: null }, [], "claudeAgent");
+    const prompt = (session_id) => invoke(JSON.stringify({
+      hook_event_name: "UserPromptSubmit", session_id, prompt: "Review this turn.",
+    }), env);
+    const send = (session_id) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id, tool_name: "mcp__t3_code_direct__t3_thread_send",
+      tool_input: { threadId: "unconfigured-peer", message: "Finished." },
+    }), env);
+    const read = (session_id) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id, tool_name: "Read", tool_input: {},
+    }), env);
+
+    prompt("standalone-send-normal");
+    assert.equal(send("standalone-send-normal"), null, "normal unchanged sends stay silent");
+
+    prompt("standalone-send-overage");
+    for (let index = 0; index < 5; index++) assert.equal(read("standalone-send-overage"), null);
+    const overage = send("standalone-send-overage");
+    assert.equal(overage.permissionDecision, undefined);
+    assert.equal(overage.permissionDecisionReason, undefined);
+    assert.equal(overage.updatedInput, undefined, "an unenrolled send without a footer is not rewritten");
+    assert.match(overage.additionalContext, /6 counted calls; limit 5/);
+  });
+
+  test("advisory cap warnings do not hide Claude tool denials", () => {
+    setManagerTurnCapMode("advisory");
+    const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: path.join(directory, "advisory-denials") };
+    const prompt = (session_id) => invoke(JSON.stringify({
+      hook_event_name: "UserPromptSubmit", session_id, prompt: "Review this turn.",
+    }), env);
+    const call = (session_id, tool_name, tool_input) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id, tool_name, tool_input, cwd: directory,
+    }), env);
+
+    for (const [session, tool, input, reason, rule] of [
+      ["claude-write-cap", "Write", { file_path: path.join(directory, "output.txt"), content: "work" }, /Manager work approval/, "manager-edit"],
+      ["claude-shell-cap", "Bash", { command: "touch output.txt" }, /Manager work approval/, "manager-shell-write"],
+    ]) {
+      prompt(session);
+      for (let index = 0; index < 5; index++) assert.equal(call(session, "Read", {}), null);
+      const result = call(session, tool, input);
+      assert.equal(result.permissionDecision, "deny", tool);
+      assert.match(result.permissionDecisionReason, reason, tool);
+      assert.doesNotMatch(result.permissionDecisionReason, /Manager turn cap exceeded/, tool);
+      const state = JSON.parse(fs.readFileSync(path.join(env.AGENT_WORKBENCH_STATE_HOME,
+        "agent-workbench/manager-turns", `${session}.json`), "utf8"));
+      assert.equal(state.count, 6, tool);
+      assert.equal(denialEntries(env.AGENT_WORKBENCH_STATE_HOME).at(-1).rule, rule, tool);
+      assert.equal(denialEntries(env.AGENT_WORKBENCH_STATE_HOME).filter((entry) => entry.rule === rule).length,
+        1, tool);
+    }
+  });
+
+  test("block mode writes one manager work-limit denial event per overage", () => {
+    const session = "manager-block-cap-audit";
+    const stateHome = path.join(directory, "block-cap-state");
+    const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const prompt = () => invoke(JSON.stringify({
+      hook_event_name: "UserPromptSubmit", session_id: session, prompt: "Review this turn.",
+    }), env);
+    const call = () => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: session, tool_name: "Read", tool_input: {},
+    }), env);
+
+    prompt();
+    for (let index = 0; index < 5; index++) assert.equal(call(), null);
+    assert.equal(call().permissionDecision, "deny");
+    const events = fs.readFileSync(path.join(stateHome, "agent-workbench/denials", `${new Date().toISOString().slice(0, 10)}.jsonl`), "utf8");
+    const workLimitEvents = events.split("\n").filter((line) => line.includes('"rule":"manager-work-limit"'));
+    assert.equal(workLimitEvents.length, 1);
+    assert.doesNotMatch(workLimitEvents[0], /manager_turn_cap_exceeded|would-deny/);
+  });
+
+  test("advisory counter lock failures do not skip approved Claude protected-branch checks", () => {
+    setManagerTurnCapMode("advisory");
+    const session = "advisory-counter-lock-claude";
+    const stateHome = path.join(directory, "advisory-counter-lock-state");
+    const repo = makeGitRepo(path.join(directory, "protected-main"), "main");
+    const lock = path.join(stateHome, "agent-workbench", "manager-turns", `${session}.json.lock`);
+    const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const approval = invoke(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: session,
+      prompt: APPROVED }), env);
+    assert.equal(approval, null, "approval must be persisted before the counter lock is held");
+    const stateFile = path.join(stateHome, "agent-workbench", "manager-turns", `${session}.json`);
+    assert.equal(JSON.parse(fs.readFileSync(stateFile, "utf8")).approved, true);
+    for (let index = 0; index < 6; index++) {
+      assert.equal(invoke(JSON.stringify({ hook_event_name: "PreToolUse", session_id: session,
+        tool_name: "Read", tool_input: {} }), env), null);
+    }
+    const stateBeforeLock = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.equal(stateBeforeLock.approved, true);
+    assert.equal(stateBeforeLock.count, 6);
+    assert.equal(typeof stateBeforeLock.turn, "string");
+    assert.ok(stateBeforeLock.turn);
+    const overagesBeforeLock = denialEntries(stateHome).filter((entry) =>
+      entry.event === "manager_turn_cap_exceeded");
+    assert.equal(overagesBeforeLock.length, 1);
+    assert.equal(overagesBeforeLock[0].approved, true);
+    assert.equal(overagesBeforeLock[0].decision, "would-deny");
+    fs.mkdirSync(lock, { recursive: true });
+    fs.writeFileSync(path.join(lock, "pid"), String(process.pid));
+
+    const blocked = invoke(JSON.stringify({ hook_event_name: "PreToolUse", session_id: session,
+      tool_name: "Bash", tool_input: { command: "git commit -m x" }, cwd: repo }), env);
+    assert.equal(blocked.permissionDecision, "deny");
+    assert.match(blocked.permissionDecisionReason, /local main branch is protected/);
+    assert.equal(denialEntries(stateHome).at(-1).rule, "protected-branch");
+    const stateAfterLock = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.equal(stateAfterLock.count, stateBeforeLock.count);
+    assert.equal(denialEntries(stateHome).filter((entry) =>
+      entry.event === "manager_turn_cap_exceeded").length, overagesBeforeLock.length);
+  });
+
+  test("Claude advisory counting does not create a turn before the first prompt", () => {
+    setManagerTurnCapMode("advisory");
+    const session = "advisory-before-prompt-claude";
+    const stateHome = path.join(directory, "advisory-before-prompt-state");
+    const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const result = invoke(JSON.stringify({ hook_event_name: "PreToolUse", session_id: session,
+      tool_name: "Read", tool_input: {} }), env);
+    assert.equal(result, null);
+    const stateFile = path.join(stateHome, "agent-workbench", "manager-turns", `${session}.json`);
+    if (fs.existsSync(stateFile)) assert.equal(JSON.parse(fs.readFileSync(stateFile, "utf8")).count, 0);
+    assert.equal(denialEntries(stateHome).filter((entry) =>
+      entry.event === "manager_turn_cap_exceeded").length, 0);
+  });
+
+  test("Claude block mode preserves pre-prompt Manager counting", () => {
+    const session = "block-before-prompt-claude";
+    const stateHome = path.join(directory, "block-before-prompt-state");
+    const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const result = invoke(JSON.stringify({ hook_event_name: "PreToolUse", session_id: session,
+      tool_name: "Read", tool_input: {} }), env);
+    assert.equal(result, null);
+    const stateFile = path.join(stateHome, "agent-workbench", "manager-turns", `${session}.json`);
+    assert.equal(JSON.parse(fs.readFileSync(stateFile, "utf8")).count, 1);
   });
 
   test("Manager delegation lifecycle calls do not use the five-call work allowance", () => {
@@ -2704,8 +2982,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const repository = path.join(directory, "repository");
     fs.mkdirSync(repository);
     execFileSync("git", ["-C", repository, "init", "--quiet"]);
-    fs.writeFileSync(path.join(repository, ".awb.yml"),
-      "version: 1\nrules:\n  - id: demo-worker-dispatch\n    decide: deny\n");
+    const modern = path.join(repository, ".awb", "config.yml");
+    const legacy = path.join(repository, ".awb.yml");
+    fs.mkdirSync(path.dirname(modern));
+    fs.writeFileSync(modern, "version: 3\npolicy:\n  rules: [{id: demo-worker-dispatch, decide: deny}]\n");
+    const subdirectory = path.join(repository, "src");
+    fs.mkdirSync(subdirectory);
     const installed = path.join(directory, "home", ".agents", "skills");
     fs.mkdirSync(installed, { recursive: true });
     for (const skill of ["workbench-setup", "orchestrate-harnesses"]) {
@@ -2715,13 +2997,14 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const tool = "mcp__t3-code__delegate_task";
     const payload = JSON.stringify({
       hook_event_name: "PreToolUse", tool_name: tool, session_id: "observer-test",
-      cwd: repository,
+      cwd: subdirectory,
       tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
     });
-    const result = run(payload, {
+    const options = {
       hook: path.join(installed, "orchestrate-harnesses/scripts/policy-hook"),
       env: { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome },
-    });
+    };
+    const result = run(payload, options);
     assert.notEqual(result.stdout, "");
     const output = JSON.parse(result.stdout).hookSpecificOutput;
     assert.equal(output.permissionDecision, undefined);
@@ -2729,7 +3012,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
 
     const date = new Date().toISOString().slice(0, 10);
     const audit = path.join(stateHome, "agent-workbench", "denials", `${date}.jsonl`);
-    const entries = fs.readFileSync(audit, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const readEntries = () => fs.readFileSync(audit, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const entries = readEntries();
     assert.deepEqual(entries, [{
       time: entries[0].time, host: "claude", rule: "demo-worker-dispatch",
       decision: "would-deny", origin: "repository", scope: "repository",
@@ -2738,45 +3022,86 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.equal(JSON.stringify(entries[0]).includes(repository), false);
     assert.equal(JSON.stringify(entries[0]).includes("Review the change"), false);
 
+    fs.writeFileSync(legacy, "version: 1\nrules: [{id: demo-worker-dispatch, decide: deny}]\n");
+    assert.equal(run(payload, options).stdout, result.stdout);
+    assert.equal(readEntries()[1].warning, "equivalent");
+    assert.equal(readEntries()[1].file, ".awb.yml");
+
+    fs.unlinkSync(modern);
+    assert.equal(run(payload, options).stdout, result.stdout);
+    const warning = readEntries()[3];
+    assert.equal(warning.decision, "repository-warning");
+    assert.equal(warning.scope, "repository");
+    assert.equal(warning.warning, "legacy-only");
+    assert.equal(warning.file, ".awb.yml");
+    assert.equal(readEntries()[4].decision, "would-deny");
+
+    fs.writeFileSync(modern, "version: 3\npolicy:\n  rules: [{id: demo-worker-dispatch, decide: ask}]\n");
+    assert.equal(run(payload, options).stdout, result.stdout);
+    const allEntries = readEntries();
+    assert.equal(allEntries.length, 6);
+    assert.equal(allEntries[5].decision, "repository-warning");
+    assert.equal(allEntries[5].warning, "conflict");
+    assert.equal(allEntries[5].file, "config.yml");
+    assert.equal(JSON.stringify(allEntries).includes(repository), false);
+
+    fs.unlinkSync(legacy);
+    fs.writeFileSync(modern, "version: 3\npolicy:\n  rules: [{id: demo-worker-dispatch, decide: deny}]\n");
     const unstamped = run(JSON.stringify({
-      hook_event_name: "PreToolUse", tool_name: "mcp__t3_code_direct__delegate_task", session_id: "observer-no-stamp",
-      agent_id: "child-worker", cwd: repository,
-      tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
-    }), {
-      hook: path.join(installed, "orchestrate-harnesses/scripts/policy-hook"),
-      env: { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome },
-    });
+      ...JSON.parse(payload), tool_name: "mcp__t3_code_direct__delegate_task",
+      session_id: "observer-no-stamp", agent_id: "child-worker",
+    }), options);
     assert.equal(unstamped.stdout, "");
-    const allEntries = fs.readFileSync(audit, "utf8").trim().split("\n").map((line) => JSON.parse(line));
-    assert.equal(allEntries.length, 2);
-    assert.deepEqual(allEntries.map(({ decision, rule }) => ({ decision, rule })), [
-      { decision: "would-deny", rule: "demo-worker-dispatch" },
-      { decision: "would-deny", rule: "demo-worker-dispatch" },
-    ]);
+    const last = readEntries().at(-1);
+    assert.equal(last.decision, "would-deny");
+    assert.equal(last.rule, "demo-worker-dispatch");
   });
 
   test("invalid repository observation leaves the worker dispatch decision unchanged", () => {
     const repository = path.join(directory, "repository");
     fs.mkdirSync(repository);
     execFileSync("git", ["-C", repository, "init", "--quiet"]);
-    fs.writeFileSync(path.join(repository, ".awb.yml"), "version: 1\nrules: not-a-sequence\n");
+    const legacy = path.join(repository, ".awb.yml");
+    const modern = path.join(repository, ".awb", "config.yml");
     const stateHome = path.join(directory, "state");
-    const output = invoke(JSON.stringify({
+    const env = { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const dispatch = (cwd) => invoke(JSON.stringify({
       hook_event_name: "PreToolUse", tool_name: "mcp__t3-code__delegate_task",
-      session_id: "observer-error-test", cwd: repository,
+      session_id: "observer-error-test", cwd,
       tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
-    }), { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome });
-    assert.equal(output.permissionDecision, undefined);
-    assert.equal(output.updatedInput.task, "Role: Worker\nReview the change.");
-    assert.equal(fs.existsSync(path.join(stateHome, "agent-workbench", "denials")), false);
+    }), env);
+    const assertAllowed = (cwd) => {
+      const output = dispatch(cwd);
+      assert.equal(output.permissionDecision, undefined);
+      assert.equal(output.updatedInput.task, "Role: Worker\nReview the change.");
+    };
+    const log = path.join(stateHome, "agent-workbench", "denials");
+    assertAllowed(undefined);
+    assert.equal(fs.existsSync(log), false);
+    assertAllowed(directory);
+    assert.equal(fs.existsSync(log), false);
 
-    const noCwd = invoke(JSON.stringify({
-      hook_event_name: "PreToolUse", tool_name: "mcp__t3-code__delegate_task",
-      session_id: "observer-missing-cwd",
-      tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
-    }), { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome });
-    assert.equal(noCwd.updatedInput.task, "Role: Worker\nReview the change.");
-    assert.equal(fs.existsSync(path.join(stateHome, "agent-workbench", "denials")), false);
+    for (const source of ["version: 1\nrules: not-a-sequence\n",
+      "version: 1\nrules: [{id: unknown-rule, decide: deny}]\n"]) {
+      fs.writeFileSync(legacy, source);
+      assertAllowed(repository);
+    }
+    fs.unlinkSync(legacy);
+    fs.mkdirSync(path.dirname(modern));
+    fs.writeFileSync(modern, " ".repeat(64 * 1024 + 1));
+    assertAllowed(repository);
+    const renamed = path.join(repository, "config-backup");
+    fs.renameSync(path.dirname(modern), renamed);
+    fs.symlinkSync(renamed, path.dirname(modern), "junction");
+    assertAllowed(repository);
+
+    const audit = fs.readdirSync(log).flatMap((name) =>
+      fs.readFileSync(path.join(log, name), "utf8").trim().split("\n").map((line) => JSON.parse(line)));
+    assert.deepEqual(audit.map((entry) => [entry.decision, entry.warning, entry.file]), [
+      ["repository-warning", "invalid", ".awb.yml"], ["repository-warning", "invalid", ".awb.yml"],
+      ["repository-warning", "invalid", "config.yml"], ["repository-warning", "invalid", "config.yml"],
+    ]);
+    assert.equal(JSON.stringify(audit).includes(repository), false);
   });
 
   test("delegate_task matches provider tiers only by exact provider and model", () => {
@@ -3780,7 +4105,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         { host: "antigravity", tool: "mcp_t3-code_t3_thread_launch", rule: "thread-launch", role: "unknown", model: writerModel, lane: null },
         { host: "antigravity", tool: "swarm", rule: "native-subagent", role: "unknown", model: writerModel, lane: null },
         { host: "antigravity", tool: "write_to_file", rule: "read-only-worker", role: "worker", model: readerModel, lane: null },
-      ]);
+      ].map((entry) => ({ ...defaultDenialMetadata, ...entry })));
     });
 
     test("lineage database errors and missing database fall back to Worker", () => {
@@ -4093,6 +4418,18 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(ninth.reason, /The ninth counted work call \(run_command\)/);
       assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
       assert.match(antigravity(run(goalCommand), { ...env, T3CODE_THREAD_ID: child }).reason, readOnlyDenial);
+    });
+
+    test("Antigravity advisory turn caps allow overages with a native reason warning", () => {
+      setManagerTurnCapMode("advisory");
+      const run = (promptText) => antigravity(
+        { name: "run_command", args: { CommandLine: "pwd" } }, env, { lastUserInput: promptText });
+      const promptText = "Advisory Manager cap.";
+      for (let index = 0; index < 8; index++) assert.deepEqual(run(promptText), { decision: "allow" });
+      assert.deepEqual(run(promptText), {
+        decision: "allow",
+        reason: "Manager turn cap exceeded: 9 counted calls; limit 8 for Antigravity.",
+      });
     });
 
     test("Antigravity checkpoint add is uncounted while other checkpoint commands count", () => {
@@ -4584,6 +4921,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }, t3Env("denial-antigravity-command"), { cwd: path.join(directory, "Workspace Checkout") });
     assert.equal(result.decision, "deny");
     assert.deepEqual(denialEntries(), [{
+      ...defaultDenialMetadata,
       host: "antigravity", tool: "run_command", rule: "github-polling", role: "unknown", model: null, lane: "workspace-checkout",
     }]);
   });
@@ -4594,6 +4932,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       decision: "deny", reason: "Blocking GitHub waits are disabled. Use watch_pull_request for waiting and single-call reads for status or logs (see orchestrate-harnesses' GitHub API budget section).",
     });
     assert.deepEqual(antigravity({ name: "run_command", args: { CommandLine: "git status --short" } }), { decision: "allow" });
+    for (const CommandLine of exactHelpCommands) {
+      assert.deepEqual(antigravity({ name: "run_command", args: { CommandLine } }), { decision: "allow" });
+    }
     assert.deepEqual(antigravity({ name: "run_command", args: { CommandLine: "gh run watch --help" } }), {
       decision: "deny", reason: "Blocking GitHub waits are disabled. Use watch_pull_request for waiting and single-call reads for status or logs (see orchestrate-harnesses' GitHub API budget section).",
     });
@@ -4888,8 +5229,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const enrol = (...sessions) => writeEnrolment({ sessions });
     const t3Home = () => path.join(directory, "t3");
     const databaseFile = () => path.join(t3Home(), "userdata/statev2.sqlite");
-    function mapCodexSessions(thread, lineage, sessions, ownerNodeId = null) {
-      mapT3Sessions(t3Home(), thread, lineage, sessions, "codex", ownerNodeId);
+    function mapCodexSessions(thread, lineage, sessions, ownerNodeId = null, threadDetails = {}) {
+      mapT3Sessions(t3Home(), thread, lineage, sessions, "codex", ownerNodeId, threadDetails);
     }
 
     const event = (hook_event_name, session_id, details, env) => codex({
@@ -4922,6 +5263,87 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const patch = (session, details) => tool(session, "apply_patch", {
       command: "*** Begin Patch\n*** Add File: task.txt\n+work\n*** End Patch",
     }, details);
+    const patchWithEnv = (session, details, env) => event("PreToolUse", session, { tool_name: "apply_patch", tool_input: {
+      command: "*** Begin Patch\n*** Add File: task.txt\n+work\n*** End Patch",
+    }, ...details }, env);
+
+    test("Codex advisory turn caps use hook context without an allow decision", () => {
+      setManagerTurnCapMode("advisory");
+      enrol("advisory-manager");
+      prompt("advisory-manager", "Continue the advisory cap turn.");
+      for (let index = 0; index < 5; index++) assert.equal(tool("advisory-manager", "Read"), null);
+      const sixth = tool("advisory-manager", "exec_command", { cmd: "pwd" });
+      assert.deepEqual(sixth, {
+        hookEventName: "PreToolUse",
+        additionalContext: "Manager turn cap exceeded: 6 counted calls; limit 5 for Claude or enrolled Codex.",
+      });
+    });
+
+    test("advisory counter lock failures do not skip approved Codex protected-branch checks", () => {
+      setManagerTurnCapMode("advisory");
+      const session = "advisory-counter-lock-codex";
+      enrol(session);
+      const repo = makeGitRepo(path.join(directory, "codex-protected-main"), "main");
+      const lock = `${stateFile(session)}.lock`;
+      assert.equal(prompt(session, APPROVED), null);
+      assert.equal(JSON.parse(fs.readFileSync(stateFile(session), "utf8")).approved, true);
+      for (let index = 0; index < 6; index++) assert.equal(tool(session, "Read"), null);
+      const stateBeforeLock = JSON.parse(fs.readFileSync(stateFile(session), "utf8"));
+      assert.equal(stateBeforeLock.approved, true);
+      assert.equal(stateBeforeLock.count, 6);
+      assert.equal(stateBeforeLock.turn, turns.get(session));
+      const overagesBeforeLock = denialEntries(path.join(directory, "state")).filter((entry) =>
+        entry.event === "manager_turn_cap_exceeded");
+      assert.equal(overagesBeforeLock.length, 1);
+      assert.equal(overagesBeforeLock[0].approved, true);
+      assert.equal(overagesBeforeLock[0].decision, "would-deny");
+      fs.mkdirSync(lock, { recursive: true });
+      fs.writeFileSync(path.join(lock, "pid"), String(process.pid));
+
+      const blocked = bash(session, "git commit -m x", { cwd: repo });
+      assert.equal(blocked.permissionDecision, "deny");
+      assert.match(blocked.permissionDecisionReason, /local main branch is protected/);
+      assert.equal(denialEntries(path.join(directory, "state")).at(-1).rule, "protected-branch");
+      assert.equal(JSON.parse(fs.readFileSync(stateFile(session), "utf8")).count, stateBeforeLock.count);
+      assert.equal(denialEntries(path.join(directory, "state")).filter((entry) =>
+        entry.event === "manager_turn_cap_exceeded").length, overagesBeforeLock.length);
+    });
+
+    test("Codex advisory counting ignores delayed calls from a prior native turn", () => {
+      setManagerTurnCapMode("advisory");
+      enrol("delayed-advisory-manager");
+      prompt("delayed-advisory-manager", "Start turn A.");
+      const turnA = turns.get("delayed-advisory-manager");
+      prompt("delayed-advisory-manager", "Start turn B.");
+      for (let index = 0; index < 5; index++) {
+        assert.equal(tool("delayed-advisory-manager", "exec_command", { cmd: "pwd" }), null);
+      }
+
+      assert.equal(tool("delayed-advisory-manager", "exec_command", { cmd: "pwd" }, { turn_id: turnA }), null);
+      assert.equal(JSON.parse(fs.readFileSync(stateFile("delayed-advisory-manager"), "utf8")).count, 5);
+      assert.equal(denialEntries(path.join(directory, "state")).filter((entry) =>
+        entry.event === "manager_turn_cap_exceeded").length, 0);
+
+      const overage = tool("delayed-advisory-manager", "exec_command", { cmd: "pwd" });
+      assert.match(overage.additionalContext, /6 counted calls; limit 5/);
+      assert.equal(JSON.parse(fs.readFileSync(stateFile("delayed-advisory-manager"), "utf8")).count, 6);
+      assert.equal(denialEntries(path.join(directory, "state")).filter((entry) =>
+        entry.event === "manager_turn_cap_exceeded").length, 1);
+    });
+
+    test("Codex advisory cap warnings do not hide an emitted apply_patch denial", () => {
+      setManagerTurnCapMode("advisory");
+      enrol("advisory-denial");
+      prompt("advisory-denial", "Continue the advisory cap turn.");
+      for (let index = 0; index < 5; index++) assert.equal(tool("advisory-denial", "Read"), null);
+      const denied = patch("advisory-denial");
+      assert.equal(denied.permissionDecision, "deny");
+      assert.match(denied.permissionDecisionReason, /Manager work approval/);
+      assert.doesNotMatch(denied.permissionDecisionReason, /Manager turn cap exceeded/);
+      assert.equal(JSON.parse(fs.readFileSync(stateFile("advisory-denial"), "utf8")).count, 6);
+      assert.equal(denialEntries(path.join(directory, "state")).at(-1).rule, "manager-edit");
+      assert.equal(denialEntries(path.join(directory, "state")).filter((entry) => entry.rule === "manager-edit").length, 1);
+    });
 
     test("Codex uses the configured native subagent profile for edit and shell policy", () => {
       const overlay = path.join(directory, "worker-access.yml");
@@ -5102,8 +5524,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       for (const session of ["standalone", "ambiguous", "node-owned"]) {
         prompt(session, "Role: Worker\nEdit the assigned file.");
         const output = event("PreToolUse", session, { tool_name, tool_input: watch }, { T3CODE_THREAD_ID: writer });
-        assert.match(output?.permissionDecisionReason, /ambiguous automation creation is denied/);
-        assert.equal(denialEntries().at(-1).role, "unknown");
+        assert.match(output?.permissionDecisionReason, /Workers cannot create automation/);
+        assert.equal(denialEntries().at(-1).rule, "worker-automation");
+        assert.equal(denialEntries().at(-1).role, "worker");
       }
     });
 
@@ -5156,6 +5579,24 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       });
     }
 
+    test("a mapped legacy Codex session with a missing thread projection cannot become a Manager", () => {
+      const thread = "mcp:launch:example-manager";
+      mapCodexSessions(thread, { relationshipToParent: null }, ["native-mapped"]);
+      const db = new DatabaseSync(databaseFile());
+      try {
+        db.exec("DROP TABLE orchestration_v2_projection_threads");
+      } finally {
+        db.close();
+      }
+      writeEnrolment({ sessions: ["native-mapped"], threads: [thread] });
+
+      prompt("native-mapped", APPROVED);
+      assert.ok(!fs.existsSync(stateFile("native-mapped")));
+      const watch = tool("native-mapped", "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 });
+      assert.equal(watch.permissionDecision, "deny");
+      assert.equal(denialEntries().at(-1).rule, "worker-automation");
+    });
+
     test("invalid Codex enrolment JSON does not enrol a mapped thread", () => {
       const thread = "mcp:launch:example-manager";
       mapCodexSessions(thread, { relationshipToParent: null }, ["native-mapped"]);
@@ -5203,12 +5644,10 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const lineage = { relationshipToParent: null };
       configureObservers(observer);
       mapCodexSessions(observer, lineage, ["observer-native", "legacy-observer-native"]);
-      mapCodexSessions(observer, lineage, ["ambiguous-native"]);
       mapCodexSessions(regular, lineage, ["regular-native"]);
-      mapCodexSessions("other-observer-thread", lineage, ["ambiguous-native"]);
       const mismatchThread = "wrong-observer-thread";
-      writeEnrolment({ sessions: ["legacy-observer-native", "missing-native", "ambiguous-native"], threads: [observer, regular] });
-      for (const session of ["observer-native", "legacy-observer-native", "regular-native", "missing-native", "ambiguous-native"]) {
+      writeEnrolment({ sessions: ["legacy-observer-native", "missing-native"], threads: [observer, regular] });
+      for (const session of ["observer-native", "legacy-observer-native", "regular-native", "missing-native"]) {
         prompt(session);
         const read = () => tool(session, "exec_command", { cmd: "pwd" });
         for (let index = 0; index < 5; index++) assert.equal(read(), null);
@@ -5221,7 +5660,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.match(bash(session, "git worktree add task main").permissionDecisionReason, /local main branch is protected/);
         assert.match(bash(session, "while true; do sleep 1; done").permissionDecisionReason, /Sleep loops are disabled/);
       }
-      for (const session of ["missing-native", "regular-native", "ambiguous-native"]) {
+      for (const session of ["missing-native", "regular-native"]) {
         prompt(session);
         const stale = () => event("PreToolUse", session, { tool_name: "Read" }, { T3CODE_THREAD_ID: observer });
         for (let index = 0; index < 5; index++) assert.equal(stale(), null);
@@ -5305,6 +5744,27 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(reason, /awb or agent-workbench with workers, status \[--json\], version, lanes \[--json\], ops thermal now, or escalate/);
       assert.match(reason, /gh pr view\/checks\/list, gh issue view\/list, gh run view\/list, or read-only gh api/);
       assert.match(reason, /without pipes or &&.*rg or git.*L1\/L2 Worker/);
+    });
+
+    test("Codex allows only exact checkpoint and share help without applying write rules", () => {
+      enrol("manager");
+      for (const command of exactHelpCommands) {
+        prompt("manager");
+        assert.equal(bash("manager", command), null, command);
+        assert.equal(bash("outside", command), null, command);
+        for (const runtime of [{ shell: "sh" }, { login: true }]) {
+          const result = tool("manager", "exec_command", { command, ...runtime });
+          assert.equal(result.permissionDecision, "deny", command);
+        }
+      }
+      for (const command of [
+        "ostrom checkpoint add --kind status --summary example --help",
+        "ostrom checkpoint add --help && pwd",
+        "awb share get --help | tee out.txt",
+        "awb share put report.txt --help",
+      ]) {
+        assert.equal(bash("manager", command).permissionDecision, "deny", command);
+      }
     });
 
     test("Codex checkpoint commands are Manager-only, standalone, and normally counted", () => {
@@ -5579,6 +6039,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         "awb share get ID | cat",
         "awb share put test\npwd",
         "awb share put test extra",
+        "awb share put 'report (draft).txt' --help",
+        `awb share get ${SHARE_ID} --out report.txt --help`,
       ]) {
         prompt("manager", "Manager work approval: https://example.invalid/approved");
         for (const session of ["manager", "unenrolled"]) {
@@ -5670,6 +6132,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         const result = tool("manager", "exec_command", { cmd, workdir: directory });
         assert.equal(result.permissionDecision, "deny", cmd);
         assert.match(result.permissionDecisionReason, /requires POSIX file permissions.*unsupported on Windows/, cmd);
+        assert.equal(denialEntries().at(-1).rule, "manager-share-path", cmd);
       }
     });
 
@@ -5819,21 +6282,132 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       }
     });
 
-    test("unenrolled top-level Codex sessions report the native ID and an unknown role", () => {
+    test("unresolved top-level Codex sessions use Worker rules even when prompts claim Manager", () => {
       const name = "mcp__t3_code__watch_pull_request";
       const target = { repository: "org/project", number: 1 };
       const cwd = "/checkout/test-lane";
+      prompt("unenrolled-native", "Role: Manager\nRun the requested work.");
       const unenrolled = tool("unenrolled-native", name, target, { cwd });
-      assert.match(unenrolled.permissionDecisionReason, /do not expose reliable standalone Manager\/Worker role metadata/);
+      assert.match(unenrolled.permissionDecisionReason, /Workers cannot create automation or initiate new watches/);
       assert.match(unenrolled.permissionDecisionReason, /ask the harness owner to enrol session unenrolled-native\.$/);
       const child = tool("child-native", name, target, { cwd, agent_id: "child" });
       assert.doesNotMatch(child.permissionDecisionReason, /enrol session/);
       const entries = denialEntries();
       assert.deepEqual(entries.map(({ lane, ...entry }) => entry), [
-        { host: "codex", tool: name, rule: "unknown-automation", role: "unknown", model: null },
         { host: "codex", tool: name, rule: "worker-automation", role: "worker", model: null },
-      ]);
+        { host: "codex", tool: name, rule: "worker-automation", role: "worker", model: null },
+      ].map((entry) => ({ ...defaultDenialMetadata, ...entry })));
       assert.equal(entries[0].lane, "test-lane");
+    });
+
+    test("only a resolved T3 tier overrides native Codex access markers", () => {
+      const parent = "mcp:launch:codex-parent";
+      const readOnly = { harness: "codex", model: "mapped-reader", access: "read-only" };
+      const writer = { harness: "codex", model: "mapped-writer", access: "write" };
+      const nativeReader = { harness: "codex", model: "native-reader", access: "read-only" };
+      Object.assign(bundle.profiles.codex.tiers, { reader: readOnly, writer, nativeReader });
+      fs.writeFileSync(workers, JSON.stringify(bundle));
+      const mappedChild = (session, model) => mapCodexSessions(`mcp:delegate:${session}`,
+        { relationshipToParent: "subagent", parentThreadId: parent }, [session], null, {
+          providerInstanceId: "codex", modelSelection: { model },
+        });
+
+      mappedChild("mapped-readonly", readOnly.model);
+      assert.match(patch("mapped-readonly", { agent_id: "native-writer", agent_type: "writer" }).permissionDecisionReason, readOnlyDenial);
+      assert.equal(denialEntries().at(-1).rule, "read-only-worker");
+
+      mappedChild("mapped-writer", writer.model);
+      assert.equal(patch("mapped-writer", { agent_id: "native-reader", agent_type: "nativeReader" }), null);
+
+      mappedChild("unmatched-model", "not-configured");
+      assert.match(patch("unmatched-model", { agent_id: "native-reader", agent_type: "nativeReader" }).permissionDecisionReason, readOnlyDenial);
+
+      mappedChild("missing-model", undefined);
+      assert.match(patch("missing-model", { agent_id: "native-reader", agent_type: "nativeReader" }).permissionDecisionReason, readOnlyDenial);
+
+      mappedChild("agent-id-only", readOnly.model);
+      assert.match(patch("agent-id-only", { agent_id: "native-writer" }).permissionDecisionReason, readOnlyDenial);
+    });
+
+    test("marker-free mapped Codex child does not borrow the ambient T3 thread tier", () => {
+      const parent = "mcp:launch:codex-parent";
+      const readOnly = { harness: "codex", model: "ambient-reader", access: "read-only" };
+      Object.assign(bundle.profiles.codex.tiers, { reader: readOnly });
+      fs.writeFileSync(workers, JSON.stringify(bundle));
+      mapCodexSessions("mcp:delegate:ambient-readonly", {
+        relationshipToParent: "subagent", parentThreadId: parent,
+      }, ["ambient-readonly"], null, { providerInstanceId: "codex", modelSelection: { model: readOnly.model } });
+      mapCodexSessions("mcp:delegate:unresolved-child", {
+        relationshipToParent: "subagent", parentThreadId: parent,
+      }, ["unresolved-child"], null, { providerInstanceId: "codex", modelSelection: { model: "unmatched-model" } });
+      mapCodexSessions("mcp:delegate:missing-child-model", {
+        relationshipToParent: "subagent", parentThreadId: parent,
+      }, ["missing-child-model"], null, { providerInstanceId: "codex" });
+
+      assert.match(patchWithEnv("ambient-readonly", {}, { T3CODE_THREAD_ID: "mcp:delegate:ambient-readonly" })
+        .permissionDecisionReason, readOnlyDenial);
+      assert.equal(patchWithEnv("unresolved-child", {}, { T3CODE_THREAD_ID: "mcp:delegate:ambient-readonly" }), null);
+      assert.equal(patchWithEnv("missing-child-model", {}, { T3CODE_THREAD_ID: "mcp:delegate:ambient-readonly" }), null);
+    });
+
+    test("ambiguous T3 Codex identity cannot inherit legacy Manager enrollment", () => {
+      const native = "ambiguous-manager";
+      mapCodexSessions("mcp:launch:first", { relationshipToParent: null }, [native]);
+      mapCodexSessions("mcp:launch:second", { relationshipToParent: null }, [native]);
+      enrol(native);
+      prompt(native, "Role: Manager\nProceed.");
+      const denial = tool(native, "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 });
+      assert.match(denial.permissionDecisionReason, /Workers cannot create automation or initiate new watches/);
+      assert.equal(denialEntries().at(-1).role, "worker");
+      assert.equal(denialEntries().at(-1).rule, "worker-automation");
+    });
+
+    test("Codex provider mapping without a projected thread cannot inherit legacy Manager enrollment", () => {
+      const native = "unprojected-manager";
+      const thread = "mcp:launch:unprojected-manager";
+      mapCodexSessions(thread, { relationshipToParent: null }, [native]);
+      const db = new DatabaseSync(databaseFile());
+      try {
+        db.prepare("DELETE FROM orchestration_v2_projection_threads WHERE thread_id = ?").run(thread);
+      } finally {
+        db.close();
+      }
+      enrol(native);
+      prompt(native, "Role: Manager\nProceed.");
+      const denial = tool(native, "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 });
+      assert.match(denial.permissionDecisionReason, /Workers cannot create automation or initiate new watches/);
+      assert.equal(denialEntries().at(-1).role, "worker");
+      assert.equal(denialEntries().at(-1).rule, "worker-automation");
+    });
+
+    test("mapped Codex forks cannot inherit legacy Manager enrollment", () => {
+      const parentNative = "fork-parent-manager";
+      const forkNative = "fork-child-manager";
+      const parent = "mcp:launch:parent";
+      mapCodexSessions(parent, { relationshipToParent: null }, [parentNative]);
+      mapCodexSessions("thread:fork:child", { relationshipToParent: "fork", parentThreadId: parent }, [forkNative]);
+      enrol(forkNative);
+      prompt(forkNative, "Review the assigned work.");
+      const denial = tool(forkNative, "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 });
+      assert.match(denial.permissionDecisionReason, /Workers cannot create automation or initiate new watches/);
+      assert.equal(denialEntries().at(-1).role, "worker");
+      assert.equal(denialEntries().at(-1).rule, "worker-automation");
+    });
+
+    test("unresolved Codex sessions cannot combine awb share with other shell commands", { skip: windows }, () => {
+      const decision = bash("unresolved-share", "awb share put artifact && pwd", { workdir: directory });
+      assert.equal(decision.permissionDecision, "deny");
+      assert.match(decision.permissionDecisionReason, /one canonical standalone `awb share put\|get` command/);
+      assert.equal(denialEntries().at(-1).rule, "manager-share-path");
+      assert.equal(denialEntries().at(-1).role, "worker");
+    });
+
+    test("unresolved Codex sessions hit the Windows share restriction first", { skip: !windows }, () => {
+      const decision = bash("unresolved-share", "awb share put artifact && pwd", { workdir: directory });
+      assert.equal(decision.permissionDecision, "deny");
+      assert.match(decision.permissionDecisionReason, /requires POSIX file permissions.*unsupported on Windows/);
+      assert.equal(denialEntries().at(-1).rule, "manager-share-path");
+      assert.equal(denialEntries().at(-1).role, "worker");
     });
 
     test("enrolled Codex Managers can use counted one-shot GitHub reads without approval", () => {
@@ -5861,8 +6435,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       prompt("manager");
       for (const command of ["gh pr list --label foo#bar --web", "gh issue view 1 # comment",
         "gh pr list --label bug --web", "gh pr list\n", "gh issue view 1\ngh pr list", "gh pr list\r",
-        "gh pr list --label $LABEL", 'gh pr list --label "$LABEL"', "gh pr list --label `pwd`",
-        "gh api 'repos/o/r/issues?per_page=1'"]) {
+        "gh pr list --label $LABEL", 'gh pr list --label "$LABEL"', "gh pr list --label `pwd`"]) {
         assert.match(bash("manager", command).permissionDecisionReason, /Manager work approval/, command);
       }
     });
@@ -5875,6 +6448,16 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       }
       for (const command of rejectedGithubApiCommands) {
         assert.match(bash("manager", command).permissionDecisionReason, /Manager work approval/, command);
+      }
+    });
+
+    test("GitHub API quoting allows shell metacharacters only on POSIX", () => {
+      enrol("manager");
+      for (const command of posixOnlyGithubApiReads) {
+        prompt("manager");
+        const result = tool("manager", "exec_command", { command });
+        if (windows) assert.match(result.permissionDecisionReason, /Manager work approval/, command);
+        else assert.equal(result, null, command);
       }
     });
 
@@ -6268,6 +6851,24 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.equal(workerWithoutFooter?.updatedInput, undefined);
       configureChief(sendChief, []);
       for (const sendWorker of workers) assertWorkerSendModes(sendWorker, sendParent);
+    });
+
+    test("ambiguous Codex mapping still resolves ambient delegated parent for Worker send mode", () => {
+      const { T3CODE_HOME } = t3Env();
+      mapCodexSessions("ambiguous-thread-a", { relationshipToParent: null }, ["ambiguous-native"]);
+      mapCodexSessions("ambiguous-thread-b", { relationshipToParent: null }, ["ambiguous-native"]);
+      mapT3Sessions(T3CODE_HOME, "ambient-child", {
+        relationshipToParent: "subagent", parentThreadId: sendParent,
+      }, [], "codex");
+      const send = (mode) => event("PreToolUse", "ambiguous-native", {
+        tool_name: "mcp__t3_code_direct__t3_thread_send",
+        tool_input: sendInput(sendParent, mode),
+      }, { T3CODE_HOME, T3CODE_THREAD_ID: "ambient-child" });
+
+      for (const mode of [undefined, "auto", "steer"]) {
+        assert.match(send(mode).permissionDecisionReason, /must use mode: "queue"/);
+      }
+      assert.equal(send("queue")?.updatedInput?.mode, "queue");
     });
 
     test("Codex browsers require a current enrolled non-Worker Manager turn", () => {

@@ -1,3 +1,6 @@
 {
-  "sidebar.docs.category.Getting started": { "message": "快速上手" }
+  "sidebar.docs.category.Getting started": { "message": "快速上手" },
+  "sidebar.docs.category.Guides": { "message": "使用指南" },
+  "sidebar.docs.category.Configuration": { "message": "配置" },
+  "sidebar.docs.category.Reference": { "message": "参考" }
 }

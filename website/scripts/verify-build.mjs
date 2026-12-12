@@ -38,7 +38,7 @@ for (const locale of locales) {
   links.forEach(nonempty);
   verifyLinks(prefix + '/llms-full.txt');
 
-  for (const route of [prefix, ...pageIds.map((id) => prefix + '/docs/' + id)]) {
+  for (const route of [prefix, prefix + '/docs', ...pageIds.map((id) => prefix + '/docs/' + id)]) {
     const formats = [route + '/index.html', route + '.html'];
     const html = formats.find((path) => isFile(join(build, path)));
     assert.ok(html, 'Missing HTML for ' + (route || '/'));
@@ -46,9 +46,9 @@ for (const locale of locales) {
   }
 
   const install = nonempty(prefix + '/docs/install.md');
-  assert.ok(install.includes('npx @onsager/awb@0.3.1 setup'));
-  assert.ok(install.includes('npm install -g @onsager/awb@0.3.1'));
-  assert.ok(!install.includes('0.3.0'), 'Old AWB version in ' + locale + ' install guide');
+  assert.ok(install.includes('npx @onsager/awb@0.3.2 setup'));
+  assert.ok(install.includes('npm install -g @onsager/awb@0.3.2'));
+  assert.ok(!/\b0\.3\.[01]\b/.test(install), 'Old AWB version in ' + locale + ' install guide');
   assert.ok(install.includes('npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup'));
 }
 

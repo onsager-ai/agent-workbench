@@ -3,7 +3,13 @@ import {join} from 'node:path';
 import {parse, postprocess, preprocess} from 'micromark';
 import {decodeString} from 'micromark-util-decode-string';
 
-export const pageIds = ['overview', 'install', 'first-delegated-task', 'cli-reference'];
+export const docSections = [
+  {label: 'Getting started', items: ['overview', 'install', 'first-delegated-task']},
+  {label: 'Guides', items: ['worker-provider-setup', 'upgrade-rollback', 'troubleshooting']},
+  {label: 'Configuration', items: ['workers-config', 'repository-config', 'decide-config']},
+  {label: 'Reference', items: ['cli-reference', 'policy-hooks']},
+];
+export const pageIds = docSections.flatMap(({items}) => items);
 export const locales = ['en', 'zh'];
 
 export function markdownLinks(markdown) {
@@ -34,7 +40,6 @@ export function readDocs(siteDir, locale) {
     const markdown = body.split(/(^```[^\n]*\n[\s\S]*?^```[^\n]*$)/gm)
       .map((part, index) => index % 2 ? part : part
         .replace(/^import .*;\n/gm, '')
-        .replace(/^<EndpointBar[^\n]*>\n?/gm, '')
         .replace(/^<AgentPrompt title="([^"]+)"[^\n]*>$/gm, '### $1')
         .replace(/^<Step number=\{(\d+)\} title="([^"]+)">$/gm, '### $1. $2')
         .replace(/^<TabItem value="[^"]+" label="([^"]+)">$/gm, '### $1')

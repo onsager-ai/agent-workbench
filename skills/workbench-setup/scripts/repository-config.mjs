@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { isAlias, isMap, isScalar, isSeq, LineCounter, parseDocument } from "../vendor/yaml/index.js";
 
 const MAX_REPOSITORY_CONFIG_BYTES = 64 * 1024;
+const GIT_DISCOVERY_TIMEOUT_MS = 10_000;
 const repositoryConfigOpenFlags = process.platform === "win32"
   ? fs.constants.O_RDONLY
   : fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
@@ -34,6 +35,8 @@ export class RepositoryConfigError extends Error {
     }
   }
 }
+
+export class RepositoryConfigConflict extends RepositoryConfigError {}
 
 function fail(file, lines, message, node) {
   const position = node?.range ? lines.linePos(node.range[0]) : undefined;
@@ -121,12 +124,13 @@ function validate(file, document, lines) {
   return { version: 1, rules, ...(policy === undefined ? {} : { policy }) };
 }
 
-function canonicalWorktreeRoot(root) {
+function canonicalWorktreeRoot(root, allowSubdirectory, timeoutMs) {
   const env = Object.fromEntries(Object.entries(process.env)
     .filter(([name]) => !gitWorktreeOverrides.has(name.toUpperCase())));
   const result = spawnSync("git", ["-C", root, "rev-parse", "--show-toplevel"], {
-    encoding: "utf8", windowsHide: true, env,
+    encoding: "utf8", windowsHide: true, env, timeout: timeoutMs,
   });
+  if (result.error?.code === "ETIMEDOUT") return null;
   const reportedRoot = result.stdout?.replace(process.platform === "win32" ? /\r?\n$/ : /\n$/, "");
   if (result.error || result.status !== 0 || !reportedRoot) {
     throw new RepositoryConfigError(root, "repositoryRoot must name a Git worktree", { cause: result.error });
@@ -138,10 +142,11 @@ function canonicalWorktreeRoot(root) {
     throw new RepositoryConfigError(root, "could not resolve the canonical Git worktree root", { cause });
   }
   const samePath = process.platform === "win32" ? actual.toLowerCase() === root.toLowerCase() : actual === root;
-  if (!samePath) throw new RepositoryConfigError(root, "repositoryRoot must be the canonical Git worktree root");
+  if (!allowSubdirectory && !samePath) throw new RepositoryConfigError(root, "repositoryRoot must be the canonical Git worktree root");
+  return actual;
 }
 
-function parseV04Config(source, file) {
+export function parseV04Config(source, file) {
   const lines = new LineCounter();
   let document;
   try {
@@ -157,9 +162,32 @@ function parseV04Config(source, file) {
   return validate(file, document, lines);
 }
 
-function readV04ConfigSource(file, descriptor) {
-  const entry = fs.fstatSync(descriptor);
+function verifyRepositoryConfigPath(file, entry, directoryBefore) {
+  let currentFile;
+  let currentDirectory;
+  try {
+    currentFile = fs.lstatSync(file, { bigint: true });
+    currentDirectory = fs.lstatSync(path.dirname(file), { bigint: true });
+  } catch (cause) {
+    throw new RepositoryConfigError(file, "could not verify repository config path after opening", { cause });
+  }
+  if (!currentFile.isFile() || currentFile.dev !== entry.dev || currentFile.ino !== entry.ino) {
+    throw new RepositoryConfigError(file, "repository config file changed while opening");
+  }
+  if (!currentDirectory.isDirectory() || currentDirectory.dev !== directoryBefore.dev ||
+      currentDirectory.ino !== directoryBefore.ino) {
+    throw new RepositoryConfigError(file, ".awb directory changed while opening repository config");
+  }
+}
+
+function readBoundedRepositoryConfig(file, descriptor, directoryBefore) {
+  const entry = fs.fstatSync(descriptor, { bigint: true });
   if (!entry.isFile()) throw new RepositoryConfigError(file, "repository config must be a regular file");
+  // Identity checks before and after open catch persistent swaps of .awb and config.yml.
+  // A transient parent-directory swap between path lookups can still pass: Node lacks dirfd-relative open.
+  // This is accepted because an attacker needs worktree write access; this layer only tightens policy.
+  // Windows omits O_NOFOLLOW and relies on these same identity checks.
+  if (directoryBefore) verifyRepositoryConfigPath(file, entry, directoryBefore);
   const tooLarge = "repository config exceeds 64 KiB";
   if (entry.size > MAX_REPOSITORY_CONFIG_BYTES) throw new RepositoryConfigError(file, tooLarge);
 
@@ -177,8 +205,9 @@ function readV04ConfigSource(file, descriptor) {
   return bytes.toString("utf8", 0, offset);
 }
 
-/** Load normalized v0.4 repository entries from an explicitly supplied canonical Git worktree root. */
-export function loadRepositoryConfigV04(repositoryRoot) {
+export function resolveRepositoryRoot(repositoryRoot, {
+  allowSubdirectory = false, timeoutMs = GIT_DISCOVERY_TIMEOUT_MS,
+} = {}) {
   if (typeof repositoryRoot !== "string" || repositoryRoot.length === 0) throw new TypeError("repositoryRoot must be an explicit path");
   let root;
   try {
@@ -187,9 +216,10 @@ export function loadRepositoryConfigV04(repositoryRoot) {
     throw new RepositoryConfigError(path.resolve(repositoryRoot), "repositoryRoot must name an existing Git worktree directory", { cause });
   }
   if (!fs.statSync(root).isDirectory()) throw new RepositoryConfigError(root, "repositoryRoot must name an existing Git worktree directory");
-  canonicalWorktreeRoot(root);
+  return canonicalWorktreeRoot(root, allowSubdirectory, timeoutMs);
+}
 
-  const file = path.join(root, ".awb.yml");
+export function readRepositoryConfigSource(file, directoryBefore) {
   let entry;
   try {
     entry = fs.lstatSync(file);
@@ -203,14 +233,14 @@ export function loadRepositoryConfigV04(repositoryRoot) {
   try {
     descriptor = fs.openSync(file, repositoryConfigOpenFlags);
   } catch (cause) {
-    if (cause.code === "ENOENT") return null;
+    if (cause.code === "ENOENT" && !directoryBefore) return null;
     if (cause.code === "ELOOP") throw new RepositoryConfigError(file, "repository config must not be a symbolic link");
     throw new RepositoryConfigError(file, "could not open repository config");
   }
   let source;
   try {
     try {
-      source = readV04ConfigSource(file, descriptor);
+      source = readBoundedRepositoryConfig(file, descriptor, directoryBefore);
     } finally {
       fs.closeSync(descriptor);
     }
@@ -218,5 +248,5 @@ export function loadRepositoryConfigV04(repositoryRoot) {
     if (cause instanceof RepositoryConfigError) throw cause;
     throw new RepositoryConfigError(file, "could not read repository config");
   }
-  return { file, config: parseV04Config(source, file) };
+  return source;
 }

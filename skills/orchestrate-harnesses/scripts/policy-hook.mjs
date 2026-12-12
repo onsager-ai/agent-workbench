@@ -41,7 +41,7 @@ const RULE = {
   nativeSubagent: "native-subagent", managerTurnReset: "manager-turn-reset", managerTurnUpdate: "manager-turn-update",
   readOnlyWorker: "read-only-worker", workerSecret: "worker-secret", prWatchTarget: "pr-watch-target", workerAutomation: "worker-automation",
   workerEnvironmentLink: "worker-environment-link",
-  unknownAutomation: "unknown-automation", oneShotJob: "one-shot-job", oneShotState: "one-shot-state", policyError: "policy-error",
+  oneShotJob: "one-shot-job", oneShotState: "one-shot-state", policyError: "policy-error",
   exceptionState: "exception-state",
   chiefInbox: "chief-inbox", chiefRouting: "chief-routing", chiefFailover: "chief-routing-failover", workerSendMode: "worker-send-mode",
   deferredSendInput: "deferred-send-input", wbMsgFooter: "wb-msg-footer",
@@ -1627,6 +1627,15 @@ function appendPolicyEvent(entry) {
   }
 }
 
+function managerTurnCapMode(workers, event) {
+  try {
+    const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
+    return config.policy.manager_turn_cap_mode === "advisory" ? "advisory" : "block";
+  } catch {
+    return "block";
+  }
+}
+
 async function promptTriageContext(workers, thread, prompt) {
   if (!workers || typeof thread !== "string" || !/^\S+$/.test(thread)) return;
   let policy;
@@ -1649,7 +1658,7 @@ async function promptTriageContext(workers, thread, prompt) {
 const isSessionId = (value) => typeof value === "string" && /^[A-Za-z0-9_-]+$/.test(value);
 const isT3ThreadId = (value) => typeof value === "string" && value.length > 0 && value === value.trim();
 
-function appendDenial(host, tool, rule, role, { cwd, rawModel, workers, event }) {
+async function appendDenial(host, tool, rule, role, { cwd, rawModel, workers, event, callId }) {
   try {
     let model = denialModel(rawModel);
     if (model === null && typeof rawModel === "string" && workers) {
@@ -1662,34 +1671,53 @@ function appendDenial(host, tool, rule, role, { cwd, rawModel, workers, event })
     }
     const lane = denialLane(cwd, os.homedir());
     const time = new Date().toISOString();
-    appendPolicyEvent({ time, host, tool: typeof tool === "string" ? tool : "unknown", rule, role, model, lane });
+    // Standalone skill installs may omit package.json. Read the setup release without loading the CLI.
+    const awbVersion = await fs.promises.readFile(new URL("../../workbench-setup/scripts/workbench.mjs", import.meta.url), "utf8")
+      .then((source) => /^export const RELEASE = "(\d+\.\d+\.\d+)";\r?$/m.exec(source)?.[1] ?? null, () => null);
+    appendPolicyEvent({
+      time, host, tool: typeof tool === "string" ? tool : "unknown", rule, role, model, lane,
+      call_id: typeof callId === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(callId) ? callId : null, awb_version: awbVersion,
+    });
   } catch {
     // A logging failure must never affect a tool decision.
   }
 }
 
-function appendWouldDeny(host, rule, origin) {
+function appendRepositoryObservation(host, observation) {
   try {
     const time = new Date().toISOString();
-    appendPolicyEvent({ time, host, rule, decision: "would-deny", origin, scope: "repository" });
+    appendPolicyEvent({ time, host, ...observation, scope: "repository" });
   } catch {
     // Observation is best-effort and cannot affect the tool decision.
   }
 }
 
-async function observeWorkerDispatch(host, event, tool) {
+async function observeWorkerDispatch(host, event, tool, workers) {
   const canonicalTool = typeof tool === "string"
     ? tool.replaceAll("-", "_").replace(/^mcp__t3_code_direct__/, "mcp__t3_code__")
     : tool;
   if (!OBSERVED_DISPATCH_TOOLS.has(canonicalTool)) return;
   if (typeof event?.cwd !== "string" || !event.cwd.trim()) return;
+  const warn = (warning, file) => appendRepositoryObservation(host, { decision: "repository-warning", warning, file });
   try {
-    const repositoryRoot = path.resolve(event.cwd);
+    const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
     const { evaluateActionAtRepository } = await import("../../workbench-setup/scripts/rules-test.mjs");
-    const result = evaluateActionAtRepository(repositoryRoot, "worker.dispatch");
-    if (!result.matched || result.rule.decide !== "deny") return;
-    const origin = result.rule.shadowed ? "repository" : "user";
-    appendWouldDeny(host, result.rule.id, origin);
+    const { RepositoryConfigConflict, RepositoryConfigError } = await import("../../workbench-setup/scripts/repository-config.mjs");
+    try {
+      const result = evaluateActionAtRepository(event.cwd, "worker.dispatch", {
+        policy: config.policy, warn: (_message, { code, file }) => warn(code, file), allowSubdirectory: true,
+      });
+      if (!result.matched || result.rule.decide !== "deny") return;
+      const origin = result.rule.shadowed ? "repository" : "user";
+      appendRepositoryObservation(host, { rule: result.rule.id, decision: "would-deny", origin });
+    } catch (error) {
+      if (error instanceof RepositoryConfigError) {
+        if (!error.cause && error.message === `${error.file}: repositoryRoot must name a Git worktree`) return;
+        const file = path.basename(error.file);
+        warn(error instanceof RepositoryConfigConflict ? "conflict" : "invalid",
+          [".awb.yml", "config.yml"].includes(file) ? file : null);
+      }
+    }
   } catch {
     // Observation is best-effort and cannot affect the tool decision.
   }
@@ -1743,17 +1771,26 @@ async function readOnlyWorker(workers, event, agy, agyManager, workerThread) {
     const tier = t3WorkerTier(workers, event, workerThread);
     return !tier || tier.access === "read-only";
   }
+  // A resolved T3 delegated tier takes precedence over hook markers, which can be
+  // partial or stale. If T3 cannot resolve a tier, retain native marker checks.
+  const mappedTier = workerThread ? t3WorkerTier(workers, event, workerThread) : undefined;
+  if (mappedTier) return mappedTier.access === "read-only";
   if (event.agent_type != null || event.agent_id != null) {
-    if (typeof event.agent_type !== "string") return false;
-    try {
-      const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
-      const tier = config.tiers[event.agent_type];
-      return !tier?.provider && tier?.access === "read-only";
-    } catch {
-      return false;
+    if (typeof event.agent_type === "string") {
+      try {
+        const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
+        const tier = config.tiers[event.agent_type];
+        if (tier) return !tier.provider && tier.access === "read-only";
+      } catch {
+        return false;
+      }
     }
+    return false;
   }
-  const row = workerThread ?? await t3Thread(process.env.T3CODE_THREAD_ID?.trim());
+  // A mapped child owns its own T3 identity. Do not substitute the hook's
+  // ambient thread when that child has no native markers or resolvable tier.
+  if (workerThread) return false;
+  const row = await t3Thread(process.env.T3CODE_THREAD_ID?.trim());
   return t3WorkerTier(workers, event, row)?.access === "read-only";
 }
 
@@ -2069,7 +2106,11 @@ function shellWritesProtectedPath(command, cwd, isProtected, nativeWindows = fal
   }
 }
 
+const GITHUB_API_PREFIX = /^[ \t]*gh[ \t]+api(?=[ \t\r\n<>;|&()]|$)/;
+// Allow query punctuation and jq operators inside quotes on POSIX.
+const GITHUB_API_LITERAL = /^[ \t]*gh[ \t]+api(?:[ \t]+(?:[A-Za-z0-9._/:=,@+-]+|'[^'\\$\x60\x00-\x1f\x7f]*'|"[^"\\$\x60!\x00-\x1f\x7f]*"))+[ \t]*(?![\s\S])/;
 const GITHUB_API_READ_FLAGS = new Set(["--paginate", "--slurp", "--include", "-i", "--silent"]);
+const GITHUB_API_SENSITIVE_JQ = /(?<![.\w$])(?:env|input|inputs|debug|stderr|input_filename|input_line_number|halt_error|halt|import|include|get_search_list)\b|\$(?:\s*ENV|__loc__|__prog_args)\b/;
 const GITHUB_API_ACCEPT_TYPES = new Set([
   "application/vnd.github+json",
   "application/vnd.github.raw+json",
@@ -2080,24 +2121,22 @@ const GITHUB_API_ACCEPT_TYPES = new Set([
 ]);
 
 function readOnlyGithubApiHeader(header) {
-  const match = /^([A-Za-z-]+): ?(\S+)$/.exec(header);
-  if (!match) return false;
-  const [, name, value] = match;
-  switch (name.toLowerCase()) {
-    case "accept": return GITHUB_API_ACCEPT_TYPES.has(value);
-    case "x-github-api-version": return /^\d{4}-\d{2}-\d{2}$/.test(value);
-    default: return false;
-  }
+  const match = /^accept: ?(\S+)$/i.exec(header);
+  return Boolean(match && GITHUB_API_ACCEPT_TYPES.has(match[1]));
 }
 
-function readOnlyGithubApi(args) {
-  if (args.includes("--")) return false;
+function readOnlyGithubApi(command, nativeWindows = false) {
+  // cmd.exe can interpret operators inside single quotes.
+  if (!GITHUB_API_LITERAL.test(command) || (nativeWindows && /[&|<>()^%‘’“”]/.test(command))) return false;
+  const args = shlex(command, true).slice(2);
   let hasPath = false;
   for (let index = 0; index < args.length; index++) {
     const word = args[index];
     if (!word.startsWith("-")) {
-      if (hasPath || !/^\/?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/.test(word) ||
-          word.split("/").some((segment) => segment === "." || segment === "..")) return false;
+      const endpoint = word.split("?", 1)[0];
+      if (hasPath || !/^\/?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*(?:\?[A-Za-z0-9._~/%?:=,@+&-]*)?$/.test(word) ||
+          /^\/?graphql$/i.test(endpoint) ||
+          endpoint.split("/").some((segment) => segment === "." || segment === "..")) return false;
       hasPath = true;
       continue;
     }
@@ -2112,15 +2151,15 @@ function readOnlyGithubApi(args) {
       case "-X": case "--method":
         if (value !== "GET") return false;
         break;
-      case "--jq": case "-q": case "--template": case "-t":
-        break;
-      case "--hostname":
-        if (!/^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(value)) return false;
+      case "--jq": case "-q":
+        // GITHUB_API_LITERAL rejects backslashes, dollar signs (including shell expansion), and newlines.
+        // Skip jq strings and single-field shorthand like {env}, which reads .env.
+        if (GITHUB_API_SENSITIVE_JQ.test(value.replace(/"[^"]*"|\{[ \t]*[A-Za-z_]\w*[ \t]*\}/g, '""'))) return false;
         break;
       case "--cache":
         if (!/^(?:[0-9]+(?:ns|us|ms|s|m|h))+$/.test(value)) return false;
         break;
-      case "-H": case "--header":
+      case "-H":
         if (!readOnlyGithubApiHeader(value)) return false;
         break;
       default:
@@ -2130,12 +2169,12 @@ function readOnlyGithubApi(args) {
   return hasPath;
 }
 
-function isOneShotGithubRead(command) {
+function isOneShotGithubRead(command, nativeWindows, defaultShell) {
+  if (GITHUB_API_PREFIX.test(command)) return defaultShell && readOnlyGithubApi(command, nativeWindows);
   // Accept only plain words and quoted literals so the shell and shlex see the same arguments.
   if (!/^[ \t]*gh(?:[ \t]+(?:[A-Za-z0-9._/:=,@+-]+|'[A-Za-z0-9 ._/:=,@+-]*'|"[A-Za-z0-9 ._/:=,@+-]*"))+[ \t]*(?![\s\S])/.test(command)) return false;
   try {
     const [, group, operation, ...args] = shlex(command, true);
-    if (group === "api") return readOnlyGithubApi([operation, ...args].filter((word) => word !== undefined));
     for (const [index, word] of args.entries()) {
       if (word === "--") {
         // A preceding option can consume `--` as its value, leaving later flags active.
@@ -2190,6 +2229,7 @@ function isReadOnlyWorkbenchCommand(command, nativeWindows) {
 const SHARE_LITERAL = String.raw`(?:~?[A-Za-z0-9_./+@-][A-Za-z0-9_./+=@-]*|'[^'\\\r\n\x00]*'|"[^"\\$\x60!\r\n\x00]*")`;
 const STANDALONE_SHARE = new RegExp(String.raw`^[ \t]*(?:awb|agent-workbench)[ \t]+share(?:[ \t]+${SHARE_LITERAL})+[ \t]*(?![\s\S])`);
 const SHARE_HELP = /^[ \t]*(?:awb|agent-workbench)[ \t]+(?:help[ \t]+share|share(?:[ \t]+(?:help|--help|-h))?)[ \t]*(?![\s\S])/;
+const SHARE_TRANSFER_HELP = /^[ \t]*(?:awb|agent-workbench)[ \t]+share[ \t]+(?:put|get)[ \t]+--help[ \t]*(?![\s\S])/;
 const SHARE_COMMAND_REASON = "Use one canonical standalone `awb share put|get` command with literal arguments.";
 const READ_ONLY_WRITE_REASON = "Read-only Workers cannot edit files or run shell commands that change files or state.";
 const SHARE_PATH_REASON = "Use a literal path to an existing regular file for put, or an unoccupied destination under " +
@@ -2313,6 +2353,7 @@ function checkpointValue(quotedChar = String.raw`(?:${MANAGER_LITERAL_CHAR}| )`,
 }
 
 const CHECKPOINT_ADD_PREFIX = String.raw`^[ \t]*ostrom[ \t]+checkpoint[ \t]+add`;
+const CHECKPOINT_ADD_HELP = new RegExp(CHECKPOINT_ADD_PREFIX + String.raw`[ \t]+--help[ \t]*(?![\s\S])`);
 const CHECKPOINT_ADD_SUFFIX = String.raw`[ \t]*(?![\s\S])`;
 const CHECKPOINT_ADD_COMMON = String.raw`(?:[ \t]+(?:--json|--(?:lane|kind|evidence|ref)${checkpointValue()}))`;
 const CHECKPOINT_ADD_LITERAL = new RegExp(CHECKPOINT_ADD_PREFIX +
@@ -2400,7 +2441,8 @@ const CHECKPOINT_ADDRESS = new RegExp(
   String.raw`${OSTROM_ADDRESS}(?:[ \t]+|[ \t]*(?:&>|\d*[<>]\|?|[ \t]-)[^;\r\n|()\x60]*?[ \t]+)` +
   String.raw`['"]?checkpoint(?=[ \t\r\n'";&|()<>\x60]|$)`, "i");
 
-function mutatingBash(command, allowMemoryRedirect = false) {
+function mutatingBash(command, allowMemoryRedirect = false, defaultShell = true) {
+  if (GITHUB_API_PREFIX.test(command)) return !defaultShell || !readOnlyGithubApi(command, windows);
   let commands;
   try {
     if (hasOutputRedirect(shlex(command, true, true), allowMemoryRedirect)) return true;
@@ -2560,35 +2602,47 @@ async function main() {
   let logTool;
   let logCwd;
   let logModel;
+  let logCallId;
+  let denialLog;
   let role = "unknown";
   let enrolmentHint;
-  const emitPreToolUse = (decision, reason, rule) => {
+  const emitPreToolUse = (decision, reason, rule, additionalContext) => {
     // Antigravity and Codex cannot present approval prompts for this hook.
     if ((agy || codex) && decision === "ask") {
       decision = "deny";
       if (codex) reason += " Get the user's approval, then retry.";
     }
     if (decision === "deny") {
-      appendDenial(agy || codex ? host : "claude", logTool, rule, role, { cwd: logCwd, rawModel: logModel, workers, event });
+      denialLog = appendDenial(agy || codex ? host : "claude", logTool, rule, role, {
+        cwd: logCwd, rawModel: logModel, workers, event, callId: logCallId,
+      });
       if (enrolmentHint) reason += ` ${enrolmentHint}`;
     }
-    emit(agy ? { decision, ...(reason ? { reason } : {}) } : {
-      hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision, permissionDecisionReason: reason },
+    emit(agy ? { decision, ...(reason ? { reason } : {}) } : additionalContext && decision !== "deny" ? {
+      hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext },
+    } : {
+      hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision, permissionDecisionReason: reason,
+      },
     });
   };
-  const emitUpdate = (input, overwrite, advisory) => emit(agy ? { decision: "allow", overwrite, ...(advisory ? { reason: advisory } : {}) } : {
+  const emitUpdate = (input, overwrite, advisory) => {
+    const context = [advisory, turnCapAdvisory].filter(Boolean).join(" ");
+    return emit(agy ? { decision: "allow", overwrite, ...(context ? { reason: context } : {}) } : {
     hookSpecificOutput: { hookEventName: "PreToolUse", ...(codex ? { permissionDecision: "allow" } : {}), updatedInput: input,
-      ...(advisory ? { additionalContext: advisory } : {}) },
-  });
+      ...(context ? { additionalContext: context } : {}) },
+    });
+  };
   let decision = null;
   let reason = null;
   let rule;
+  let turnCapAdvisory;
   let agyRoleResolved = false;
   try {
     event = JSON.parse(fs.readFileSync(0, "utf8"));
     if (!isDict(event)) return;
     logCwd = typeof event.cwd === "string" ? event.cwd : undefined;
     logModel = event.model;
+    logCallId = agy ? event.toolCall?.id : event.tool_use_id;
     const thread = process.env.T3CODE_THREAD_ID?.trim();
     let agyManager = false;
     let agyThread;
@@ -2642,13 +2696,21 @@ async function main() {
     const sessions = enrolment?.sessions;
     const threads = enrolment?.threads;
     const sessionEnrolled = Array.isArray(sessions) && sessions.every(isSessionId) && sessions.includes(event.session_id);
-    const codexThread = codexTopLevel ? await t3Thread(event.session_id, { sessionDriver: "codex" }) : undefined;
+    // Resolve T3 lineage for every Codex session. Hook marker fields are incomplete on some
+    // delegated calls, while T3's native session mapping provides the trusted parent relation.
+    const codexThread = codex && isSessionId(event.session_id)
+      ? await t3Thread(event.session_id, { sessionDriver: "codex" }) : undefined;
     logModel ??= codexThread?.model;
     const codexWorker = codexThread?.relationship === "subagent";
     const workerThread = agyThread ?? (codexWorker ? codexThread : undefined);
-    const threadEnrolled = topLevelT3Thread(codexThread) && Array.isArray(threads) && threads.every(isT3ThreadId) &&
+    const threadEnrolled = codexTopLevel && topLevelT3Thread(codexThread) && Array.isArray(threads) && threads.every(isT3ThreadId) &&
       threads.includes(codexThread.threadId);
-    const codexManager = !codexWorker && (sessionEnrolled || threadEnrolled);
+    // A mapped native identity is eligible for either enrollment form only when
+    // its unique T3 row explicitly represents a top-level thread. Preserve
+    // legacy session enrollment for standalone Codex sessions with no mapping.
+    const codexManager = codexThread
+      ? topLevelT3Thread(codexThread) && (sessionEnrolled || threadEnrolled)
+      : sessionEnrolled;
     if (codexTopLevel && !codexManager && (!codexThread || topLevelT3Thread(codexThread))) {
       enrolmentHint = "This top-level Codex session is not enrolled as a Manager. " +
         "To use Manager rules, ask the harness owner to " + (codexThread
@@ -2725,8 +2787,10 @@ async function main() {
         return;
       }
     }
+    // Only enrolled top-level sessions receive Manager rules. Unknown Codex identity therefore
+    // takes the Worker path; prompt text and partial native role markers cannot grant Manager status.
     const workerContext = (agy && !agyManager) || codexWorker || managerState.worker ||
-      Boolean(event.agent_id) || (codex && event.agent_type != null);
+      Boolean(event.agent_id) || (codex && (event.agent_type != null || !codexManager));
     if (!agy) role = workerContext ? "worker" : mainLoop ? "manager" : "unknown";
     const observationTool = typeof tool === "string" ? tool.replaceAll("-", "_") : "";
     const observationDenial = threadObservationDenial(observationTool, args, workers, event);
@@ -2754,7 +2818,13 @@ async function main() {
     const command = agy && !powerShell ? shellInput.CommandLine
       : codex && tool === "exec_command" ? shellInput.command ?? shellInput.cmd : shellInput.command;
     const shellCommand = typeof command === "string" ? command : "";
-    const defaultPosix = !windows && !nativeWindowsShell && shellInput.shell === undefined && shellInput.login === undefined;
+    const defaultShell = shellInput.shell === undefined && shellInput.login === undefined;
+    const defaultPosix = !windows && !nativeWindowsShell && defaultShell;
+    const conflictingCommands = codex && tool === "exec_command" && shellInput.command != null &&
+      shellInput.cmd != null && shellInput.command !== shellInput.cmd;
+    const githubDefaultShell = defaultShell && !conflictingCommands;
+    const literalHelp = shellTool && githubDefaultShell &&
+      (CHECKPOINT_ADD_HELP.test(shellCommand) || SHARE_TRANSFER_HELP.test(shellCommand));
     const checkpoint = shellTool && (CHECKPOINT_READ.test(shellCommand) || (defaultPosix
       ? CHECKPOINT_ADD_POSIX.test(shellCommand) || CHECKPOINT_WITH_OWNER_COMMA.test(shellCommand)
       : CHECKPOINT_ADD_LITERAL.test(shellCommand)));
@@ -2762,8 +2832,6 @@ async function main() {
     const windowsBookkeepingShell = nativeWindowsShell || (windows && agy && tool === "run_command");
     const ostromBookkeepingCandidate = shellTool && shellInput.shell === undefined && shellInput.login === undefined &&
       isOstromBookkeeping(shellCommand, checkpoint, windowsBookkeepingShell, powerShell);
-    const conflictingCommands = codex && tool === "exec_command" && shellInput.command != null &&
-      shellInput.cmd != null && shellInput.command !== shellInput.cmd;
     const managerShellException = (checkpoint || escalationJson || ostromBookkeepingCandidate) && mainLoop && !workerContext &&
       !conflictingCommands && event.agent_id == null && event.agent_type == null &&
       typeof managerState.turn === "string" && codexTurnMatches() &&
@@ -2775,7 +2843,7 @@ async function main() {
       emitPreToolUse("deny", "Only an enrolled Manager in the current turn can run standalone Ostrom checkpoint commands.", RULE.ostromCheckpoint);
       return;
     }
-    if ((!checkpoint && !escalationJson && shellTool && CHECKPOINT_ADDRESS.test(shellCommand)) ||
+    if ((!checkpoint && !escalationJson && !literalHelp && shellTool && CHECKPOINT_ADDRESS.test(shellCommand)) ||
         (conflictingCommands && typeof shellInput.cmd === "string" && CHECKPOINT_ADDRESS.test(shellInput.cmd))) {
       const connect = ostromConnectReason(shellCommand, nativeWindowsShell);
       if (connect) emitPreToolUse("deny", connect, RULE.ostromConnect);
@@ -2785,7 +2853,7 @@ async function main() {
     const suppliedCwd = shellInput.workdir ?? shellInput.Cwd ?? event.cwd;
     const callCwd = typeof suppliedCwd === "string" ? suppliedCwd : process.cwd();
     let share;
-    if (shellTool && mentionsShareTransfer(shellCommand, nativeWindowsShell)) {
+    if (shellTool && !literalHelp && mentionsShareTransfer(shellCommand, nativeWindowsShell)) {
       if (windows || nativeWindowsShell) {
         emitPreToolUse("deny", SHARE_WINDOWS_REASON, RULE.managerSharePath);
         return;
@@ -2843,10 +2911,11 @@ async function main() {
     const managerGoalCommand = mainLoop && !workerContext && standaloneProgram === "ostrom-goal";
     const managerShareCommand = mainLoop && !workerContext && isShell &&
       (Boolean(share) || (!windows && !nativeWindowsShell && SHARE_HELP.test(shellCommand)));
-    const managerGithubRead = mainLoop && !workerContext && isShell && isOneShotGithubRead(shellCommand);
+    const managerGithubRead = mainLoop && !workerContext && isShell &&
+      isOneShotGithubRead(shellCommand, windows || nativeWindowsShell, githubDefaultShell);
     if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand && !managerGithubRead &&
         !managerCheckpointCommand && !managerOstromBookkeepingCommand && !managerEscalationCommand &&
-        !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) && !managerShareCommand && !localRead) {
+        !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) && !managerShareCommand && !literalHelp && !localRead) {
       const [shellReason, shellRule] = classifyBash(shellCommand, shellEvent, false, nativeWindowsShell);
       if (shellReason) emitPreToolUse("deny", shellReason, shellRule);
       else emitPreToolUse("deny", "Enrolled Codex Managers need `Manager work approval: <link>` at the start " +
@@ -2868,10 +2937,11 @@ async function main() {
     const agyManagementWrite = agyManagementTool && !agyManagementRead;
     const agyStateWrite = agyManagementWrite;
     const isPatch = codex && tool === "apply_patch";
-    const shellWrite = shellTool && !cleanCodexReview && (nativeWindowsShell
+    const shellWrite = shellTool && !cleanCodexReview && !literalHelp && (nativeWindowsShell
       ? !localRead && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) &&
-        !(/^[ \t]*gh[ \t]+(?:pr|issue|run)[ \t]/.test(shellCommand) && isOneShotGithubRead(shellCommand))
-      : mutatingBash(shellCommand));
+        !((GITHUB_API_PREFIX.test(shellCommand) || /^[ \t]*gh[ \t]+(?:pr|issue|run)[ \t]/.test(shellCommand)) &&
+          isOneShotGithubRead(shellCommand, nativeWindowsShell, githubDefaultShell))
+      : mutatingBash(shellCommand, false, githubDefaultShell));
     if ((isEdit || agyStateWrite || isPatch || shellWrite) &&
         await readOnlyWorker(workers, event, agy, agyManager, workerThread)) {
       emitPreToolUse("deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker);
@@ -2977,8 +3047,6 @@ async function main() {
       })) [decision, reason, rule] = ["deny", THREAD_LAUNCH, RULE.threadLaunch];
     } else if ((workerContext && (isPrWatch || isLocalAutomation)) || localAutomationWorker) {
       [decision, reason, rule] = ["deny", "Workers cannot create automation or initiate new watches. Use the current Manager thread for follow-up work.", RULE.workerAutomation];
-    } else if (codex && !codexManager && !event.agent_id && (isPrWatch || isLocalAutomation)) {
-      [decision, reason, rule] = ["deny", "Codex hook events do not expose reliable standalone Manager/Worker role metadata; ambiguous automation creation is denied here.", RULE.unknownAutomation];
     }
     if (!decision && isPrWatch && matchesPrWatchStatusRule(args)) {
       emitPreToolUse("deny", PR_WATCH_STATUS_RULE.reason, PR_WATCH_STATUS_RULE.id);
@@ -2992,27 +3060,53 @@ async function main() {
       topLevelT3Thread(claudeCaller);
     const enrolledSend = Boolean(nativeSend && (agyManager || codexManager || claudeManagerSend));
     const validWrappedSend = wrappedSend && validDeferredSend(wrappedSend.input, enrolledSend);
-    if (!decision && mainLoop && !managerState.worker && !workApproved() && typeof tool === "string" &&
+    const turnCapMode = managerTurnCapMode(workers, event);
+    const approvalForCap = workApproved();
+    if (!decision && mainLoop && !managerState.worker && (turnCapMode === "advisory" || !approvalForCap) && typeof tool === "string" &&
+        (turnCapMode !== "advisory" || codexTurnMatches()) &&
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd(), host) &&
         !isScheduleTask && !validWrappedSend && !COUNT_EXEMPT.test(previewTool ?? (codex ? canonicalTool : tool)) &&
         !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite) &&
         !await isObserverThread(workers, event, thread, agy ? undefined : codex ? "codex" : "claudeAgent") &&
         !managerOstromBookkeepingCommand) {
       let escalationOverLimit = false;
+      let incremented = false;
+      const countedTurn = managerState.turn;
       try {
+        let incrementRequested = false;
         managerState = updateManagerState(stateFile, (current) => {
-          if (current.turn !== managerState.turn) return current;
+          if ((turnCapMode === "advisory" && !countedTurn) || current.turn !== countedTurn ||
+              (turnCapMode === "advisory" && codexManager && current.turn !== event.turn_id)) return current;
           escalationOverLimit = managerEscalationCommand && !current.worker && current.count >= workLimit;
-          return escalationOverLimit ? current : { ...current, count: current.count + 1 };
+          if (escalationOverLimit) return current;
+          incrementRequested = true;
+          return { ...current, count: current.count + 1 };
         });
+        incremented = incrementRequested && managerState.turn === countedTurn;
       } catch (error) {
-        if (!previewTool && !agy) throw error;
-        [decision, reason, rule] = ["deny", "Could not update the Manager turn state.", RULE.managerTurnUpdate];
+        if (turnCapMode === "advisory") {
+          // Advisory accounting is optional; let independent policy gates run.
+        } else if (!previewTool && !agy) throw error;
+        else [decision, reason, rule] = ["deny", "Could not update the Manager turn state.", RULE.managerTurnUpdate];
       }
-      if (!decision && !escalationOverLimit && managerState.count > workLimit) {
-        decision = "deny";
-        rule = RULE.managerWorkLimit;
-        reason = managerGateReason(`The ${agy ? "ninth" : "sixth"} counted work call (${tool})`, stateFile, true);
+      if (!decision && (turnCapMode === "block" || (incremented && managerState.turn === countedTurn)) &&
+          !escalationOverLimit && managerState.count > workLimit) {
+        const capMessage = `Manager turn cap exceeded: ${managerState.count} counted calls; limit ${workLimit} for ${agy ? "Antigravity" : "Claude or enrolled Codex"}.`;
+        if (turnCapMode === "advisory") {
+          try {
+            appendPolicyEvent({ time: new Date().toISOString(), host: agy || codex ? host : "claude",
+              rule: RULE.managerWorkLimit, event: "manager_turn_cap_exceeded", count: managerState.count,
+              limit: workLimit, mode: turnCapMode, approved: approvalForCap, tool: String(tool), scope: "turn",
+              decision: "would-deny" });
+          } catch { /* Best-effort measurement must not change the tool decision. */ }
+        }
+        if (turnCapMode === "block") {
+          decision = "deny";
+          rule = RULE.managerWorkLimit;
+          reason = managerGateReason(`The ${agy ? "ninth" : "sixth"} counted work call (${tool})`, stateFile, true);
+        } else if (!approvalForCap) {
+          turnCapAdvisory = capMessage;
+        }
       }
     }
     if (previewTool) {
@@ -3046,7 +3140,7 @@ async function main() {
     if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand && !managerGithubRead &&
         !managerOstromBookkeepingCommand &&
         !managerCheckpointCommand && !managerEscalationCommand && !managerShareCommand &&
-        (host !== "claude" || nativeWindowsShell || mutatingBash(shellCommand, true))) {
+        (host !== "claude" || nativeWindowsShell || mutatingBash(shellCommand, true, githubDefaultShell))) {
       decision = "deny";
       rule = RULE.managerShellWrite;
       reason = managerGateReason(nativeWindowsShell ? "A shell command outside the Windows read allowlist" :
@@ -3070,9 +3164,10 @@ async function main() {
       const identity = t3Identity();
       const parsed = readFooter(input?.message, enrolledSend);
       if (nativeSend) {
-        caller = agyThread ?? codexThread ?? claudeCaller;
+        caller = agyThread ?? (codexThread?.threadId ? codexThread : undefined) ?? claudeCaller;
         if (codex && !codexTopLevel) {
-          caller = await t3Thread(event.session_id, { sessionDriver: "codex" });
+          const mappedCaller = await t3Thread(event.session_id, { sessionDriver: "codex" });
+          caller = mappedCaller?.threadId ? mappedCaller : undefined;
         }
         if (!agy && host !== "claude" && (!codex || !mainLoop || workerContext)) caller ??= await t3Thread(thread);
         const sendingWorker = !mainLoop || workerContext || caller?.relationship === "subagent";
@@ -3238,7 +3333,9 @@ async function main() {
         emitPreToolUse("deny", "Could not stamp the WB_MSG footer with its native T3 sender identity and ID.", RULE.wbMsgFooter);
       } else if (queueInbox && needsStamp) {
         emitPreToolUse("deny", "Could not stamp the intake message with its native T3 sender identity.", RULE.chiefInbox);
-      } else if (agy) emitPreToolUse("allow");
+      } else if (agy || turnCapAdvisory) {
+        emitPreToolUse("allow", turnCapAdvisory, rule, agy ? undefined : turnCapAdvisory);
+      }
       return;
     }
     if (!decision && shellTool && !managerGoalCommand && !cleanCodexReview) {
@@ -3249,7 +3346,7 @@ async function main() {
       const result = checkDelegation(workers, event, input, { stampRole: agy || mainLoop, requireTier: agy, codex, agy });
       if (result.decision) ({ decision, reason, rule } = result);
       else {
-        await observeWorkerDispatch(agy || codex ? host : "claude", event, normalizedTool);
+        await observeWorkerDispatch(agy || codex ? host : "claude", event, normalizedTool, workers);
         if (Object.keys(result).length) {
           emitUpdate({ ...input, ...result }, result);
           return;
@@ -3280,11 +3377,13 @@ async function main() {
       [reason, rule] = classifyBash(shellCommand, shellEvent, mainLoop, nativeWindowsShell);
       if (reason) decision = "deny";
     }
+    if (decision || agy || turnCapAdvisory) emitPreToolUse(decision ?? "allow", reason ?? turnCapAdvisory, rule,
+      agy ? undefined : turnCapAdvisory);
   } catch {
     if (agyRoleResolved) emitPreToolUse("deny", "Could not evaluate the Antigravity tool policy.", RULE.policyError);
-    return;
+  } finally {
+    await denialLog;
   }
-  if (decision || agy) emitPreToolUse(decision ?? "allow", reason, rule);
 }
 
 main();

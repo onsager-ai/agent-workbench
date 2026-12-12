@@ -29,7 +29,7 @@ for (const locale of locales) {
     ? '面向 Claude Code 和 Codex 的共享全局指令、可移植技能和策略钩子。'
     : 'Shared global instructions, portable skills, and policy hooks for Claude Code and Codex.';
 
-  // Canonicalize the plugin's output using these four sources. This gives both
+  // Canonicalize the plugin's output using the sidebar sources. This gives both
   // locales the same URLs and preserves the text inside prompts, steps and tabs.
   await mkdir(join(directory, 'docs'), {recursive: true});
   for (const {id, markdown} of docs) {

@@ -76,6 +76,15 @@ function installedCli(tmp, tarball, env) {
   assert.match(run(process.execPath, [entry, "--home", home, "triage", "report"], {
     ...options, env: { ...env, AGENT_WORKBENCH_STATE_HOME: path.join(home, ".local", "state") },
   }), /No drop candidates/);
+  const authored = path.join(home, ".awb", "config.yml");
+  fs.mkdirSync(path.dirname(authored));
+  fs.writeFileSync(authored, "version: 3\ndecide: {endpoint: 'https://api.example.invalid/', model: example-model}\n");
+  const decision = spawnSync(process.execPath, [entry, "--home", home, "decide"], {
+    ...options, encoding: "utf8", input: '{"state":"example","question":"Choose"}',
+  });
+  assert.equal(decision.status, 1, decision.stderr);
+  assert.match(decision.stderr, /could not open decision key/);
+  fs.rmSync(path.dirname(authored), { recursive: true });
   return { entry, home, project };
 }
 
@@ -394,12 +403,19 @@ if (check === "tests") {
       const output = npm("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", directory], { env });
       const [tarball] = JSON.parse(output);
       const files = tarball.files.map((item) => item.path).sort();
+      const yamlVendor = "skills/workbench-setup/vendor/yaml";
+      const vendorFiles = fs.readdirSync(yamlVendor, { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) => path.join(entry.parentPath, entry.name).split(path.sep).join("/"));
       const expected = [
+        ...vendorFiles,
         "LICENSE", "README.md", "README.zh-CN.md", "bin/awb.mjs", "bin/prune.mjs", "package.json",
         "skills/workbench-setup/scripts/chief-routing.mjs",
         "skills/workbench-setup/scripts/cli.mjs",
         "skills/workbench-setup/scripts/escalate.mjs",
         "skills/workbench-setup/scripts/decide.mjs",
+        "skills/workbench-setup/scripts/config-source.mjs",
+        "skills/workbench-setup/scripts/repository-config.mjs",
         "skills/workbench-setup/scripts/prompt-triage.mjs",
         "skills/workbench-setup/scripts/share.mjs",
         "skills/workbench-setup/scripts/prune.mjs",
