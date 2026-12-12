@@ -1778,6 +1778,9 @@ async function readOnlyWorker(workers, event, agy, agyManager, workerThread) {
     }
     return false;
   }
+  // A mapped child owns its own T3 identity. Do not substitute the hook's
+  // ambient thread when that child has no native markers or resolvable tier.
+  if (workerThread) return false;
   const row = await t3Thread(process.env.T3CODE_THREAD_ID?.trim());
   return t3WorkerTier(workers, event, row)?.access === "read-only";
 }

@@ -5037,6 +5037,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const patch = (session, details) => tool(session, "apply_patch", {
       command: "*** Begin Patch\n*** Add File: task.txt\n+work\n*** End Patch",
     }, details);
+    const patchWithEnv = (session, details, env) => event("PreToolUse", session, { tool_name: "apply_patch", tool_input: {
+      command: "*** Begin Patch\n*** Add File: task.txt\n+work\n*** End Patch",
+    }, ...details }, env);
 
     test("Codex uses the configured native subagent profile for edit and shell policy", () => {
       const overlay = path.join(directory, "worker-access.yml");
@@ -6001,6 +6004,26 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
 
       mappedChild("missing-model", undefined);
       assert.match(patch("missing-model", { agent_id: "native-reader", agent_type: "nativeReader" }).permissionDecisionReason, readOnlyDenial);
+
+      mappedChild("agent-id-only", readOnly.model);
+      assert.match(patch("agent-id-only", { agent_id: "native-writer" }).permissionDecisionReason, readOnlyDenial);
+    });
+
+    test("marker-free mapped Codex child does not borrow the ambient T3 thread tier", () => {
+      const parent = "mcp:launch:codex-parent";
+      const readOnly = { harness: "codex", model: "ambient-reader", access: "read-only" };
+      Object.assign(bundle.profiles.codex.tiers, { reader: readOnly });
+      fs.writeFileSync(workers, JSON.stringify(bundle));
+      mapCodexSessions("mcp:delegate:ambient-readonly", {
+        relationshipToParent: "subagent", parentThreadId: parent,
+      }, ["ambient-readonly"], null, { providerInstanceId: "codex", modelSelection: { model: readOnly.model } });
+      mapCodexSessions("mcp:delegate:unresolved-child", {
+        relationshipToParent: "subagent", parentThreadId: parent,
+      }, ["unresolved-child"], null, { providerInstanceId: "codex", modelSelection: { model: "unmatched-model" } });
+
+      assert.match(patchWithEnv("ambient-readonly", {}, { T3CODE_THREAD_ID: "mcp:delegate:ambient-readonly" })
+        .permissionDecisionReason, readOnlyDenial);
+      assert.equal(patchWithEnv("unresolved-child", {}, { T3CODE_THREAD_ID: "mcp:delegate:ambient-readonly" }), null);
     });
 
     test("ambiguous T3 Codex identity cannot inherit legacy Manager enrollment", () => {
@@ -6015,10 +6038,18 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.equal(denialEntries().at(-1).rule, "worker-automation");
     });
 
-    test("unresolved Codex sessions cannot combine awb share with other shell commands", () => {
+    test("unresolved Codex sessions cannot combine awb share with other shell commands", { skip: windows }, () => {
       const decision = bash("unresolved-share", "awb share put artifact && pwd", { workdir: directory });
       assert.equal(decision.permissionDecision, "deny");
-      assert.match(decision.permissionDecisionReason, /one canonical standalone `awb share put|get` command/);
+      assert.match(decision.permissionDecisionReason, /one canonical standalone `awb share (?:put|get)` command/);
+      assert.equal(denialEntries().at(-1).rule, "manager-share-path");
+      assert.equal(denialEntries().at(-1).role, "worker");
+    });
+
+    test("unresolved Codex sessions hit the Windows share restriction first", { skip: !windows }, () => {
+      const decision = bash("unresolved-share", "awb share put artifact && pwd", { workdir: directory });
+      assert.equal(decision.permissionDecision, "deny");
+      assert.match(decision.permissionDecisionReason, /requires POSIX file permissions.*unsupported on Windows/);
       assert.equal(denialEntries().at(-1).rule, "manager-share-path");
       assert.equal(denialEntries().at(-1).role, "worker");
     });
