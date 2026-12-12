@@ -2038,7 +2038,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   test("advisory cap warnings survive successful direct Claude T3 rewrites", () => {
     setManagerTurnCapMode("advisory");
     const stateHome = path.join(directory, "direct-alias-cap-state");
-    const env = { ...t3Env("direct-alias-manager"), AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const env = { ...t3Env("direct-alias-manager"), AGENT_WORKBENCH_STATE_HOME: stateHome,
+      NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
     mapT3Sessions(env.T3CODE_HOME, env.T3CODE_THREAD_ID,
       { relationshipToParent: null, parentThreadId: null }, [], "claude");
     const prompt = (session_id) => invoke(JSON.stringify({
@@ -2064,6 +2065,36 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(response.additionalContext, /6 counted calls; limit 5/, tool);
       assert.equal(response.permissionDecision, undefined, tool);
     }
+  });
+
+  test("advisory cap warnings reach unchanged standalone Claude direct sends", () => {
+    setManagerTurnCapMode("advisory");
+    const stateHome = path.join(directory, "standalone-direct-send-state");
+    const thread = "standalone-direct-send";
+    const env = { ...t3Env(thread), AGENT_WORKBENCH_STATE_HOME: stateHome,
+      NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    mapT3Sessions(env.T3CODE_HOME, thread, { relationshipToParent: "other", parentThreadId: null }, [], "claudeAgent");
+    const prompt = (session_id) => invoke(JSON.stringify({
+      hook_event_name: "UserPromptSubmit", session_id, prompt: "Review this turn.",
+    }), env);
+    const send = (session_id) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id, tool_name: "mcp__t3_code_direct__t3_thread_send",
+      tool_input: { threadId: "unconfigured-peer", message: "Finished." },
+    }), env);
+    const read = (session_id) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id, tool_name: "Read", tool_input: {},
+    }), env);
+
+    prompt("standalone-send-normal");
+    assert.equal(send("standalone-send-normal"), null, "normal unchanged sends stay silent");
+
+    prompt("standalone-send-overage");
+    for (let index = 0; index < 5; index++) assert.equal(read("standalone-send-overage"), null);
+    const overage = send("standalone-send-overage");
+    assert.equal(overage.permissionDecision, undefined);
+    assert.equal(overage.permissionDecisionReason, undefined);
+    assert.equal(overage.updatedInput, undefined, "an unenrolled send without a footer is not rewritten");
+    assert.match(overage.additionalContext, /6 counted calls; limit 5/);
   });
 
   test("advisory cap warnings do not hide Claude tool denials", () => {
@@ -5172,7 +5203,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       enrol("advisory-manager");
       prompt("advisory-manager", "Continue the advisory cap turn.");
       for (let index = 0; index < 5; index++) assert.equal(tool("advisory-manager", "Read"), null);
-      const sixth = tool("advisory-manager", "Read");
+      const sixth = tool("advisory-manager", "exec_command", { cmd: "pwd" });
       assert.deepEqual(sixth, {
         hookEventName: "PreToolUse",
         additionalContext: "Manager turn cap exceeded: 6 counted calls; limit 5 for Claude or enrolled Codex.",

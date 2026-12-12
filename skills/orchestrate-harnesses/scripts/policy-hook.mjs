@@ -2626,6 +2626,7 @@ async function main() {
   let decision = null;
   let reason = null;
   let rule;
+  let turnCapAdvisory;
   let agyRoleResolved = false;
   try {
     event = JSON.parse(fs.readFileSync(0, "utf8"));
@@ -3044,7 +3045,6 @@ async function main() {
     const validWrappedSend = wrappedSend && validDeferredSend(wrappedSend.input, enrolledSend);
     const turnCapMode = managerTurnCapMode(workers, event);
     const approvalForCap = workApproved();
-    let turnCapAdvisory;
     if (!decision && mainLoop && !managerState.worker && (turnCapMode === "advisory" || !approvalForCap) && typeof tool === "string" &&
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd(), host) &&
         !isScheduleTask && !validWrappedSend && !COUNT_EXEMPT.test(previewTool ?? (codex ? canonicalTool : tool)) &&
@@ -3304,7 +3304,9 @@ async function main() {
         emitPreToolUse("deny", "Could not stamp the WB_MSG footer with its native T3 sender identity and ID.", RULE.wbMsgFooter);
       } else if (queueInbox && needsStamp) {
         emitPreToolUse("deny", "Could not stamp the intake message with its native T3 sender identity.", RULE.chiefInbox);
-      } else if (agy) emitPreToolUse("allow");
+      } else if (agy || turnCapAdvisory) {
+        emitPreToolUse("allow", turnCapAdvisory, rule, agy ? undefined : turnCapAdvisory);
+      }
       return;
     }
     if (!decision && shellTool && !managerGoalCommand && !cleanCodexReview) {
