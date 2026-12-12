@@ -2609,7 +2609,7 @@ async function main() {
       });
       if (enrolmentHint) reason += ` ${enrolmentHint}`;
     }
-    emit(agy ? { decision, ...(reason ? { reason } : {}) } : additionalContext ? {
+    emit(agy ? { decision, ...(reason ? { reason } : {}) } : additionalContext && decision !== "deny" ? {
       hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext },
     } : {
       hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision, permissionDecisionReason: reason,

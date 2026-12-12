@@ -2029,6 +2029,34 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     fs.writeFileSync(workers, JSON.stringify(bundle));
   });
 
+  test("advisory cap warnings do not hide Claude tool denials", () => {
+    bundle.base.policy.manager_turn_cap_mode = "advisory";
+    fs.writeFileSync(workers, JSON.stringify(bundle));
+    const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: path.join(directory, "advisory-denials") };
+    const prompt = (session_id) => invoke(JSON.stringify({
+      hook_event_name: "UserPromptSubmit", session_id, prompt: "Review this turn.",
+    }), env);
+    const call = (session_id, tool_name, tool_input) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id, tool_name, tool_input, cwd: directory,
+    }), env);
+
+    for (const [session, tool, input, reason, rule] of [
+      ["claude-write-cap", "Write", { file_path: path.join(directory, "output.txt"), content: "work" }, /Manager work approval/, "manager-edit"],
+      ["claude-shell-cap", "Bash", { command: "touch output.txt" }, /Manager work approval/, "manager-shell-write"],
+    ]) {
+      prompt(session);
+      for (let index = 0; index < 5; index++) assert.equal(call(session, "Read", {}), null);
+      const result = call(session, tool, input);
+      assert.equal(result.permissionDecision, "deny", tool);
+      assert.match(result.permissionDecisionReason, reason, tool);
+      assert.doesNotMatch(result.permissionDecisionReason, /Manager turn cap exceeded/, tool);
+      const state = JSON.parse(fs.readFileSync(path.join(env.AGENT_WORKBENCH_STATE_HOME,
+        "agent-workbench/manager-turns", `${session}.json`), "utf8"));
+      assert.equal(state.count, 6, tool);
+      assert.equal(denialEntries(env.AGENT_WORKBENCH_STATE_HOME).at(-1).rule, rule, tool);
+    }
+  });
+
   test("Manager delegation lifecycle calls do not use the five-call work allowance", () => {
     const env = { AGENT_WORKBENCH_STATE_HOME: path.join(directory, "lifecycle-state") };
     const prompt = () => invoke(JSON.stringify({
@@ -5093,6 +5121,20 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         hookEventName: "PreToolUse",
         additionalContext: "Manager turn cap exceeded: 6 counted calls; limit 5 for Claude or enrolled Codex.",
       });
+    });
+
+    test("Codex advisory cap warnings do not hide an emitted apply_patch denial", () => {
+      bundle.base.policy.manager_turn_cap_mode = "advisory";
+      fs.writeFileSync(workers, JSON.stringify(bundle));
+      enrol("advisory-denial");
+      prompt("advisory-denial", "Continue the advisory cap turn.");
+      for (let index = 0; index < 5; index++) assert.equal(tool("advisory-denial", "Read"), null);
+      const denied = patch("advisory-denial");
+      assert.equal(denied.permissionDecision, "deny");
+      assert.match(denied.permissionDecisionReason, /Manager work approval/);
+      assert.doesNotMatch(denied.permissionDecisionReason, /Manager turn cap exceeded/);
+      assert.equal(JSON.parse(fs.readFileSync(stateFile("advisory-denial"), "utf8")).count, 6);
+      assert.equal(denialEntries(path.join(directory, "state")).at(-1).rule, "manager-edit");
     });
 
     test("Codex uses the configured native subagent profile for edit and shell policy", () => {
