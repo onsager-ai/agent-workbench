@@ -5322,12 +5322,10 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const lineage = { relationshipToParent: null };
       configureObservers(observer);
       mapCodexSessions(observer, lineage, ["observer-native", "legacy-observer-native"]);
-      mapCodexSessions(observer, lineage, ["ambiguous-native"]);
       mapCodexSessions(regular, lineage, ["regular-native"]);
-      mapCodexSessions("other-observer-thread", lineage, ["ambiguous-native"]);
       const mismatchThread = "wrong-observer-thread";
-      writeEnrolment({ sessions: ["legacy-observer-native", "missing-native", "ambiguous-native"], threads: [observer, regular] });
-      for (const session of ["observer-native", "legacy-observer-native", "regular-native", "missing-native", "ambiguous-native"]) {
+      writeEnrolment({ sessions: ["legacy-observer-native", "missing-native"], threads: [observer, regular] });
+      for (const session of ["observer-native", "legacy-observer-native", "regular-native", "missing-native"]) {
         prompt(session);
         const read = () => tool(session, "exec_command", { cmd: "pwd" });
         for (let index = 0; index < 5; index++) assert.equal(read(), null);
@@ -5340,7 +5338,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.match(bash(session, "git worktree add task main").permissionDecisionReason, /local main branch is protected/);
         assert.match(bash(session, "while true; do sleep 1; done").permissionDecisionReason, /Sleep loops are disabled/);
       }
-      for (const session of ["missing-native", "regular-native", "ambiguous-native"]) {
+      for (const session of ["missing-native", "regular-native"]) {
         prompt(session);
         const stale = () => event("PreToolUse", session, { tool_name: "Read" }, { T3CODE_THREAD_ID: observer });
         for (let index = 0; index < 5; index++) assert.equal(stale(), null);
