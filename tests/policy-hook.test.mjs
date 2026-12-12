@@ -2201,6 +2201,17 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       entry.event === "manager_turn_cap_exceeded").length, 0);
   });
 
+  test("Claude block mode preserves pre-prompt Manager counting", () => {
+    const session = "block-before-prompt-claude";
+    const stateHome = path.join(directory, "block-before-prompt-state");
+    const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const result = invoke(JSON.stringify({ hook_event_name: "PreToolUse", session_id: session,
+      tool_name: "Read", tool_input: {} }), env);
+    assert.equal(result, null);
+    const stateFile = path.join(stateHome, "agent-workbench", "manager-turns", `${session}.json`);
+    assert.equal(JSON.parse(fs.readFileSync(stateFile, "utf8")).count, 1);
+  });
+
   test("Manager delegation lifecycle calls do not use the five-call work allowance", () => {
     const env = { AGENT_WORKBENCH_STATE_HOME: path.join(directory, "lifecycle-state") };
     const prompt = () => invoke(JSON.stringify({
