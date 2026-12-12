@@ -6040,6 +6040,18 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.equal(denialEntries().at(-1).rule, "worker-automation");
     });
 
+    test("mapped Codex forks cannot inherit legacy Manager enrollment", () => {
+      const native = "fork-manager";
+      mapCodexSessions("mcp:launch:parent", { relationshipToParent: null }, [native]);
+      mapCodexSessions("thread:fork:child", { relationshipToParent: "fork", parentThreadId: "mcp:launch:parent" }, [native]);
+      enrol(native);
+      prompt(native, "Review the assigned work.");
+      const denial = tool(native, "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 });
+      assert.match(denial.permissionDecisionReason, /Workers cannot create automation or initiate new watches/);
+      assert.equal(denialEntries().at(-1).role, "worker");
+      assert.equal(denialEntries().at(-1).rule, "worker-automation");
+    });
+
     test("unresolved Codex sessions cannot combine awb share with other shell commands", { skip: windows }, () => {
       const decision = bash("unresolved-share", "awb share put artifact && pwd", { workdir: directory });
       assert.equal(decision.permissionDecision, "deny");

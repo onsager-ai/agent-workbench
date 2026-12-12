@@ -2689,7 +2689,12 @@ async function main() {
     const workerThread = agyThread ?? (codexWorker ? codexThread : undefined);
     const threadEnrolled = codexTopLevel && topLevelT3Thread(codexThread) && Array.isArray(threads) && threads.every(isT3ThreadId) &&
       threads.includes(codexThread.threadId);
-    const codexManager = !codexWorker && !codexThread?.ambiguous && (sessionEnrolled || threadEnrolled);
+    // A mapped native identity is eligible for either enrollment form only when
+    // its unique T3 row explicitly represents a top-level thread. Preserve
+    // legacy session enrollment for standalone Codex sessions with no mapping.
+    const codexManager = codexThread
+      ? topLevelT3Thread(codexThread) && (sessionEnrolled || threadEnrolled)
+      : sessionEnrolled;
     if (codexTopLevel && !codexManager && (!codexThread || topLevelT3Thread(codexThread))) {
       enrolmentHint = "This top-level Codex session is not enrolled as a Manager. " +
         "To use Manager rules, ask the harness owner to " + (codexThread
