@@ -41,7 +41,7 @@ const RULE = {
   nativeSubagent: "native-subagent", managerTurnReset: "manager-turn-reset", managerTurnUpdate: "manager-turn-update",
   readOnlyWorker: "read-only-worker", workerSecret: "worker-secret", prWatchTarget: "pr-watch-target", workerAutomation: "worker-automation",
   workerEnvironmentLink: "worker-environment-link",
-  unknownAutomation: "unknown-automation", oneShotJob: "one-shot-job", oneShotState: "one-shot-state", policyError: "policy-error",
+  oneShotJob: "one-shot-job", oneShotState: "one-shot-state", policyError: "policy-error",
   exceptionState: "exception-state",
   chiefInbox: "chief-inbox", chiefRouting: "chief-routing", chiefFailover: "chief-routing-failover", workerSendMode: "worker-send-mode",
   deferredSendInput: "deferred-send-input", wbMsgFooter: "wb-msg-footer",
