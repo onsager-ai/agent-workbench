@@ -101,7 +101,7 @@ function normalizeRepositoryConfig(layer) {
   if (data.version !== 3) fail(["version"], "must be 3");
   if (!Object.hasOwn(data, "policy")) return { rules: [], policy: {} };
   const { policy } = data;
-  keys(policy, ["policy"], ["rules", "max_auto_rework", "thread_limits"]);
+  keys(policy, ["policy"], ["rules", "max_auto_rework", "thread_limits", "manager_turn_cap_mode"]);
   const prefix = ["policy", "rules"];
   const sourceRules = Object.hasOwn(policy, "rules") ? policy.rules : [];
   if (!Array.isArray(sourceRules)) fail(prefix, "must be a list");
@@ -118,6 +118,9 @@ function normalizeRepositoryConfig(layer) {
   });
   if (Object.hasOwn(policy, "thread_limits")) {
     keys(policy.thread_limits, ["policy", "thread_limits"], Object.keys(THREAD_LIMITS));
+  }
+  if (Object.hasOwn(policy, "manager_turn_cap_mode") && !["block", "advisory"].includes(policy.manager_turn_cap_mode)) {
+    fail(["policy", "manager_turn_cap_mode"], "must be block or advisory");
   }
   const policyOrigin = location(["policy", "max_auto_rework"]);
   const threadOrigins = Object.fromEntries(Object.keys(policy.thread_limits ?? {})

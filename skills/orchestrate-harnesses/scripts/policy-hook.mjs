@@ -1627,6 +1627,15 @@ function appendPolicyEvent(entry) {
   }
 }
 
+function managerTurnCapMode(workers, event) {
+  try {
+    const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
+    return config.policy.manager_turn_cap_mode === "advisory" ? "advisory" : "block";
+  } catch {
+    return "block";
+  }
+}
+
 async function promptTriageContext(workers, thread, prompt) {
   if (!workers || typeof thread !== "string" || !/^\S+$/.test(thread)) return;
   let policy;
@@ -2588,7 +2597,7 @@ async function main() {
   let denialLog;
   let role = "unknown";
   let enrolmentHint;
-  const emitPreToolUse = (decision, reason, rule) => {
+  const emitPreToolUse = (decision, reason, rule, additionalContext) => {
     // Antigravity and Codex cannot present approval prompts for this hook.
     if ((agy || codex) && decision === "ask") {
       decision = "deny";
@@ -2601,7 +2610,8 @@ async function main() {
       if (enrolmentHint) reason += ` ${enrolmentHint}`;
     }
     emit(agy ? { decision, ...(reason ? { reason } : {}) } : {
-      hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision, permissionDecisionReason: reason },
+      hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision, permissionDecisionReason: reason,
+        ...(additionalContext ? { additionalContext } : {}) },
     });
   };
   const emitUpdate = (input, overwrite, advisory) => emit(agy ? { decision: "allow", overwrite, ...(advisory ? { reason: advisory } : {}) } : {
@@ -3027,7 +3037,10 @@ async function main() {
       topLevelT3Thread(claudeCaller);
     const enrolledSend = Boolean(nativeSend && (agyManager || codexManager || claudeManagerSend));
     const validWrappedSend = wrappedSend && validDeferredSend(wrappedSend.input, enrolledSend);
-    if (!decision && mainLoop && !managerState.worker && !workApproved() && typeof tool === "string" &&
+    const turnCapMode = managerTurnCapMode(workers, event);
+    const approvalForCap = workApproved();
+    let turnCapAdvisory;
+    if (!decision && mainLoop && !managerState.worker && (turnCapMode === "advisory" || !approvalForCap) && typeof tool === "string" &&
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd(), host) &&
         !isScheduleTask && !validWrappedSend && !COUNT_EXEMPT.test(previewTool ?? (codex ? canonicalTool : tool)) &&
         !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite) &&
@@ -3045,9 +3058,20 @@ async function main() {
         [decision, reason, rule] = ["deny", "Could not update the Manager turn state.", RULE.managerTurnUpdate];
       }
       if (!decision && !escalationOverLimit && managerState.count > workLimit) {
-        decision = "deny";
-        rule = RULE.managerWorkLimit;
-        reason = managerGateReason(`The ${agy ? "ninth" : "sixth"} counted work call (${tool})`, stateFile, true);
+        const capMessage = `Manager turn cap exceeded: ${managerState.count} counted calls; limit ${workLimit} for ${agy ? "Antigravity" : "Claude or enrolled Codex"}.`;
+        try {
+          appendPolicyEvent({ time: new Date().toISOString(), host: agy || codex ? host : "claude",
+            rule: RULE.managerWorkLimit, event: "manager_turn_cap_exceeded", count: managerState.count,
+            limit: workLimit, mode: turnCapMode, approved: approvalForCap, tool: String(tool), scope: "turn",
+            ...(turnCapMode === "advisory" && { decision: "would-deny" }) });
+        } catch { /* Best-effort measurement must not change the tool decision. */ }
+        if (turnCapMode === "block") {
+          decision = "deny";
+          rule = RULE.managerWorkLimit;
+          reason = managerGateReason(`The ${agy ? "ninth" : "sixth"} counted work call (${tool})`, stateFile, true);
+        } else if (!approvalForCap) {
+          turnCapAdvisory = capMessage;
+        }
       }
     }
     if (previewTool) {
@@ -3315,7 +3339,8 @@ async function main() {
       [reason, rule] = classifyBash(shellCommand, shellEvent, mainLoop, nativeWindowsShell);
       if (reason) decision = "deny";
     }
-    if (decision || agy) emitPreToolUse(decision ?? "allow", reason, rule);
+    if (decision || agy || turnCapAdvisory) emitPreToolUse(decision ?? "allow", reason ?? turnCapAdvisory, rule,
+      agy ? undefined : turnCapAdvisory);
   } catch {
     if (agyRoleResolved) emitPreToolUse("deny", "Could not evaluate the Antigravity tool policy.", RULE.policyError);
   } finally {

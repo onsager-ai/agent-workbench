@@ -420,7 +420,7 @@ export function validateWorkerShape(config, { profile = false, allowRules = fals
     }
   }
   if (has(config, "policy")) {
-    keys(config.policy, ["max_auto_rework", "thread_limits", "context", "stop_classifier", "browser", "schedules", "manager_models",
+    keys(config.policy, ["max_auto_rework", "thread_limits", "manager_turn_cap_mode", "context", "stop_classifier", "browser", "schedules", "manager_models",
       "manager_threads", "observer_threads", "manager_model_pairs", "one_shot_jobs", "one_shot_thermal_hosts", "chief_pm",
       "prompt_triage", "inbox_intake", "manager_result_checkpoint", "rules"], "policy");
     if (has(config.policy, "rules")) {
@@ -439,6 +439,9 @@ export function validateWorkerShape(config, { profile = false, allowRules = fals
           throw new Conflict(`policy.thread_limits.${key} must be a positive integer; correct it in workers.yml`);
         }
       }
+    }
+    if (has(config.policy, "manager_turn_cap_mode") && !["block", "advisory"].includes(config.policy.manager_turn_cap_mode)) {
+      throw new Conflict("policy.manager_turn_cap_mode must be block or advisory; correct it in workers.yml");
     }
     if (has(config.policy, "chief_pm")) {
       const chief = config.policy.chief_pm;

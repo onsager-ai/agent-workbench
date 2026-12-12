@@ -1998,6 +1998,36 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     for (let i = 0; i < 7; i++) assert.equal(call("Read"), null);
   });
 
+  test("advisory Manager turn caps warn, count approved calls, and log overages", () => {
+    const session = "manager-advisory-cap";
+    const stateHome = path.join(directory, "advisory-state");
+    const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: stateHome, T3CODE_HOME: directory, T3CODE_THREAD_ID: "" };
+    const previousMode = bundle.base.policy.manager_turn_cap_mode;
+    bundle.base.policy.manager_turn_cap_mode = "advisory";
+    fs.writeFileSync(workers, JSON.stringify(bundle));
+    const prompt = (text) => invoke(JSON.stringify({
+      hook_event_name: "UserPromptSubmit", session_id: session, prompt: text,
+    }), env);
+    const call = (tool_name) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: session, tool_name, tool_input: {},
+    }), env);
+    prompt("Review this turn.");
+    for (let index = 0; index < 5; index++) assert.equal(call("Read"), null);
+    const sixth = call("Read");
+    assert.equal(sixth.hookSpecificOutput.permissionDecision, "allow");
+    assert.match(sixth.hookSpecificOutput.additionalContext, /6 counted calls; limit 5/);
+    prompt("Manager work approval: https://example.test/approval");
+    for (let index = 0; index < 7; index++) assert.equal(call("Read"), null);
+    const state = JSON.parse(fs.readFileSync(path.join(stateHome, "agent-workbench/manager-turns", `${session}.json`), "utf8"));
+    assert.equal(state.count, 7);
+    const events = fs.readFileSync(path.join(stateHome, "agent-workbench/denials", `${new Date().toISOString().slice(0, 10)}.jsonl`), "utf8");
+    assert.equal((events.match(/manager_turn_cap_exceeded/g) ?? []).length, 3);
+    assert.match(events, /"approved":true/);
+    if (previousMode === undefined) delete bundle.base.policy.manager_turn_cap_mode;
+    else bundle.base.policy.manager_turn_cap_mode = previousMode;
+    fs.writeFileSync(workers, JSON.stringify(bundle));
+  });
+
   test("Manager delegation lifecycle calls do not use the five-call work allowance", () => {
     const env = { AGENT_WORKBENCH_STATE_HOME: path.join(directory, "lifecycle-state") };
     const prompt = () => invoke(JSON.stringify({

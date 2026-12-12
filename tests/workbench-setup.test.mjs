@@ -253,6 +253,12 @@ describe("workbench setup", () => {
       strict.policy.thread_limits);
   });
 
+  test("Manager turn cap mode survives policy merging", () => {
+    const base = { policy: { manager_turn_cap_mode: "block" } };
+    assert.equal(mergeWorkers(base, { policy: { manager_turn_cap_mode: "advisory" } }).policy.manager_turn_cap_mode, "advisory");
+    assert.equal(mergeWorkers(base, { policy: { manager_turn_cap_mode: "block" } }).policy.manager_turn_cap_mode, "block");
+  });
+
   const legacyAntigravityMatcher = "^(run_command|mcp_t3-code_(delegate_task|t3_thread_send)|invoke_subagent|define_subagent|swarm|run_workflow)$";
   const managerAntigravityMatcher = "^(run_command|write_to_file|replace_file_content|multi_replace_file_content|generate_image|" +
     "view_file|list_dir|find_by_name|grep_search|read_url_content|" +

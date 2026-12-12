@@ -65,5 +65,8 @@ export function resolveRepositoryPolicy(repositoryRoot, userLayer, options) {
   if (loaded.policy.thread_limits) {
     policy.thread_limits = { ...policy.thread_limits, ...loaded.policy.thread_limits };
   }
+  if (loaded.policy.manager_turn_cap_mode !== undefined) {
+    policy.manager_turn_cap_mode = loaded.policy.manager_turn_cap_mode;
+  }
   return { rules, policy };
 }
