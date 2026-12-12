@@ -1762,6 +1762,9 @@ async function readOnlyWorker(workers, event, agy, agyManager, workerThread) {
     const tier = t3WorkerTier(workers, event, workerThread);
     return !tier || tier.access === "read-only";
   }
+  // A mapped Codex child has a verified delegated tier. Its model and provider
+  // take precedence over hook agent_type markers, which can be partial or stale.
+  if (workerThread) return t3WorkerTier(workers, event, workerThread)?.access === "read-only";
   if (event.agent_type != null || event.agent_id != null) {
     if (typeof event.agent_type === "string") {
       try {
@@ -1772,9 +1775,9 @@ async function readOnlyWorker(workers, event, agy, agyManager, workerThread) {
         return false;
       }
     }
-    if (!workerThread) return false;
+    return false;
   }
-  const row = workerThread ?? await t3Thread(process.env.T3CODE_THREAD_ID?.trim());
+  const row = await t3Thread(process.env.T3CODE_THREAD_ID?.trim());
   return t3WorkerTier(workers, event, row)?.access === "read-only";
 }
 
@@ -3019,8 +3022,6 @@ async function main() {
       })) [decision, reason, rule] = ["deny", THREAD_LAUNCH, RULE.threadLaunch];
     } else if ((workerContext && (isPrWatch || isLocalAutomation)) || localAutomationWorker) {
       [decision, reason, rule] = ["deny", "Workers cannot create automation or initiate new watches. Use the current Manager thread for follow-up work.", RULE.workerAutomation];
-    } else if (codex && !codexManager && !event.agent_id && (isPrWatch || isLocalAutomation)) {
-      [decision, reason, rule] = ["deny", "Codex hook events do not expose reliable standalone Manager/Worker role metadata; ambiguous automation creation is denied here.", RULE.unknownAutomation];
     }
     if (!decision && isPrWatch && matchesPrWatchStatusRule(args)) {
       emitPreToolUse("deny", PR_WATCH_STATUS_RULE.reason, PR_WATCH_STATUS_RULE.id);

@@ -5217,8 +5217,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       for (const session of ["standalone", "ambiguous", "node-owned"]) {
         prompt(session, "Role: Worker\nEdit the assigned file.");
         const output = event("PreToolUse", session, { tool_name, tool_input: watch }, { T3CODE_THREAD_ID: writer });
-        assert.match(output?.permissionDecisionReason, /ambiguous automation creation is denied/);
-        assert.equal(denialEntries().at(-1).role, "unknown");
+        assert.match(output?.permissionDecisionReason, /Workers cannot create automation/);
+        assert.equal(denialEntries().at(-1).rule, "worker-automation");
+        assert.equal(denialEntries().at(-1).role, "worker");
       }
     });
 
@@ -5980,16 +5981,20 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const child = "mcp:delegate:codex-child";
       const readOnly = bundle.profiles.codex.tiers.sol;
       readOnly.access = "read-only";
+      Object.assign(bundle.profiles.codex.tiers.luna, { access: "write" });
+      Object.assign(bundle.profiles.codex.tiers.terra, { provider: "other-provider", access: "write" });
       fs.writeFileSync(workers, JSON.stringify(bundle));
       mapCodexSessions(child, { relationshipToParent: "subagent", parentThreadId: parent }, ["mapped-child"], null, {
         providerInstanceId: "codex", modelSelection: { model: readOnly.model },
       });
       writeEnrolment({ threads: [child, parent] });
 
-      const denied = patch("mapped-child", { agent_id: "partial-native-marker" });
-      assert.match(denied.permissionDecisionReason, readOnlyDenial);
-      assert.equal(denialEntries().at(-1).rule, "read-only-worker");
-      assert.equal(denialEntries().at(-1).role, "worker");
+      for (const agent_type of ["luna", "terra"]) {
+        const denied = patch("mapped-child", { agent_id: "partial-native-marker", agent_type });
+        assert.match(denied.permissionDecisionReason, readOnlyDenial);
+        assert.equal(denialEntries().at(-1).rule, "read-only-worker");
+        assert.equal(denialEntries().at(-1).role, "worker");
+      }
       assert.equal(fs.existsSync(stateFile("mapped-child")), false);
       assert.match(bash("mapped-child", "awb share put artifact", { agent_id: "partial-native-marker" })
         .permissionDecisionReason, readOnlyDenial);
@@ -5999,7 +6004,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     test("unresolved Codex sessions cannot combine awb share with other shell commands", () => {
       const decision = bash("unresolved-share", "awb share put artifact && pwd", { workdir: directory });
       assert.equal(decision.permissionDecision, "deny");
-      assert.match(decision.permissionDecisionReason, /single standalone `awb share put|get` command/);
+      assert.match(decision.permissionDecisionReason, /one canonical standalone `awb share put|get` command/);
       assert.equal(denialEntries().at(-1).rule, "manager-share-path");
       assert.equal(denialEntries().at(-1).role, "worker");
     });
