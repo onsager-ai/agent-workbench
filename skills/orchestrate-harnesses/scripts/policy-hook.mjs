@@ -2616,10 +2616,13 @@ async function main() {
       },
     });
   };
-  const emitUpdate = (input, overwrite, advisory) => emit(agy ? { decision: "allow", overwrite, ...(advisory ? { reason: advisory } : {}) } : {
+  const emitUpdate = (input, overwrite, advisory) => {
+    const context = [advisory, turnCapAdvisory].filter(Boolean).join(" ");
+    return emit(agy ? { decision: "allow", overwrite, ...(context ? { reason: context } : {}) } : {
     hookSpecificOutput: { hookEventName: "PreToolUse", ...(codex ? { permissionDecision: "allow" } : {}), updatedInput: input,
-      ...(advisory ? { additionalContext: advisory } : {}) },
-  });
+      ...(context ? { additionalContext: context } : {}) },
+    });
+  };
   let decision = null;
   let reason = null;
   let rule;

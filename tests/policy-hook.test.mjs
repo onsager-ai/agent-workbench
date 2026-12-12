@@ -2035,6 +2035,37 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.match(events, /"approved":true/);
   });
 
+  test("advisory cap warnings survive successful direct Claude T3 rewrites", () => {
+    setManagerTurnCapMode("advisory");
+    const stateHome = path.join(directory, "direct-alias-cap-state");
+    const env = { ...t3Env("direct-alias-manager"), AGENT_WORKBENCH_STATE_HOME: stateHome };
+    mapT3Sessions(env.T3CODE_HOME, env.T3CODE_THREAD_ID,
+      { relationshipToParent: null, parentThreadId: null }, [], "claude");
+    const prompt = (session_id) => invoke(JSON.stringify({
+      hook_event_name: "UserPromptSubmit", session_id, prompt: "Review this turn.",
+    }), env);
+    const call = (session_id, tool_name, tool_input = {}) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id, tool_name, tool_input,
+    }), env);
+
+    for (const [session, tool, input, checkUpdatedInput] of [
+      ["direct-send-cap", "mcp__t3_code_direct__t3_thread_send", {
+        threadId: "manager-peer", mode: "auto", message: "Done.\n\n-- WB_MSG kind=alert re=none",
+      }, (updatedInput) => assert.match(updatedInput.message, /from=env-1\/direct-alias-manager kind=alert/)],
+      ["direct-delegate-cap", "mcp__t3_code_direct__delegate_task", {
+        task: "Inspect this issue.", target: { model: "gpt-6-luna" },
+      }, (updatedInput) => assert.equal(updatedInput.task, "Role: Worker\nInspect this issue.")],
+    ]) {
+      prompt(session);
+      for (let index = 0; index < 5; index++) assert.equal(call(session, "Read"), null);
+      const response = call(session, tool, input);
+      assert.ok(response.updatedInput, tool);
+      checkUpdatedInput(response.updatedInput);
+      assert.match(response.additionalContext, /6 counted calls; limit 5/, tool);
+      assert.equal(response.permissionDecision, undefined, tool);
+    }
+  });
+
   test("advisory cap warnings do not hide Claude tool denials", () => {
     setManagerTurnCapMode("advisory");
     const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: path.join(directory, "advisory-denials") };
