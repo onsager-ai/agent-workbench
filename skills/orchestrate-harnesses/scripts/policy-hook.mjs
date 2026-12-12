@@ -3061,12 +3061,14 @@ async function main() {
       }
       if (!decision && !escalationOverLimit && managerState.count > workLimit) {
         const capMessage = `Manager turn cap exceeded: ${managerState.count} counted calls; limit ${workLimit} for ${agy ? "Antigravity" : "Claude or enrolled Codex"}.`;
-        try {
-          appendPolicyEvent({ time: new Date().toISOString(), host: agy || codex ? host : "claude",
-            rule: RULE.managerWorkLimit, event: "manager_turn_cap_exceeded", count: managerState.count,
-            limit: workLimit, mode: turnCapMode, approved: approvalForCap, tool: String(tool), scope: "turn",
-            ...(turnCapMode === "advisory" && { decision: "would-deny" }) });
-        } catch { /* Best-effort measurement must not change the tool decision. */ }
+        if (turnCapMode === "advisory") {
+          try {
+            appendPolicyEvent({ time: new Date().toISOString(), host: agy || codex ? host : "claude",
+              rule: RULE.managerWorkLimit, event: "manager_turn_cap_exceeded", count: managerState.count,
+              limit: workLimit, mode: turnCapMode, approved: approvalForCap, tool: String(tool), scope: "turn",
+              decision: "would-deny" });
+          } catch { /* Best-effort measurement must not change the tool decision. */ }
+        }
         if (turnCapMode === "block") {
           decision = "deny";
           rule = RULE.managerWorkLimit;

@@ -51,19 +51,29 @@ describe("policy hook", () => {
     fs.writeFileSync(path.join(agents, `${name}.md`), `---\nname: ${name}\nmodel: ${JSON.stringify(model)}\n---\n`);
   }
 
-  beforeEach(() => {
-    directory = tmp();
-    workers = path.join(directory, "workers.json");
-    bundle = workerBundle(WORKERS);
+  function writeBundle(overlays = []) {
+    bundle = workerBundle(WORKERS, overlays);
     for (const name of ["luna", "sol", "terra"]) {
       const tier = bundle.profiles.codex.tiers[name];
       tier.claude_route = `onsager/codex/${tier.model}`;
-      installClaudeTier(name, tier.claude_route);
     }
+    fs.writeFileSync(workers, JSON.stringify(bundle));
+  }
+
+  function setManagerTurnCapMode(mode) {
+    const overlay = path.join(directory, "manager-turn-cap-workers.yml");
+    fs.writeFileSync(overlay, JSON.stringify({ policy: { manager_turn_cap_mode: mode } }));
+    writeBundle([overlay]);
+  }
+
+  beforeEach(() => {
+    directory = tmp();
+    workers = path.join(directory, "workers.json");
+    writeBundle();
+    for (const name of ["luna", "sol", "terra"]) installClaudeTier(name, bundle.profiles.codex.tiers[name].claude_route);
     for (const name of ["haiku", "haiku-review", "sonnet", "sonnet-review", "opus"]) {
       installClaudeTier(name, bundle.base.tiers[name].model);
     }
-    fs.writeFileSync(workers, JSON.stringify(bundle));
   });
 
   function run(payload, { env, args = ["--workers", workers], hook = HOOK } = {}) {
@@ -2002,9 +2012,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const session = "manager-advisory-cap";
     const stateHome = path.join(directory, "advisory-state");
     const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: stateHome, T3CODE_HOME: directory, T3CODE_THREAD_ID: "" };
-    const previousMode = bundle.base.policy.manager_turn_cap_mode;
-    bundle.base.policy.manager_turn_cap_mode = "advisory";
-    fs.writeFileSync(workers, JSON.stringify(bundle));
+    setManagerTurnCapMode("advisory");
     const prompt = (text) => invoke(JSON.stringify({
       hook_event_name: "UserPromptSubmit", session_id: session, prompt: text,
     }), env);
@@ -2023,15 +2031,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.equal(state.count, 7);
     const events = fs.readFileSync(path.join(stateHome, "agent-workbench/denials", `${new Date().toISOString().slice(0, 10)}.jsonl`), "utf8");
     assert.equal((events.match(/manager_turn_cap_exceeded/g) ?? []).length, 3);
+    assert.equal((events.match(/\"decision\":\"would-deny\"/g) ?? []).length, 3);
     assert.match(events, /"approved":true/);
-    if (previousMode === undefined) delete bundle.base.policy.manager_turn_cap_mode;
-    else bundle.base.policy.manager_turn_cap_mode = previousMode;
-    fs.writeFileSync(workers, JSON.stringify(bundle));
   });
 
   test("advisory cap warnings do not hide Claude tool denials", () => {
-    bundle.base.policy.manager_turn_cap_mode = "advisory";
-    fs.writeFileSync(workers, JSON.stringify(bundle));
+    setManagerTurnCapMode("advisory");
     const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: path.join(directory, "advisory-denials") };
     const prompt = (session_id) => invoke(JSON.stringify({
       hook_event_name: "UserPromptSubmit", session_id, prompt: "Review this turn.",
@@ -2054,7 +2059,29 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         "agent-workbench/manager-turns", `${session}.json`), "utf8"));
       assert.equal(state.count, 6, tool);
       assert.equal(denialEntries(env.AGENT_WORKBENCH_STATE_HOME).at(-1).rule, rule, tool);
+      assert.equal(denialEntries(env.AGENT_WORKBENCH_STATE_HOME).filter((entry) => entry.rule === rule).length,
+        1, tool);
     }
+  });
+
+  test("block mode writes one manager work-limit denial event per overage", () => {
+    const session = "manager-block-cap-audit";
+    const stateHome = path.join(directory, "block-cap-state");
+    const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const prompt = () => invoke(JSON.stringify({
+      hook_event_name: "UserPromptSubmit", session_id: session, prompt: "Review this turn.",
+    }), env);
+    const call = () => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: session, tool_name: "Read", tool_input: {},
+    }), env);
+
+    prompt();
+    for (let index = 0; index < 5; index++) assert.equal(call(), null);
+    assert.equal(call().permissionDecision, "deny");
+    const events = fs.readFileSync(path.join(stateHome, "agent-workbench/denials", `${new Date().toISOString().slice(0, 10)}.jsonl`), "utf8");
+    const workLimitEvents = events.split("\n").filter((line) => line.includes('"rule":"manager-work-limit"'));
+    assert.equal(workLimitEvents.length, 1);
+    assert.doesNotMatch(workLimitEvents[0], /manager_turn_cap_exceeded|would-deny/);
   });
 
   test("Manager delegation lifecycle calls do not use the five-call work allowance", () => {
@@ -4266,8 +4293,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     });
 
     test("Antigravity advisory turn caps allow overages with a native reason warning", () => {
-      bundle.base.policy.manager_turn_cap_mode = "advisory";
-      fs.writeFileSync(workers, JSON.stringify(bundle));
+      setManagerTurnCapMode("advisory");
       const run = (promptText) => antigravity(
         { name: "run_command", args: { CommandLine: "pwd" } }, env, { lastUserInput: promptText });
       const promptText = "Advisory Manager cap.";
@@ -5111,8 +5137,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }, details);
 
     test("Codex advisory turn caps use hook context without an allow decision", () => {
-      bundle.base.policy.manager_turn_cap_mode = "advisory";
-      fs.writeFileSync(workers, JSON.stringify(bundle));
+      setManagerTurnCapMode("advisory");
       enrol("advisory-manager");
       prompt("advisory-manager", "Continue the advisory cap turn.");
       for (let index = 0; index < 5; index++) assert.equal(tool("advisory-manager", "Read"), null);
@@ -5124,8 +5149,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     });
 
     test("Codex advisory cap warnings do not hide an emitted apply_patch denial", () => {
-      bundle.base.policy.manager_turn_cap_mode = "advisory";
-      fs.writeFileSync(workers, JSON.stringify(bundle));
+      setManagerTurnCapMode("advisory");
       enrol("advisory-denial");
       prompt("advisory-denial", "Continue the advisory cap turn.");
       for (let index = 0; index < 5; index++) assert.equal(tool("advisory-denial", "Read"), null);
@@ -5135,6 +5159,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.doesNotMatch(denied.permissionDecisionReason, /Manager turn cap exceeded/);
       assert.equal(JSON.parse(fs.readFileSync(stateFile("advisory-denial"), "utf8")).count, 6);
       assert.equal(denialEntries(path.join(directory, "state")).at(-1).rule, "manager-edit");
+      assert.equal(denialEntries(path.join(directory, "state")).filter((entry) => entry.rule === "manager-edit").length, 1);
     });
 
     test("Codex uses the configured native subagent profile for edit and shell policy", () => {
