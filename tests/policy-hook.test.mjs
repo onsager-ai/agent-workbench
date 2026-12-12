@@ -6075,7 +6075,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     test("unresolved Codex sessions cannot combine awb share with other shell commands", { skip: windows }, () => {
       const decision = bash("unresolved-share", "awb share put artifact && pwd", { workdir: directory });
       assert.equal(decision.permissionDecision, "deny");
-      assert.match(decision.permissionDecisionReason, /one canonical standalone `awb share (?:put|get)` command/);
+      assert.match(decision.permissionDecisionReason, /one canonical standalone `awb share put\|get` command/);
       assert.equal(denialEntries().at(-1).rule, "manager-share-path");
       assert.equal(denialEntries().at(-1).role, "worker");
     });
