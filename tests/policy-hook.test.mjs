@@ -2146,6 +2146,24 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.doesNotMatch(workLimitEvents[0], /manager_turn_cap_exceeded|would-deny/);
   });
 
+  test("advisory counter lock failures do not skip approved Claude protected-branch checks", () => {
+    setManagerTurnCapMode("advisory");
+    const session = "advisory-counter-lock-claude";
+    const stateHome = path.join(directory, "advisory-counter-lock-state");
+    const repo = makeGitRepo(path.join(directory, "protected-main"), "main");
+    const lock = path.join(stateHome, "agent-workbench", "manager-turns", `${session}.json.lock`);
+    fs.mkdirSync(lock, { recursive: true });
+    fs.writeFileSync(path.join(lock, "pid"), String(process.pid));
+    const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: stateHome };
+    invoke(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: session, prompt: APPROVED }), env);
+
+    const blocked = invoke(JSON.stringify({ hook_event_name: "PreToolUse", session_id: session,
+      tool_name: "Bash", tool_input: { command: "git commit -m x" }, cwd: repo }), env);
+    assert.equal(blocked.permissionDecision, "deny");
+    assert.match(blocked.permissionDecisionReason, /local main branch is protected/);
+    assert.equal(denialEntries(stateHome).at(-1).rule, "protected-branch");
+  });
+
   test("Manager delegation lifecycle calls do not use the five-call work allowance", () => {
     const env = { AGENT_WORKBENCH_STATE_HOME: path.join(directory, "lifecycle-state") };
     const prompt = () => invoke(JSON.stringify({
@@ -5208,6 +5226,22 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         hookEventName: "PreToolUse",
         additionalContext: "Manager turn cap exceeded: 6 counted calls; limit 5 for Claude or enrolled Codex.",
       });
+    });
+
+    test("advisory counter lock failures do not skip approved Codex protected-branch checks", () => {
+      setManagerTurnCapMode("advisory");
+      const session = "advisory-counter-lock-codex";
+      enrol(session);
+      const repo = makeGitRepo(path.join(directory, "codex-protected-main"), "main");
+      const lock = `${stateFile(session)}.lock`;
+      fs.mkdirSync(lock, { recursive: true });
+      fs.writeFileSync(path.join(lock, "pid"), String(process.pid));
+      prompt(session, APPROVED);
+
+      const blocked = bash(session, "git commit -m x", { cwd: repo });
+      assert.equal(blocked.permissionDecision, "deny");
+      assert.match(blocked.permissionDecisionReason, /local main branch is protected/);
+      assert.equal(denialEntries(path.join(directory, "state")).at(-1).rule, "protected-branch");
     });
 
     test("Codex advisory counting ignores delayed calls from a prior native turn", () => {

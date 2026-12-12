@@ -3046,7 +3046,7 @@ async function main() {
     const turnCapMode = managerTurnCapMode(workers, event);
     const approvalForCap = workApproved();
     if (!decision && mainLoop && !managerState.worker && (turnCapMode === "advisory" || !approvalForCap) && typeof tool === "string" &&
-        codexTurnMatches() &&
+        (turnCapMode !== "advisory" || codexTurnMatches()) &&
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd(), host) &&
         !isScheduleTask && !validWrappedSend && !COUNT_EXEMPT.test(previewTool ?? (codex ? canonicalTool : tool)) &&
         !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite) &&
@@ -3064,10 +3064,13 @@ async function main() {
           return { ...current, count: current.count + 1 };
         });
       } catch (error) {
-        if (!previewTool && !agy) throw error;
-        [decision, reason, rule] = ["deny", "Could not update the Manager turn state.", RULE.managerTurnUpdate];
+        if (turnCapMode === "advisory") {
+          // Advisory accounting is optional; let independent policy gates run.
+        } else if (!previewTool && !agy) throw error;
+        else [decision, reason, rule] = ["deny", "Could not update the Manager turn state.", RULE.managerTurnUpdate];
       }
-      if (!decision && incremented && managerState.turn === countedTurn && !escalationOverLimit && managerState.count > workLimit) {
+      if (!decision && (turnCapMode === "block" || (incremented && managerState.turn === countedTurn)) &&
+          !escalationOverLimit && managerState.count > workLimit) {
         const capMessage = `Manager turn cap exceeded: ${managerState.count} counted calls; limit ${workLimit} for ${agy ? "Antigravity" : "Claude or enrolled Codex"}.`;
         if (turnCapMode === "advisory") {
           try {
