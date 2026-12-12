@@ -1627,6 +1627,15 @@ function appendPolicyEvent(entry) {
   }
 }
 
+function managerTurnCapMode(workers, event) {
+  try {
+    const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
+    return config.policy.manager_turn_cap_mode === "advisory" ? "advisory" : "block";
+  } catch {
+    return "block";
+  }
+}
+
 async function promptTriageContext(workers, thread, prompt) {
   if (!workers || typeof thread !== "string" || !/^\S+$/.test(thread)) return;
   let policy;
@@ -2597,7 +2606,7 @@ async function main() {
   let denialLog;
   let role = "unknown";
   let enrolmentHint;
-  const emitPreToolUse = (decision, reason, rule) => {
+  const emitPreToolUse = (decision, reason, rule, additionalContext) => {
     // Antigravity and Codex cannot present approval prompts for this hook.
     if ((agy || codex) && decision === "ask") {
       decision = "deny";
@@ -2609,17 +2618,24 @@ async function main() {
       });
       if (enrolmentHint) reason += ` ${enrolmentHint}`;
     }
-    emit(agy ? { decision, ...(reason ? { reason } : {}) } : {
-      hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision, permissionDecisionReason: reason },
+    emit(agy ? { decision, ...(reason ? { reason } : {}) } : additionalContext && decision !== "deny" ? {
+      hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext },
+    } : {
+      hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision, permissionDecisionReason: reason,
+      },
     });
   };
-  const emitUpdate = (input, overwrite, advisory) => emit(agy ? { decision: "allow", overwrite, ...(advisory ? { reason: advisory } : {}) } : {
+  const emitUpdate = (input, overwrite, advisory) => {
+    const context = [advisory, turnCapAdvisory].filter(Boolean).join(" ");
+    return emit(agy ? { decision: "allow", overwrite, ...(context ? { reason: context } : {}) } : {
     hookSpecificOutput: { hookEventName: "PreToolUse", ...(codex ? { permissionDecision: "allow" } : {}), updatedInput: input,
-      ...(advisory ? { additionalContext: advisory } : {}) },
-  });
+      ...(context ? { additionalContext: context } : {}) },
+    });
+  };
   let decision = null;
   let reason = null;
   let rule;
+  let turnCapAdvisory;
   let agyRoleResolved = false;
   try {
     event = JSON.parse(fs.readFileSync(0, "utf8"));
@@ -3044,27 +3060,53 @@ async function main() {
       topLevelT3Thread(claudeCaller);
     const enrolledSend = Boolean(nativeSend && (agyManager || codexManager || claudeManagerSend));
     const validWrappedSend = wrappedSend && validDeferredSend(wrappedSend.input, enrolledSend);
-    if (!decision && mainLoop && !managerState.worker && !workApproved() && typeof tool === "string" &&
+    const turnCapMode = managerTurnCapMode(workers, event);
+    const approvalForCap = workApproved();
+    if (!decision && mainLoop && !managerState.worker && (turnCapMode === "advisory" || !approvalForCap) && typeof tool === "string" &&
+        (turnCapMode !== "advisory" || codexTurnMatches()) &&
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd(), host) &&
         !isScheduleTask && !validWrappedSend && !COUNT_EXEMPT.test(previewTool ?? (codex ? canonicalTool : tool)) &&
         !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite) &&
         !await isObserverThread(workers, event, thread, agy ? undefined : codex ? "codex" : "claudeAgent") &&
         !managerOstromBookkeepingCommand) {
       let escalationOverLimit = false;
+      let incremented = false;
+      const countedTurn = managerState.turn;
       try {
+        let incrementRequested = false;
         managerState = updateManagerState(stateFile, (current) => {
-          if (current.turn !== managerState.turn) return current;
+          if ((turnCapMode === "advisory" && !countedTurn) || current.turn !== countedTurn ||
+              (turnCapMode === "advisory" && codexManager && current.turn !== event.turn_id)) return current;
           escalationOverLimit = managerEscalationCommand && !current.worker && current.count >= workLimit;
-          return escalationOverLimit ? current : { ...current, count: current.count + 1 };
+          if (escalationOverLimit) return current;
+          incrementRequested = true;
+          return { ...current, count: current.count + 1 };
         });
+        incremented = incrementRequested && managerState.turn === countedTurn;
       } catch (error) {
-        if (!previewTool && !agy) throw error;
-        [decision, reason, rule] = ["deny", "Could not update the Manager turn state.", RULE.managerTurnUpdate];
+        if (turnCapMode === "advisory") {
+          // Advisory accounting is optional; let independent policy gates run.
+        } else if (!previewTool && !agy) throw error;
+        else [decision, reason, rule] = ["deny", "Could not update the Manager turn state.", RULE.managerTurnUpdate];
       }
-      if (!decision && !escalationOverLimit && managerState.count > workLimit) {
-        decision = "deny";
-        rule = RULE.managerWorkLimit;
-        reason = managerGateReason(`The ${agy ? "ninth" : "sixth"} counted work call (${tool})`, stateFile, true);
+      if (!decision && (turnCapMode === "block" || (incremented && managerState.turn === countedTurn)) &&
+          !escalationOverLimit && managerState.count > workLimit) {
+        const capMessage = `Manager turn cap exceeded: ${managerState.count} counted calls; limit ${workLimit} for ${agy ? "Antigravity" : "Claude or enrolled Codex"}.`;
+        if (turnCapMode === "advisory") {
+          try {
+            appendPolicyEvent({ time: new Date().toISOString(), host: agy || codex ? host : "claude",
+              rule: RULE.managerWorkLimit, event: "manager_turn_cap_exceeded", count: managerState.count,
+              limit: workLimit, mode: turnCapMode, approved: approvalForCap, tool: String(tool), scope: "turn",
+              decision: "would-deny" });
+          } catch { /* Best-effort measurement must not change the tool decision. */ }
+        }
+        if (turnCapMode === "block") {
+          decision = "deny";
+          rule = RULE.managerWorkLimit;
+          reason = managerGateReason(`The ${agy ? "ninth" : "sixth"} counted work call (${tool})`, stateFile, true);
+        } else if (!approvalForCap) {
+          turnCapAdvisory = capMessage;
+        }
       }
     }
     if (previewTool) {
@@ -3291,7 +3333,9 @@ async function main() {
         emitPreToolUse("deny", "Could not stamp the WB_MSG footer with its native T3 sender identity and ID.", RULE.wbMsgFooter);
       } else if (queueInbox && needsStamp) {
         emitPreToolUse("deny", "Could not stamp the intake message with its native T3 sender identity.", RULE.chiefInbox);
-      } else if (agy) emitPreToolUse("allow");
+      } else if (agy || turnCapAdvisory) {
+        emitPreToolUse("allow", turnCapAdvisory, rule, agy ? undefined : turnCapAdvisory);
+      }
       return;
     }
     if (!decision && shellTool && !managerGoalCommand && !cleanCodexReview) {
@@ -3333,7 +3377,8 @@ async function main() {
       [reason, rule] = classifyBash(shellCommand, shellEvent, mainLoop, nativeWindowsShell);
       if (reason) decision = "deny";
     }
-    if (decision || agy) emitPreToolUse(decision ?? "allow", reason, rule);
+    if (decision || agy || turnCapAdvisory) emitPreToolUse(decision ?? "allow", reason ?? turnCapAdvisory, rule,
+      agy ? undefined : turnCapAdvisory);
   } catch {
     if (agyRoleResolved) emitPreToolUse("deny", "Could not evaluate the Antigravity tool policy.", RULE.policyError);
   } finally {
