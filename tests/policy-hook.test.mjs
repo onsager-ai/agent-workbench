@@ -5210,6 +5210,28 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       });
     });
 
+    test("Codex advisory counting ignores delayed calls from a prior native turn", () => {
+      setManagerTurnCapMode("advisory");
+      enrol("delayed-advisory-manager");
+      prompt("delayed-advisory-manager", "Start turn A.");
+      const turnA = turns.get("delayed-advisory-manager");
+      prompt("delayed-advisory-manager", "Start turn B.");
+      for (let index = 0; index < 5; index++) {
+        assert.equal(tool("delayed-advisory-manager", "exec_command", { cmd: "pwd" }), null);
+      }
+
+      assert.equal(tool("delayed-advisory-manager", "exec_command", { cmd: "pwd" }, { turn_id: turnA }), null);
+      assert.equal(JSON.parse(fs.readFileSync(stateFile("delayed-advisory-manager"), "utf8")).count, 5);
+      assert.equal(denialEntries(path.join(directory, "state")).filter((entry) =>
+        entry.event === "manager_turn_cap_exceeded").length, 0);
+
+      const overage = tool("delayed-advisory-manager", "exec_command", { cmd: "pwd" });
+      assert.match(overage.additionalContext, /6 counted calls; limit 5/);
+      assert.equal(JSON.parse(fs.readFileSync(stateFile("delayed-advisory-manager"), "utf8")).count, 6);
+      assert.equal(denialEntries(path.join(directory, "state")).filter((entry) =>
+        entry.event === "manager_turn_cap_exceeded").length, 1);
+    });
+
     test("Codex advisory cap warnings do not hide an emitted apply_patch denial", () => {
       setManagerTurnCapMode("advisory");
       enrol("advisory-denial");

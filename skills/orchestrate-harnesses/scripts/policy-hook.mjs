@@ -3046,23 +3046,28 @@ async function main() {
     const turnCapMode = managerTurnCapMode(workers, event);
     const approvalForCap = workApproved();
     if (!decision && mainLoop && !managerState.worker && (turnCapMode === "advisory" || !approvalForCap) && typeof tool === "string" &&
+        codexTurnMatches() &&
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd(), host) &&
         !isScheduleTask && !validWrappedSend && !COUNT_EXEMPT.test(previewTool ?? (codex ? canonicalTool : tool)) &&
         !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite) &&
         !await isObserverThread(workers, event, thread, agy ? undefined : codex ? "codex" : "claudeAgent") &&
         !managerOstromBookkeepingCommand) {
       let escalationOverLimit = false;
+      let incremented = false;
+      const countedTurn = managerState.turn;
       try {
         managerState = updateManagerState(stateFile, (current) => {
-          if (current.turn !== managerState.turn) return current;
+          if (current.turn !== countedTurn || (codexManager && current.turn !== event.turn_id)) return current;
           escalationOverLimit = managerEscalationCommand && !current.worker && current.count >= workLimit;
-          return escalationOverLimit ? current : { ...current, count: current.count + 1 };
+          if (escalationOverLimit) return current;
+          incremented = true;
+          return { ...current, count: current.count + 1 };
         });
       } catch (error) {
         if (!previewTool && !agy) throw error;
         [decision, reason, rule] = ["deny", "Could not update the Manager turn state.", RULE.managerTurnUpdate];
       }
-      if (!decision && !escalationOverLimit && managerState.count > workLimit) {
+      if (!decision && incremented && managerState.turn === countedTurn && !escalationOverLimit && managerState.count > workLimit) {
         const capMessage = `Manager turn cap exceeded: ${managerState.count} counted calls; limit ${workLimit} for ${agy ? "Antigravity" : "Claude or enrolled Codex"}.`;
         if (turnCapMode === "advisory") {
           try {
