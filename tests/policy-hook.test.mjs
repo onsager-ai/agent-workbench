@@ -6033,7 +6033,25 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       mapCodexSessions("mcp:launch:first", { relationshipToParent: null }, [native]);
       mapCodexSessions("mcp:launch:second", { relationshipToParent: null }, [native]);
       enrol(native);
-      prompt(native, "Role: Manager\\nProceed.");
+      prompt(native, "Role: Manager\nProceed.");
+      const denial = tool(native, "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 });
+      assert.match(denial.permissionDecisionReason, /Workers cannot create automation or initiate new watches/);
+      assert.equal(denialEntries().at(-1).role, "worker");
+      assert.equal(denialEntries().at(-1).rule, "worker-automation");
+    });
+
+    test("Codex provider mapping without a projected thread cannot inherit legacy Manager enrollment", () => {
+      const native = "unprojected-manager";
+      const thread = "mcp:launch:unprojected-manager";
+      mapCodexSessions(thread, { relationshipToParent: null }, [native]);
+      const db = new DatabaseSync(databaseFile());
+      try {
+        db.prepare("DELETE FROM orchestration_v2_projection_threads WHERE thread_id = ?").run(thread);
+      } finally {
+        db.close();
+      }
+      enrol(native);
+      prompt(native, "Role: Manager\nProceed.");
       const denial = tool(native, "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 });
       assert.match(denial.permissionDecisionReason, /Workers cannot create automation or initiate new watches/);
       assert.equal(denialEntries().at(-1).role, "worker");
@@ -6041,12 +6059,14 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     });
 
     test("mapped Codex forks cannot inherit legacy Manager enrollment", () => {
-      const native = "fork-manager";
-      mapCodexSessions("mcp:launch:parent", { relationshipToParent: null }, [native]);
-      mapCodexSessions("thread:fork:child", { relationshipToParent: "fork", parentThreadId: "mcp:launch:parent" }, [native]);
-      enrol(native);
-      prompt(native, "Review the assigned work.");
-      const denial = tool(native, "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 });
+      const parentNative = "fork-parent-manager";
+      const forkNative = "fork-child-manager";
+      const parent = "mcp:launch:parent";
+      mapCodexSessions(parent, { relationshipToParent: null }, [parentNative]);
+      mapCodexSessions("thread:fork:child", { relationshipToParent: "fork", parentThreadId: parent }, [forkNative]);
+      enrol(forkNative);
+      prompt(forkNative, "Review the assigned work.");
+      const denial = tool(forkNative, "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 });
       assert.match(denial.permissionDecisionReason, /Workers cannot create automation or initiate new watches/);
       assert.equal(denialEntries().at(-1).role, "worker");
       assert.equal(denialEntries().at(-1).rule, "worker-automation");

@@ -120,8 +120,12 @@ export async function t3Thread(id, { sessionDriver } = {}) {
         LIMIT 1
       `);
       const row = sessionDriver ? lookup.get(sessionDriver, id) : lookup.get(id);
+      if (!row) return undefined;
       if (row?.matchCount > 1) return { ambiguous: true };
-      if (!row?.threadId) return undefined;
+      if (sessionDriver && row.matchCount === 0) return undefined;
+      // A provider mapping without its projected thread is unresolved, not an
+      // unmapped standalone session eligible for legacy Manager enrollment.
+      if (!row.threadId) return sessionDriver ? { unresolved: true } : undefined;
       return row;
     } finally {
       db.close();
