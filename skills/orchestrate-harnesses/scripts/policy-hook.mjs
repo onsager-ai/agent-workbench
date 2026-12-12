@@ -1762,17 +1762,26 @@ async function readOnlyWorker(workers, event, agy, agyManager, workerThread) {
     const tier = t3WorkerTier(workers, event, workerThread);
     return !tier || tier.access === "read-only";
   }
+  // A resolved T3 delegated tier takes precedence over hook markers, which can be
+  // partial or stale. If T3 cannot resolve a tier, retain native marker checks.
+  const mappedTier = workerThread ? t3WorkerTier(workers, event, workerThread) : undefined;
+  if (mappedTier) return mappedTier.access === "read-only";
   if (event.agent_type != null || event.agent_id != null) {
-    if (typeof event.agent_type !== "string") return false;
-    try {
-      const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
-      const tier = config.tiers[event.agent_type];
-      return !tier?.provider && tier?.access === "read-only";
-    } catch {
-      return false;
+    if (typeof event.agent_type === "string") {
+      try {
+        const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
+        const tier = config.tiers[event.agent_type];
+        if (tier) return !tier.provider && tier.access === "read-only";
+      } catch {
+        return false;
+      }
     }
+    return false;
   }
-  const row = workerThread ?? await t3Thread(process.env.T3CODE_THREAD_ID?.trim());
+  // A mapped child owns its own T3 identity. Do not substitute the hook's
+  // ambient thread when that child has no native markers or resolvable tier.
+  if (workerThread) return false;
+  const row = await t3Thread(process.env.T3CODE_THREAD_ID?.trim());
   return t3WorkerTier(workers, event, row)?.access === "read-only";
 }
 
@@ -2671,13 +2680,21 @@ async function main() {
     const sessions = enrolment?.sessions;
     const threads = enrolment?.threads;
     const sessionEnrolled = Array.isArray(sessions) && sessions.every(isSessionId) && sessions.includes(event.session_id);
-    const codexThread = codexTopLevel ? await t3Thread(event.session_id, { sessionDriver: "codex" }) : undefined;
+    // Resolve T3 lineage for every Codex session. Hook marker fields are incomplete on some
+    // delegated calls, while T3's native session mapping provides the trusted parent relation.
+    const codexThread = codex && isSessionId(event.session_id)
+      ? await t3Thread(event.session_id, { sessionDriver: "codex" }) : undefined;
     logModel ??= codexThread?.model;
     const codexWorker = codexThread?.relationship === "subagent";
     const workerThread = agyThread ?? (codexWorker ? codexThread : undefined);
-    const threadEnrolled = topLevelT3Thread(codexThread) && Array.isArray(threads) && threads.every(isT3ThreadId) &&
+    const threadEnrolled = codexTopLevel && topLevelT3Thread(codexThread) && Array.isArray(threads) && threads.every(isT3ThreadId) &&
       threads.includes(codexThread.threadId);
-    const codexManager = !codexWorker && (sessionEnrolled || threadEnrolled);
+    // A mapped native identity is eligible for either enrollment form only when
+    // its unique T3 row explicitly represents a top-level thread. Preserve
+    // legacy session enrollment for standalone Codex sessions with no mapping.
+    const codexManager = codexThread
+      ? topLevelT3Thread(codexThread) && (sessionEnrolled || threadEnrolled)
+      : sessionEnrolled;
     if (codexTopLevel && !codexManager && (!codexThread || topLevelT3Thread(codexThread))) {
       enrolmentHint = "This top-level Codex session is not enrolled as a Manager. " +
         "To use Manager rules, ask the harness owner to " + (codexThread
@@ -2754,8 +2771,10 @@ async function main() {
         return;
       }
     }
+    // Only enrolled top-level sessions receive Manager rules. Unknown Codex identity therefore
+    // takes the Worker path; prompt text and partial native role markers cannot grant Manager status.
     const workerContext = (agy && !agyManager) || codexWorker || managerState.worker ||
-      Boolean(event.agent_id) || (codex && event.agent_type != null);
+      Boolean(event.agent_id) || (codex && (event.agent_type != null || !codexManager));
     if (!agy) role = workerContext ? "worker" : mainLoop ? "manager" : "unknown";
     const observationTool = typeof tool === "string" ? tool.replaceAll("-", "_") : "";
     const observationDenial = threadObservationDenial(observationTool, args, workers, event);
@@ -3012,8 +3031,6 @@ async function main() {
       })) [decision, reason, rule] = ["deny", THREAD_LAUNCH, RULE.threadLaunch];
     } else if ((workerContext && (isPrWatch || isLocalAutomation)) || localAutomationWorker) {
       [decision, reason, rule] = ["deny", "Workers cannot create automation or initiate new watches. Use the current Manager thread for follow-up work.", RULE.workerAutomation];
-    } else if (codex && !codexManager && !event.agent_id && (isPrWatch || isLocalAutomation)) {
-      [decision, reason, rule] = ["deny", "Codex hook events do not expose reliable standalone Manager/Worker role metadata; ambiguous automation creation is denied here.", RULE.unknownAutomation];
     }
     if (!decision && isPrWatch && matchesPrWatchStatusRule(args)) {
       emitPreToolUse("deny", PR_WATCH_STATUS_RULE.reason, PR_WATCH_STATUS_RULE.id);
@@ -3105,9 +3122,10 @@ async function main() {
       const identity = t3Identity();
       const parsed = readFooter(input?.message, enrolledSend);
       if (nativeSend) {
-        caller = agyThread ?? codexThread ?? claudeCaller;
+        caller = agyThread ?? (codexThread?.threadId ? codexThread : undefined) ?? claudeCaller;
         if (codex && !codexTopLevel) {
-          caller = await t3Thread(event.session_id, { sessionDriver: "codex" });
+          const mappedCaller = await t3Thread(event.session_id, { sessionDriver: "codex" });
+          caller = mappedCaller?.threadId ? mappedCaller : undefined;
         }
         if (!agy && host !== "claude" && (!codex || !mainLoop || workerContext)) caller ??= await t3Thread(thread);
         const sendingWorker = !mainLoop || workerContext || caller?.relationship === "subagent";

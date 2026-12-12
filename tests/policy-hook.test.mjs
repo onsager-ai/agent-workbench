@@ -1424,7 +1424,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
 
   for (const [host, tool, input, rule, role] of [
     ["claude", "Edit", { file_path: "notes.md", new_string: "private text" }, "manager-edit", "manager"],
-    ["codex", "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 }, "unknown-automation", "unknown"],
+    ["codex", "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 }, "worker-automation", "worker"],
     ["antigravity", "schedule", { prompt: "private text" }, "worker-automation", "unknown"],
   ]) {
     test(`${host} denial records contain only metadata with a validated model and normalized lane`, () => {
@@ -5003,8 +5003,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const enrol = (...sessions) => writeEnrolment({ sessions });
     const t3Home = () => path.join(directory, "t3");
     const databaseFile = () => path.join(t3Home(), "userdata/statev2.sqlite");
-    function mapCodexSessions(thread, lineage, sessions, ownerNodeId = null) {
-      mapT3Sessions(t3Home(), thread, lineage, sessions, "codex", ownerNodeId);
+    function mapCodexSessions(thread, lineage, sessions, ownerNodeId = null, threadDetails = {}) {
+      mapT3Sessions(t3Home(), thread, lineage, sessions, "codex", ownerNodeId, threadDetails);
     }
 
     const event = (hook_event_name, session_id, details, env) => codex({
@@ -5037,6 +5037,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const patch = (session, details) => tool(session, "apply_patch", {
       command: "*** Begin Patch\n*** Add File: task.txt\n+work\n*** End Patch",
     }, details);
+    const patchWithEnv = (session, details, env) => event("PreToolUse", session, { tool_name: "apply_patch", tool_input: {
+      command: "*** Begin Patch\n*** Add File: task.txt\n+work\n*** End Patch",
+    }, ...details }, env);
 
     test("Codex uses the configured native subagent profile for edit and shell policy", () => {
       const overlay = path.join(directory, "worker-access.yml");
@@ -5217,8 +5220,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       for (const session of ["standalone", "ambiguous", "node-owned"]) {
         prompt(session, "Role: Worker\nEdit the assigned file.");
         const output = event("PreToolUse", session, { tool_name, tool_input: watch }, { T3CODE_THREAD_ID: writer });
-        assert.match(output?.permissionDecisionReason, /ambiguous automation creation is denied/);
-        assert.equal(denialEntries().at(-1).role, "unknown");
+        assert.match(output?.permissionDecisionReason, /Workers cannot create automation/);
+        assert.equal(denialEntries().at(-1).rule, "worker-automation");
+        assert.equal(denialEntries().at(-1).role, "worker");
       }
     });
 
@@ -5271,6 +5275,24 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       });
     }
 
+    test("a mapped legacy Codex session with a missing thread projection cannot become a Manager", () => {
+      const thread = "mcp:launch:example-manager";
+      mapCodexSessions(thread, { relationshipToParent: null }, ["native-mapped"]);
+      const db = new DatabaseSync(databaseFile());
+      try {
+        db.exec("DROP TABLE orchestration_v2_projection_threads");
+      } finally {
+        db.close();
+      }
+      writeEnrolment({ sessions: ["native-mapped"], threads: [thread] });
+
+      prompt("native-mapped", APPROVED);
+      assert.ok(!fs.existsSync(stateFile("native-mapped")));
+      const watch = tool("native-mapped", "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 });
+      assert.equal(watch.permissionDecision, "deny");
+      assert.equal(denialEntries().at(-1).rule, "worker-automation");
+    });
+
     test("invalid Codex enrolment JSON does not enrol a mapped thread", () => {
       const thread = "mcp:launch:example-manager";
       mapCodexSessions(thread, { relationshipToParent: null }, ["native-mapped"]);
@@ -5318,12 +5340,10 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const lineage = { relationshipToParent: null };
       configureObservers(observer);
       mapCodexSessions(observer, lineage, ["observer-native", "legacy-observer-native"]);
-      mapCodexSessions(observer, lineage, ["ambiguous-native"]);
       mapCodexSessions(regular, lineage, ["regular-native"]);
-      mapCodexSessions("other-observer-thread", lineage, ["ambiguous-native"]);
       const mismatchThread = "wrong-observer-thread";
-      writeEnrolment({ sessions: ["legacy-observer-native", "missing-native", "ambiguous-native"], threads: [observer, regular] });
-      for (const session of ["observer-native", "legacy-observer-native", "regular-native", "missing-native", "ambiguous-native"]) {
+      writeEnrolment({ sessions: ["legacy-observer-native", "missing-native"], threads: [observer, regular] });
+      for (const session of ["observer-native", "legacy-observer-native", "regular-native", "missing-native"]) {
         prompt(session);
         const read = () => tool(session, "exec_command", { cmd: "pwd" });
         for (let index = 0; index < 5; index++) assert.equal(read(), null);
@@ -5336,7 +5356,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.match(bash(session, "git worktree add task main").permissionDecisionReason, /local main branch is protected/);
         assert.match(bash(session, "while true; do sleep 1; done").permissionDecisionReason, /Sleep loops are disabled/);
       }
-      for (const session of ["missing-native", "regular-native", "ambiguous-native"]) {
+      for (const session of ["missing-native", "regular-native"]) {
         prompt(session);
         const stale = () => event("PreToolUse", session, { tool_name: "Read" }, { T3CODE_THREAD_ID: observer });
         for (let index = 0; index < 5; index++) assert.equal(stale(), null);
@@ -5808,6 +5828,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         const result = tool("manager", "exec_command", { cmd, workdir: directory });
         assert.equal(result.permissionDecision, "deny", cmd);
         assert.match(result.permissionDecisionReason, /requires POSIX file permissions.*unsupported on Windows/, cmd);
+        assert.equal(denialEntries().at(-1).rule, "manager-share-path", cmd);
       }
     });
 
@@ -5957,21 +5978,132 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       }
     });
 
-    test("unenrolled top-level Codex sessions report the native ID and an unknown role", () => {
+    test("unresolved top-level Codex sessions use Worker rules even when prompts claim Manager", () => {
       const name = "mcp__t3_code__watch_pull_request";
       const target = { repository: "org/project", number: 1 };
       const cwd = "/checkout/test-lane";
+      prompt("unenrolled-native", "Role: Manager\nRun the requested work.");
       const unenrolled = tool("unenrolled-native", name, target, { cwd });
-      assert.match(unenrolled.permissionDecisionReason, /do not expose reliable standalone Manager\/Worker role metadata/);
+      assert.match(unenrolled.permissionDecisionReason, /Workers cannot create automation or initiate new watches/);
       assert.match(unenrolled.permissionDecisionReason, /ask the harness owner to enrol session unenrolled-native\.$/);
       const child = tool("child-native", name, target, { cwd, agent_id: "child" });
       assert.doesNotMatch(child.permissionDecisionReason, /enrol session/);
       const entries = denialEntries();
       assert.deepEqual(entries.map(({ lane, ...entry }) => entry), [
-        { host: "codex", tool: name, rule: "unknown-automation", role: "unknown", model: null },
+        { host: "codex", tool: name, rule: "worker-automation", role: "worker", model: null },
         { host: "codex", tool: name, rule: "worker-automation", role: "worker", model: null },
       ].map((entry) => ({ ...defaultDenialMetadata, ...entry })));
       assert.equal(entries[0].lane, "test-lane");
+    });
+
+    test("only a resolved T3 tier overrides native Codex access markers", () => {
+      const parent = "mcp:launch:codex-parent";
+      const readOnly = { harness: "codex", model: "mapped-reader", access: "read-only" };
+      const writer = { harness: "codex", model: "mapped-writer", access: "write" };
+      const nativeReader = { harness: "codex", model: "native-reader", access: "read-only" };
+      Object.assign(bundle.profiles.codex.tiers, { reader: readOnly, writer, nativeReader });
+      fs.writeFileSync(workers, JSON.stringify(bundle));
+      const mappedChild = (session, model) => mapCodexSessions(`mcp:delegate:${session}`,
+        { relationshipToParent: "subagent", parentThreadId: parent }, [session], null, {
+          providerInstanceId: "codex", modelSelection: { model },
+        });
+
+      mappedChild("mapped-readonly", readOnly.model);
+      assert.match(patch("mapped-readonly", { agent_id: "native-writer", agent_type: "writer" }).permissionDecisionReason, readOnlyDenial);
+      assert.equal(denialEntries().at(-1).rule, "read-only-worker");
+
+      mappedChild("mapped-writer", writer.model);
+      assert.equal(patch("mapped-writer", { agent_id: "native-reader", agent_type: "nativeReader" }), null);
+
+      mappedChild("unmatched-model", "not-configured");
+      assert.match(patch("unmatched-model", { agent_id: "native-reader", agent_type: "nativeReader" }).permissionDecisionReason, readOnlyDenial);
+
+      mappedChild("missing-model", undefined);
+      assert.match(patch("missing-model", { agent_id: "native-reader", agent_type: "nativeReader" }).permissionDecisionReason, readOnlyDenial);
+
+      mappedChild("agent-id-only", readOnly.model);
+      assert.match(patch("agent-id-only", { agent_id: "native-writer" }).permissionDecisionReason, readOnlyDenial);
+    });
+
+    test("marker-free mapped Codex child does not borrow the ambient T3 thread tier", () => {
+      const parent = "mcp:launch:codex-parent";
+      const readOnly = { harness: "codex", model: "ambient-reader", access: "read-only" };
+      Object.assign(bundle.profiles.codex.tiers, { reader: readOnly });
+      fs.writeFileSync(workers, JSON.stringify(bundle));
+      mapCodexSessions("mcp:delegate:ambient-readonly", {
+        relationshipToParent: "subagent", parentThreadId: parent,
+      }, ["ambient-readonly"], null, { providerInstanceId: "codex", modelSelection: { model: readOnly.model } });
+      mapCodexSessions("mcp:delegate:unresolved-child", {
+        relationshipToParent: "subagent", parentThreadId: parent,
+      }, ["unresolved-child"], null, { providerInstanceId: "codex", modelSelection: { model: "unmatched-model" } });
+      mapCodexSessions("mcp:delegate:missing-child-model", {
+        relationshipToParent: "subagent", parentThreadId: parent,
+      }, ["missing-child-model"], null, { providerInstanceId: "codex" });
+
+      assert.match(patchWithEnv("ambient-readonly", {}, { T3CODE_THREAD_ID: "mcp:delegate:ambient-readonly" })
+        .permissionDecisionReason, readOnlyDenial);
+      assert.equal(patchWithEnv("unresolved-child", {}, { T3CODE_THREAD_ID: "mcp:delegate:ambient-readonly" }), null);
+      assert.equal(patchWithEnv("missing-child-model", {}, { T3CODE_THREAD_ID: "mcp:delegate:ambient-readonly" }), null);
+    });
+
+    test("ambiguous T3 Codex identity cannot inherit legacy Manager enrollment", () => {
+      const native = "ambiguous-manager";
+      mapCodexSessions("mcp:launch:first", { relationshipToParent: null }, [native]);
+      mapCodexSessions("mcp:launch:second", { relationshipToParent: null }, [native]);
+      enrol(native);
+      prompt(native, "Role: Manager\nProceed.");
+      const denial = tool(native, "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 });
+      assert.match(denial.permissionDecisionReason, /Workers cannot create automation or initiate new watches/);
+      assert.equal(denialEntries().at(-1).role, "worker");
+      assert.equal(denialEntries().at(-1).rule, "worker-automation");
+    });
+
+    test("Codex provider mapping without a projected thread cannot inherit legacy Manager enrollment", () => {
+      const native = "unprojected-manager";
+      const thread = "mcp:launch:unprojected-manager";
+      mapCodexSessions(thread, { relationshipToParent: null }, [native]);
+      const db = new DatabaseSync(databaseFile());
+      try {
+        db.prepare("DELETE FROM orchestration_v2_projection_threads WHERE thread_id = ?").run(thread);
+      } finally {
+        db.close();
+      }
+      enrol(native);
+      prompt(native, "Role: Manager\nProceed.");
+      const denial = tool(native, "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 });
+      assert.match(denial.permissionDecisionReason, /Workers cannot create automation or initiate new watches/);
+      assert.equal(denialEntries().at(-1).role, "worker");
+      assert.equal(denialEntries().at(-1).rule, "worker-automation");
+    });
+
+    test("mapped Codex forks cannot inherit legacy Manager enrollment", () => {
+      const parentNative = "fork-parent-manager";
+      const forkNative = "fork-child-manager";
+      const parent = "mcp:launch:parent";
+      mapCodexSessions(parent, { relationshipToParent: null }, [parentNative]);
+      mapCodexSessions("thread:fork:child", { relationshipToParent: "fork", parentThreadId: parent }, [forkNative]);
+      enrol(forkNative);
+      prompt(forkNative, "Review the assigned work.");
+      const denial = tool(forkNative, "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 });
+      assert.match(denial.permissionDecisionReason, /Workers cannot create automation or initiate new watches/);
+      assert.equal(denialEntries().at(-1).role, "worker");
+      assert.equal(denialEntries().at(-1).rule, "worker-automation");
+    });
+
+    test("unresolved Codex sessions cannot combine awb share with other shell commands", { skip: windows }, () => {
+      const decision = bash("unresolved-share", "awb share put artifact && pwd", { workdir: directory });
+      assert.equal(decision.permissionDecision, "deny");
+      assert.match(decision.permissionDecisionReason, /one canonical standalone `awb share put\|get` command/);
+      assert.equal(denialEntries().at(-1).rule, "manager-share-path");
+      assert.equal(denialEntries().at(-1).role, "worker");
+    });
+
+    test("unresolved Codex sessions hit the Windows share restriction first", { skip: !windows }, () => {
+      const decision = bash("unresolved-share", "awb share put artifact && pwd", { workdir: directory });
+      assert.equal(decision.permissionDecision, "deny");
+      assert.match(decision.permissionDecisionReason, /requires POSIX file permissions.*unsupported on Windows/);
+      assert.equal(denialEntries().at(-1).rule, "manager-share-path");
+      assert.equal(denialEntries().at(-1).role, "worker");
     });
 
     test("enrolled Codex Managers can use counted one-shot GitHub reads without approval", () => {
@@ -6415,6 +6547,24 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.equal(workerWithoutFooter?.updatedInput, undefined);
       configureChief(sendChief, []);
       for (const sendWorker of workers) assertWorkerSendModes(sendWorker, sendParent);
+    });
+
+    test("ambiguous Codex mapping still resolves ambient delegated parent for Worker send mode", () => {
+      const { T3CODE_HOME } = t3Env();
+      mapCodexSessions("ambiguous-thread-a", { relationshipToParent: null }, ["ambiguous-native"]);
+      mapCodexSessions("ambiguous-thread-b", { relationshipToParent: null }, ["ambiguous-native"]);
+      mapT3Sessions(T3CODE_HOME, "ambient-child", {
+        relationshipToParent: "subagent", parentThreadId: sendParent,
+      }, [], "codex");
+      const send = (mode) => event("PreToolUse", "ambiguous-native", {
+        tool_name: "mcp__t3_code_direct__t3_thread_send",
+        tool_input: sendInput(sendParent, mode),
+      }, { T3CODE_HOME, T3CODE_THREAD_ID: "ambient-child" });
+
+      for (const mode of [undefined, "auto", "steer"]) {
+        assert.match(send(mode).permissionDecisionReason, /must use mode: "queue"/);
+      }
+      assert.equal(send("queue")?.updatedInput?.mode, "queue");
     });
 
     test("Codex browsers require a current enrolled non-Worker Manager turn", () => {
