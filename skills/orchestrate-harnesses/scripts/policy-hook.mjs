@@ -3056,13 +3056,16 @@ async function main() {
       let incremented = false;
       const countedTurn = managerState.turn;
       try {
+        let incrementRequested = false;
         managerState = updateManagerState(stateFile, (current) => {
-          if (current.turn !== countedTurn || (codexManager && current.turn !== event.turn_id)) return current;
+          if (current.turn !== countedTurn ||
+              (turnCapMode === "advisory" && codexManager && current.turn !== event.turn_id)) return current;
           escalationOverLimit = managerEscalationCommand && !current.worker && current.count >= workLimit;
           if (escalationOverLimit) return current;
-          incremented = true;
+          incrementRequested = true;
           return { ...current, count: current.count + 1 };
         });
+        incremented = incrementRequested && managerState.turn === countedTurn;
       } catch (error) {
         if (turnCapMode === "advisory") {
           // Advisory accounting is optional; let independent policy gates run.
