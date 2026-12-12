@@ -6020,10 +6020,14 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       mapCodexSessions("mcp:delegate:unresolved-child", {
         relationshipToParent: "subagent", parentThreadId: parent,
       }, ["unresolved-child"], null, { providerInstanceId: "codex", modelSelection: { model: "unmatched-model" } });
+      mapCodexSessions("mcp:delegate:missing-child-model", {
+        relationshipToParent: "subagent", parentThreadId: parent,
+      }, ["missing-child-model"], null, { providerInstanceId: "codex" });
 
       assert.match(patchWithEnv("ambient-readonly", {}, { T3CODE_THREAD_ID: "mcp:delegate:ambient-readonly" })
         .permissionDecisionReason, readOnlyDenial);
       assert.equal(patchWithEnv("unresolved-child", {}, { T3CODE_THREAD_ID: "mcp:delegate:ambient-readonly" }), null);
+      assert.equal(patchWithEnv("missing-child-model", {}, { T3CODE_THREAD_ID: "mcp:delegate:ambient-readonly" }), null);
     });
 
     test("ambiguous T3 Codex identity cannot inherit legacy Manager enrollment", () => {
