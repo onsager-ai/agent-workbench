@@ -5275,6 +5275,24 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       });
     }
 
+    test("a mapped legacy Codex session with a missing thread projection cannot become a Manager", () => {
+      const thread = "mcp:launch:example-manager";
+      mapCodexSessions(thread, { relationshipToParent: null }, ["native-mapped"]);
+      const db = new DatabaseSync(databaseFile());
+      try {
+        db.exec("DROP TABLE orchestration_v2_projection_threads");
+      } finally {
+        db.close();
+      }
+      writeEnrolment({ sessions: ["native-mapped"], threads: [thread] });
+
+      prompt("native-mapped", APPROVED);
+      assert.ok(!fs.existsSync(stateFile("native-mapped")));
+      const watch = tool("native-mapped", "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 });
+      assert.equal(watch.permissionDecision, "deny");
+      assert.equal(denialEntries().at(-1).rule, "worker-automation");
+    });
+
     test("invalid Codex enrolment JSON does not enrol a mapped thread", () => {
       const thread = "mcp:launch:example-manager";
       mapCodexSessions(thread, { relationshipToParent: null }, ["native-mapped"]);

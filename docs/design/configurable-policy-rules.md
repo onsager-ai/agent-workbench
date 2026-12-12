@@ -41,7 +41,7 @@ deliver and enforce a human prompt. Where prompt delivery is unproven, enforce
 
 ## Denial inventory
 
-All 52 named IDs below currently produce denials. Actions and facts are
+All 51 named IDs below currently produce denials. Actions and facts are
 proposed. **Input** means available from a hook event or local parsing before
 evaluation. **Lookup** means obtainable before evaluation but potentially
 unavailable. **Result** means available after the operation is attempted and
@@ -80,7 +80,6 @@ before its decision is emitted.
 | `thread-observation` | `thread.read`: list/read operation, limits, status/project/title filters and subagent scope | Input + lookup | No |
 | `schedule` | `schedule.write`: native or registered route, pause-only form, Manager/current turn and schedule registration | Input + lookup | No |
 | `worker-automation` | `schedule.write`, `pr.watch`, `shell.exec`: Worker, native schedule/wake, watch or recognized local automation | Input + lookup | No |
-| `unknown-automation` | `pr.watch`, `schedule.write`, `shell.exec`: ambiguous Codex role and automation or watch | Input + lookup | No |
 | `pr-watch-target` | `pr.watch`: repository and PR, URL or explicit thread target | Input | No |
 | `pr-watch-status` | `pr.watch`: local GitHub target, watch kind and observed closed/draft/conflicting state | Input + lookup | No |
 | `worker-environment-link` | `environment.write`: link/unlink and verified caller role | Input + lookup | No |

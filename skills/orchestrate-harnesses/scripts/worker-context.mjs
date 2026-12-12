@@ -81,50 +81,49 @@ export async function t3Thread(id, { sessionDriver } = {}) {
     const db = await openT3State();
     if (!db) return undefined;
     try {
-      const hasRuns = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
-        .get("orchestration_v2_projection_runs");
-      const activeRun = hasRuns ? `(SELECT min(run_id) FROM orchestration_v2_projection_runs
-        WHERE thread_id = thread.thread_id
-          AND status = 'running'
-        HAVING count(*) = 1)` : "NULL";
-      const lookup = db.prepare(sessionDriver ? `
-        WITH mapped AS (
+      db.exec("BEGIN");
+      let threadId = id;
+      if (sessionDriver) {
+        const mapping = db.prepare(`
           SELECT min(thread_id) AS threadId, count(DISTINCT thread_id) AS matchCount
           FROM orchestration_v2_projection_provider_threads
           WHERE driver = ? AND owner_node_id IS NULL
             AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ?
-        )
-        SELECT thread.thread_id AS threadId,
-               mapped.matchCount AS matchCount,
-               ${activeRun} AS activeRunId,
-               json_type(thread.payload_json, '$.lineage') AS lineage,
-               json_type(thread.payload_json, '$.lineage.relationshipToParent') AS relationshipType,
-               json_extract(thread.payload_json, '$.lineage.relationshipToParent') AS relationship,
-               json_extract(thread.payload_json, '$.lineage.parentThreadId') AS parentThreadId,
-               json_extract(thread.payload_json, '$.providerInstanceId') AS providerInstanceId,
-               json_extract(thread.payload_json, '$.modelSelection.model') AS model
-        FROM mapped LEFT JOIN orchestration_v2_projection_threads AS thread
-          ON thread.thread_id = mapped.threadId
-      ` : `
-        SELECT thread_id AS threadId,
-               ${activeRun} AS activeRunId,
-               1 AS matchCount,
-               json_type(payload_json, '$.lineage') AS lineage,
-               json_type(payload_json, '$.lineage.relationshipToParent') AS relationshipType,
-               json_extract(payload_json, '$.lineage.relationshipToParent') AS relationship,
-               json_extract(payload_json, '$.lineage.parentThreadId') AS parentThreadId,
-               json_extract(payload_json, '$.providerInstanceId') AS providerInstanceId,
-               json_extract(payload_json, '$.modelSelection.model') AS model
-        FROM orchestration_v2_projection_threads AS thread
-        WHERE thread.thread_id = ?
-        LIMIT 1
-      `);
-      const row = sessionDriver ? lookup.get(sessionDriver, id) : lookup.get(id);
-      if (!row) return undefined;
-      if (row?.matchCount > 1) return { ambiguous: true };
-      if (sessionDriver && row.matchCount === 0) return undefined;
-      // A provider mapping without its projected thread is unresolved, not an
-      // unmapped standalone session eligible for legacy Manager enrollment.
+        `).get(sessionDriver, id);
+        if (!mapping || mapping.matchCount === 0) return undefined;
+        if (mapping.matchCount > 1) return { ambiguous: true };
+        threadId = mapping.threadId;
+      }
+
+      let row;
+      try {
+        const hasRuns = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+          .get("orchestration_v2_projection_runs");
+        const activeRun = hasRuns ? `(SELECT min(run_id) FROM orchestration_v2_projection_runs
+          WHERE thread_id = thread.thread_id
+            AND status = 'running'
+          HAVING count(*) = 1)` : "NULL";
+        const lookup = db.prepare(`
+          SELECT thread.thread_id AS threadId,
+                 1 AS matchCount,
+                 ${activeRun} AS activeRunId,
+                 json_type(thread.payload_json, '$.lineage') AS lineage,
+                 json_type(thread.payload_json, '$.lineage.relationshipToParent') AS relationshipType,
+                 json_extract(thread.payload_json, '$.lineage.relationshipToParent') AS relationship,
+                 json_extract(thread.payload_json, '$.lineage.parentThreadId') AS parentThreadId,
+                 json_extract(thread.payload_json, '$.providerInstanceId') AS providerInstanceId,
+                 json_extract(thread.payload_json, '$.modelSelection.model') AS model
+          FROM orchestration_v2_projection_threads AS thread
+          WHERE thread.thread_id = ?
+          LIMIT 1
+        `);
+        row = lookup.get(threadId);
+      } catch {
+        // Once a native session is mapped, a broken projection must not make
+        // that enrolled legacy session look standalone.
+        return sessionDriver ? { unresolved: true } : undefined;
+      }
+      if (!row) return sessionDriver ? { unresolved: true } : undefined;
       if (!row.threadId) return sessionDriver ? { unresolved: true } : undefined;
       return row;
     } finally {
