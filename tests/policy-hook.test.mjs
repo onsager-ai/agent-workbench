@@ -5809,6 +5809,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         const result = tool("manager", "exec_command", { cmd, workdir: directory });
         assert.equal(result.permissionDecision, "deny", cmd);
         assert.match(result.permissionDecisionReason, /requires POSIX file permissions.*unsupported on Windows/, cmd);
+        assert.equal(denialEntries().at(-1).rule, "manager-share-path", cmd);
       }
     });
 
@@ -5976,29 +5977,42 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.equal(entries[0].lane, "test-lane");
     });
 
-    test("T3-mapped Codex children stay Workers when hook markers are incomplete", () => {
+    test("only a resolved T3 tier overrides native Codex access markers", () => {
       const parent = "mcp:launch:codex-parent";
-      const child = "mcp:delegate:codex-child";
-      const readOnly = bundle.profiles.codex.tiers.sol;
-      readOnly.access = "read-only";
-      Object.assign(bundle.profiles.codex.tiers.luna, { access: "write" });
-      Object.assign(bundle.profiles.codex.tiers.terra, { provider: "other-provider", access: "write" });
+      const readOnly = { harness: "codex", model: "mapped-reader", access: "read-only" };
+      const writer = { harness: "codex", model: "mapped-writer", access: "write" };
+      const nativeReader = { harness: "codex", model: "native-reader", access: "read-only" };
+      Object.assign(bundle.profiles.codex.tiers, { reader: readOnly, writer, nativeReader });
       fs.writeFileSync(workers, JSON.stringify(bundle));
-      mapCodexSessions(child, { relationshipToParent: "subagent", parentThreadId: parent }, ["mapped-child"], null, {
-        providerInstanceId: "codex", modelSelection: { model: readOnly.model },
-      });
-      writeEnrolment({ threads: [child, parent] });
+      const mappedChild = (session, model) => mapCodexSessions(`mcp:delegate:${session}`,
+        { relationshipToParent: "subagent", parentThreadId: parent }, [session], null, {
+          providerInstanceId: "codex", modelSelection: { model },
+        });
 
-      for (const agent_type of ["luna", "terra"]) {
-        const denied = patch("mapped-child", { agent_id: "partial-native-marker", agent_type });
-        assert.match(denied.permissionDecisionReason, readOnlyDenial);
-        assert.equal(denialEntries().at(-1).rule, "read-only-worker");
-        assert.equal(denialEntries().at(-1).role, "worker");
-      }
-      assert.equal(fs.existsSync(stateFile("mapped-child")), false);
-      assert.match(bash("mapped-child", "awb share put artifact", { agent_id: "partial-native-marker" })
-        .permissionDecisionReason, readOnlyDenial);
+      mappedChild("mapped-readonly", readOnly.model);
+      assert.match(patch("mapped-readonly", { agent_id: "native-writer", agent_type: "writer" }).permissionDecisionReason, readOnlyDenial);
+      assert.equal(denialEntries().at(-1).rule, "read-only-worker");
+
+      mappedChild("mapped-writer", writer.model);
+      assert.equal(patch("mapped-writer", { agent_id: "native-reader", agent_type: "nativeReader" }), null);
+
+      mappedChild("unmatched-model", "not-configured");
+      assert.match(patch("unmatched-model", { agent_id: "native-reader", agent_type: "nativeReader" }).permissionDecisionReason, readOnlyDenial);
+
+      mappedChild("missing-model", undefined);
+      assert.match(patch("missing-model", { agent_id: "native-reader", agent_type: "nativeReader" }).permissionDecisionReason, readOnlyDenial);
+    });
+
+    test("ambiguous T3 Codex identity cannot inherit legacy Manager enrollment", () => {
+      const native = "ambiguous-manager";
+      mapCodexSessions("mcp:launch:first", { relationshipToParent: null }, [native]);
+      mapCodexSessions("mcp:launch:second", { relationshipToParent: null }, [native]);
+      enrol(native);
+      prompt(native, "Role: Manager\\nProceed.");
+      const denial = tool(native, "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 });
+      assert.match(denial.permissionDecisionReason, /Workers cannot create automation or initiate new watches/);
       assert.equal(denialEntries().at(-1).role, "worker");
+      assert.equal(denialEntries().at(-1).rule, "worker-automation");
     });
 
     test("unresolved Codex sessions cannot combine awb share with other shell commands", () => {

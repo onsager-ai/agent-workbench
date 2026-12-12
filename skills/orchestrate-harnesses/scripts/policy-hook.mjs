@@ -1762,9 +1762,10 @@ async function readOnlyWorker(workers, event, agy, agyManager, workerThread) {
     const tier = t3WorkerTier(workers, event, workerThread);
     return !tier || tier.access === "read-only";
   }
-  // A mapped Codex child has a verified delegated tier. Its model and provider
-  // take precedence over hook agent_type markers, which can be partial or stale.
-  if (workerThread) return t3WorkerTier(workers, event, workerThread)?.access === "read-only";
+  // A resolved T3 delegated tier takes precedence over hook markers, which can be
+  // partial or stale. If T3 cannot resolve a tier, retain native marker checks.
+  const mappedTier = workerThread ? t3WorkerTier(workers, event, workerThread) : undefined;
+  if (mappedTier) return mappedTier.access === "read-only";
   if (event.agent_type != null || event.agent_id != null) {
     if (typeof event.agent_type === "string") {
       try {
@@ -2685,7 +2686,7 @@ async function main() {
     const workerThread = agyThread ?? (codexWorker ? codexThread : undefined);
     const threadEnrolled = codexTopLevel && topLevelT3Thread(codexThread) && Array.isArray(threads) && threads.every(isT3ThreadId) &&
       threads.includes(codexThread.threadId);
-    const codexManager = !codexWorker && (sessionEnrolled || threadEnrolled);
+    const codexManager = !codexWorker && !codexThread?.ambiguous && (sessionEnrolled || threadEnrolled);
     if (codexTopLevel && !codexManager && (!codexThread || topLevelT3Thread(codexThread))) {
       enrolmentHint = "This top-level Codex session is not enrolled as a Manager. " +
         "To use Manager rules, ask the harness owner to " + (codexThread

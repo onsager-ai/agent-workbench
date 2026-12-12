@@ -84,28 +84,45 @@ export async function t3Thread(id, { sessionDriver } = {}) {
       const hasRuns = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
         .get("orchestration_v2_projection_runs");
       const activeRun = hasRuns ? `(SELECT min(run_id) FROM orchestration_v2_projection_runs
-        WHERE thread_id = orchestration_v2_projection_threads.thread_id
+        WHERE thread_id = thread.thread_id
           AND status = 'running'
         HAVING count(*) = 1)` : "NULL";
-      const lookup = db.prepare(`
+      const lookup = db.prepare(sessionDriver ? `
+        WITH mapped AS (
+          SELECT min(thread_id) AS threadId, count(DISTINCT thread_id) AS matchCount
+          FROM orchestration_v2_projection_provider_threads
+          WHERE driver = ? AND owner_node_id IS NULL
+            AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ?
+        )
+        SELECT thread.thread_id AS threadId,
+               mapped.matchCount AS matchCount,
+               ${activeRun} AS activeRunId,
+               json_type(thread.payload_json, '$.lineage') AS lineage,
+               json_type(thread.payload_json, '$.lineage.relationshipToParent') AS relationshipType,
+               json_extract(thread.payload_json, '$.lineage.relationshipToParent') AS relationship,
+               json_extract(thread.payload_json, '$.lineage.parentThreadId') AS parentThreadId,
+               json_extract(thread.payload_json, '$.providerInstanceId') AS providerInstanceId,
+               json_extract(thread.payload_json, '$.modelSelection.model') AS model
+        FROM mapped LEFT JOIN orchestration_v2_projection_threads AS thread
+          ON thread.thread_id = mapped.threadId
+      ` : `
         SELECT thread_id AS threadId,
                ${activeRun} AS activeRunId,
+               1 AS matchCount,
                json_type(payload_json, '$.lineage') AS lineage,
                json_type(payload_json, '$.lineage.relationshipToParent') AS relationshipType,
                json_extract(payload_json, '$.lineage.relationshipToParent') AS relationship,
                json_extract(payload_json, '$.lineage.parentThreadId') AS parentThreadId,
                json_extract(payload_json, '$.providerInstanceId') AS providerInstanceId,
                json_extract(payload_json, '$.modelSelection.model') AS model
-        FROM orchestration_v2_projection_threads
-        WHERE thread_id = ${sessionDriver ? `(
-          SELECT min(thread_id) FROM orchestration_v2_projection_provider_threads
-          WHERE driver = ? AND owner_node_id IS NULL
-            AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ?
-          HAVING count(DISTINCT thread_id) = 1
-        )` : "?"}
+        FROM orchestration_v2_projection_threads AS thread
+        WHERE thread.thread_id = ?
         LIMIT 1
       `);
-      return sessionDriver ? lookup.get(sessionDriver, id) : lookup.get(id);
+      const row = sessionDriver ? lookup.get(sessionDriver, id) : lookup.get(id);
+      if (row?.matchCount > 1) return { ambiguous: true };
+      if (!row?.threadId) return undefined;
+      return row;
     } finally {
       db.close();
     }
