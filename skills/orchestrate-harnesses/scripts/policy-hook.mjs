@@ -3058,7 +3058,7 @@ async function main() {
       try {
         let incrementRequested = false;
         managerState = updateManagerState(stateFile, (current) => {
-          if (current.turn !== countedTurn ||
+          if (!countedTurn || current.turn !== countedTurn ||
               (turnCapMode === "advisory" && codexManager && current.turn !== event.turn_id)) return current;
           escalationOverLimit = managerEscalationCommand && !current.worker && current.count >= workLimit;
           if (escalationOverLimit) return current;

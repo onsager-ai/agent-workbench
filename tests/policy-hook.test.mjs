@@ -2157,18 +2157,22 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const approval = invoke(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: session,
       prompt: APPROVED }), env);
     assert.equal(approval, null, "approval must be persisted before the counter lock is held");
-    const stateFile = path.join(stateHome, "agent-workbench", "manager-turns", `${session}.json");
+    const stateFile = path.join(stateHome, "agent-workbench", "manager-turns", `${session}.json`);
     assert.equal(JSON.parse(fs.readFileSync(stateFile, "utf8")).approved, true);
-    for (let index = 0; index < 5; index++) {
+    for (let index = 0; index < 6; index++) {
       assert.equal(invoke(JSON.stringify({ hook_event_name: "PreToolUse", session_id: session,
         tool_name: "Read", tool_input: {} }), env), null);
     }
-    const sixth = invoke(JSON.stringify({ hook_event_name: "PreToolUse", session_id: session,
-      tool_name: "Read", tool_input: {} }), env);
-    assert.match(sixth.additionalContext, /6 counted calls; limit 5/);
-    assert.equal(JSON.parse(fs.readFileSync(stateFile, "utf8")).count, 6);
-    const auditsBeforeLock = denialEntries(stateHome).filter((entry) =>
-      entry.event === "manager_turn_cap_exceeded").length;
+    const stateBeforeLock = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.equal(stateBeforeLock.approved, true);
+    assert.equal(stateBeforeLock.count, 6);
+    assert.equal(typeof stateBeforeLock.turn, "string");
+    assert.ok(stateBeforeLock.turn);
+    const overagesBeforeLock = denialEntries(stateHome).filter((entry) =>
+      entry.event === "manager_turn_cap_exceeded");
+    assert.equal(overagesBeforeLock.length, 1);
+    assert.equal(overagesBeforeLock[0].approved, true);
+    assert.equal(overagesBeforeLock[0].decision, "would-deny");
     fs.mkdirSync(lock, { recursive: true });
     fs.writeFileSync(path.join(lock, "pid"), String(process.pid));
 
@@ -2177,8 +2181,24 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.equal(blocked.permissionDecision, "deny");
     assert.match(blocked.permissionDecisionReason, /local main branch is protected/);
     assert.equal(denialEntries(stateHome).at(-1).rule, "protected-branch");
+    const stateAfterLock = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.equal(stateAfterLock.count, stateBeforeLock.count);
     assert.equal(denialEntries(stateHome).filter((entry) =>
-      entry.event === "manager_turn_cap_exceeded").length, auditsBeforeLock);
+      entry.event === "manager_turn_cap_exceeded").length, overagesBeforeLock.length);
+  });
+
+  test("Claude advisory counting does not create a turn before the first prompt", () => {
+    setManagerTurnCapMode("advisory");
+    const session = "advisory-before-prompt-claude";
+    const stateHome = path.join(directory, "advisory-before-prompt-state");
+    const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const result = invoke(JSON.stringify({ hook_event_name: "PreToolUse", session_id: session,
+      tool_name: "Read", tool_input: {} }), env);
+    assert.equal(result, null);
+    const stateFile = path.join(stateHome, "agent-workbench", "manager-turns", `${session}.json`);
+    if (fs.existsSync(stateFile)) assert.equal(JSON.parse(fs.readFileSync(stateFile, "utf8")).count, 0);
+    assert.equal(denialEntries(stateHome).filter((entry) =>
+      entry.event === "manager_turn_cap_exceeded").length, 0);
   });
 
   test("Manager delegation lifecycle calls do not use the five-call work allowance", () => {
@@ -5251,13 +5271,18 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       enrol(session);
       const repo = makeGitRepo(path.join(directory, "codex-protected-main"), "main");
       const lock = `${stateFile(session)}.lock`;
-      prompt(session, APPROVED);
+      assert.equal(prompt(session, APPROVED), null);
       assert.equal(JSON.parse(fs.readFileSync(stateFile(session), "utf8")).approved, true);
-      for (let index = 0; index < 5; index++) assert.equal(tool(session, "Read"), null);
-      assert.match(tool(session, "Read").additionalContext, /6 counted calls; limit 5/);
-      assert.equal(JSON.parse(fs.readFileSync(stateFile(session), "utf8")).count, 6);
-      const auditsBeforeLock = denialEntries(path.join(directory, "state")).filter((entry) =>
-        entry.event === "manager_turn_cap_exceeded").length;
+      for (let index = 0; index < 6; index++) assert.equal(tool(session, "Read"), null);
+      const stateBeforeLock = JSON.parse(fs.readFileSync(stateFile(session), "utf8"));
+      assert.equal(stateBeforeLock.approved, true);
+      assert.equal(stateBeforeLock.count, 6);
+      assert.equal(stateBeforeLock.turn, turns.get(session));
+      const overagesBeforeLock = denialEntries(path.join(directory, "state")).filter((entry) =>
+        entry.event === "manager_turn_cap_exceeded");
+      assert.equal(overagesBeforeLock.length, 1);
+      assert.equal(overagesBeforeLock[0].approved, true);
+      assert.equal(overagesBeforeLock[0].decision, "would-deny");
       fs.mkdirSync(lock, { recursive: true });
       fs.writeFileSync(path.join(lock, "pid"), String(process.pid));
 
@@ -5265,8 +5290,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.equal(blocked.permissionDecision, "deny");
       assert.match(blocked.permissionDecisionReason, /local main branch is protected/);
       assert.equal(denialEntries(path.join(directory, "state")).at(-1).rule, "protected-branch");
+      assert.equal(JSON.parse(fs.readFileSync(stateFile(session), "utf8")).count, stateBeforeLock.count);
       assert.equal(denialEntries(path.join(directory, "state")).filter((entry) =>
-        entry.event === "manager_turn_cap_exceeded").length, auditsBeforeLock);
+        entry.event === "manager_turn_cap_exceeded").length, overagesBeforeLock.length);
     });
 
     test("Codex advisory counting ignores delayed calls from a prior native turn", () => {
