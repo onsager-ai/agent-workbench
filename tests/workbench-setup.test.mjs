@@ -9,7 +9,7 @@ import { after, describe, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-import { Setup, cliErrorMessage, codexHookHash, codexHookKey, effectiveWorkers, mergeWorkers, shellQuote, shellSplit, workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
+import { Setup, cliErrorMessage, codexHookHash, codexHookKey, effectiveWorkers, mergeWorkers, shellQuote, shellSplit, validateWorkerShape, workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
 
 import { readOperatorConfig } from "../skills/workbench-setup/scripts/cli.mjs";
 import { readDecisionConfig, readLegacyDecisionConfig } from "../skills/workbench-setup/scripts/decide.mjs";
@@ -218,6 +218,14 @@ const read = (file) => fs.readFileSync(file);
 const hex = (data) => crypto.createHash("sha256").update(data).digest("hex");
 
 describe("workbench setup", () => {
+  test("Manager turn cap mode accepts only block or advisory in installed worker profiles", () => {
+    for (const mode of ["block", "advisory"]) {
+      assert.doesNotThrow(() => validateWorkerShape({ policy: { manager_turn_cap_mode: mode } }, { profile: true }));
+    }
+    assert.throws(() => validateWorkerShape({ policy: { manager_turn_cap_mode: "warn" } }, { profile: true }),
+      /policy\.manager_turn_cap_mode must be block or advisory/);
+  });
+
   test("update gives targeted guidance for the mixed-version stop_classifier error only", () => {
     const error = new Error("unknown keys in policy: stop_classifier; remove or correct those keys in workers.yml, then rerun the command");
     const message = cliErrorMessage(error, "update");
@@ -251,12 +259,6 @@ describe("workbench setup", () => {
     const strict = { policy: { thread_limits: { list_limit: 6, read_limit: 9, run_limit: 2 } } };
     assert.deepEqual(mergeWorkers(strict, { policy: { thread_limits: { list_limit: 25, read_limit: "bad", run_limit: 8 } } }).policy.thread_limits,
       strict.policy.thread_limits);
-  });
-
-  test("Manager turn cap mode survives policy merging", () => {
-    const base = { policy: { manager_turn_cap_mode: "block" } };
-    assert.equal(mergeWorkers(base, { policy: { manager_turn_cap_mode: "advisory" } }).policy.manager_turn_cap_mode, "advisory");
-    assert.equal(mergeWorkers(base, { policy: { manager_turn_cap_mode: "block" } }).policy.manager_turn_cap_mode, "block");
   });
 
   const legacyAntigravityMatcher = "^(run_command|mcp_t3-code_(delegate_task|t3_thread_send)|invoke_subagent|define_subagent|swarm|run_workflow)$";

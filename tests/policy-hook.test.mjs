@@ -2014,8 +2014,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     prompt("Review this turn.");
     for (let index = 0; index < 5; index++) assert.equal(call("Read"), null);
     const sixth = call("Read");
-    assert.equal(sixth.hookSpecificOutput.permissionDecision, "allow");
-    assert.match(sixth.hookSpecificOutput.additionalContext, /6 counted calls; limit 5/);
+    assert.equal(sixth.permissionDecision, undefined);
+    assert.equal(sixth.permissionDecisionReason, undefined);
+    assert.match(sixth.additionalContext, /6 counted calls; limit 5/);
     prompt("Manager work approval: https://example.test/approval");
     for (let index = 0; index < 7; index++) assert.equal(call("Read"), null);
     const state = JSON.parse(fs.readFileSync(path.join(stateHome, "agent-workbench/manager-turns", `${session}.json`), "utf8"));
@@ -4236,6 +4237,19 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(antigravity(run(goalCommand), { ...env, T3CODE_THREAD_ID: child }).reason, readOnlyDenial);
     });
 
+    test("Antigravity advisory turn caps allow overages with a native reason warning", () => {
+      bundle.base.policy.manager_turn_cap_mode = "advisory";
+      fs.writeFileSync(workers, JSON.stringify(bundle));
+      const run = (promptText) => antigravity(
+        { name: "run_command", args: { CommandLine: "pwd" } }, env, { lastUserInput: promptText });
+      const promptText = "Advisory Manager cap.";
+      for (let index = 0; index < 8; index++) assert.deepEqual(run(promptText), { decision: "allow" });
+      assert.deepEqual(run(promptText), {
+        decision: "allow",
+        reason: "Manager turn cap exceeded: 9 counted calls; limit 8 for Antigravity.",
+      });
+    });
+
     test("Antigravity checkpoint add is uncounted while other checkpoint commands count", () => {
       const run = (command, thread = manager, promptText = "Record status.") => antigravity(
         { name: "run_command", args: { CommandLine: command } }, { ...env, T3CODE_THREAD_ID: thread },
@@ -5067,6 +5081,19 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const patch = (session, details) => tool(session, "apply_patch", {
       command: "*** Begin Patch\n*** Add File: task.txt\n+work\n*** End Patch",
     }, details);
+
+    test("Codex advisory turn caps use hook context without an allow decision", () => {
+      bundle.base.policy.manager_turn_cap_mode = "advisory";
+      fs.writeFileSync(workers, JSON.stringify(bundle));
+      enrol("advisory-manager");
+      prompt("advisory-manager", "Continue the advisory cap turn.");
+      for (let index = 0; index < 5; index++) assert.equal(tool("advisory-manager", "Read"), null);
+      const sixth = tool("advisory-manager", "Read");
+      assert.deepEqual(sixth, {
+        hookEventName: "PreToolUse",
+        additionalContext: "Manager turn cap exceeded: 6 counted calls; limit 5 for Claude or enrolled Codex.",
+      });
+    });
 
     test("Codex uses the configured native subagent profile for edit and shell policy", () => {
       const overlay = path.join(directory, "worker-access.yml");

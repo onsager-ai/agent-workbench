@@ -2609,9 +2609,11 @@ async function main() {
       });
       if (enrolmentHint) reason += ` ${enrolmentHint}`;
     }
-    emit(agy ? { decision, ...(reason ? { reason } : {}) } : {
+    emit(agy ? { decision, ...(reason ? { reason } : {}) } : additionalContext ? {
+      hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext },
+    } : {
       hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision, permissionDecisionReason: reason,
-        ...(additionalContext ? { additionalContext } : {}) },
+      },
     });
   };
   const emitUpdate = (input, overwrite, advisory) => emit(agy ? { decision: "allow", overwrite, ...(advisory ? { reason: advisory } : {}) } : {
