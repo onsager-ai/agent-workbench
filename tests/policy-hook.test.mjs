@@ -17,6 +17,7 @@ import { warnRepositoryDiscoveryTimeout } from "../skills/workbench-setup/script
 import { RELEASE, workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
 
 const sampleMessageRef = (threadSuffix, ordinal) => [threadSuffix, ordinal].join(":");
+const syntheticApprovalThreadSuffix = createHash("sha256").update("synthetic policy-hook receipt").digest("hex").slice(0, 8);
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOOK = path.join(ROOT, "skills/orchestrate-harnesses/scripts/policy-hook");
@@ -931,6 +932,27 @@ Array.prototype.find = function (...args) {
     return policyEntries(stateHome).map(({ time, ...entry }) => entry);
   }
 
+  function approvalEntries(stateHome) {
+    return policyEntries(stateHome).filter(({ decision }) => decision === "approval-used");
+  }
+
+  function replaceTurnAtCounterLock(stateFile, next) {
+    const replacement = path.join(directory, "next-turn.json");
+    const loader = path.join(directory, "replace-turn.mjs");
+    fs.writeFileSync(replacement, JSON.stringify(next));
+    fs.writeFileSync(loader, `import fs from "node:fs";
+const mkdirSync = fs.mkdirSync;
+fs.mkdirSync = (file, ...args) => {
+  const result = mkdirSync(file, ...args);
+  if (file === ${JSON.stringify(`${stateFile}.lock`)}) {
+    fs.renameSync(${JSON.stringify(replacement)}, ${JSON.stringify(stateFile)});
+  }
+  return result;
+};
+`);
+    return `--disable-warning=ExperimentalWarning --import=${pathToFileURL(loader).href}`;
+  }
+
   function assertLegacyFields(entries, expected) {
     assert.equal(entries.length, expected.length);
     assert.deepEqual(entries.map((entry, index) => Object.fromEntries(
@@ -1000,17 +1022,26 @@ Array.prototype.find = function (...args) {
     queue.add("starting", { status: "starting", requestedAt });
     queue.add("other", { threadId: "another-thread", requestedAt });
     queue.add("notification-wake", { queueHeld: false, message: { notification: {} } });
-    const first = queue.submit();
+    const first = queue.submit({ prompt: "Manager work approval: Decision #108\nprivate-prompt-sentinel" });
     assert.deepEqual(first, {
       hookEventName: "UserPromptSubmit",
       additionalContext: "awb triage: keep (guard: owner/no-preamble)\nQueue: 2 waiting, oldest 23 min. Batch or answer them this turn.",
     });
     const state = path.join(queue.base, "manager-turns", `${queue.session}.json`);
-    const firstTurn = JSON.parse(fs.readFileSync(state)).turn;
+    const stored = () => JSON.parse(fs.readFileSync(state, "utf8"));
+    const firstTurn = stored();
+    assert.equal(firstTurn.queueReminderRun, "active");
+    assert.equal(firstTurn.approval_ref, "decision:108");
+    assert.equal(new Date(firstTurn.approved_at).toISOString(), firstTurn.approved_at);
     assert.deepEqual(queue.submit({ prompt: "Steer this turn." }), {
       hookEventName: "UserPromptSubmit", additionalContext: "awb triage: keep (guard: owner/no-preamble)",
     });
-    assert.notEqual(JSON.parse(fs.readFileSync(state)).turn, firstTurn, "keep the existing Claude state reset");
+    const steer = stored();
+    assert.notEqual(steer.turn, firstTurn.turn, "keep the existing Claude state reset");
+    assert.equal(steer.queueReminderRun, firstTurn.queueReminderRun);
+    assert.equal(steer.approved, false);
+    assert.equal(Object.hasOwn(steer, "approved_at"), false);
+    assert.equal(Object.hasOwn(steer, "approval_ref"), false);
     const [event, ...others] = policyEntries();
     assert.deepEqual(others, []);
     assert.equal(event.rule, "manager-queue-reminder");
@@ -1033,22 +1064,40 @@ Array.prototype.find = function (...args) {
     const queue = managerQueueFixture(t, "codex");
     queue.add("own-queue");
     queue.add("child-queue", { threadId: "queue-child" });
-    assert.deepEqual(queue.submit({}, { T3CODE_THREAD_ID: "queue-child" }), {
+    assert.deepEqual(queue.submit({ prompt: "Manager work approval: Decision #109" }, { T3CODE_THREAD_ID: "queue-child" }), {
       hookEventName: "UserPromptSubmit", additionalContext: "Queue: 1 waiting, oldest <1 min. Batch or answer them this turn.",
     });
     const state = path.join(queue.base, "manager-turns", `${queue.session}.json`);
     const beforeSteer = fs.readFileSync(state, "utf8");
-    assert.equal(queue.submit({ prompt: APPROVED }), null);
+    const receipt = JSON.parse(beforeSteer);
+    assert.equal(receipt.approval_ref, "decision:109");
+    assert.equal(new Date(receipt.approved_at).toISOString(), receipt.approved_at);
+    assert.deepEqual(approvalEntries(), [], "a queue reminder does not use the grant");
+    assert.equal(queue.submit({ prompt: "Manager work approval: decision:110" }), null);
     assert.equal(fs.readFileSync(state, "utf8"), beforeSteer);
+    const edit = () => run(JSON.stringify({ hook_event_name: "PreToolUse", session_id: queue.session,
+      turn_id: "native-turn", tool_name: "apply_patch", tool_input: {
+        command: "*** Begin Patch\n*** Add File: task.txt\n+work\n*** End Patch",
+      } }), { args: ["--workers", workers, "--host", "codex"], env: queue.env });
+    assert.equal(edit().stdout, "");
+    assertLegacyFields(approvalEntries(), [
+      { rule: "manager-edit", decision_ref: "decision:109", turn_id: "native-turn" },
+    ]);
     assert.equal(queue.submit({ session_id: "child-native" }), null);
     assert.equal(queue.submit({ agent_type: "native-worker" }), null);
 
     queue.db.exec("DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'own-queue'");
     assert.equal(queue.submit({ turn_id: "empty-turn" }), null);
+    const emptyTurn = fs.readFileSync(state, "utf8");
+    assert.deepEqual(JSON.parse(emptyTurn), { worker: false, count: 0, approved: false, turn: "empty-turn" });
     queue.add("new-entry");
-    assert.equal(queue.submit({ turn_id: "empty-turn" }), null);
+    assert.equal(queue.submit({ turn_id: "empty-turn", prompt: APPROVED }), null);
+    assert.equal(fs.readFileSync(state, "utf8"), emptyTurn);
     assert.match(queue.submit({ turn_id: "next-turn" }).additionalContext, /Queue: 1 waiting/);
-    assert.deepEqual(policyEntries().map((event) => event.rule), Array(2).fill("manager-queue-reminder"));
+    edit();
+    assert.equal(approvalEntries().length, 1);
+    assert.deepEqual(policyEntries().filter(({ rule }) => rule.startsWith("manager-queue-")).map(({ rule }) => rule),
+      Array(2).fill("manager-queue-reminder"));
   });
 
   test("Codex skips queues when the native mapping is missing or ambiguous despite enrollment", (t) => {
@@ -1451,13 +1500,18 @@ Array.prototype.find = function (...args) {
   test("private browser actions verify the current prompt even if turn bookkeeping is stale", () => {
     configureBrowser();
     const session = "stale-browser-turn";
-    browserPrompt(session, `${APPROVED}\n${BROWSER_TASK}`);
+    const receipt = sampleMessageRef(syntheticApprovalThreadSuffix, 45);
+    browserPrompt(session, `Manager work approval: ${receipt.toUpperCase()}\n${BROWSER_TASK}`);
+    assert.equal(preview(session, "open", { profileId: "incognito", reuseExistingTab: false }), null);
+    assert.match(preview(session, "open", { profileId: BOT }).permissionDecisionReason, /reuseExistingTab/);
     assert.equal(preview(session, "open", { profileId: BOT, reuseExistingTab: false }), null);
+    assert.equal(preview(session, "status"), null);
     fs.appendFileSync(browserTranscript(session), JSON.stringify({ type: "user", message: { content: "Next task." } }) + "\n");
     const guarded = preview(session, "navigate", { url: BOT_URL });
     assert.equal(guarded.permissionDecision, "deny");
     assert.match(guarded.permissionDecisionReason, /current approved Manager turn/);
     assert.equal(denialEntries().at(-1).rule, "browser-grant");
+    assertLegacyFields(approvalEntries(), [{ rule: "browser-grant", group: "hard", outcome: "override", decision_ref: receipt }]);
   });
 
   test("bot URLs match parsed origin and path segments, on open and on navigate", () => {
@@ -1908,6 +1962,53 @@ Array.prototype.find = function (...args) {
     assert.equal((events.match(/manager_turn_cap_exceeded/g) ?? []).length, 3);
     assert.equal((events.match(/\"decision\":\"would-deny\"/g) ?? []).length, 3);
     assert.match(events, /"approved":true/);
+    assert.deepEqual(approvalEntries(stateHome), []);
+  });
+
+  test("Manager approval use carries the invocation identity for edits and shell writes", () => {
+    const session_id = "manager-approval-use";
+    const cwd = path.join(directory, "approval-checkout");
+    const prompt = (text) => browserPrompt(session_id, text);
+    const edit = (tool_use_id, extras) => browserCall(session_id, "Edit", {
+      file_path: path.join(cwd, "private-file-sentinel.txt"), new_string: "private-edit-sentinel",
+    }, { cwd, tool_use_id, ...extras });
+    prompt("Manager work approval: decision #45\nPrivate-prompt-sentinel");
+    assert.equal(edit("approved-edit"), null);
+    assert.equal(browserCall(session_id, "Bash", { command: "touch private-command-sentinel" }, { cwd, tool_use_id: "approved-shell" }), null);
+    assert.equal(browserCall(session_id, "Read", {}, { cwd }), null);
+    assert.equal(edit("worker-edit", { agent_id: "native-child" }), null);
+    prompt("Continue with a new turn.");
+    edit("different-turn");
+
+    const invocations = policyEntries(undefined, "invocations");
+    const approvals = approvalEntries();
+    assertLegacyFields(approvals, [
+      { rule: "manager-edit", group: "default", outcome: "override", decision_ref: "decision:45", call_id: "approved-edit" },
+      { rule: "manager-shell-write", group: "default", outcome: "override", decision_ref: "decision:45", call_id: "approved-shell" },
+    ]);
+    for (const { invocation_id, time, call_id, lane, schema, harness_session_id } of approvals) {
+      const invocation = invocations.find((entry) => entry.invocation_id === invocation_id);
+      assertLegacyFields([invocation], [{ time, call_id, lane, schema, harness_session_id, outcome: "allow" }]);
+      assert.equal(lane, "approval-checkout");
+    }
+    assert.ok(denialEntries().some(({ call_id, decision, rule }) =>
+      call_id === "different-turn" && rule === "manager-edit" && decision === "would-deny"));
+    assert.doesNotMatch(JSON.stringify([...invocations, ...policyEntries()]), /private-(?:file|edit|command|prompt)-sentinel/i);
+  });
+
+  test("a Claude edit cannot borrow approval from the turn that replaced its counter state", () => {
+    const session_id = "concurrent-claude-turn";
+    const stateFile = path.join(directory, "state/agent-workbench/manager-turns", `${session_id}.json`);
+    browserPrompt(session_id, "Inspect the workspace.");
+    const next = { worker: false, count: 3, approved: true, turn: "next-turn",
+      approved_at: "2000-01-01T00:00:00.000Z", approval_ref: "decision:101" };
+    const result = invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id, tool_name: "Edit", tool_input: { file_path: "notes.md" },
+    }), { ...process.env, NODE_OPTIONS: replaceTurnAtCounterLock(stateFile, next) });
+
+    assert.equal(result?.permissionDecision, undefined);
+    assertLegacyFields(policyEntries(), [{ rule: "manager-edit", decision: "would-deny" }]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, "utf8")), next);
   });
 
   test("advisory cap audits use the wrapper for unrecognized deferred tool names", () => {
@@ -2657,6 +2758,9 @@ Array.prototype.find = function (...args) {
       assert.equal(dispatch("Fix the bug.\nL3 approval: https://example.test/approval"), null);
       assert.equal(dispatch("Fix the bug. L3 approval: inline only.").permissionDecision, "deny");
     }
+    assertLegacyFields(approvalEntries(), ["Agent", "Task"].map((tool) => ({
+      rule: "l3-approval", group: "hard", tool, decision_ref: null,
+    })));
   });
 
   test("T3 delegate to an approval tier is denied until the task records the approval", () => {
@@ -2676,6 +2780,35 @@ Array.prototype.find = function (...args) {
       assert.equal(delegate(model), null);
       assert.equal(delegate(model, "Review the PR.\nL3 approval: https://example.test/a"), null);
     }
+    assert.deepEqual(approvalEntries().map(({ decision_ref }) => decision_ref), [null, null, null]);
+  });
+
+  test("deferred approval use records only bounded references and allowlisted metadata", () => {
+    const env = { ...process.env, T3CODE_THREAD_ID: "" };
+    const dispatch = (citation, model = "claude-opus-5-5") => invoke(JSON.stringify({
+      session_id: "approval-delegate", tool_name: "mcp__t3_code_direct__tool_call", tool_input: {
+        name: "delegate_task", arguments: {
+          task: `Private-task-sentinel\nL3 approval: ${citation}`,
+          target: { model, options: { private: "private-argument-sentinel" } },
+        },
+      },
+    }), env);
+    const ids = "00000000-0000-4000-8000-000000000001/00000000-0000-4000-8000-000000000002";
+    const link = `t3-thread://v2/${ids}`;
+    const citations = [
+      [`[Private-label-sentinel](${link})`, `t3-thread:${ids.replace("/", ":")}`],
+      [`${link}?token=private-query-sentinel`, null],
+      ["/tmp/private-path-sentinel", null],
+      ["sk-private-credential-sentinel", null],
+      ["decision:12345678901234567", null],
+      [`decision:47\nL3 approval: ${sampleMessageRef(syntheticApprovalThreadSuffix.toUpperCase(), 48)}`, null],
+    ];
+    for (const [citation] of citations) assert.match(dispatch(citation).updatedInput.arguments.task, /^Role: Worker\n/);
+    assert.ok(dispatch("decision:49", "claude-sonnet-5-5").updatedInput);
+    assertLegacyFields(approvalEntries(), citations.map(([, decision_ref]) => ({
+      rule: "l3-approval", group: "hard", outcome: "override", decision_ref, tool: "mcp__t3_code__delegate_task",
+    })));
+    assert.doesNotMatch(JSON.stringify([...policyEntries(), ...policyEntries(undefined, "invocations")]), /private-.*?-sentinel|t3-thread:\/\//i);
   });
 
   test("approval uses profile and event cwd", () => {
@@ -2754,7 +2887,8 @@ Array.prototype.find = function (...args) {
 
   test("compound shell calls enforce approval and sandbox on each Codex invocation", () => {
     const shell = (command) => bashDecision(command, directory);
-    const approval = "L3 approval: https://example.test/approval";
+    const approval = "L3 approval: decision:50";
+    const dispatch = `codex exec -m claude-opus-5-5 '${approval}'`;
     for (const command of [
       "printf ok; codex exec --model=claude-opus-5-5 'Review.'",
       "codex e -m gpt-6-luna 'Inspect.' && codex exec -mclaude-opus-5-5 'Review.'",
@@ -2773,10 +2907,12 @@ Array.prototype.find = function (...args) {
       assert.match(shell(command)?.permissionDecisionReason, /Codex exec sandbox policy/, command);
       assert.equal(denialEntries().at(-1).rule, "worker-sandbox");
     }
-    assert.equal(shell(`printf ok; codex exec -m claude-opus-5-5 '${approval}'`), null);
+    assert.equal(shell(`${dispatch}; codex exec -m claude-opus-5-5 'Review.'`)?.permissionDecision, "deny");
+    assert.equal(shell(`printf ok; ${dispatch}; ${dispatch}`), null);
     assert.equal(shell("printf ok; codex exec -m gpt-6-luna 'Review.'"), null);
     assert.equal(shell("printf '%s' 'codex exec --yolo -m claude-opus-5-5'"), null);
     assert.equal(shell("cat <<'EXAMPLE'\ncodex exec --yolo -m claude-opus-5-5\nEXAMPLE"), null);
+    assertLegacyFields(approvalEntries(), [{ rule: "l3-approval", group: "hard", decision_ref: "decision:50" }]);
   });
 
   test("quoted Codex review data leaves trailing Git commands subject to branch protection", () => {
@@ -3182,7 +3318,7 @@ Array.prototype.find = function (...args) {
       modelSelection: { model: "claude-opus-5-5" },
     });
     const routine = "example/routine-model";
-    const approval = "L3 approval: https://example.test/approval";
+    const approval = "L3 approval: decision:51";
     const call = (name, tool_input, thread = parent) => invoke(JSON.stringify({
       session_id: "thread-model-parent", tool_name: `mcp__t3_code_direct__${name}`, tool_input, model: routine, cwd: directory,
     }), { ...env, T3CODE_THREAD_ID: thread });
@@ -3196,10 +3332,18 @@ Array.prototype.find = function (...args) {
     const first = { target: { model: routine }, prompt: approval };
     const second = { target: { projectId: "project" }, prompt: "Review this independently." };
     assert.match(call("create_threads", { threads: [first, second], prompt: approval })?.permissionDecisionReason, /needs the user's approval/);
-    assert.equal(call("create_threads", { threads: [first, { ...second, prompt: approval }] }), null);
+    const approvedSecond = { ...second, prompt: approval };
+    assert.match(call("create_threads", { threads: [approvedSecond, second] })?.permissionDecisionReason, /needs the user's approval/);
+    assert.equal(call("create_threads", { threads: [first, approvedSecond, approvedSecond,
+      { ...second, prompt: "L3 approval: decision:52" }] }), null);
     assert.match(call("t3_thread_configure", { modelSelection: { model: "claude-opus-5-5" }, message: approval })
       ?.permissionDecisionReason, /needs the user's approval/);
     assert.equal(call("t3_thread_configure", {}), null);
+    assertLegacyFields(approvalEntries(), [
+      { decision_ref: "decision:51", tool: "mcp__t3_code_direct__t3_thread_launch" },
+      { decision_ref: "decision:51", tool: "mcp__t3_code_direct__create_threads" },
+      { decision_ref: "decision:52", tool: "mcp__t3_code_direct__create_threads" },
+    ]);
   });
 
   test("an unavailable bundle reports routine dispatch and blocks protected dispatch", () => {
@@ -4093,6 +4237,24 @@ Array.prototype.find = function (...args) {
       assert.match(antigravity(run, managerEnv, approved).reason, expected);
       assert.match(antigravity(edit("write_to_file", path.join(path.dirname(exceptions), "workers.yml")),
       managerEnv, approved).reason, /installed one-shot job policy/);
+      assert.deepEqual(approvalEntries(), []);
+    });
+
+    test("Antigravity scopes Manager approval and records a delegated L3 gate", () => {
+      const approved = { lastUserInput: "Manager work approval: decision:53" };
+      assert.deepEqual(antigravity(edit(), env, approved), { decision: "allow" });
+      assert.deepEqual(antigravity(edit(), { ...env, T3CODE_THREAD_ID: writer }, approved), { decision: "allow" });
+      const delegated = { name: "call_mcp_tool", args: { ServerName: "t3-code", ToolName: "tool_call",
+        Arguments: { name: "delegate_task", arguments: {
+          task: "L3 approval: decision:54", target: { model: "claude-opus-5-5" },
+        } },
+      } };
+      assert.equal(antigravity(delegated, { ...env, T3CODE_THREAD_ID: child }).decision, "deny");
+      assert.equal(antigravity(delegated, { ...env, T3CODE_THREAD_ID: writer }).decision, "allow");
+      assertLegacyFields(approvalEntries(), [
+        { rule: "manager-edit", decision_ref: "decision:53", tool: "write_to_file" },
+        { rule: "l3-approval", decision_ref: "decision:54", tool: "mcp__t3_code__delegate_task" },
+      ]);
     });
 
     test("a hook configured for another home protects that home's bootstrap, policies, and claims", () => {
@@ -4461,6 +4623,30 @@ process.stdout.write("[]");
       assert.equal(fs.readFileSync(browserAudit, "utf8"), before);
       assert.match(antigravity(call("preview_evaluate"), env, granted).reason, /Script evaluation is blocked/);
       assert.match(antigravity(call("preview_open"), env, { lastUserInput: "Next task." }).reason, /needs a Browser task grant/);
+      assertLegacyFields(approvalEntries(), [
+        { rule: "browser-grant", tool: open.name, decision_ref: null },
+        { rule: "browser-grant", tool: "call_mcp_tool", tool_namespace: "t3_code", decision_ref: null },
+      ]);
+      assert.doesNotMatch(JSON.stringify([...policyEntries(), ...policyEntries(undefined, "invocations")]),
+        /preview_unknown_antigravity_route_sentinel|antigravity-browser-field-sentinel/);
+    });
+
+    test("an Antigravity browser call cannot consume a newer turn's grant", () => {
+      configureBrowser();
+      const previous = { lastUserInput: "Inspect the workspace." };
+      const open = call("preview_open", { profileId: BOT, url: BOT_URL, reuseExistingTab: false });
+      assert.match(antigravity(open, env, previous).reason, /needs a Browser task grant/);
+      const suffix = createHash("sha256").update(manager).digest("hex");
+      const stateFile = path.join(directory, "state/agent-workbench/manager-turns", `antigravity-${suffix}.json`);
+      const next = { worker: false, count: 3, approved: true, turn: "next-turn", botProfile: BOT, browser: [BOT],
+        approved_at: "2000-01-01T00:00:00.000Z", approval_ref: "decision:102" };
+      const navigate = call("preview_navigate", { url: BOT_URL });
+      const result = antigravity(navigate, { ...env, NODE_OPTIONS: replaceTurnAtCounterLock(stateFile, next) }, previous);
+
+      assert.equal(result.decision, "deny");
+      assert.match(result.reason, /needs a Browser task grant/);
+      assert.deepEqual(approvalEntries(), []);
+      assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, "utf8")), next);
     });
 
   });
@@ -4761,10 +4947,16 @@ process.stdout.write("[]");
           assert.match(shell(command).permissionDecisionReason, readOnlyDenial);
           assert.equal(shell(command, { ...reader, agent_type: "writer" }), null, command);
         }
-        for (const command of shellReads) {
+        for (const command of [...shellReads, githubApiReads[0]]) {
           if (windows && name === "exec_command" && command.startsWith("git ")) {
             assert.match(shell(command).permissionDecisionReason, readOnlyDenial, command);
           } else assert.equal(shell(command), null, command);
+        }
+        if (windows && name === "exec_command") {
+          for (const command of ["gh pr view 1 --web", "gh pr checks 1 --watch", "gh pr view 1 > notes.md",
+            "gh api 'repos/o/r/issues?per_page=1&state=open'"]) {
+            assert.match(shell(command)?.permissionDecisionReason, readOnlyDenial, command);
+          }
         }
       }
     });
@@ -4835,9 +5027,76 @@ process.stdout.write("[]");
       prompt("other-session", APPROVED);
       assert.ok(!fs.existsSync(stateFile("other-session")));
       prompt("manager", APPROVED, { turn_id: "turn-1" });
-      assert.deepEqual(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")), {
-        worker: false, approved: true, count: 0, turn: "turn-1",
+      const { approved_at, ...state } = JSON.parse(fs.readFileSync(stateFile("manager"), "utf8"));
+      assert.equal(new Date(approved_at).toISOString(), approved_at);
+      assert.deepEqual(state, {
+        worker: false, approved: true, approval_ref: null, count: 0, turn: "turn-1",
       });
+    });
+
+    test("Codex records Manager approval receipt once and clears it at the next turn", () => {
+      const session = "approval-receipt";
+      enrol(session);
+      prompt(session, "Manager work approval: Decision #103", { turn_id: "approved-turn" });
+      const stored = () => JSON.parse(fs.readFileSync(stateFile(session), "utf8"));
+      const receipt = stored();
+      assert.equal(new Date(receipt.approved_at).toISOString(), receipt.approved_at);
+      assert.equal(receipt.approval_ref, "decision:103");
+      prompt(session, "Continue this turn.", { turn_id: "approved-turn" });
+      assert.deepEqual(stored(), receipt);
+      assert.equal(patch(session), null);
+      const [use] = approvalEntries();
+      assert.equal(use.decision_ref, receipt.approval_ref);
+      assert.ok(use.time >= receipt.approved_at);
+      assert.equal(Object.hasOwn(use, "approved_at"), false);
+      assert.equal(stored().approved_at, receipt.approved_at);
+
+      prompt(session, "Start the next turn.");
+      assert.equal(stored().approved, false);
+      assert.equal(Object.hasOwn(stored(), "approved_at"), false);
+      assert.equal(Object.hasOwn(stored(), "approval_ref"), false);
+      patch(session, { turn_id: "approved-turn" });
+      assert.equal(approvalEntries().length, 1);
+    });
+
+    test("conflicting Codex command fields audit only common L3 uses", () => {
+      const dispatch = (ref) => `codex exec -m claude-opus-5-5 'L3 approval: ${ref}'`;
+      const first = dispatch("decision:104");
+      const common = dispatch("Decision #104");
+      const shell = (command, cmd) => tool("conflicting-dispatch", "exec_command", { command, cmd, workdir: directory });
+      assert.equal(shell(first, common), null);
+      assert.equal(shell(first, dispatch("decision:105")), null);
+      assert.equal(shell(first, "pwd"), null);
+      assert.equal(shell(dispatch("https://example.test/a"), dispatch("https://example.test/b")), null);
+      assert.match(shell(first, `${common}; codex exec -m claude-opus-5-5 'Inspect.'`).permissionDecisionReason,
+        /needs the user's approval/);
+      assertLegacyFields(approvalEntries(), [{ rule: "l3-approval", tool: "exec_command", decision_ref: "decision:104" }]);
+    });
+
+    test("conflicting Codex command fields audit a common Manager shell-write use once", () => {
+      const session = "conflicting-manager-shell";
+      enrol(session);
+      prompt(session, "Manager work approval: decision:106");
+      const shell = (command, cmd) => tool(session, "exec_command", { command, cmd, workdir: directory });
+      assert.equal(shell("touch alpha.txt", "touch beta.txt"), null);
+      assert.equal(shell("touch alpha.txt", "pwd"), null);
+      assert.equal(shell("touch alpha.txt", "gh api rate_limit"), null);
+      assertLegacyFields(approvalEntries(), [
+        { rule: "manager-shell-write", tool: "exec_command", decision_ref: "decision:106" },
+      ]);
+    });
+
+    test("Codex records a Manager approval use for git status in native Windows shells", () => {
+      const session = "approved-git-status";
+      enrol(session);
+      prompt(session, "Manager work approval: decision:107");
+      assert.equal(tool(session, "exec_command", { cmd: "git status" }), null);
+      assert.equal(tool(session, "PowerShell", { command: "git status" }), null);
+      const nativeWindowsTools = windows ? ["exec_command", "PowerShell"] : ["PowerShell"];
+      assertLegacyFields(approvalEntries(), nativeWindowsTools.map((tool) => ({
+        rule: "manager-shell-write", group: "default", outcome: "override", tool,
+        decision_ref: "decision:107", turn_id: turns.get(session),
+      })));
     });
 
     test("Codex thread enrolment follows native session restarts", () => {
@@ -5198,23 +5457,29 @@ process.stdout.write("[]");
       const bot = { profileId: BOT, reuseExistingTab: false, url: BOT_URL };
       const state = () => JSON.parse(fs.readFileSync(stateFile(session), "utf8"));
       enrol(session);
-      prompt(session, `${APPROVED}\n${BROWSER_TASK}`, turn);
+      prompt(session, `Manager work approval: decision:55\n${BROWSER_TASK}`, turn);
       assert.equal(tool(session, open, bot), null);
       const original = state();
       assert.deepEqual(original.browser, [BOT]);
       assert.equal(original.botProfile, BOT);
       prompt(session, "Delegated task completed.", turn);
       assert.equal(patch(session), null);
-      assert.equal(tool(session, "exec_command", { cmd: "git status" }), null);
+      assert.equal(tool(session, "exec_command", { cmd: "pwd" }), null);
       assert.equal(tool(session, open, bot), null);
 
-      prompt(session, `${APPROVED}\nBrowser task: bot-other https://example.test/task`, turn);
+      prompt(session, "Manager work approval: decision:56\nBrowser task: bot-other https://example.test/task", turn);
       assert.deepEqual({ ...state(), count: original.count }, original);
       assert.ok(state().count >= original.count);
+      patch(session, { turn_id: "different-turn" });
 
       prompt(session, "Delegated task completed.", { turn_id: "turn-2" });
       assert.deepEqual(state(), { worker: false, count: 0, approved: false, turn: "turn-2", botProfile: BOT });
       assert.match(tool(session, open, bot).permissionDecisionReason, /current approved Manager turn/);
+      assertLegacyFields(approvalEntries(), [
+        { rule: "browser-grant", decision_ref: "decision:55", turn_id: "turn-1" },
+        { rule: "manager-edit", decision_ref: "decision:55", turn_id: "turn-1" },
+        { rule: "browser-grant", decision_ref: "decision:55", turn_id: "turn-1" },
+      ]);
     });
 
     test("a same-turn Codex submit cannot add approval or reset the work count", () => {
@@ -5399,13 +5664,14 @@ process.stdout.write("[]");
       assert.equal(byType.permissionDecision, "deny");
       assert.match(byType.permissionDecisionReason, /^Worker opus at level L3 needs the user's approval/);
       assert.match(byType.permissionDecisionReason, /`L3 approval: <link to the approval>` to the brief and retry\.$/);
-      const approved = codex({
-        tool_name: "spawn_agent", tool_input: { agent_type: "opus", model: "gpt-6-luna", message: "x\nL3 approval: https://example.test/a" },
+      const approved = tool("spawn-manager", "spawn_agent", {
+        agent_type: "opus", model: "gpt-6-luna", message: "x\nL3 approval: decision:57",
       });
       assert.equal(approved.updatedInput.reasoning_effort, bundle.profiles.codex.tiers.luna.effort);
       const byModel = codex({ tool_name: "spawn_agent", tool_input: { model: "opus" } });
       assert.equal(byModel.permissionDecision, "deny");
       assert.match(byModel.permissionDecisionReason, /Worker opus at level L3 needs the user's approval/);
+      assertLegacyFields(approvalEntries(), [{ rule: "l3-approval", decision_ref: "decision:57", tool: "spawn_agent" }]);
     });
 
     test("Codex spawn_agent defaults Sol to the resolved effort and preserves higher effort", () => {
