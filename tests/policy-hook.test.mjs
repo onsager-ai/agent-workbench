@@ -4682,7 +4682,7 @@ process.stdout.write("[]");
       assert.ok(!fs.existsSync(stateFile("other-session")));
       prompt("manager", APPROVED, { turn_id: "turn-1" });
       assert.deepEqual(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")), {
-        worker: false, approved: true, count: 0, turn: "turn-1",
+        worker: false, approved: true, approvalRef: null, count: 0, turn: "turn-1",
       });
     });
 
