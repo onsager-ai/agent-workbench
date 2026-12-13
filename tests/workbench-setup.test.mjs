@@ -2323,6 +2323,8 @@ process.exitCode = ${exit};
       { time: new Date(now - 60 * 1000).toISOString(), host: "codex", schema: "awb-hook/v1", event_kind: "invocation", outcome: "block", rule: null },
       { time: new Date(now - 60 * 1000).toISOString(), host: "codex", schema: "awb-hook/v1", event_kind: "rule", outcome: "warn", rule: "new-warning" },
       { time: new Date(now - 60 * 1000).toISOString(), host: "codex", schema: "awb-hook/v1", event_kind: "rule", outcome: "override", rule: "new-override" },
+      { time: new Date(now - 60 * 1000).toISOString(), host: "codex", schema: "awb-hook/v1", event_kind: "rule",
+        outcome: "override", group: "hard", rule: "l3-approval", decision: "approval-used", decision_ref: "decision:45" },
       { time: new Date(now - 60 * 1000).toISOString(), host: "codex", schema: "awb-hook/v1", event_kind: "rule", outcome: "block", rule: "new-block" },
       { time: new Date(now - 25 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "too-old" },
       { time: new Date(now + 60 * 1000).toISOString(), host: "codex", rule: "future" },
@@ -2347,7 +2349,7 @@ process.exitCode = ${exit};
     assert.match(verbose.stdout, /lane lane-two: 1 denial/);
     assert.match(verbose.stdout, /new-block: 1 \(denial; harnesses: codex\)/);
     assert.match(verbose.stdout, /unlabeled lane: 2 denials/);
-    assert.doesNotMatch(verbose.stdout, /too-old|future|waived-rule|observed-rule|delegation-tier|new-warning|new-override|private reason|private transcript|private config|call_example|1\.2\.3/);
+    assert.doesNotMatch(verbose.stdout, /too-old|future|waived-rule|observed-rule|delegation-tier|new-warning|new-override|l3-approval|decision:45|private reason|private transcript|private config|call_example|1\.2\.3/);
     const json = JSON.parse(f.run("status", [], true, { AGENT_WORKBENCH_STATE_HOME: stateRoot }).stdout);
     assert.equal(Object.hasOwn(json, "recent_denials"), false);
   });
