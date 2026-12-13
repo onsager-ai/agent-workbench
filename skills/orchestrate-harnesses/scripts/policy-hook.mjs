@@ -1796,7 +1796,6 @@ function resetManagerTurn(previous, prompt, turn, worker = previous.worker || /^
     ...(browser.length ? { browser, grantPrompt: crypto.createHash("sha256").update(prompt).digest("hex") } : {}),
     ...(isProfileId(previous.botProfile) ? { botProfile: previous.botProfile } : {}),
     ...(previous.invalidBrowser && !isProfileId(previous.botProfile) ? { invalidBrowser: true } : {}),
-    ...(previous.publicBrowser ? { publicBrowser: true } : {}),
   };
 }
 
@@ -2990,26 +2989,12 @@ async function main() {
           protectedEvaluation = undefined;
         } else if (browserWorker()) {
           observe(RULE.browserManager, "default");
-          if (await assignedReadOnly() || (!managerState.publicBrowser && previewTool !== "preview_open")) {
+          if (await assignedReadOnly() || previewTool !== "preview_open") {
+            // Implicit tab selection can fall back to another session's tab.
             [reason, rule] = ["Use a fresh incognito session for public browser work.", "browser-state"];
-          } else if (previewTool === "preview_open") {
-            if (input.profileId !== "incognito" || input.reuseExistingTab !== false ||
-                Object.hasOwn(input, "tabId") || Object.hasOwn(input, "target")) {
-              [reason, rule] = ["Use a fresh incognito session for public browser work.", "browser-tab"];
-            } else if (stateFile) {
-              try {
-                updateManagerState(stateFile, (current) => {
-                  if (current.botProfile || current.invalidBrowser) throw new Error("browser session changed");
-                  return { ...current, publicBrowser: true };
-                });
-              } catch {
-                [reason, rule] = ["Could not record the public browser session assignment.", "browser-state"];
-              }
-            } else {
-              [reason, rule] = ["Could not verify the public browser session identity.", "browser-state"];
-            }
-          } else if (Object.hasOwn(input, "target") || Object.hasOwn(input, "tabId")) {
-            [reason, rule] = ["Do not retarget an isolated public browser session.", "browser-tab"];
+          } else if (input.profileId !== "incognito" || input.reuseExistingTab !== false ||
+                     Object.hasOwn(input, "tabId") || Object.hasOwn(input, "target")) {
+            [reason, rule] = ["Use a fresh incognito session for public browser work.", "browser-tab"];
           }
         }
         if (reason) decision = "deny";

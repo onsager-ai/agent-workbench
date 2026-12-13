@@ -2204,11 +2204,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   test("a Worker can open a fresh public browser without access to other sessions' tabs", () => {
     const scope = { agent_id: "worker" };
     const session = "public-browser";
-    assert.equal(preview(session, "open", { profileId: "incognito", reuseExistingTab: false }, scope), null);
-    assert.equal(preview(session, "navigate", { url: "https://example.test/" }, scope), null);
+    const url = "https://example.test/";
+    assert.equal(preview(session, "open", { profileId: "incognito", reuseExistingTab: false, url }, scope), null);
+    assert.equal(preview(session, "navigate", { url }, scope).permissionDecision, "deny");
     assert.equal(preview(session, "navigate", { tabId: "another-tab", url: "https://example.test/" }, scope)
       .permissionDecision, "deny");
-    assert.equal(denialEntries().at(-1).rule, "browser-tab");
+    assert.equal(denialEntries().at(-1).rule, "browser-state");
   });
 
   test("GitHub's API shape is a default and local jq credential access stays protected", () => {

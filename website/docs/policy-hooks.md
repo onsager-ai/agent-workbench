@@ -17,6 +17,8 @@ The policy hook checks supported tool calls before execution. Protected actions 
 
 The shell checks recognize common command forms. Use native sandboxing, reviewed tool permissions, and forge protections for commands and tools outside the hook's coverage. [Troubleshoot a denial](./troubleshooting.md#denials)
 
+An eligible Worker can request a fresh incognito tab for a public URL. Later preview calls require a verified browser assignment because implicit tab selection can fall back to another session's tab. An enrolled Manager can browse within the session's native permissions, subject to the private-profile checks.
+
 ## Policy event records {#event-records}
 
 The hook appends JSON Lines to `$AGENT_WORKBENCH_STATE_HOME/agent-workbench/denials/YYYY-MM-DD.jsonl`. The state root falls back to `XDG_STATE_HOME` and then `~/.local/state`. The filename uses the UTC date in `time`. Each matched rule outcome is a separate record, so a warning and a later block can appear for one call.
