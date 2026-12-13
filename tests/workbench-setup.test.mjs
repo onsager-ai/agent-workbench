@@ -3237,12 +3237,22 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.installOrchestration();
     f.run("install");
     const installed = JSON.stringify(f.json(f.codexHooksPath));
-    for (const prefix of [
+    const withEvent = (event) => installed.replace('"hooks":{', '"hooks":{' + event + ",");
+    const duplicateEvents = [
       '"SessionStart":false,"SessionStart":[]',
       String.raw`"SessionStart":false,"Session\u0053tart":[]`,
       String.raw`"SessionStart":[{"hooks":[{"type":"command","com\u006dand":"private-command","command":"foreign"}]}]`,
+      String.raw`"SessionStart":[{"match\u0065r":"private-command","matcher":null}]`,
+      String.raw`"SessionStart":[{"ho\u006fks":false,"hooks":[]}]`,
+      String.raw`"SessionStart":[{"hooks":[{"type":"command","ty\u0070e":"prompt"}]}]`,
+      String.raw`"SessionStart":[{"hooks":[{"type":"prompt"},{"type":"mcp_tool","server":"example","tool":"example","inpu\u0074":{},"input":{}}]}]`,
+    ];
+    for (const source of [
+      installed.replace(/^\{/, String.raw`{"descriptio\u006e":"private-command","description":null,`),
+      installed.replace(/^\{/, String.raw`{"ho\u006fks":{},`),
+      ...duplicateEvents.map(withEvent),
     ]) {
-      f.write(f.codexHooksPath, installed.replace('"hooks":{', `"hooks":{${prefix},`));
+      f.write(f.codexHooksPath, source);
       const before = f.snapshot();
       const result = f.run("trust", [], false);
       assert.equal(result.status, 1);
@@ -3252,6 +3262,32 @@ process.stdout.write(${JSON.stringify(stdout)});
       assert.doesNotMatch(result.stderr, /SessionStart|private-command/);
       assert.deepEqual(f.snapshot(), before);
     }
+  });
+
+  test("codex install, trust, status and uninstall accept repeated ignored hook keys", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const declarations = [
+      '"SessionStart":[{"extra":1,"extra":2,"hooks":[',
+      '{"type":"prompt","command":"ignored","command":"also ignored"},',
+      '{"type":"command","command":"example","input":1,"input":2},',
+      '{"type":"mcp_tool","server":"example","tool":"example","input":{"type":null,"type":true}}',
+      ']}],"Extension":null,"Extension":{"matcher":1,"matcher":2}',
+    ].join("");
+    const foreign = '{"hooks":{' + declarations + "}}";
+    const expected = JSON.parse(foreign).hooks;
+    f.write(f.codexHooksPath, foreign);
+    f.run("install");
+    const { SessionStart, Extension, ...owned } = f.json(f.codexHooksPath).hooks;
+    assert.deepEqual({ SessionStart, Extension }, expected);
+
+    const withOwned = JSON.stringify({ hooks: owned }).replace('"hooks":{', '"hooks":{' + declarations + ",");
+    f.write(f.codexHooksPath, withOwned);
+    f.run("trust");
+    assert.equal(read(f.codexHooksPath).toString("utf8"), withOwned);
+    assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("trusted"));
+    f.run("uninstall");
+    assert.deepEqual(f.json(f.codexHooksPath).hooks, { ...expected, PreToolUse: [], Stop: [], UserPromptSubmit: [] });
   });
 
   test("codex trust skips Worker YAML and still checks installed hook ownership", () => {
@@ -3435,6 +3471,46 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(f.stateJson().codex_trust, []);
     assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("untrusted"));
     f.run("trust");
+    assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("trusted"));
+  });
+
+  test("codex trust and status reject malformed foreign hook state without exposing it", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const config = path.join(f.home, ".codex/config.toml");
+    const original = read(config);
+    const foreign = "\n[hooks.state.private-state-key]\n";
+    const message = /invalid Codex hooks\.state configuration/;
+    for (const fragment of [
+      '\nhooks = "private-state-value"\n',
+      '\n[hooks]\nstate = "private-state-value"\n',
+      '\n[hooks.state]\nprivate-state-key = 2026-01-01\n',
+      '\n[hooks.state]\nprivate-state-key = ["private-state-value"]\n',
+      foreign + 'enabled = "private-state-value"\n',
+      foreign + "trusted_hash = false\n",
+      foreign + "trusted_content_hash = 1\n",
+    ]) {
+      f.write(config, cat(original, fragment));
+      const before = f.snapshot();
+      const result = f.run("trust", [], false);
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, message);
+      assert.ok(result.stderr.split("\n").includes(`AWB Codex hooks with unknown trust status: ${CODEX_LABELS.join(", ")}`));
+      assert.doesNotMatch(result.stderr, /private-state-(key|value)/);
+      assert.deepEqual(f.snapshot(), before);
+    }
+    const result = f.run("status", [], false);
+    const status = JSON.parse(result.stdout);
+    assert.deepEqual(status.codex_trust, {});
+    assert.match(status.codex_trust_error, message);
+    assert.doesNotMatch(result.stdout + result.stderr, /private-state-(key|value)/);
+
+    const valid = cat(original, foreign, 'enabled = false\ntrusted_content_hash = "sha256:foreign"\nextra = 1\n');
+    f.write(config, valid);
+    f.run("trust");
+    assert.deepEqual(read(config).subarray(0, valid.length), valid);
     assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("trusted"));
   });
 

@@ -957,9 +957,11 @@ export function codexHookHash(event, matcher, handler) {
 }
 
 export const codexHookKey = (file, event, group, handler = 0) => `${file}:${CODEX_EVENT_LABELS[event]}:${group}:${handler}`;
-const codexTrustMatches = (state, hash) => isDict(state) && state.trusted_hash === hash &&
-  (!has(state, "enabled") || typeof state.enabled === "boolean") &&
-  (!has(state, "trusted_content_hash") || typeof state.trusted_content_hash === "string");
+const isCodexHookTable = (value) => isDict(value) && !(value instanceof Date);
+const CODEX_HOOK_STATE_FIELDS = { enabled: "boolean", trusted_hash: "string", trusted_content_hash: "string" };
+const validCodexHookState = (state) => isCodexHookTable(state) &&
+  Object.entries(CODEX_HOOK_STATE_FIELDS).every(([key, type]) => !has(state, key) || typeof state[key] === type);
+const codexTrustMatches = (state, hash) => validCodexHookState(state) && state.trusted_hash === hash;
 function codexTrustAliases(states) {
   const aliases = new Set();
   for (const key of Object.keys(states)) {
@@ -976,53 +978,19 @@ function codexTrustStatus({ key, hash }, states, aliases) {
   return codexTrustMatches(states[key], hash) ? "trusted" : "modified";
 }
 
-// JSON.parse validates the syntax and decodes keys, but keeps only the last value
-// for each key. In the validated source, a string followed by a colon is a key.
-function hasDuplicateJsonKeys(source) {
-  const tokens = /[{}"]/g;
-  const stringEnd = /["\\]/g;
-  const colon = /[ \t\r\n]*:/y;
-  const objects = [];
-  for (let token; (token = tokens.exec(source));) {
-    if (token[0] === "{") objects.push(new Set());
-    else if (token[0] === "}") objects.pop();
-    else {
-      stringEnd.lastIndex = tokens.lastIndex;
-      while (stringEnd.exec(source)[0] === "\\") stringEnd.lastIndex++;
-      tokens.lastIndex = stringEnd.lastIndex;
-      colon.lastIndex = stringEnd.lastIndex;
-      if (!colon.test(source)) continue;
-      const key = JSON.parse(source.slice(token.index, stringEnd.lastIndex));
-      const keys = objects.at(-1);
-      if (keys.has(key)) return true;
-      keys.add(key);
-    }
-  }
-  return false;
-}
+// The fields consumed by Codex's HooksFile and HookHandlerConfig deserializers.
+// Discovery can skip valid declarations, such as prompt hooks, individually.
+const optionalHookString = (handler, key) => handler[key] == null || typeof handler[key] === "string";
+const optionalHookUnsigned = (handler, key, numberSource) => {
+  const value = handler[key];
+  if (value == null) return true;
+  if (typeof value !== "number") return false;
+  const source = numberSource(handler, key);
+  return /^\d{1,20}$/.test(source) && BigInt(source) < 2n ** 64n;
+};
 
-// Check the fields consumed by Codex's HooksFile deserializer. Unknown nested
-// fields are ignored by Codex. Discovery can skip individual valid declarations
-// (for example an unsupported prompt hook) without discarding the whole file.
-function validCodexHookHandler(handler, numberSource) {
-  if (!isDict(handler)) return false;
-  if (handler.type === "prompt" || handler.type === "agent") return true;
-  const optionalString = (key) => handler[key] == null || typeof handler[key] === "string";
-  const optionalUnsigned = (key) => {
-    const value = handler[key];
-    if (value == null) return true;
-    if (typeof value !== "number") return false;
-    const source = numberSource(handler, key);
-    return /^\d{1,20}$/.test(source) && BigInt(source) < 2n ** 64n;
-  };
-  if (!optionalString("statusMessage") || !optionalUnsigned("timeout") || !optionalUnsigned("additionalContextLimit") ||
-      (handler.onFailure != null && !["continue", "block"].includes(handler.onFailure))) return false;
-  if (handler.type === "command") {
-    return typeof handler.command === "string" && (!has(handler, "async") || typeof handler.async === "boolean") &&
-      optionalString("commandWindows") && optionalString("command_windows") &&
-      !(has(handler, "commandWindows") && has(handler, "command_windows"));
-  }
-  // MCP hook input is a JSON object whose values must be representable in TOML.
+// MCP hook input is a JSON object whose values must be representable in TOML.
+function validCodexMcpInput(handler, key, numberSource) {
   const tomlValue = (container, key) => {
     const value = container[key];
     if (value === null) return false;
@@ -1033,8 +1001,94 @@ function validCodexHookHandler(handler, numberSource) {
     const integer = BigInt(source);
     return integer < 2n ** 63n || (integer >= 2n ** 64n && Number.isFinite(value));
   };
-  return handler.type === "mcp_tool" && typeof handler.server === "string" && typeof handler.tool === "string" &&
-    (!has(handler, "input") || (isDict(handler.input) && Object.keys(handler.input).every((key) => tomlValue(handler.input, key))));
+  const input = handler[key];
+  return !has(handler, key) || (isDict(input) && Object.keys(input).every((child) => tomlValue(input, child)));
+}
+
+const CODEX_HOOK_SHARED_HANDLER_FIELDS = {
+  timeout: optionalHookUnsigned,
+  additionalContextLimit: optionalHookUnsigned,
+  statusMessage: optionalHookString,
+  onFailure: (handler, key) => handler[key] == null || ["continue", "block"].includes(handler[key]),
+};
+const requiredHookString = (handler, key) => typeof handler[key] === "string";
+const CODEX_HOOK_HANDLER_FIELDS = {
+  command: {
+    ...CODEX_HOOK_SHARED_HANDLER_FIELDS,
+    command: requiredHookString,
+    async: (handler, key) => !has(handler, key) || typeof handler[key] === "boolean",
+    commandWindows: optionalHookString,
+    command_windows: optionalHookString,
+  },
+  mcp_tool: {
+    ...CODEX_HOOK_SHARED_HANDLER_FIELDS,
+    server: requiredHookString,
+    tool: requiredHookString,
+    input: validCodexMcpInput,
+  },
+  prompt: {},
+  agent: {},
+};
+
+function codexHookHandlerFields(handler) {
+  if (isDict(handler) && typeof handler.type === "string" && has(CODEX_HOOK_HANDLER_FIELDS, handler.type)) {
+    return CODEX_HOOK_HANDLER_FIELDS[handler.type];
+  }
+}
+
+function validCodexHookHandler(handler, numberSource) {
+  const fields = codexHookHandlerFields(handler);
+  return fields !== undefined && Object.entries(fields).every(([key, valid]) => valid(handler, key, numberSource)) &&
+    (handler.type !== "command" || !(has(handler, "commandWindows") && has(handler, "command_windows")));
+}
+
+const CODEX_HOOK_GROUP_FIELDS = { matcher: null, hooks: [codexHookHandlerFields] };
+const CODEX_HOOK_FILE_FIELDS = {
+  description: null,
+  hooks: Object.fromEntries(CODEX_NATIVE_EVENTS.map((event) => [event, [CODEX_HOOK_GROUP_FIELDS]])),
+};
+
+// JSON.parse keeps the last value for each key. Scan the validated source for
+// repeated fields only at the locations where Codex consumes them.
+function hasDuplicateCodexHookFields(source, parsed) {
+  const tokens = /[{}\[\],"]/g;
+  const stringEnd = /["\\]/g;
+  const colon = /[ \t\r\n]*:/y;
+  const containers = [];
+  for (let token; (token = tokens.exec(source));) {
+    const parent = containers.at(-1);
+    if (token[0] === "{" || token[0] === "[") {
+      const array = token[0] === "[";
+      let fields = parent ? parent.child : CODEX_HOOK_FILE_FIELDS;
+      const value = fields == null ? undefined : parent ? parent.value?.[parent.key] : parsed;
+      if (fields === codexHookHandlerFields) fields = { type: null, ...codexHookHandlerFields(value) };
+      if (array ? !Array.isArray(fields) : !isDict(fields)) fields = null;
+      containers.push({
+        array, fields, value,
+        key: array ? 0 : null,
+        child: array ? fields?.[0] : null,
+        seen: !array && fields ? new Set() : null,
+      });
+    } else if (token[0] === "}" || token[0] === "]") {
+      containers.pop();
+    } else if (token[0] === ",") {
+      if (parent.array) parent.key++;
+    } else {
+      stringEnd.lastIndex = tokens.lastIndex;
+      while (stringEnd.exec(source)[0] === "\\") stringEnd.lastIndex++;
+      tokens.lastIndex = stringEnd.lastIndex;
+      colon.lastIndex = stringEnd.lastIndex;
+      if (!parent?.seen || !colon.test(source)) continue;
+      const key = JSON.parse(source.slice(token.index, stringEnd.lastIndex));
+      parent.key = key;
+      parent.child = null;
+      if (!has(parent.fields, key)) continue;
+      if (parent.seen.has(key)) return true;
+      parent.seen.add(key);
+      parent.child = parent.fields[key];
+    }
+  }
+  return false;
 }
 
 const isFile = (target) => {
@@ -2112,7 +2166,7 @@ export class Setup {
     } catch {
       throw new Conflict(`invalid Codex hooks configuration: ${this.codexHooks}; correct hooks.json, then rerun the command`);
     }
-    if (hasDuplicateJsonKeys(source)) {
+    if (hasDuplicateCodexHookFields(source, parsed)) {
       throw new Conflict(`duplicate JSON object key in Codex hooks configuration: ${this.codexHooks}; correct hooks.json, then rerun the command`);
     }
     const hooks = isDict(parsed) && has(parsed, "hooks") ? parsed.hooks : {};
@@ -2121,7 +2175,7 @@ export class Setup {
     }
     if (trust) {
       // Codex rejects the whole source if its root has unknown fields.
-      if (Object.keys(parsed).some((key) => key !== "hooks" && key !== "description") ||
+      if (Object.keys(parsed).some((key) => !has(CODEX_HOOK_FILE_FIELDS, key)) ||
           (parsed.description != null && typeof parsed.description !== "string")) {
         throw new Conflict(`invalid Codex hook field in ${this.codexHooks}; correct the file, then rerun awb trust`);
       }
@@ -2232,9 +2286,14 @@ export class Setup {
     return items;
   }
 
-  codexHookStates(config) {
-    const state = config.hooks?.state;
-    return isDict(state) ? state : {};
+  codexHookStates(config, { validate = false } = {}) {
+    const hooks = config?.hooks;
+    const states = hooks?.state;
+    if (validate && ((hooks !== undefined && !isCodexHookTable(hooks)) ||
+        (states !== undefined && (!isCodexHookTable(states) || !Object.values(states).every(validCodexHookState))))) {
+      throw new Conflict(`invalid Codex hooks.state configuration in ${this.codexSettings}; correct config.toml, then rerun the command`);
+    }
+    return isCodexHookTable(states) ? states : {};
   }
 
   // Append only absent entries. The native writer also persists trust under hooks.state.
@@ -2245,7 +2304,7 @@ export class Setup {
       throw new Conflict(`Codex config is missing: ${this.codexSettings}; restore the file, then rerun awb trust`);
     }
     let text = data.toString("utf8");
-    const states = this.codexHookStates(config);
+    const states = this.codexHookStates(config, { validate: true });
     const aliases = codexTrustAliases(states);
     const added = [];
     for (const item of items) {
@@ -2262,7 +2321,7 @@ export class Setup {
     if (!added.length) return owned;
     const unsafeEdit = () => new Conflict(`cannot append Codex trust for ${added[0].key} in ${this.codexSettings}; move inline hooks.state entries to TOML tables, then rerun awb trust`);
     let updated;
-    try { updated = this.codexHookStates(parseToml(text)); } catch { throw unsafeEdit(); }
+    try { updated = this.codexHookStates(parseToml(text), { validate: true }); } catch { throw unsafeEdit(); }
     if (!added.every(({ key, hash }) => codexTrustMatches(updated[key], hash))) throw unsafeEdit();
     plans.set(this.codexSettings, ["file", Buffer.from(text, "utf8"), mode]);
     const addedKeys = new Set(added.map(({ key }) => key));
@@ -2301,9 +2360,9 @@ export class Setup {
   }
 
   // An alias is a conflict because Codex merges it with the exact key.
-  codexTrustStatuses(items) {
+  codexTrustStatuses(items, { validate = true } = {}) {
     const [, config] = this.nativeConfig("codex");
-    const states = config === null ? {} : this.codexHookStates(config);
+    const states = this.codexHookStates(config, { validate });
     const aliases = codexTrustAliases(states);
     return items.map((item) => [item.label, codexTrustStatus(item, states, aliases)]);
   }
@@ -2320,17 +2379,12 @@ export class Setup {
       const labels = new Set(owned.map((entry) => entry.matcher ?? codexPolicyEvent(entry)));
       return `\nAWB Codex hooks with unknown trust status: ${[...labels].join(", ")}`;
     };
-    let hooks, config;
+    let hooks, states;
     try {
       [, hooks] = this.readCodexHooks({ trust: true });
-      [, config] = this.nativeConfig("codex");
+      const [, config] = this.nativeConfig("codex");
+      states = this.codexHookStates(config, { validate: true });
     } catch { return unknownHooks(); }
-    if ((has(config ?? {}, "hooks") && !isDict(config.hooks)) ||
-        (has(config?.hooks ?? {}, "state") && !isDict(config.hooks.state))) {
-      return unknownHooks();
-    }
-
-    const states = this.codexHookStates(config ?? {});
     const aliases = codexTrustAliases(states);
     const untrusted = new Set();
     const unknown = new Set();
@@ -2797,7 +2851,8 @@ export class Setup {
         const [owned, , lists] = this.codexHookPlans(state, nativePlans);
         codexHookRecord = owned;
         const trustItems = this.codexTrustItems(owned, lists);
-        needsTrust = trustItems.length > 0 && this.codexTrustStatuses(trustItems).some(([, status]) => status !== "trusted");
+        needsTrust = trustItems.length > 0 &&
+          this.codexTrustStatuses(trustItems, { validate: false }).some(([, status]) => status !== "trusted");
         const staleTrust = codexTrustRecord.filter((entry) =>
           !trustItems.some((item) => item.key === entry.key && item.hash === entry.hash));
         const removed = this.removeCodexTrust(staleTrust, nativePlans);
