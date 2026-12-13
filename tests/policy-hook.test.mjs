@@ -931,6 +931,10 @@ Array.prototype.find = function (...args) {
     return policyEntries(stateHome).map(({ time, ...entry }) => entry);
   }
 
+  function approvalEntries(stateHome) {
+    return policyEntries(stateHome).filter(({ decision }) => decision === "approval-used");
+  }
+
   function assertLegacyFields(entries, expected) {
     assert.equal(entries.length, expected.length);
     assert.deepEqual(entries.map((entry, index) => Object.fromEntries(
@@ -1194,13 +1198,17 @@ Array.prototype.find = function (...args) {
   test("private browser actions verify the current prompt even if turn bookkeeping is stale", () => {
     configureBrowser();
     const session = "stale-browser-turn";
-    browserPrompt(session, `${APPROVED}\n${BROWSER_TASK}`);
+    browserPrompt(session, `Manager work approval: A0000001:45\n${BROWSER_TASK}`);
+    assert.equal(preview(session, "open", { profileId: "incognito", reuseExistingTab: false }), null);
+    assert.match(preview(session, "open", { profileId: BOT }).permissionDecisionReason, /reuseExistingTab/);
     assert.equal(preview(session, "open", { profileId: BOT, reuseExistingTab: false }), null);
+    assert.equal(preview(session, "status"), null);
     fs.appendFileSync(browserTranscript(session), JSON.stringify({ type: "user", message: { content: "Next task." } }) + "\n");
     const guarded = preview(session, "navigate", { url: BOT_URL });
     assert.equal(guarded.permissionDecision, "deny");
     assert.match(guarded.permissionDecisionReason, /current approved Manager turn/);
     assert.equal(denialEntries().at(-1).rule, "browser-grant");
+    assertLegacyFields(approvalEntries(), [{ rule: "browser-grant", group: "hard", outcome: "override", decision_ref: "a0000001:45" }]);
   });
 
   test("bot URLs match parsed origin and path segments, on open and on navigate", () => {
@@ -1651,6 +1659,38 @@ Array.prototype.find = function (...args) {
     assert.equal((events.match(/manager_turn_cap_exceeded/g) ?? []).length, 3);
     assert.equal((events.match(/\"decision\":\"would-deny\"/g) ?? []).length, 3);
     assert.match(events, /"approved":true/);
+    assert.deepEqual(approvalEntries(stateHome), []);
+  });
+
+  test("Manager approval use carries the invocation identity for edits and shell writes", () => {
+    const session_id = "manager-approval-use";
+    const cwd = path.join(directory, "approval-checkout");
+    const prompt = (text) => browserPrompt(session_id, text);
+    const edit = (tool_use_id, extras) => browserCall(session_id, "Edit", {
+      file_path: path.join(cwd, "private-file-sentinel.txt"), new_string: "private-edit-sentinel",
+    }, { cwd, tool_use_id, ...extras });
+    prompt("Manager work approval: decision #45\nPrivate-prompt-sentinel");
+    assert.equal(edit("approved-edit"), null);
+    assert.equal(browserCall(session_id, "Bash", { command: "touch private-command-sentinel" }, { cwd, tool_use_id: "approved-shell" }), null);
+    assert.equal(browserCall(session_id, "Read", {}, { cwd }), null);
+    assert.equal(edit("worker-edit", { agent_id: "native-child" }), null);
+    prompt("Continue with a new turn.");
+    edit("different-turn");
+
+    const invocations = policyEntries(undefined, "invocations");
+    const approvals = approvalEntries();
+    assertLegacyFields(approvals, [
+      { rule: "manager-edit", group: "default", outcome: "override", decision_ref: "decision:45", call_id: "approved-edit" },
+      { rule: "manager-shell-write", group: "default", outcome: "override", decision_ref: "decision:45", call_id: "approved-shell" },
+    ]);
+    for (const { invocation_id, time, call_id, lane, schema, harness_session_id } of approvals) {
+      const invocation = invocations.find((entry) => entry.invocation_id === invocation_id);
+      assertLegacyFields([invocation], [{ time, call_id, lane, schema, harness_session_id, outcome: "allow" }]);
+      assert.equal(lane, "approval-checkout");
+    }
+    assert.ok(denialEntries().some(({ call_id, decision, rule }) =>
+      call_id === "different-turn" && rule === "manager-edit" && decision === "would-deny"));
+    assert.doesNotMatch(JSON.stringify([...invocations, ...policyEntries()]), /private-(?:file|edit|command|prompt)-sentinel/i);
   });
 
   test("advisory cap audits use the wrapper for unrecognized deferred tool names", () => {
@@ -2400,6 +2440,9 @@ Array.prototype.find = function (...args) {
       assert.equal(dispatch("Fix the bug.\nL3 approval: https://example.test/approval"), null);
       assert.equal(dispatch("Fix the bug. L3 approval: inline only.").permissionDecision, "deny");
     }
+    assertLegacyFields(approvalEntries(), ["Agent", "Task"].map((tool) => ({
+      rule: "l3-approval", group: "hard", tool, decision_ref: null,
+    })));
   });
 
   test("T3 delegate to an approval tier is denied until the task records the approval", () => {
@@ -2419,6 +2462,35 @@ Array.prototype.find = function (...args) {
       assert.equal(delegate(model), null);
       assert.equal(delegate(model, "Review the PR.\nL3 approval: https://example.test/a"), null);
     }
+    assert.deepEqual(approvalEntries().map(({ decision_ref }) => decision_ref), [null, null, null]);
+  });
+
+  test("deferred approval use records only bounded references and allowlisted metadata", () => {
+    const env = { ...process.env, T3CODE_THREAD_ID: "" };
+    const dispatch = (citation, model = "claude-opus-5-5") => invoke(JSON.stringify({
+      session_id: "approval-delegate", tool_name: "mcp__t3_code_direct__tool_call", tool_input: {
+        name: "delegate_task", arguments: {
+          task: `Private-task-sentinel\nL3 approval: ${citation}`,
+          target: { model, options: { private: "private-argument-sentinel" } },
+        },
+      },
+    }), env);
+    const ids = "00000000-0000-4000-8000-000000000001/00000000-0000-4000-8000-000000000002";
+    const link = `t3-thread://v2/${ids}`;
+    const citations = [
+      [`[Private-label-sentinel](${link})`, `t3-thread:${ids.replace("/", ":")}`],
+      [`${link}?token=private-query-sentinel`, null],
+      ["/tmp/private-path-sentinel", null],
+      ["sk-private-credential-sentinel", null],
+      ["decision:12345678901234567", null],
+      ["decision:47\nL3 approval: A0000001:48", null],
+    ];
+    for (const [citation] of citations) assert.match(dispatch(citation).updatedInput.arguments.task, /^Role: Worker\n/);
+    assert.ok(dispatch("decision:49", "claude-sonnet-5-5").updatedInput);
+    assertLegacyFields(approvalEntries(), citations.map(([, decision_ref]) => ({
+      rule: "l3-approval", group: "hard", outcome: "override", decision_ref, tool: "mcp__t3_code__delegate_task",
+    })));
+    assert.doesNotMatch(JSON.stringify([...policyEntries(), ...policyEntries(undefined, "invocations")]), /private-.*?-sentinel|t3-thread:\/\//i);
   });
 
   test("approval uses profile and event cwd", () => {
@@ -2497,7 +2569,8 @@ Array.prototype.find = function (...args) {
 
   test("compound shell calls enforce approval and sandbox on each Codex invocation", () => {
     const shell = (command) => bashDecision(command, directory);
-    const approval = "L3 approval: https://example.test/approval";
+    const approval = "L3 approval: decision:50";
+    const dispatch = `codex exec -m claude-opus-5-5 '${approval}'`;
     for (const command of [
       "printf ok; codex exec --model=claude-opus-5-5 'Review.'",
       "codex e -m gpt-6-luna 'Inspect.' && codex exec -mclaude-opus-5-5 'Review.'",
@@ -2516,10 +2589,12 @@ Array.prototype.find = function (...args) {
       assert.match(shell(command)?.permissionDecisionReason, /Codex exec sandbox policy/, command);
       assert.equal(denialEntries().at(-1).rule, "worker-sandbox");
     }
-    assert.equal(shell(`printf ok; codex exec -m claude-opus-5-5 '${approval}'`), null);
+    assert.equal(shell(`${dispatch}; codex exec -m claude-opus-5-5 'Review.'`)?.permissionDecision, "deny");
+    assert.equal(shell(`printf ok; ${dispatch}; ${dispatch}`), null);
     assert.equal(shell("printf ok; codex exec -m gpt-6-luna 'Review.'"), null);
     assert.equal(shell("printf '%s' 'codex exec --yolo -m claude-opus-5-5'"), null);
     assert.equal(shell("cat <<'EXAMPLE'\ncodex exec --yolo -m claude-opus-5-5\nEXAMPLE"), null);
+    assertLegacyFields(approvalEntries(), [{ rule: "l3-approval", group: "hard", decision_ref: "decision:50" }]);
   });
 
   test("quoted Codex review data leaves trailing Git commands subject to branch protection", () => {
@@ -2925,7 +3000,7 @@ Array.prototype.find = function (...args) {
       modelSelection: { model: "claude-opus-5-5" },
     });
     const routine = "example/routine-model";
-    const approval = "L3 approval: https://example.test/approval";
+    const approval = "L3 approval: decision:51";
     const call = (name, tool_input, thread = parent) => invoke(JSON.stringify({
       session_id: "thread-model-parent", tool_name: `mcp__t3_code_direct__${name}`, tool_input, model: routine, cwd: directory,
     }), { ...env, T3CODE_THREAD_ID: thread });
@@ -2939,10 +3014,18 @@ Array.prototype.find = function (...args) {
     const first = { target: { model: routine }, prompt: approval };
     const second = { target: { projectId: "project" }, prompt: "Review this independently." };
     assert.match(call("create_threads", { threads: [first, second], prompt: approval })?.permissionDecisionReason, /needs the user's approval/);
-    assert.equal(call("create_threads", { threads: [first, { ...second, prompt: approval }] }), null);
+    const approvedSecond = { ...second, prompt: approval };
+    assert.match(call("create_threads", { threads: [approvedSecond, second] })?.permissionDecisionReason, /needs the user's approval/);
+    assert.equal(call("create_threads", { threads: [first, approvedSecond, approvedSecond,
+      { ...second, prompt: "L3 approval: decision:52" }] }), null);
     assert.match(call("t3_thread_configure", { modelSelection: { model: "claude-opus-5-5" }, message: approval })
       ?.permissionDecisionReason, /needs the user's approval/);
     assert.equal(call("t3_thread_configure", {}), null);
+    assertLegacyFields(approvalEntries(), [
+      { decision_ref: "decision:51", tool: "mcp__t3_code_direct__t3_thread_launch" },
+      { decision_ref: "decision:51", tool: "mcp__t3_code_direct__create_threads" },
+      { decision_ref: "decision:52", tool: "mcp__t3_code_direct__create_threads" },
+    ]);
   });
 
   test("an unavailable bundle reports routine dispatch and blocks protected dispatch", () => {
@@ -3836,6 +3919,24 @@ Array.prototype.find = function (...args) {
       assert.match(antigravity(run, managerEnv, approved).reason, expected);
       assert.match(antigravity(edit("write_to_file", path.join(path.dirname(exceptions), "workers.yml")),
       managerEnv, approved).reason, /installed one-shot job policy/);
+      assert.deepEqual(approvalEntries(), []);
+    });
+
+    test("Antigravity scopes Manager approval and records a delegated L3 gate", () => {
+      const approved = { lastUserInput: "Manager work approval: decision:53" };
+      assert.deepEqual(antigravity(edit(), env, approved), { decision: "allow" });
+      assert.deepEqual(antigravity(edit(), { ...env, T3CODE_THREAD_ID: writer }, approved), { decision: "allow" });
+      const delegated = { name: "call_mcp_tool", args: { ServerName: "t3-code", ToolName: "tool_call",
+        Arguments: { name: "delegate_task", arguments: {
+          task: "L3 approval: decision:54", target: { model: "claude-opus-5-5" },
+        } },
+      } };
+      assert.equal(antigravity(delegated, { ...env, T3CODE_THREAD_ID: child }).decision, "deny");
+      assert.equal(antigravity(delegated, { ...env, T3CODE_THREAD_ID: writer }).decision, "allow");
+      assertLegacyFields(approvalEntries(), [
+        { rule: "manager-edit", decision_ref: "decision:53", tool: "write_to_file" },
+        { rule: "l3-approval", decision_ref: "decision:54", tool: "mcp__t3_code__delegate_task" },
+      ]);
     });
 
     test("a hook configured for another home protects that home's bootstrap, policies, and claims", () => {
@@ -4941,7 +5042,7 @@ process.stdout.write("[]");
       const bot = { profileId: BOT, reuseExistingTab: false, url: BOT_URL };
       const state = () => JSON.parse(fs.readFileSync(stateFile(session), "utf8"));
       enrol(session);
-      prompt(session, `${APPROVED}\n${BROWSER_TASK}`, turn);
+      prompt(session, `Manager work approval: decision:55\n${BROWSER_TASK}`, turn);
       assert.equal(tool(session, open, bot), null);
       const original = state();
       assert.deepEqual(original.browser, [BOT]);
@@ -4951,13 +5052,19 @@ process.stdout.write("[]");
       assert.equal(tool(session, "exec_command", { cmd: "git status" }), null);
       assert.equal(tool(session, open, bot), null);
 
-      prompt(session, `${APPROVED}\nBrowser task: bot-other https://example.test/task`, turn);
+      prompt(session, "Manager work approval: decision:56\nBrowser task: bot-other https://example.test/task", turn);
       assert.deepEqual({ ...state(), count: original.count }, original);
       assert.ok(state().count >= original.count);
+      patch(session, { turn_id: "different-turn" });
 
       prompt(session, "Delegated task completed.", { turn_id: "turn-2" });
       assert.deepEqual(state(), { worker: false, count: 0, approved: false, turn: "turn-2", botProfile: BOT });
       assert.match(tool(session, open, bot).permissionDecisionReason, /current approved Manager turn/);
+      assertLegacyFields(approvalEntries(), [
+        { rule: "browser-grant", decision_ref: "decision:55", turn_id: "turn-1" },
+        { rule: "manager-edit", decision_ref: "decision:55", turn_id: "turn-1" },
+        { rule: "browser-grant", decision_ref: "decision:55", turn_id: "turn-1" },
+      ]);
     });
 
     test("a same-turn Codex submit cannot add approval or reset the work count", () => {
@@ -5142,13 +5249,14 @@ process.stdout.write("[]");
       assert.equal(byType.permissionDecision, "deny");
       assert.match(byType.permissionDecisionReason, /^Worker opus at level L3 needs the user's approval/);
       assert.match(byType.permissionDecisionReason, /`L3 approval: <link to the approval>` to the brief and retry\.$/);
-      const approved = codex({
-        tool_name: "spawn_agent", tool_input: { agent_type: "opus", model: "gpt-6-luna", message: "x\nL3 approval: https://example.test/a" },
+      const approved = tool("spawn-manager", "spawn_agent", {
+        agent_type: "opus", model: "gpt-6-luna", message: "x\nL3 approval: decision:57",
       });
       assert.equal(approved.updatedInput.reasoning_effort, bundle.profiles.codex.tiers.luna.effort);
       const byModel = codex({ tool_name: "spawn_agent", tool_input: { model: "opus" } });
       assert.equal(byModel.permissionDecision, "deny");
       assert.match(byModel.permissionDecisionReason, /Worker opus at level L3 needs the user's approval/);
+      assertLegacyFields(approvalEntries(), [{ rule: "l3-approval", decision_ref: "decision:57", tool: "spawn_agent" }]);
     });
 
     test("Codex spawn_agent defaults Sol to the resolved effort and preserves higher effort", () => {

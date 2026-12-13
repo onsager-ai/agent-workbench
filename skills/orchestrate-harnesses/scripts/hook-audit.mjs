@@ -13,6 +13,30 @@ const identifier = (value, pattern = /^[A-Za-z0-9_.:-]{1,128}$/) =>
     !/[\r\n]/.test(value) && !credentialPrefix.test(value) ? value : null;
 const toolName = (value) => identifier(value, /^[A-Za-z0-9_-]{1,128}$/);
 
+const receipt = /^[0-9a-f]{8}:[1-9]\d{0,15}$/;
+const uuid = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
+const threadRef = new RegExp(`^t3-thread:(${uuid}):(${uuid})$`);
+const threadLink = new RegExp(`^t3-thread://v2/(${uuid})/(${uuid})$`);
+
+function decisionReference(value) {
+  if (typeof value !== "string" || value.length > 128 || /[\r\n\u2028\u2029]/.test(value)) return null;
+  const ref = value.toLowerCase();
+  const ordinal = /^decision(?::| #?)([1-9]\d{0,15})$/.exec(ref)?.[1];
+  if (ordinal) return `decision:${ordinal}`;
+  if (receipt.test(ref) || threadRef.test(ref)) return ref;
+  const thread = threadLink.exec(ref);
+  return thread ? `t3-thread:${thread[1]}:${thread[2]}` : null;
+}
+
+export function approvalReference(text, lines) {
+  const [first, second] = text.matchAll(lines);
+  if (!first) return undefined;
+  if (second) return null;
+  const citation = first[1].trimEnd();
+  const link = /^(?:<([^<>]+)>|\[[^\[\]]*\]\(([^()]+)\))$/.exec(citation);
+  return decisionReference(link ? link[1] ?? link[2] : citation);
+}
+
 function namespace(tool, t3Wrapper) {
   if (t3Wrapper || /^mcp_t3-code_/.test(tool)) return "t3_code";
   const server = /^mcp__([A-Za-z0-9_-]+?)__/.exec(tool)?.[1];
@@ -49,6 +73,7 @@ export function createHookAudit(host, append, { policyRevision = () => null, t3E
   const time = new Date().toISOString();
   const pending = [];
   const recorded = new Set();
+  const approvals = new Map();
   const context = { outcome: "unknown" };
   let captured = {};
   let version;
@@ -163,10 +188,19 @@ export function createHookAudit(host, append, { policyRevision = () => null, t3E
       recorded.add(match);
       pending.push({ ...details, rule, group, outcome: group === "default" ? "override" : "warn", decision: "would-deny" });
     },
+    approvalUsed(rule, group, reference, tool) {
+      const decision_ref = decisionReference(reference);
+      approvals.set(`${rule}|${decision_ref ?? ""}`, { rule, group, outcome: "override", decision: "approval-used", decision_ref, tool });
+    },
     required(record) {
       flush(false);
       append([ruleRow(metadata(), record)]);
     },
-    finish: () => flush(true),
+    finish({ approvalsEvaluated = true } = {}) {
+      if (approvalsEvaluated && context.outcome === "allow") {
+        for (const approval of approvals.values()) pending.push(approval);
+      }
+      flush(true);
+    },
   };
 }

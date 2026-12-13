@@ -38,7 +38,8 @@ description: 查看受保护的操作、策略提醒、默认做法和各客户�
 | `machine` | 操作系统的主机名。 |
 | `lane`、`lane_id` | `lane` 是沿用的工作区标签。只有核验了工作线归属才填写 `lane_id`。 |
 | `rule` | 稳定的规则 ID。 |
-| `group` 和 `outcome` | 在规则记录里，`hard/block` 表示拦截，`monitored/warn` 表示监控，`default/override` 表示偏离默认做法。 |
+| `group` 和 `outcome` | 在规则记录里，`hard/block` 表示拦截，`monitored/warn` 表示监控，`default/override` 表示偏离默认做法，`hard/override` 表示受保护操作使用了审批。 |
+| `decision_ref` | `decision: "approval-used"` 记录中的规范化审批引用。引用不可用时为 `null`。 |
 | `harness_session_id`、`turn_id`、`call_id`、`parent_call_id` | 客户端提供的原生标识。缺失时为 `null`。重试时会生成新的 `invocation_id`，原生标识以客户端为准。 |
 | `policy_revision` | 计算策略时实际读取的 `workers.json` 字节的 SHA-256。没有可用的策略文件时为 `null`。 |
 | `provenance` | 每个关联字段的来源、版本和核验状态。T3 标识来自环境提示时，仅供参考。接收端核验注册来源后可填写 `origin_id`。 |
@@ -46,6 +47,8 @@ description: 查看受保护的操作、策略提醒、默认做法和各客户�
 记录只包含元数据。旧记录可能缺少新增字段。`awb status` 读取 `denials` 中的每日文件，每个文件最多读取 9 MiB，统计拦截规则和旧格式的拒绝记录。
 
 启用直接投递的备用路径后，钩子在通过队列检查并成功改写页脚后记录 `decision: "exception-used"`。如果审计写入失败，钩子会以 `chief-routing-failover` 拦截发送。仓库配置诊断沿用 `decision: "repository-warning"`，包含警告代码，以及能确定时的文件名。
+
+整个调用通过钩子检查后，只有实际用到审批才记录 `decision: "approval-used"`。对应的规则包括 `manager-edit`、`manager-shell-write`、`browser-grant` 和 `l3-approval`。审批引用支持显式决策编号、T3 短消息编号或 T3 v2 线程链接，日志只保存规范化的标识。钩子按 `(invocation_id, rule, decision_ref)` 去重。调用是否执行或成功需要另外核实。`awb status` 的拒绝统计不计入审批使用记录。
 
 ## 客户端与平台覆盖范围 {#coverage}
 
