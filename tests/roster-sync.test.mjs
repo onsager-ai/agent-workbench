@@ -74,13 +74,35 @@ test("a present corrupt roster is preserved and absent snapshots cannot rebase a
   assert.deepEqual(fs.readFileSync(path.join(home, ".local/state/agent-workbench/roster.json")), corrupt);
 }));
 
-test("mode defaults to legacy and roster mode requires a valid local snapshot", () => fixture((home) => {
+test("failed projection publication restores the last good roster and enrolment", () => fixture((home) => {
+  const t3Home = path.join(home, ".t3");
+  fs.mkdirSync(path.join(t3Home, "userdata"), { recursive: true });
+  fs.writeFileSync(path.join(t3Home, "userdata/environment-id"), "env-local\n");
+  const state = path.join(home, ".local/state/agent-workbench");
+  const projection = path.join(state, "roster-codex-managers.json");
+  const blocked = path.join(state, "roster-antigravity-managers.json");
+  syncRoster(home, { t3Home, run: () => response(0, snapshot()) });
+  const priorProjection = fs.readFileSync(projection);
+  fs.unlinkSync(blocked);
+  fs.mkdirSync(blocked);
+  const candidate = JSON.parse(snapshot(2));
+  candidate.lanes.push({ id: "example", name: "Example", state: "active", role: "lane", host: "example-host", env: "env-local",
+    thread: "example-thread", harness: "codex", previous_threads: [], paths: [], repos: [] });
+
+  assert.throws(() => syncRoster(home, { t3Home, run: () => response(0, JSON.stringify(candidate)) }));
+  assert.deepEqual(readLocalRoster(home).bytes, snapshot());
+  assert.deepEqual(fs.readFileSync(projection), priorProjection);
+  assert.ok(rosterStatus(home).roster_last_failure);
+}));
+
+test("mode defaults to legacy and a valid snapshot cannot promote roster authority", () => fixture((home) => {
   assert.equal(identityMode(home), "legacy");
-  assert.throws(() => setIdentityMode(home, "roster"), /valid local roster/);
+  assert.throws(() => setIdentityMode(home, "roster"), /roster authority is disabled/);
   setIdentityMode(home, "shadow");
   assert.equal(identityMode(home), "shadow");
   syncRoster(home, { run: () => response(0, snapshot()) });
-  setIdentityMode(home, "roster");
+  assert.throws(() => setIdentityMode(home, "roster"), /roster authority is disabled/);
+  assert.equal(identityMode(home), "shadow");
   setIdentityMode(home, "legacy");
   assert.equal(identityMode(home), "legacy");
   assert.ok(readLocalRoster(home));
@@ -92,6 +114,7 @@ test("invalid identity mode reports legacy selection and its read error", () => 
   const mode = path.join(state, "identity-mode.json");
   for (const makeUnreadable of [
     () => fs.writeFileSync(mode, "{ invalid json"),
+    () => fs.writeFileSync(mode, '{"mode":"roster"}'),
     () => { fs.rmSync(mode, { recursive: true, force: true }); fs.mkdirSync(mode); },
   ]) {
     fs.rmSync(mode, { recursive: true, force: true });
@@ -99,7 +122,7 @@ test("invalid identity mode reports legacy selection and its read error", () => 
     const status = rosterStatus(home);
     assert.equal(status.identity_mode, "legacy");
     assert.equal(status.identity_mode_state, "invalid");
-    assert.match(status.identity_mode_error, /JSON|regular file|directory|read/i);
+    assert.match(status.identity_mode_error, /JSON|regular file|directory|read|roster authority is disabled/i);
   }
 }));
 

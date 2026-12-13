@@ -1,0 +1,32 @@
+{
+  "name": "awb-docs",
+  "private": true,
+  "engines": { "node": ">=22.20" },
+  "scripts": {
+    "start": "docusaurus start",
+    "build": "docusaurus build && node scripts/finalize-llms.mjs",
+    "typecheck": "tsc --noEmit",
+    "verify": "node scripts/verify-build.mjs"
+  },
+  "dependencies": {
+    "@docusaurus/core": "3.8.1",
+    "@docusaurus/preset-classic": "3.8.1",
+    "@docusaurus/plugin-content-docs": "3.8.1",
+    "@docusaurus/theme-classic": "3.8.1",
+    "@docusaurus/theme-common": "3.8.1",
+    "@mdx-js/react": "3.1.1",
+    "docusaurus-plugin-llms": "0.6.2",
+    "react": "19.1.1",
+    "react-dom": "19.1.1"
+  },
+  "overrides": { "webpack": "5.101.3" },
+  "devDependencies": {
+    "@docusaurus/module-type-aliases": "3.8.1",
+    "@docusaurus/tsconfig": "3.8.1",
+    "@docusaurus/types": "3.8.1",
+    "@types/react": "19.1.12",
+    "micromark": "4.0.3",
+    "micromark-util-decode-string": "2.0.1",
+    "typescript": "5.6.3"
+  }
+}

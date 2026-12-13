@@ -9,7 +9,11 @@ import { after, describe, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-import { Setup, cliErrorMessage, codexHookHash, codexHookKey, effectiveWorkers, mergeWorkers, shellQuote, shellSplit } from "../skills/workbench-setup/scripts/workbench.mjs";
+import { Setup, cliErrorMessage, codexHookHash, codexHookKey, effectiveWorkers, mergeWorkers, shellQuote, shellSplit, validateWorkerShape, workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
+
+import { readOperatorConfig } from "../skills/workbench-setup/scripts/cli.mjs";
+import { readDecisionConfig, readLegacyDecisionConfig } from "../skills/workbench-setup/scripts/decide.mjs";
+import { readConfig } from "../skills/workbench-setup/scripts/config-source.mjs";
 
 import { launcherName, runLauncher, windows, writeNodeTool } from "./fixtures/executables.mjs";
 
@@ -21,6 +25,8 @@ const END = Buffer.from("<!-- END agent-workbench -->");
 const IMPORT = Buffer.from("@~/.agents/AGENTS.md");
 const NL = Buffer.from("\n");
 const temporaries = [];
+const migrationToken = () => crypto.randomBytes(24).toString("hex");
+const decisionSettings = { endpoint: "https://api.example.invalid/v1/decision", model: "example-model" };
 
 after(() => temporaries.forEach((directory) => {
   fs.chmodSync(directory, 0o700);
@@ -117,9 +123,10 @@ class Fixture {
   personalCommit(commit = "0123456789abcdef0123456789abcdef01234567", sourceType = "github") {
     const lockPath = path.join(this.home, ".agents/.skill-lock.json");
     const lock = exists(lockPath) ? this.json(lockPath) : { version: 3, skills: {} };
-    const config = exists(this.operatorConfig) ? this.json(this.operatorConfig) : {};
-    lock.skills[config.personalSkill ?? "example-workbench"] = { source: "example/personal-skills", sourceType, commit,
-      skillPath: `${config.personalSkill ?? "example-workbench"}/SKILL.md` };
+    const personal = readConfig(this.userConfig, { optional: true })?.data.personal_skill
+      ?? (exists(this.operatorConfig) ? this.json(this.operatorConfig).personalSkill : undefined)
+      ?? "example-workbench";
+    lock.skills[personal] = { source: "example/personal-skills", sourceType, commit, skillPath: `${personal}/SKILL.md` };
     this.write(lockPath, JSON.stringify(lock));
   }
 
@@ -144,11 +151,21 @@ class Fixture {
     if (override !== undefined) this.write(this.overridePath, JSON.stringify(override));
   }
 
-  status() {
-    if (!exists(path.join(this.home, ".agents/skills/orchestrate-harnesses"))) {
-      fs.cpSync(ORCHESTRATION, path.join(this.home, ".agents/skills/orchestrate-harnesses"), { recursive: true });
-    }
-    return this.run("status");
+  get userConfig() {
+    return path.join(this.home, ".awb/config.yml");
+  }
+
+  get decisionKey() {
+    return path.join(this.home, ".awb/decide.key");
+  }
+
+  get legacyDecide() {
+    return path.join(this.home, ".config/agent-workbench/decide.json");
+  }
+
+  writeLegacyDecision(settings) {
+    fs.mkdirSync(path.dirname(this.legacyDecide), { recursive: true });
+    fs.writeFileSync(this.legacyDecide, JSON.stringify(settings, null, 2).replaceAll("\n", "\r\n") + "\r\n", { mode: 0o600 });
   }
 
   get overridePath() {
@@ -201,6 +218,14 @@ const read = (file) => fs.readFileSync(file);
 const hex = (data) => crypto.createHash("sha256").update(data).digest("hex");
 
 describe("workbench setup", () => {
+  test("Manager turn cap mode accepts only block or advisory in installed worker profiles", () => {
+    for (const mode of ["block", "advisory"]) {
+      assert.doesNotThrow(() => validateWorkerShape({ policy: { manager_turn_cap_mode: mode } }, { profile: true }));
+    }
+    assert.throws(() => validateWorkerShape({ policy: { manager_turn_cap_mode: "warn" } }, { profile: true }),
+      /policy\.manager_turn_cap_mode must be block or advisory/);
+  });
+
   test("update gives targeted guidance for the mixed-version stop_classifier error only", () => {
     const error = new Error("unknown keys in policy: stop_classifier; remove or correct those keys in workers.yml, then rerun the command");
     const message = cliErrorMessage(error, "update");
@@ -598,8 +623,7 @@ describe("workbench setup", () => {
     const invalid = spawnSync(process.execPath, [f.script, "unknown"], { encoding: "utf8" });
     assert.equal(invalid.status, 2);
     assert.match(invalid.stderr, /^usage: awb [^\n]+\nawb: error: /);
-    assert.equal(f.run("status", [], false).stderr,
-      `awb: not installed in ${f.home}; run awb setup (or npx @onsager/awb setup) with the selected home\n`);
+    assert.equal(f.run("status", [], false).stderr, `awb: not installed in ${f.home}; run awb setup (or npx @onsager/awb setup) with the selected home\n`);
     assert.match(spawnSync(process.execPath, [f.script, "status", "--help"], { encoding: "utf8" }).stdout, /--json/);
     f.run("install");
     assert.equal(f.private().length, 0);
@@ -614,7 +638,6 @@ describe("workbench setup", () => {
     assert.equal(share.status, 1);
     assert.equal(share.stdout, "");
     assert.match(share.stderr, /awb share: .*share\.json|awb share: share requires POSIX/);
-    f.installOrchestration();
     const result = runLauncher(f.launcher, ["status", "--json"], { encoding: "utf8", env });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(JSON.parse(result.stdout).private_bytes, 0);
@@ -726,7 +749,7 @@ describe("workbench setup", () => {
     const before = f.snapshot();
     assert.match(f.run("install").stdout, /no-op/);
     assert.deepEqual(f.snapshot(), before);
-    const status = JSON.parse(f.status().stdout);
+    const status = JSON.parse(f.run("status").stdout);
     assert.deepEqual(status.personal_package, { present: true, applied_files: ["AGENTS.md"] });
     assert.equal(status.private_bytes, cat("private before\nprivate after", Buffer.from([0x80])).length);
     f.run("uninstall");
@@ -742,7 +765,6 @@ describe("workbench setup", () => {
     f.write(f.personalFile("workers.d/team.yml"), teamFragment);
     f.personalCommit(commit);
     f.run("install");
-    f.installOrchestration();
     const record = f.stateJson().personal;
     const files = {
       "AGENTS.md": hex(Buffer.from("rules\n")),
@@ -759,7 +781,7 @@ describe("workbench setup", () => {
     });
     assert.equal(initialStatus.status, 0, initialStatus.stderr);
     assert.deepEqual(JSON.parse(initialStatus.stdout).personal, { commit, manifest_sha256: record.manifest_sha256, local_match: true });
-    const status = () => JSON.parse(f.status().stdout);
+    const status = () => JSON.parse(f.run("status").stdout);
 
     fs.unlinkSync(f.personalFile("workers.d/team.yml"));
     assert.equal(status().personal.local_match, false);
@@ -784,7 +806,7 @@ describe("workbench setup", () => {
     const legacy = new Fixture();
     legacy.run("install");
     assert.equal(Object.hasOwn(legacy.stateJson(), "personal"), false);
-    assert.deepEqual(JSON.parse(legacy.status().stdout).personal, {
+    assert.deepEqual(JSON.parse(legacy.run("status").stdout).personal, {
       commit: null, manifest_sha256: null, local_match: null,
     });
 
@@ -795,7 +817,7 @@ describe("workbench setup", () => {
     custom.personalCommit("0123456789abcdef0123456789abcdef01234567");
     custom.run("install");
     assert.equal(custom.stateJson().personal.commit, "0123456789abcdef0123456789abcdef01234567");
-    assert.equal(JSON.parse(custom.status().stdout).personal.local_match, true);
+    assert.equal(JSON.parse(custom.run("status").stdout).personal.local_match, true);
 
     for (const [sourceType, commit] of [["local", "0123456789abcdef0123456789abcdef01234567"], ["github", "not-a-commit"]]) {
       const invalid = new Fixture();
@@ -803,7 +825,7 @@ describe("workbench setup", () => {
       invalid.personalCommit(commit, sourceType);
       invalid.run("install");
       assert.equal(Object.hasOwn(invalid.stateJson(), "personal"), false);
-      assert.deepEqual(JSON.parse(invalid.status().stdout).personal, {
+      assert.deepEqual(JSON.parse(invalid.run("status").stdout).personal, {
         commit: null, manifest_sha256: null, local_match: null,
       });
     }
@@ -815,7 +837,7 @@ describe("workbench setup", () => {
     f.personalCommit();
     f.run("install");
     const original = f.stateJson().personal;
-    f.write(f.operatorConfig, JSON.stringify({ personalSkill: "second-profile" }));
+    f.write(f.userConfig, "version: 3\npersonal_skill: second-profile\n");
     f.write(path.join(f.home, ".agents/skills/second-profile/AGENTS.md"), "second\n");
     f.personalCommit();
     f.run("install");
@@ -847,7 +869,7 @@ describe("workbench setup", () => {
     fs.unlinkSync(f.operatorConfig);
     f.run("install");
     assert.equal(Object.hasOwn(f.stateJson(), "personal"), false);
-    assert.deepEqual(JSON.parse(f.status().stdout).personal, {
+    assert.deepEqual(JSON.parse(f.run("status").stdout).personal, {
       commit: null, manifest_sha256: null, local_match: null,
     });
 
@@ -867,7 +889,7 @@ describe("workbench setup", () => {
     }
     linked.run("install");
     assert.equal(Object.hasOwn(linked.stateJson(), "personal"), false);
-    assert.equal(JSON.parse(linked.status().stdout).personal.local_match, null);
+    assert.equal(JSON.parse(linked.run("status").stdout).personal.local_match, null);
   });
 
   test("removing the selected package clears previously applied provenance", () => {
@@ -901,7 +923,7 @@ describe("workbench setup", () => {
     assert.deepEqual(read(f.shared), shared);
   });
 
-  test("the selected home configures personal policy and losing it preserves the installed policy", () => {
+  test("the selected home configures personal policy and stale selectors do not restore it", () => {
     const f = new Fixture();
     f.installOrchestration();
     const personal = path.join(f.home, ".agents/skills/custom-profile");
@@ -913,17 +935,11 @@ describe("workbench setup", () => {
     assert.equal(bundle.base.defaults.timeout_s, 800);
     assert.deepEqual(bundle.personalPolicyPaths, ["workers.yml", "workers.d", "automations.yml", "automations.d"]
       .map((name) => path.join(personal, name)));
-    fs.unlinkSync(f.operatorConfig);
-    const before = f.snapshot();
-    for (const command of ["workers", "install", "update", "status"]) {
-      const result = f.run(command, [], false);
-      assert.match(result.stderr, /set personalSkill in operator.json/);
-      assert.ok(result.stderr.includes(f.operatorConfig));
-      if (command === "status") {
-        assert.match(JSON.parse(result.stdout).personal_package.error, /set personalSkill/);
-      }
-    }
-    assert.deepEqual(f.snapshot(), before);
+    f.write(f.userConfig, "version: 3\n");
+    f.run("install");
+    assert.notEqual(f.json(workers).base.defaults.timeout_s, 800);
+    assert.deepEqual(f.json(workers).personalPolicyPaths, []);
+    assert.equal(f.json(f.operatorConfig).personalSkill, "custom-profile");
   });
 
   test("refresh requires a selector on legacy installations with only automation policy", () => {
@@ -943,7 +959,7 @@ describe("workbench setup", () => {
 
     const before = f.snapshot();
     for (const command of ["workers", "install", "update", "status"]) {
-      assert.match(f.run(command, [], false).stderr, /set personalSkill in operator.json/);
+      assert.match(f.run(command, [], false).stderr, /set personal_skill/);
     }
     assert.deepEqual(f.snapshot(), before);
     f.write(f.operatorConfig, JSON.stringify({ personalSkill: "example-workbench" }));
@@ -1041,7 +1057,7 @@ describe("workbench setup", () => {
       const beforeReinstall = read(f.claude);
       assert.match(f.run("install").stdout, /no-op/);
       assert.deepEqual(read(f.claude), beforeReinstall);
-      f.status();
+      f.run("status");
       f.run("uninstall");
       assert.deepEqual(read(f.claude), original);
     });
@@ -1323,6 +1339,131 @@ describe("workbench setup", () => {
     assert.deepEqual(Object.keys(f.json(lockPath).skills).sort(), ["host-ops", "unrelated", "workbench-setup"]);
   });
 
+  test("install retires only verified public skill copies and is idempotent", () => {
+    const f = new Fixture();
+    f.nativeLock();
+    const content = "---\nname: retired\ndescription: fixture\n---\npristine\n";
+    const hash = crypto.createHash("sha256").update("SKILL.md\0" + Buffer.byteLength(content) + "\0" + content).digest("hex");
+    let script = fs.readFileSync(f.script, "utf8");
+    script = script.replace("24414d23c4dd200e8075a4dd3e7de42bdc68ccac82a3c4b46de8cb793eda1cec", hash);
+    script = script.replace("99d6b31441c6e25a1a3492674a78ced3ef1a49a1b184a79793a5d90c260e6588", hash);
+    fs.writeFileSync(f.script, script);
+
+    const lockPath = path.join(f.home, ".agents/.skill-lock.json");
+    const lock = f.json(lockPath);
+    for (const [name, source] of [["review-storybook", "onsager-ai/agent-workbench"],
+      ["app-build-publish", "onsager-ai/agent-workbench"], ["foreign-skill", "another/project"]]) {
+      lock.skills[name] = { source, sourceType: "github", skillPath: `skills/${name}/SKILL.md`, retained: "metadata" };
+    }
+    fs.writeFileSync(lockPath, JSON.stringify(lock));
+    const review = path.join(f.home, ".agents/skills/review-storybook");
+    const app = path.join(f.home, ".agents/skills/app-build-publish");
+    f.write(path.join(review, "SKILL.md"), content);
+    f.write(path.join(app, "SKILL.md"), content);
+    f.write(path.join(app, "user-notes.md"), "edited copy\n");
+    const foreign = path.join(f.home, ".agents/skills/foreign-skill");
+    f.write(path.join(foreign, "SKILL.md"), content);
+    const externalSkill = path.join(f.home, "external-skill-copy");
+    f.write(path.join(externalSkill, "SKILL.md"), content);
+    const codexSkills = path.join(f.home, ".codex/skills");
+    fs.mkdirSync(codexSkills, { recursive: true });
+    fs.symlinkSync(externalSkill, path.join(codexSkills, "app-build-publish"), windows ? "junction" : undefined);
+    const claudeSkills = path.join(f.home, ".claude/skills");
+    fs.mkdirSync(claudeSkills, { recursive: true });
+    fs.symlinkSync(review, path.join(claudeSkills, "review-storybook"), windows ? "junction" : undefined);
+
+    f.run("install");
+    assert.equal(fs.existsSync(review), false);
+    assert.equal(fs.existsSync(path.join(claudeSkills, "review-storybook")), false);
+    assert.equal(fs.existsSync(path.join(app, "SKILL.md")), true);
+    assert.equal(fs.existsSync(path.join(app, "user-notes.md")), true);
+    assert.equal(fs.lstatSync(path.join(codexSkills, "app-build-publish")).isSymbolicLink(), true);
+    assert.equal(fs.existsSync(path.join(externalSkill, "SKILL.md")), true);
+    assert.equal(fs.existsSync(path.join(foreign, "SKILL.md")), true);
+    let after = f.json(lockPath);
+    assert.equal(after.skills["review-storybook"], undefined);
+    assert.equal(after.skills["app-build-publish"].retained, "metadata");
+    assert.equal(after.skills["foreign-skill"].source, "another/project");
+    const snapshot = f.snapshot();
+    f.run("install");
+    assert.deepEqual(f.snapshot(), snapshot);
+  });
+
+  test("install retires a pristine released Storybook skill copy", () => {
+    const f = new Fixture();
+    f.nativeLock();
+    // Exact historical skill bytes from v0.2.73; public mainline history has one Storybook tree through #363.
+    const content = read(path.join(ROOT, "tests/fixtures/review-storybook-v0.2.73-SKILL.md"));
+    const lockPath = path.join(f.home, ".agents/.skill-lock.json");
+    const lock = f.json(lockPath);
+    lock.skills["review-storybook"] = { source: "onsager-ai/agent-workbench", sourceType: "github", skillPath: "skills/review-storybook/SKILL.md", ref: "723f20d967e234f43f2c446f00d2974cf18dbb0d" };
+    f.write(lockPath, JSON.stringify(lock));
+    const retired = path.join(f.home, ".agents/skills/review-storybook");
+    f.write(path.join(retired, "SKILL.md"), content);
+
+    f.run("install");
+    assert.equal(fs.existsSync(retired), false);
+    assert.equal(f.json(lockPath).skills["review-storybook"], undefined);
+  });
+
+  test("install preserves retired skill copies with line-ending edits or added empty directories", () => {
+    const f = new Fixture();
+    f.nativeLock();
+    const content = "---\nname: retired\ndescription: fixture\n---\npristine\n";
+    const hash = crypto.createHash("sha256").update("SKILL.md\0" + Buffer.byteLength(content) + "\0" + content).digest("hex");
+    let script = fs.readFileSync(f.script, "utf8");
+    script = script.replace("24414d23c4dd200e8075a4dd3e7de42bdc68ccac82a3c4b46de8cb793eda1cec", hash);
+    script = script.replace("99d6b31441c6e25a1a3492674a78ced3ef1a49a1b184a79793a5d90c260e6588", hash);
+    fs.writeFileSync(f.script, script);
+    const lockPath = path.join(f.home, ".agents/.skill-lock.json");
+    const lock = f.json(lockPath);
+    for (const name of ["review-storybook", "app-build-publish"]) {
+      lock.skills[name] = { source: "onsager-ai/agent-workbench", sourceType: "github", skillPath: `skills/${name}/SKILL.md` };
+    }
+    fs.writeFileSync(lockPath, JSON.stringify(lock));
+    const lineEdited = path.join(f.home, ".agents/skills/review-storybook");
+    const dirEdited = path.join(f.home, ".agents/skills/app-build-publish");
+    f.write(path.join(lineEdited, "SKILL.md"), content.replaceAll("\n", "\r\n"));
+    f.write(path.join(dirEdited, "SKILL.md"), content);
+    fs.mkdirSync(path.join(dirEdited, "user-empty-directory"));
+
+    f.run("install");
+    assert.equal(fs.existsSync(path.join(lineEdited, "SKILL.md")), true);
+    assert.equal(fs.existsSync(path.join(dirEdited, "SKILL.md")), true);
+    assert.equal(fs.existsSync(path.join(dirEdited, "user-empty-directory")), true);
+    assert.ok(f.json(lockPath).skills["review-storybook"]);
+    assert.ok(f.json(lockPath).skills["app-build-publish"]);
+  });
+
+  test("update retires pristine skills before Native Skills update and repeats safely", () => {
+    const f = new Fixture();
+    f.nativeLock();
+    f.run("install");
+    const content = "---\nname: retired\ndescription: fixture\n---\npristine\n";
+    const hash = crypto.createHash("sha256").update("SKILL.md\0" + Buffer.byteLength(content) + "\0" + content).digest("hex");
+    let script = fs.readFileSync(f.script, "utf8");
+    script = script.replace("24414d23c4dd200e8075a4dd3e7de42bdc68ccac82a3c4b46de8cb793eda1cec", hash);
+    fs.writeFileSync(f.script, script);
+    const lockPath = path.join(f.home, ".agents/.skill-lock.json");
+    const lock = f.json(lockPath);
+    lock.skills["review-storybook"] = { source: "onsager-ai/agent-workbench", sourceType: "github", skillPath: "skills/review-storybook/SKILL.md" };
+    f.write(lockPath, JSON.stringify(lock));
+    const retired = path.join(f.home, ".agents/skills/review-storybook");
+    f.write(path.join(retired, "SKILL.md"), content);
+    const log = path.join(f.temporary, "skills-update.json");
+    const commandFile = path.join(f.temporary, "fake-skills.mjs");
+    fs.writeFileSync(commandFile, `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)));\n`);
+    const command = [process.execPath, commandFile].map(shellQuote).join(" ");
+
+    f.run("update", ["--skills-cmd", command]);
+    assert.equal(fs.existsSync(retired), false);
+    assert.equal(f.json(lockPath).skills["review-storybook"], undefined);
+    assert.deepEqual(f.json(log), ["update", "host-ops", "workbench-setup", "-g", "-y"]);
+    const snapshot = f.snapshot();
+    f.run("update", ["--skills-cmd", command]);
+    assert.deepEqual(f.snapshot(), snapshot);
+  });
+
   test("version matches the package release", () => {
     const f = new Fixture();
     const release = JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "../package.json"), "utf8")).version;
@@ -1332,13 +1473,12 @@ describe("workbench setup", () => {
 
   test("status reports the installed and available releases separately from state versions", () => {
     const f = new Fixture();
-    f.installOrchestration();
     f.run("install");
     const release = f.run("version").stdout.trim();
     const { release: installedRelease, ...legacyState } = f.stateJson();
     assert.equal(installedRelease, release);
     const statePath = path.join(f.state, "state.json");
-    const status = () => JSON.parse(f.status().stdout);
+    const status = () => JSON.parse(f.run("status").stdout);
     const fresh = status();
     assert.equal(fresh.installed_version, "1");
     assert.equal(fresh.available_version, "1");
@@ -1355,21 +1495,13 @@ describe("workbench setup", () => {
     assert.equal(status().installed_release, release);
   });
 
-  test("ordinary install stays independent of orchestration roster commands", () => {
+  test("ordinary setup and status work without the optional roster skill", () => {
     const f = new Fixture();
-    assert.equal(fs.existsSync(path.join(f.home, ".agents/skills/orchestrate-harnesses")), false);
-    assert.equal(f.run("install").status, 0);
-    assert.equal(fs.existsSync(path.join(f.home, ".agents/skills/orchestrate-harnesses")), false);
-    const text = spawnSync(process.execPath, [f.script, "--home", f.home, "status"], { encoding: "utf8", env: process.env });
-    assert.equal(text.status, 0, text.stderr);
-    assert.match(text.stdout, /optional  roster: orchestration not installed/);
-    const json = f.run("status", ["--json"]);
-    assert.equal(json.status, 0, json.stderr);
-    assert.deepEqual(JSON.parse(json.stdout).roster, { state: "unavailable", diagnostic: "orchestration not installed" });
+    f.run("install");
+    assert.equal(exists(path.join(f.home, ".agents/skills/orchestrate-harnesses")), false);
+    assert.deepEqual(JSON.parse(f.run("status").stdout).roster, { state: "unavailable", diagnostic: "orchestration not installed" });
     for (const [command, args] of [["sync", []], ["mode", ["legacy"]]]) {
-      const result = f.run(command, args, false);
-      assert.notEqual(result.status, 0);
-      assert.match(result.stderr, /orchestrate-harnesses is not installed/);
+      assert.match(f.run(command, args, false).stderr, /orchestrate-harnesses is not installed/);
     }
   });
 
@@ -1400,10 +1532,10 @@ describe("workbench setup", () => {
     assert.deepEqual(Object.keys(JSON.parse(machine.stdout)).sort(), [
       "agents", "available_release", "available_template_hash", "available_version", "claude", "codex",
       "codex_hooks", "codex_trust", "hooks", "installed_release", "installed_template_hash", "installed_version",
-      "identity_mode", "identity_mode_state", "launcher", "native_settings", "personal", "personal_package", "roster_root",
-      "policy_rules_commit", "policy_rules_drift", "private_bytes", "resolved_workers", "roster",
-      "roster_enrolment_warning", "roster_last_attempt_at", "roster_last_failure", "roster_last_success_at",
-      "roster_shadow", "roster_stale", "shared",
+      "identity_mode", "identity_mode_state", "launcher", "native_settings", "personal", "personal_package",
+      "policy_rule_dependency_warnings", "policy_rules_commit", "policy_rules_drift", "private_bytes", "resolved_workers",
+      "roster", "roster_enrolment_warning", "roster_last_attempt_at", "roster_last_failure", "roster_last_success_at",
+      "roster_root", "roster_shadow", "roster_stale", "shared",
       ...(windows ? ["codex_instructions"] : []),
     ].sort());
     assert.ok(!fs.existsSync(marker), "JSON status does not make a network lookup");
@@ -1423,7 +1555,6 @@ describe("workbench setup", () => {
 
   test("template update preserves private positions and bytes", () => {
     const f = new Fixture();
-    f.installOrchestration();
     f.run("install");
     fs.writeFileSync(f.shared, cat(Buffer.from([0x70, 0x80]), read(f.shared), "suffix"));
     f.write(path.join(f.skill, "assets/AGENTS.md"), "updated public\n");
@@ -1438,7 +1569,6 @@ describe("workbench setup", () => {
 
   test("CRLF-managed delimiters leave private line endings and bytes intact", () => {
     const f = new Fixture();
-    f.installOrchestration();
     f.run("install");
     const stateFile = path.join(f.state, "state.json");
     const state = f.stateJson();
@@ -1448,7 +1578,7 @@ describe("workbench setup", () => {
     state.block_hash = hex(state.block_text);
     f.write(stateFile, JSON.stringify(state));
     f.write(f.shared, cat(prefix, state.block_text, suffix));
-    assert.equal(JSON.parse(f.status().stdout).private_bytes, prefix.length + suffix.length);
+    assert.equal(JSON.parse(f.run("status").stdout).private_bytes, prefix.length + suffix.length);
     f.run("install");
     f.run("uninstall");
     assert.deepEqual(read(f.shared), cat(prefix, suffix));
@@ -1457,7 +1587,6 @@ describe("workbench setup", () => {
 
   test("Windows refreshes a managed Codex copy and refuses to reimport it after an edited copy is retained", { skip: !windows }, () => {
     const f = new Fixture();
-    f.installOrchestration();
     f.run("install");
     assert.equal(f.stateJson().codex_hash, hex(read(f.codex)));
     fs.unlinkSync(f.codex);
@@ -1608,7 +1737,7 @@ describe("workbench setup", () => {
     const state = f.json(statePath);
     state.launcher_hash = hex(old);
     fs.writeFileSync(statePath, JSON.stringify(state, null, 2));
-    f.status();
+    f.run("status");
     assert.match(f.run("install").stdout, /^installed/);
     assert.match(read(f.launcher).toString(), /^#!\/bin\/sh\n/);
     assert.notEqual(f.stateJson().launcher_hash, hex(old));
@@ -1635,8 +1764,8 @@ describe("workbench setup", () => {
     assert.equal(workers.defaults.timeout_s, 900);
     assert.equal(workers.defaults.effort, "high");
     f.run("install");
-    assert.deepEqual(JSON.parse(f.status().stdout).personal_package, { present: true, applied_files: ["workers.yml"] });
-    fs.unlinkSync(f.overridePath);
+    assert.deepEqual(JSON.parse(f.run("status").stdout).personal_package, { present: true, applied_files: ["workers.yml"] });
+    f.write(f.userConfig, "version: 3\npersonal_skill: example-workbench\n");
     assert.equal(JSON.parse(f.run("workers").stdout).defaults.timeout_s, 800);
     f.write(personal, "defaults: {unknown: true}\n");
     const before = f.snapshot();
@@ -1680,7 +1809,7 @@ describe("workbench setup", () => {
       assert.deepEqual(effective.policy[key], entries);
       assert.deepEqual(f.json(installed).base.policy[key], entries);
     }
-    assert.deepEqual(JSON.parse(f.status().stdout).personal_package.applied_files,
+    assert.deepEqual(JSON.parse(f.run("status").stdout).personal_package.applied_files,
       ["workers.yml", "workers.d/a.yml", "workers.d/z.yml"]);
 
     fs.unlinkSync(first);
@@ -1694,7 +1823,7 @@ describe("workbench setup", () => {
     assert.deepEqual(JSON.parse(f.run("workers").stdout).policy.schedules, a.schedules);
     fs.unlinkSync(personal);
     assert.deepEqual(JSON.parse(f.run("workers").stdout).policy.manager_threads, a.manager_threads);
-    f.write(f.overridePath, JSON.stringify({ policy: { manager_threads: [] } }));
+    f.write(f.userConfig, JSON.stringify({ personal_skill: "example-workbench", policy: { manager_threads: [] } }));
     assert.deepEqual(JSON.parse(f.run("workers").stdout).policy.manager_threads, []);
   });
 
@@ -1710,6 +1839,7 @@ describe("workbench setup", () => {
       [{ policy: { manager_models: [] } }, /unknown keys.*manager_models/],
       [{ policy: { chief_pm: {} } }, /unknown keys.*chief_pm/],
       [{ policy: { inbox_intake: false } }, /unknown keys.*inbox_intake/],
+      [{ policy: { manager_result_checkpoint: "ostrom" } }, /unknown keys.*manager_result_checkpoint/],
       [{ policy: { max_auto_rework: 1 } }, /unknown keys.*max_auto_rework/],
       [{ policy: { manager_threads: "example-thread" } }, /manager_threads must be a list/],
       [{ policy: { manager_model_pairs: [{}] } }, /must contain nonblank thread and model IDs/],
@@ -1743,7 +1873,64 @@ describe("workbench setup", () => {
     assert.throws(() => load({ policy: { chief_pm: chief, inbox_intake: { coordinator: chief } } }), /distinct/);
     assert.throws(() => load({ policy: { inbox_intake: true } }), /inbox_intake.*mapping/);
     assert.throws(() => load({ policy: { inbox_intake: { coordinator: { ...intake.coordinator, thread: "two words" } } } }), /exact nonblank/);
+    assert.throws(() => load({ policy: { inbox_intake: { coordinator: { ...intake.coordinator, thread: "-flag" } } } }), /exact nonblank/);
     assert.throws(() => load({ profiles: { example: { policy: { inbox_intake: false } } } }), /belongs in the base policy/);
+    const routing = { chief: { allowed_senders: [intake.coordinator] }, failover: { audit: true } };
+    assert.deepEqual(load({ policy: { chief_pm: chief }, routing }).base.routing, routing);
+    assert.deepEqual(load({ routing: { chief: ["haiku"] } }).base.routing.chief, ["haiku"]);
+    assert.throws(() => load({ routing }), /routing.chief requires policy.chief_pm/);
+    assert.throws(() => load({ profiles: { example: { routing } } }), /belongs in base routing/);
+    for (const allowed_senders of [[intake.coordinator, intake.coordinator], [{ ...intake.coordinator, thread: "a b" }],
+      [{ ...intake.coordinator, thread: "a".repeat(257) }],
+      Array.from({ length: 33 }, (_, index) => ({ environment: "env", thread: `caller-${index}` }))]) {
+      assert.throws(() => load({ policy: { chief_pm: chief }, routing: { chief: { allowed_senders } } }), /allowed_senders/);
+    }
+    assert.throws(() => load({ policy: { chief_pm: chief }, routing: { ...routing, failover: { audit: "true" } } }), /failover.audit/);
+  });
+
+  test("install and status report missing tools for configured inbox rules", () => {
+    const f = new Fixture();
+    const noTool = path.join(f.temporary, "no-tool");
+    const withTool = path.join(f.temporary, "with-tool");
+    fs.mkdirSync(noTool);
+    fs.mkdirSync(withTool);
+    fs.writeFileSync(path.join(withTool, windows ? "ostrom.cmd" : "ostrom"), "", { mode: 0o700 });
+    const env = { PATH: noTool, PATHEXT: ".CMD" };
+    const status = (environment = env) => JSON.parse(f.run("status", [], true, environment).stdout);
+    const install = (environment = env) => f.run("install", [], true, environment);
+    assert.doesNotMatch(install().stderr, /ostrom/i);
+    assert.deepEqual(status().policy_rule_dependency_warnings, []);
+
+    f.installOrchestration();
+    const configure = (config) => f.write(f.userConfig, JSON.stringify(config));
+    configure({ policy: { manager_result_checkpoint: true } });
+    assert.throws(() => new Setup(f.home).workersBundle(), /manager_result_checkpoint must be false or ostrom/);
+    configure({ profiles: { example: { policy: { manager_result_checkpoint: "ostrom" } } } });
+    assert.throws(() => new Setup(f.home).workersBundle(), /manager_result_checkpoint belongs in the base policy/);
+
+    const chief = { environment: "example-env", thread: "example-chief" };
+    const intake = { coordinator: { environment: "example-env", thread: "example-coordinator" } };
+    const warning = (rule) => ({ action: "inbox.send", rule: `policy.${rule}`, tool: "ostrom" });
+    configure({ policy: { chief_pm: chief, manager_result_checkpoint: false } });
+    assert.doesNotMatch(install().stderr, /ostrom/i);
+    assert.deepEqual(status().policy_rule_dependency_warnings, []);
+
+    configure({ policy: { chief_pm: chief, inbox_intake: intake } });
+    assert.match(install().stderr, /inbox\.send \(policy\.inbox_intake\) references ostrom/);
+    assert.deepEqual(status().policy_rule_dependency_warnings, [warning("inbox_intake")]);
+
+    configure({ policy: { chief_pm: chief, manager_result_checkpoint: "ostrom" } });
+    assert.match(install().stderr, /inbox\.send \(policy\.manager_result_checkpoint\) references ostrom/);
+    assert.deepEqual(status().policy_rule_dependency_warnings, [warning("manager_result_checkpoint")]);
+    const humanStatus = spawnSync(process.execPath, [f.script, "--home", f.home, "status"], {
+      encoding: "utf8", env: { ...process.env, XDG_CONFIG_HOME: "", ...env },
+    });
+    assert.equal(humanStatus.status, 0, humanStatus.stdout + humanStatus.stderr);
+    assert.match(humanStatus.stdout, /warning +Policy rule dependency: inbox\.send \(policy\.manager_result_checkpoint\) references ostrom/);
+
+    const withOstrom = { ...env, PATH: withTool };
+    assert.doesNotMatch(install(withOstrom).stderr, /ostrom/i);
+    assert.deepEqual(status(withOstrom).policy_rule_dependency_warnings, []);
   });
 
   test("install compiles the distributed base rules and reports unavailable release provenance", () => {
@@ -1760,7 +1947,7 @@ describe("workbench setup", () => {
       decide: "ask", reason: "Confirm a Worker schedule change.",
     };
     const setRules = (rules) => f.write(setup.models, base.replace(/^policy:$/m, `policy:\n  rules: ${JSON.stringify(rules)}`));
-    const status = () => JSON.parse(f.status().stdout);
+    const status = () => JSON.parse(f.run("status").stdout);
 
     f.run("install");
     assert.equal(f.json(workers).base.policy.rules, undefined);
@@ -1895,17 +2082,20 @@ process.exitCode = ${exit};
     assert.deepEqual(status(), [firstCommit, "match"]);
   });
 
-  test("policy rules cannot be supplied by Worker overlays, fragments, or profiles", () => {
+  test("policy rules cannot be supplied by a personal skill, fragments, or profiles", () => {
     const f = new Fixture();
     f.installOrchestration();
     const personal = f.personalFile("workers.yml");
     const setup = new Setup(f.home);
     const config = JSON.stringify({ policy: { rules: [] } });
-    for (const file of [f.overridePath, personal, f.personalFile("workers.d/rules.yml")]) {
+    for (const file of [personal, f.personalFile("workers.d/rules.yml")]) {
       f.write(file, config);
       assert.throws(() => setup.workersBundle(), /policy\.rules belongs in the distributed base|unknown keys in fragment policy: rules/);
       fs.unlinkSync(file);
     }
+    f.write(f.overridePath, JSON.stringify({ profiles: { codex: { policy: { rules: [] } } } }));
+    assert.throws(() => setup.workersBundle(), /policy\.rules belongs in the distributed base/);
+    fs.unlinkSync(f.overridePath);
     const base = fs.readFileSync(setup.models, "utf8");
     f.write(setup.models, base.replace(/^profiles:$/m, "profiles:\n  example: {policy: {rules: []}}"));
     assert.throws(() => setup.workersBundle(), /policy\.rules belongs in the distributed base/);
@@ -1995,7 +2185,7 @@ process.exitCode = ${exit};
     f.installOrchestration();
     const fragment = f.personalFile("workers.d/example.yml");
     const config = (thread) => JSON.stringify({ policy: { manager_threads: [thread] } });
-    const status = () => JSON.parse(f.status().stdout).resolved_workers;
+    const status = () => JSON.parse(f.run("status").stdout).resolved_workers;
     f.run("install");
     assert.equal(status(), "applied");
     for (const change of [
@@ -2016,17 +2206,84 @@ process.exitCode = ${exit};
     }
   });
 
+  test("status uses the same local exception states and ordering in text and JSON", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const stateRoot = path.join(f.temporary, "exception-state");
+    const stateEnv = { AGENT_WORKBENCH_STATE_HOME: stateRoot };
+    const json = (state = stateEnv) => JSON.parse(f.run("status", [], true, state).stdout);
+    const human = () => {
+      const result = spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status"], {
+        encoding: "utf8", env: { ...process.env, XDG_CONFIG_HOME: "", ...stateEnv },
+      });
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      return result.stdout;
+    };
+    assert.equal(Object.hasOwn(json(), "policy_exceptions"), false);
+    assert.doesNotMatch(human(), /Policy exception/);
+
+    const expires_at = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    const common = { rule: "chief-inbox", host: os.hostname(), uses: 1, expires_at,
+      approval: "https://github.com/example/project/pull/42#pullrequestreview-123" };
+    const exceptions = [
+      { ...common, id: "active" },
+      { ...common, id: "exhausted" },
+      { ...common, id: "host-scope", host: "other-host.invalid", thread: "mcp:launch:example" },
+      { ...common, id: "thread-scope", thread: "mcp:launch:example" },
+      { ...common, id: "expired", host: "other-host.invalid", expires_at: "2020-01-01T00:00:00Z" },
+      { ...common, id: "broken-claims", expires_at: "2020-01-01T00:00:00Z" },
+      { ...common, id: "bad-uses", uses: 0 },
+    ];
+    const file = path.join(path.dirname(f.overridePath), "exceptions.yml");
+    f.write(file, JSON.stringify({ version: 1, exceptions }));
+    const claims = path.join(stateRoot, "agent-workbench", "exception-claims", "v1");
+    fs.mkdirSync(path.join(claims, "exhausted", "1"), { recursive: true });
+    f.write(path.join(claims, "broken-claims"), "");
+    const expected = [
+      ["broken-claims", "invalid"], ["bad-uses", "invalid"], ["expired", "expired"],
+      ["host-scope", "scope-mismatched"], ["thread-scope", "scope-mismatched"],
+      ["exhausted", "exhausted"], ["active", "active"],
+    ];
+    const rows = json().policy_exceptions;
+    assert.deepEqual(rows.map(({ id, status }) => [id, status]), expected);
+    assert.equal(rows.find(({ id }) => id === "host-scope").reason, undefined);
+    assert.equal(rows.find(({ id }) => id === "thread-scope").reason, "no thread context");
+    assert.equal(rows.at(-2).remaining_uses, 0);
+    assert.equal(rows.at(-1).remaining_uses, 1);
+    const text = human();
+    assert.deepEqual([...text.matchAll(/^Policy exception ([a-z-]+): ([a-z-]+)/gm)].map(([, id, status]) => [id, status]), expected);
+    assert.match(text, /^Policy exception thread-scope: scope-mismatched \(no thread context\)/m);
+    assert.doesNotMatch(text, /^Policy exception host-scope:.*\(no thread context\)/m);
+    assert.doesNotMatch(text, /pullrequestreview/);
+    assert.equal(fs.readFileSync(file, "utf8"), JSON.stringify({ version: 1, exceptions }));
+    assert.deepEqual(fs.readdirSync(path.join(claims, "exhausted")), ["1"]);
+
+    f.write(f.overridePath, JSON.stringify({ policy: { manager_threads: ["example-pending"] } }));
+    const pending = json();
+    assert.equal(pending.resolved_workers, "outdated (run awb install to regenerate)");
+    assert.deepEqual(pending.policy_exceptions, rows);
+
+    assert.deepEqual(json({ AGENT_WORKBENCH_STATE_HOME: "relative-awb-state", XDG_STATE_HOME: stateRoot }).policy_exceptions, rows);
+    const defaultClaim = path.join(f.home, ".local", "state", "agent-workbench", "exception-claims", "v1", "active", "1");
+    fs.mkdirSync(defaultClaim, { recursive: true });
+    const fallback = json({ AGENT_WORKBENCH_STATE_HOME: "relative-awb-state", XDG_STATE_HOME: "relative-state" });
+    assert.equal(fallback.policy_exceptions.find(({ id }) => id === "active").status, "exhausted");
+  });
+
   test("human status totals past-day denials and shows breakdown only when verbose", () => {
     const f = new Fixture();
     f.run("install");
-    f.installOrchestration();
     const now = Date.now();
     const stateRoot = path.join(f.temporary, "state-root");
     const directory = path.join(stateRoot, "agent-workbench", "denials");
     const entries = [
       { time: new Date(now - 23 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "protect-main", lane: "lane-one", reason: "private reason", transcript: "private transcript" },
-      { time: new Date(now - 2 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "protect-main", lane: "lane-two" },
+      { time: new Date(now - 2 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "protect-main", lane: "lane-two", call_id: "call_example", awb_version: "1.2.3" },
       { time: new Date(now - 60 * 60 * 1000).toISOString(), host: "claude", rule: "protect-main", config: "private config" },
+      { time: new Date(now - 60 * 1000).toISOString(), host: "codex", rule: "waived-rule", decision: "exception-used", origin: "user", scope: "host" },
+      { time: new Date(now - 60 * 1000).toISOString(), host: "codex", rule: "observed-rule", decision: "would-deny", origin: "repository", scope: "repository" },
+      { time: new Date(now - 60 * 1000).toISOString(), host: "codex", decision: "repository-warning", scope: "repository", warning: "legacy path" },
       { time: new Date(now - 25 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "too-old" },
       { time: new Date(now + 60 * 1000).toISOString(), host: "codex", rule: "future" },
     ];
@@ -2049,7 +2306,7 @@ process.exitCode = ${exit};
     assert.match(verbose.stdout, /lane lane-one: 1 denial/);
     assert.match(verbose.stdout, /lane lane-two: 1 denial/);
     assert.match(verbose.stdout, /unlabeled lane: 1 denial/);
-    assert.doesNotMatch(verbose.stdout, /too-old|future|private reason|private transcript|private config/);
+    assert.doesNotMatch(verbose.stdout, /too-old|future|waived-rule|observed-rule|private reason|private transcript|private config|call_example|1\.2\.3/);
     const json = JSON.parse(f.run("status", [], true, { AGENT_WORKBENCH_STATE_HOME: stateRoot }).stdout);
     assert.equal(Object.hasOwn(json, "recent_denials"), false);
   });
@@ -2057,7 +2314,6 @@ process.exitCode = ${exit};
   test("status distinguishes missing, malformed, and unreadable denial logs", () => {
     const f = new Fixture();
     f.run("install");
-    f.installOrchestration();
     const stateRoot = path.join(f.temporary, "state-root");
     const env = { ...process.env, XDG_CONFIG_HOME: "", AGENT_WORKBENCH_STATE_HOME: stateRoot };
     const status = () => spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status"], { encoding: "utf8", env });
@@ -2087,7 +2343,6 @@ process.exitCode = ${exit};
   test("status tail-reads oversized daily logs and skips symlinked logs", (t) => {
     const f = new Fixture();
     f.run("install");
-    f.installOrchestration();
     const stateRoot = path.join(f.temporary, "state-root");
     const directory = path.join(stateRoot, "agent-workbench", "denials");
     const today = new Date().toISOString().slice(0, 10);
@@ -2173,7 +2428,7 @@ process.exitCode = ${exit};
     }
     assert.ok(text.endsWith(worker));
     assert.deepEqual(Object.keys(f.stateJson().agents).sort(), generated);
-    assert.ok("haiku" in JSON.parse(f.status().stdout).agents);
+    assert.ok("haiku" in JSON.parse(f.run("status").stdout).agents);
     assert.match(f.run("install").stdout, /no-op/);
   });
 
@@ -2285,7 +2540,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     const f = new Fixture();
     const snippet = read(path.join(ROOT, "tests/fixtures/neutral-workers.yml")).toString("utf8");
     f.installOrchestration();
-    f.write(f.overridePath, snippet);
+    f.write(f.userConfig, snippet);
     f.run("install");
     const workers = JSON.parse(f.run("workers").stdout);
     assert.equal(workers.profile, "neutral");
@@ -2297,7 +2552,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     const { warnings } = inspectCatalog(f, { stdout: ["haiku", "sonnet", "opus"]
       .map((alias) => `auto/claude-${alias}-5-5  Claude ${alias}  low/medium`).join("\n") });
     assert.equal(warnings, "");
-    f.write(f.overridePath, snippet
+    f.write(f.userConfig, snippet
       .replace("    ladder:", "      standard-backup: {harness: claude, model: gateway/fallback}\n    ladder:")
       .replace("tiers: [standard]", "tiers: [standard, standard-backup]"));
     f.run("install");
@@ -2324,14 +2579,14 @@ process.stdout.write(${JSON.stringify(stdout)});
     const f = new Fixture();
     f.installOrchestration();
     const manager_models = ["example/manager-model"];
-    const configure = (value) => f.write(f.overridePath, JSON.stringify({ policy: { manager_models: value } }));
+    const configure = (value) => f.write(f.userConfig, JSON.stringify({ policy: { manager_models: value } }));
     configure(manager_models);
     f.run("install");
     const installed = () => f.json(path.join(f.state, "workers.json"));
     assert.deepEqual(installed().base.policy.manager_models, manager_models);
     assert.deepEqual(installed().profiles.codex.policy.manager_models, manager_models);
 
-    f.write(f.overridePath, JSON.stringify({
+    f.write(f.userConfig, JSON.stringify({
       policy: { manager_models }, profiles: { codex: { policy: { manager_models: [] } } },
     }));
     f.run("install");
@@ -2348,7 +2603,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     const f = new Fixture();
     f.installOrchestration();
     const manager_threads = ["example-t3-thread"];
-    const configure = (value) => f.write(f.overridePath, JSON.stringify({ policy: { manager_threads: value } }));
+    const configure = (value) => f.write(f.userConfig, JSON.stringify({ policy: { manager_threads: value } }));
     configure(manager_threads);
     f.run("install");
     const installed = () => f.json(path.join(f.state, "workers.json"));
@@ -2369,7 +2624,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(installed().base.policy.observer_threads, []);
     assert.deepEqual(installed().profiles.codex.policy.observer_threads, []);
 
-    const configure = (value, profiles) => f.write(f.overridePath, JSON.stringify({ policy: { observer_threads: value }, profiles }));
+    const configure = (value, profiles) => f.write(f.userConfig, JSON.stringify({ policy: { observer_threads: value }, profiles }));
     const threads = ["example-observer-thread"];
     configure(threads);
     f.run("install");
@@ -2390,7 +2645,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     const f = new Fixture();
     f.installOrchestration();
     const pair = { thread: "example-thread", model: "example/trial-model" };
-    const configure = (value, profiles) => f.write(f.overridePath, JSON.stringify({
+    const configure = (value, profiles) => f.write(f.userConfig, JSON.stringify({
       policy: { manager_model_pairs: value }, profiles,
     }));
     configure([pair]);
@@ -2418,7 +2673,7 @@ process.stdout.write(${JSON.stringify(stdout)});
       id: "example-once", host: "example-host", parent_thread: "example-manager", cwd: "/tmp",
       argv: ["/usr/bin/true"], cpu_quota_percent: 25, timeout_s: 60, expires_at: "2999-12-01T00:00:00Z",
     };
-    const configure = (config) => f.write(f.overridePath, JSON.stringify(config));
+    const configure = (config) => f.write(f.userConfig, JSON.stringify(config));
     configure({ policy: { one_shot_jobs: [job] } });
     f.run("install");
     const installed = f.json(path.join(f.state, "workers.json"));
@@ -2448,8 +2703,8 @@ process.stdout.write(${JSON.stringify(stdout)});
   test("only valid T3 schedule entries are accepted by the installer", () => {
     const f = new Fixture();
     f.installOrchestration();
-    const setup = new Setup(f.home);
-    assert.equal(setup.workersBundle().base.policy.schedules, undefined);
+    const bundle = () => new Setup(f.home).workersBundle();
+    assert.equal(bundle().base.policy.schedules, undefined);
 
     const interval = { name: "Hourly check", thread: "thread-1", schedule: { type: "interval", everyMs: 60000 } };
     const fixed = { name: "Daily check", thread: "thread-2",
@@ -2461,7 +2716,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     const onceWithOffset = { ...once, name: "Leap-day check",
       schedule: { ...once.schedule, runAt: "2028-02-29T09:00:00.123+05:30" } };
     const schedules = [interval, { ...fixed, fresh_session: false }, daily, once, onceWithOffset];
-    const configure = (value) => f.write(f.overridePath, JSON.stringify({ policy: { schedules: value } }));
+    const configure = (value) => f.write(f.userConfig, JSON.stringify({ policy: { schedules: value } }));
     configure(schedules);
     f.run("install");
     assert.deepEqual(f.json(path.join(f.state, "workers.json")).profiles.codex.policy.schedules, schedules);
@@ -2469,34 +2724,45 @@ process.stdout.write(${JSON.stringify(stdout)});
     for (const value of [null, {}, [null], [{ ...interval, name: " " }], [{ ...interval, thread: 42 }],
       [{ ...interval, extra: true }], [{ name: "check", thread: "thread-1" }]]) {
       configure(value);
-      assert.throws(() => setup.workersBundle(), /policy\.schedules/, JSON.stringify(value));
+      assert.throws(() => bundle(), /policy\.schedules/, JSON.stringify(value));
     }
     for (const schedule of [
-      { type: "interval" }, { type: "interval", everyMs: 59999 }, { type: "interval", everyMs: 60000.5 },
+      { type: "interval" }, { type: "interval", everyMs: 59999 },
       { type: "interval", everyMs: "60000" }, { ...interval.schedule, timeOfDay: "09:00" },
       { type: "fixed_time" }, { ...fixed.schedule, timeOfDay: "24:00" },
       { ...fixed.schedule, weekdays: [7] }, { ...fixed.schedule, weekdays: "weekdays" },
       { type: "webhook" }, { ...once.schedule, everyMs: 60000 },
     ]) {
       configure([{ ...interval, schedule }]);
-      assert.throws(() => setup.workersBundle(), /policy\.schedules|everyMs/, JSON.stringify(schedule));
+      assert.throws(() => bundle(), /policy\.schedules|everyMs/, JSON.stringify(schedule));
+    }
+    for (const everyMs of ["60000.5", "60000.0"]) {
+      f.write(f.userConfig, `policy:
+  schedules:
+    - name: Hourly check
+      thread: thread-1
+      schedule:
+        type: interval
+        everyMs: ${everyMs}
+`);
+      assert.throws(() => bundle(), /everyMs must be an integer/, everyMs);
     }
     for (const runAt of [undefined, 42, "", "not a date", "2027-01-15", "2027-01-15T09:00:00",
       "2027-02-29T09:00:00Z", "2027-01-15T24:00:00Z", "2027-01-15T09:00:00+24:00", "2027-01-15T09:00:00Z\n"]) {
       configure([{ ...once, schedule: { ...once.schedule, runAt } }]);
-      assert.throws(() => setup.workersBundle(), /schedule\.runAt must be an ISO 8601 timestamp/, JSON.stringify(runAt));
+      assert.throws(() => bundle(), /schedule\.runAt must be an ISO 8601 timestamp/, JSON.stringify(runAt));
     }
     for (const task_id of [null, 42, "", " "]) {
       configure([{ ...interval, task_id }]);
-      assert.throws(() => setup.workersBundle(), /task_id must be a nonblank string/);
+      assert.throws(() => bundle(), /task_id must be a nonblank string/);
     }
     for (const fresh_session of [null, 1, "true"]) {
       configure([{ ...interval, fresh_session }]);
-      assert.throws(() => setup.workersBundle(), /fresh_session must be a boolean/);
+      assert.throws(() => bundle(), /fresh_session must be a boolean/);
     }
     // Keep the YAML literal intact; a JavaScript numeric literal rounds before serialization.
-    f.write(f.overridePath, JSON.stringify({ policy: { schedules: [interval] } }).replace("60000", "9007199254740993"));
-    assert.throws(() => setup.workersBundle(), /everyMs must be a safe integer/);
+    f.write(f.userConfig, JSON.stringify({ policy: { schedules: [interval] } }).replace("60000", "9007199254740993"));
+    assert.throws(() => bundle(), /everyMs must be a safe integer/);
   });
 
   test("no agents without orchestration skill", () => {
@@ -2508,17 +2774,18 @@ process.stdout.write(${JSON.stringify(stdout)});
 
   test("codex profile routes only with override", () => {
     const f = new Fixture();
-    f.installOrchestration({ profile: "codex" });
+    f.installOrchestration();
+    f.write(f.userConfig, "profile: codex\n");
     f.run("install");
     const names = () => fs.readdirSync(path.dirname(f.agent("x"))).map((name) => path.basename(name, ".md")).sort();
     assert.deepEqual(names(), ["haiku", "haiku-review", "opus", "sonnet", "sonnet-review"]);
     const route = "gateway/gpt-6-luna";
-    f.write(f.overridePath, JSON.stringify({ profile: "codex", profiles: { codex: { tiers: { luna: { claude_route: route } } } } }));
+    f.write(f.userConfig, JSON.stringify({ profile: "codex", profiles: { codex: { tiers: { luna: { claude_route: route } } } } }));
     f.run("install");
     const text = fs.readFileSync(f.agent("luna"), "utf8");
     assert.ok(text.includes(`model: "${route}"\neffort: "medium"\n`));
     assert.ok(text.includes("gpt-6-luna via configured gateway"));
-    f.write(f.overridePath, JSON.stringify({ profile: "codex" }));
+    f.write(f.userConfig, JSON.stringify({ profile: "codex" }));
     f.run("install");
     assert.ok(!exists(f.agent("luna")));
     assert.ok(exists(f.agent("opus")));
@@ -2592,7 +2859,7 @@ process.stdout.write(${JSON.stringify(stdout)});
       ...settings.hooks.PostToolUse.map((entry) => ({ ...entry, key: `PostToolUse:${entry.matcher}` })),
       { ...stopEntry, key: "Stop" },
     ]);
-    assert.deepEqual(JSON.parse(f.status().stdout).hooks, {
+    assert.deepEqual(JSON.parse(f.run("status").stdout).hooks, {
       ".*": "applied", UserPromptSubmit: "applied",
       "PostToolUse:Agent|Task": "applied",
       "PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$": "applied", Stop: "applied",
@@ -2600,7 +2867,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     const postEntries = settings.hooks.PostToolUse;
     settings.hooks.PostToolUse = [];
     fs.writeFileSync(settingsPath, JSON.stringify(settings));
-    const missing = JSON.parse(f.status().stdout).hooks;
+    const missing = JSON.parse(f.run("status").stdout).hooks;
     assert.equal(missing["PostToolUse:Agent|Task"], "missing");
     assert.equal(missing["PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$"], "missing");
     f.run("install");
@@ -2633,7 +2900,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     for (const split of [false, true]) {
       f.write(statePath, JSON.stringify({ ...fresh, hooks: older, ...(split ? { post_hooks: [post] } : {}) }));
       f.write(settingsPath, JSON.stringify({ ...settings, hooks: split ? splitSettings : olderSettings }));
-      const status = JSON.parse(f.status().stdout).hooks;
+      const status = JSON.parse(f.run("status").stdout).hooks;
       assert.equal(status[".*"], "applied");
       assert.equal(status.Stop, "applied");
       assert.equal(status["PostToolUse:Agent|Task"], split ? "applied" : undefined);
@@ -2667,7 +2934,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     edited.hooks[0].command = "edited-hook";
     settings.hooks.PreToolUse[0] = edited;
     fs.writeFileSync(settingsPath, JSON.stringify(settings));
-    assert.deepEqual(JSON.parse(f.status().stdout).hooks, {
+    assert.deepEqual(JSON.parse(f.run("status").stdout).hooks, {
       ".*": "missing", UserPromptSubmit: "applied",
       "PostToolUse:Agent|Task": "applied",
       "PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$": "applied", Stop: "applied",
@@ -2765,7 +3032,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(f.stateJson().codex_hooks, [...file.hooks.PreToolUse.slice(1), file.hooks.Stop[0],
       { ...prompt, event: "UserPromptSubmit" }]);
     assert.deepEqual(f.stateJson().hooks.length, 5);
-    assert.deepEqual(JSON.parse(f.status().stdout).codex_hooks, codexStatuses("applied"));
+    assert.deepEqual(JSON.parse(f.run("status").stdout).codex_hooks, codexStatuses("applied"));
     const before = f.snapshot();
     assert.match(f.run("install").stdout, /no-op/);
     assert.deepEqual(f.snapshot(), before);
@@ -2832,7 +3099,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("install");
 
     assert.deepEqual(f.json(f.codexHooksPath).hooks.PreToolUse, [...existing, appended]);
-    const { codex_trust: trust } = JSON.parse(f.status().stdout);
+    const { codex_trust: trust } = JSON.parse(f.run("status").stdout);
     for (const { matcher } of existing) assert.equal(trust[matcher], "trusted", matcher);
     assert.equal(trust[codexEnvironmentMatcher], "untrusted");
   });
@@ -2861,7 +3128,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     edited.hooks[0].command = "edited-hook";
     file.hooks.PreToolUse[0] = edited;
     fs.writeFileSync(f.codexHooksPath, JSON.stringify(file));
-    assert.equal(JSON.parse(f.status().stdout).codex_hooks["Agent|spawn_agent"], "missing");
+    assert.equal(JSON.parse(f.run("status").stdout).codex_hooks["Agent|spawn_agent"], "missing");
     f.run("install");
     const reapplied = f.json(f.codexHooksPath).hooks.PreToolUse;
     assert.ok(reapplied.some((entry) => isDeepStrictEqual(entry, edited)));
@@ -2960,7 +3227,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.ok(toml.includes(JSON.stringify(`${f.codexHooksPath}:stop:0:0`)));
     assert.ok(toml.includes(JSON.stringify(`${f.codexHooksPath}:user_prompt_submit:0:0`)));
     assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length);
-    assert.deepEqual(JSON.parse(f.status().stdout).codex_trust, codexStatuses("trusted"));
+    assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("trusted"));
     const readable = spawnSync(process.execPath, [f.script, "--home", f.home, "status"], { encoding: "utf8" });
     assert.match(readable.stdout, /^\d+ ok$/m);
     assert.ok(!readable.stdout.includes("Codex hook trust:"));
@@ -3012,7 +3279,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     const prompt = /Trust awb's Codex hooks now\? \[y\/N\]/;
     assert.match(stdout, prompt);
     assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length);
-    assert.equal(JSON.parse(f.status().stdout).codex_trust.Bash, "trusted");
+    assert.equal(JSON.parse(f.run("status").stdout).codex_trust.Bash, "trusted");
   });
 
   test("install leaves Codex hooks untrusted until trust is run", () => {
@@ -3033,7 +3300,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.match(result.stdout, /Run awb trust \(or \/hooks in Codex once\)/);
     assert.ok(!exists(path.join(f.home, ".codex/config.toml")) || !read(path.join(f.home, ".codex/config.toml")).includes("hooks.state"));
     assert.deepEqual(f.stateJson().codex_trust, []);
-    assert.deepEqual(JSON.parse(f.status().stdout).codex_trust, codexStatuses("untrusted"));
+    assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("untrusted"));
     const readable = spawnSync(process.execPath, [f.script, "--home", f.home, "status"], { encoding: "utf8" });
     const trustLines = readable.stdout.split("\n").filter((line) => line.includes("Codex hook trust:"));
     assert.deepEqual(trustLines, [`action needed  Codex hook trust: ${CODEX_LABELS.length} hooks are untrusted; run awb trust or review with /hooks in Codex`]);
@@ -3046,7 +3313,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     fs.rmdirSync(path.dirname(f.codex));
     f.run("install");
     assert.equal(f.json(path.join(f.home, ".claude/settings.json")).autoCompactWindow, 300000);
-    assert.equal(JSON.parse(f.status().stdout).native_settings.claude.autoCompactWindow, "applied");
+    assert.equal(JSON.parse(f.run("status").stdout).native_settings.claude.autoCompactWindow, "applied");
   });
 
   test("codex trust leaves foreign and edited tables alone", () => {
@@ -3061,7 +3328,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     trustSetup.confirmCodexTrust = () => true;
     const lines = quiet(() => trustSetup.trust());
     assert.ok(lines.some((line) => line.includes("foreign") && line.includes(foreignKey)));
-    assert.equal(JSON.parse(f.status().stdout).codex_trust["Agent|spawn_agent"], "modified");
+    assert.equal(JSON.parse(f.run("status").stdout).codex_trust["Agent|spawn_agent"], "modified");
     assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length - 1);
     // Edit one owned table: uninstall keeps it and removes the rest.
     const edited = read(config).toString("utf8").replace(/(pre_tool_use:1:0"\]\ntrusted_hash = ")sha256:[0-9a-f]+/, "$1sha256:edited");
@@ -3117,14 +3384,14 @@ process.stdout.write(${JSON.stringify(stdout)});
     delete settings.modelSettings["claude-opus-5-5"].autoCompactWindow;
     fs.writeFileSync(claude, JSON.stringify(settings));
     fs.writeFileSync(codex, original);
-    let status = JSON.parse(f.status().stdout).native_settings;
+    let status = JSON.parse(f.run("status").stdout).native_settings;
     assert.equal(status.claude["modelSettings.claude-opus-5-5.autoCompactWindow"], "missing");
     f.run("install");
     assert.deepEqual(read(codex), expected);
     settings = f.json(claude);
     settings.modelSettings["claude-opus-5-5"].autoCompactWindow = 420000;
     fs.writeFileSync(claude, JSON.stringify(settings));
-    status = JSON.parse(f.status().stdout).native_settings;
+    status = JSON.parse(f.run("status").stdout).native_settings;
     assert.equal(status.claude["modelSettings.claude-opus-5-5.autoCompactWindow"], "conflict");
     assert.match(f.run("install", [], false).stderr, /edited/);
     f.run("uninstall");
@@ -3205,10 +3472,11 @@ process.stdout.write(${JSON.stringify(stdout)});
   test("install and status warn about Worker tiers sharing a Manager model", () => {
     const f = new Fixture();
     const manager_models = ["claude-opus-5-5", "gateway/gpt-6.2-sol"];
-    f.installOrchestration({
+    f.installOrchestration();
+    f.write(f.userConfig, JSON.stringify({
       policy: { context: { manager_window: 110000, manager_models } },
       profiles: { codex: { tiers: { sol: { claude_route: "gateway/gpt-6.2-sol" } } } },
-    });
+    }));
     const claude = path.join(f.home, ".claude/settings.json");
     for (const command of ["install", "status"]) {
       const warnings = f.run(command).stderr;
@@ -3216,7 +3484,7 @@ process.stdout.write(${JSON.stringify(stdout)});
       assert.equal(warnings.match(/sol tier.*shares the Manager's 110000-token/g)?.length, 1);
     }
     for (const model of manager_models) assert.equal(f.json(claude).modelSettings[model].autoCompactWindow, 110000);
-    f.installOrchestration({ policy: { context: { manager_window: null } } });
+    f.write(f.userConfig, JSON.stringify({ policy: { context: { manager_window: null } } }));
     for (const command of ["install", "status"]) assert.doesNotMatch(f.run(command).stderr, /shares the Manager/);
     for (const model of manager_models) assert.ok(!("autoCompactWindow" in f.json(claude).modelSettings[model]));
     assert.equal(f.json(claude).autoCompactWindow, 300000);
@@ -3419,7 +3687,7 @@ profile: selected
         }
         const beforeStatus = f.snapshot();
         const expected = `${drift} (install will regenerate)`;
-        assert.equal(JSON.parse(f.status().stdout).resolved_workers, expected);
+        assert.equal(JSON.parse(f.run("status").stdout).resolved_workers, expected);
         const textStatus = spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status"], {
           encoding: "utf8", env: { ...process.env, XDG_CONFIG_HOME: "" },
         });
@@ -3430,7 +3698,7 @@ profile: selected
         const result = f.run(command, args);
         assert.deepEqual(read(file), original);
         assert.equal(f.stateJson().workers_hash, hash);
-        assert.equal(JSON.parse(f.status().stdout).resolved_workers, "applied");
+        assert.equal(JSON.parse(f.run("status").stdout).resolved_workers, "applied");
         const after = f.snapshot();
         const backups = fs.readdirSync(f.state).filter((name) => name.startsWith("workers.json.edited-"));
         assert.equal(backups.length, drift === "edited" ? 1 : 0);
@@ -3485,7 +3753,7 @@ profile: selected
       if (drift === "missing") fs.unlinkSync(file);
       else f.write(file, "edited workers");
       const before = f.snapshot();
-      assert.equal(JSON.parse(f.status().stdout).resolved_workers, `${drift} (regeneration needs workers.yml restored)`);
+      assert.equal(JSON.parse(f.run("status").stdout).resolved_workers, `${drift} (regeneration needs workers.yml restored)`);
       assert.match(f.run("install", [], false).stderr, /regeneration needs workers\.yml restored/);
       assert.deepEqual(f.snapshot(), before);
     });
@@ -3504,7 +3772,6 @@ profile: selected
 
   test("missing resource and duplicate import status", () => {
     const f = new Fixture();
-    f.installOrchestration();
     f.run("install");
     const template = path.join(f.skill, "assets/AGENTS.md");
     fs.unlinkSync(template);
@@ -3512,5 +3779,219 @@ profile: selected
     f.write(template, "public\n");
     fs.writeFileSync(f.claude, cat(read(f.claude), IMPORT, NL));
     assert.match(f.run("status", [], false).stderr, /duplicate/);
+  });
+});
+
+describe("user configuration migration", () => {
+  const migrationRecord = (f) => path.join(f.state, "config-v3-migrated");
+
+  test("install merges missing settings, deduplicates matching values, and leaves rollback copies", () => {
+    const f = new Fixture();
+    const token = migrationToken();
+    f.installOrchestration({ defaults: { timeout_s: 900 }, profile: "codex" });
+    f.write(f.personalFile("workers.yml"), "defaults: {effort: high}\n");
+    f.writeLegacyDecision({ ...decisionSettings, api_key: token + "\r\n" });
+    f.write(f.userConfig, "# Keep this comment\r\nversion: 3\r\ndefaults: {timeout_s: 900}\r\n");
+    const repoFile = path.join(f.home, "project/.awb.yml");
+    f.write(repoFile, "version: 1\n");
+    const sources = [f.overridePath, f.operatorConfig, f.legacyDecide, f.personalFile("workers.yml"), repoFile];
+    const before = sources.map((file) => hex(read(file)));
+
+    const first = f.run("install");
+    assert.match(first.stdout, /Migrated 3 legacy configuration file/);
+    for (const file of sources.slice(0, 3)) assert.ok(first.stderr.includes(file));
+    assert.ok(!(first.stdout + first.stderr).includes(token));
+    assert.deepEqual(sources.map((file) => hex(read(file))), before);
+    assert.match(read(f.userConfig).toString("utf8"), /Keep this comment/);
+    const user = readConfig(f.userConfig).data;
+    assert.deepEqual(user, { version: 3, defaults: { timeout_s: 900 }, profile: "codex",
+      personal_skill: "example-workbench", decide: { ...decisionSettings, api_key_file: "decide.key" } });
+    assert.ok(!read(f.userConfig).includes(token));
+    assert.ok(readDecisionConfig(f.home).apiKey === token);
+    assert.equal(JSON.parse(f.run("workers").stdout).defaults.timeout_s, 900);
+    assert.ok(!read(path.join(f.state, "workers.json")).includes(token));
+    assert.ok(exists(migrationRecord(f)));
+    if (!windows) assert.equal(mode(f.decisionKey), 0o600);
+
+    const published = [f.userConfig, f.decisionKey, migrationRecord(f)];
+    const signature = () => published.map((file) => [hex(read(file)), fs.statSync(file, { bigint: true }).mtimeNs]);
+    const after = signature();
+    const repeat = f.run("install");
+    assert.match(repeat.stdout, /no-op: already installed/);
+    for (const file of sources.slice(0, 3)) assert.ok(!repeat.stderr.includes(file));
+    assert.deepEqual(signature(), after);
+  });
+
+  test("conflicting settings and keys leave all existing files intact", () => {
+    const f = new Fixture();
+    const token = migrationToken();
+    f.installOrchestration({ defaults: { timeout_s: 900 } });
+    f.writeLegacyDecision({ ...decisionSettings, api_key: token });
+    f.write(f.userConfig, "version: 3\ndefaults: {timeout_s: 800}\n");
+    const sources = [f.overridePath, f.legacyDecide];
+    const original = sources.map((file) => hex(read(file)));
+    const conflict = f.run("install", [], false);
+    assert.match(conflict.stderr, /conflicting setting defaults\.timeout_s/);
+    assert.ok(conflict.stderr.includes(f.userConfig) && conflict.stderr.includes(f.overridePath));
+    assert.ok(!exists(f.decisionKey) && !exists(migrationRecord(f)));
+    assert.equal(read(f.userConfig).toString("utf8"), "version: 3\ndefaults: {timeout_s: 800}\n");
+
+    f.write(f.userConfig, "version: 3\ndefaults: {timeout_s: 900}\n");
+    fs.writeFileSync(f.decisionKey, migrationToken(), { mode: 0o600 });
+    const oldKey = hex(read(f.decisionKey));
+    const keyConflict = f.run("install", [], false);
+    assert.match(keyConflict.stderr, /conflicting decision keys/);
+    assert.ok(keyConflict.stderr.includes(f.decisionKey) && keyConflict.stderr.includes(f.legacyDecide));
+    assert.ok(!keyConflict.stderr.includes(token));
+    assert.equal(hex(read(f.decisionKey)), oldKey);
+    assert.equal(read(f.userConfig).toString("utf8"), "version: 3\ndefaults: {timeout_s: 900}\n");
+    assert.deepEqual(sources.map((file) => hex(read(file))), original);
+    assert.ok(!exists(migrationRecord(f)));
+  });
+
+  test("an interrupted YAML publication reuses the private key and a published config needs key repair", (t) => {
+    const f = new Fixture();
+    const token = migrationToken();
+    f.writeLegacyDecision({ ...decisionSettings, api_key: token });
+    const link = fs.linkSync;
+    const failingLink = t.mock.method(fs, "linkSync", (temporary, target) => {
+      if (target === f.userConfig) {
+        assert.ok(exists(f.decisionKey));
+        if (!windows) assert.equal(mode(temporary), 0o600);
+        throw new Error("fixture: interrupted YAML publication");
+      }
+      return link(temporary, target);
+    });
+    assert.throws(() => new Setup(f.home).install(), /interrupted YAML publication/);
+    failingLink.mock.restore();
+    assert.ok(!exists(f.userConfig) && !exists(migrationRecord(f)));
+    fs.writeFileSync(f.decisionKey, token + "\r\n");
+    const keyStamp = fs.statSync(f.decisionKey, { bigint: true }).mtimeNs;
+    if (!windows) {
+      fs.chmodSync(f.decisionKey, 0o644);
+      assert.match(f.run("install", [], false).stderr, /mode 0600/);
+      assert.ok(!exists(f.userConfig));
+      fs.chmodSync(f.decisionKey, 0o600);
+    }
+
+    f.run("install");
+    assert.equal(fs.statSync(f.decisionKey, { bigint: true }).mtimeNs, keyStamp);
+    assert.ok(readDecisionConfig(f.home).apiKey === token);
+    assert.ok(exists(migrationRecord(f)));
+    // Even if a crash removed the completion record, a published config is authoritative.
+    fs.unlinkSync(migrationRecord(f));
+    fs.unlinkSync(f.decisionKey);
+    const yaml = read(f.userConfig);
+    assert.match(f.run("install", [], false).stderr, /could not open decision key/);
+    assert.ok(!exists(f.decisionKey) && !exists(migrationRecord(f)));
+    assert.deepEqual(read(f.userConfig), yaml);
+
+    fs.writeFileSync(f.decisionKey, token, { mode: 0o600 });
+    f.run("install");
+    assert.deepEqual(read(f.userConfig), yaml);
+    assert.ok(exists(migrationRecord(f)));
+  });
+
+  test("invalid or incomplete legacy credentials prevent Worker and operator publication", () => {
+    for (const [overrides, error] of [
+      [{ model: undefined }, /requires endpoint, model, and api_key/],
+      [{ api_key: undefined }, /requires endpoint, model, and api_key/],
+      [{ api_key: " \r\n" }, /key is empty/],
+      [{ api_key: ["fixture", "line"].join("\n") }, /key must be on one line/],
+      [{ endpoint: "https://api.example.invalid/?secret=example" }, /without credentials, query, or fragment/],
+    ]) {
+      const f = new Fixture();
+      const token = migrationToken();
+      f.write(f.overridePath, "defaults: {timeout_s: 900}\n");
+      f.write(f.operatorConfig, '{"personalSkill":"example-workbench"}');
+      f.writeLegacyDecision({ ...decisionSettings, api_key: token, ...overrides });
+      const result = f.run("install", [], false);
+      assert.match(result.stderr, error);
+      assert.ok(result.stderr.includes(f.legacyDecide));
+      assert.ok(!result.stderr.includes(token));
+      assert.ok(!exists(f.userConfig) && !exists(f.decisionKey) && !exists(migrationRecord(f)));
+    }
+  });
+
+  test("update migrates using the installed code and keeps generated state in its existing location", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.nativeLock();
+    f.run("install");
+    f.write(f.overridePath, "defaults: {timeout_s: 900}\n");
+    const result = f.run("update", ["--skills-cmd", f.fakeCommand("process.exit(0);")]);
+    assert.match(result.stdout, /Migrated 1 legacy configuration file/);
+    assert.equal(readConfig(f.userConfig).data.defaults.timeout_s, 900);
+    assert.equal(f.json(path.join(f.state, "workers.json")).base.defaults.timeout_s, 900);
+  });
+
+  test("uninstall keeps authored settings and the key, and downgrade copies cannot refill deleted settings", () => {
+    const f = new Fixture();
+    const token = migrationToken();
+    f.installOrchestration({ defaults: { timeout_s: 900 } });
+    f.write(f.personalFile("workers.yml"), "defaults: {effort: high}\n");
+    f.writeLegacyDecision({ ...decisionSettings, api_key: token });
+    f.run("install");
+    const authored = read(f.userConfig);
+    const keyHash = hex(read(f.decisionKey));
+    f.run("uninstall");
+    assert.deepEqual(read(f.userConfig), authored);
+    assert.equal(hex(read(f.decisionKey)), keyHash);
+    assert.ok(exists(migrationRecord(f)));
+    assert.ok(!exists(path.join(f.state, "workers.json")));
+
+    // The legacy paths remain usable by the pre-migration readers on downgrade.
+    const personal = path.join(f.home, ".agents/skills", readOperatorConfig(f.home).personalSkill, "workers.yml");
+    const downgraded = workerBundle(new Setup(f.home).models, [], f.home, { personal, localOverride: f.overridePath });
+    assert.equal(downgraded.base.defaults.timeout_s, 900);
+    assert.equal(downgraded.base.defaults.effort, "high");
+    assert.ok(readLegacyDecisionConfig(f.legacyDecide, f.home).apiKey === token);
+
+    fs.unlinkSync(f.userConfig);
+    f.run("install");
+    assert.ok(!exists(f.userConfig));
+    assert.equal(hex(read(f.decisionKey)), keyHash);
+    assert.notEqual(f.json(path.join(f.state, "workers.json")).base.defaults.timeout_s, 900);
+    assert.throws(() => readDecisionConfig(f.home), /configure decide.endpoint and decide.model/);
+  });
+
+  test("implicit home uses absolute AWB_HOME and XDG only selects the legacy Worker source", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const directory = path.join(f.temporary, "awb-config");
+    const xdg = path.join(f.temporary, "old-xdg");
+    const override = path.join(xdg, "agent-workbench/workers.yml");
+    f.write(override, "defaults: {timeout_s: 900}\n");
+    f.write(f.overridePath, "defaults: {timeout_s: 800}\n");
+    const env = { ...process.env, HOME: f.home, USERPROFILE: f.home, AWB_HOME: directory,
+      XDG_CONFIG_HOME: xdg, XDG_STATE_HOME: "", CODEX_HOME: "", CLAUDE_CONFIG_DIR: "" };
+    const run = (environment, ...args) => spawnSync(process.execPath, [path.join(ROOT, "bin/awb.mjs"), ...args],
+      { encoding: "utf8", env: environment });
+    assert.match(run({ ...env, AWB_HOME: "relative" }, "install").stderr, /AWB_HOME must be an absolute path/);
+    const installed = run(env, "install");
+    assert.equal(installed.status, 0, installed.stdout + installed.stderr);
+    assert.ok(installed.stderr.includes(override));
+    assert.equal(readConfig(path.join(directory, "config.yml")).data.defaults.timeout_s, 900);
+    assert.ok(!exists(f.userConfig));
+    assert.ok(!exists(path.join(xdg, "agent-workbench/config.yml")));
+    const explicit = run(env, "--home", f.home, "workers");
+    assert.equal(explicit.status, 0, explicit.stderr);
+    assert.notEqual(JSON.parse(explicit.stdout).defaults.timeout_s, 900);
+  });
+
+  test("equivalent team layouts prefer config.yml, and conflicting layouts are left intact", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const legacy = f.personalFile("workers.yml");
+    const authored = f.personalFile("config.yml");
+    f.write(legacy, "version: 2\ndefaults: {timeout_s: 900}\n");
+    f.write(authored, "version: 3\ndefaults: {timeout_s: 900}\n");
+    const installed = f.run("install");
+    assert.ok(installed.stderr.includes(legacy));
+    assert.deepEqual(f.stateJson().personal_files, ["config.yml"]);
+    f.write(legacy, "version: 2\ndefaults: {timeout_s: 800}\n");
+    const before = f.snapshot();
+    assert.match(f.run("install", [], false).stderr, /conflicting team configuration layouts/);
+    assert.deepEqual(f.snapshot(), before);
   });
 });

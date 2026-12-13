@@ -1,0 +1,20 @@
+version: 2
+# Configure ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic in Claude Code's environment.
+# AWB stores Worker routing here; it does not configure the provider endpoint.
+tiers:
+  haiku: null
+  haiku-review: null
+  sonnet: null
+  sonnet-review: null
+  opus: null
+  fast: {harness: claude, model: deepseek-v4-flash}
+  standard: {harness: claude, model: deepseek-v4-pro}
+ladder:
+  - {level: L1, tiers: [fast]}
+  - {level: L2, tiers: [standard], start_for: [spike, research, architecture]}
+profiles:
+  codex:
+    ladder:
+      - {level: L1, tiers: [fast]}
+      - {level: L2, tiers: [standard], start_for: [spike, research, architecture]}
+profile: null

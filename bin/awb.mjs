@@ -3,11 +3,12 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { homeEnvironment, NATIVE_SKILLS, notInstalled, npmInvocation, readOperatorConfig, shellSplit } from "../skills/workbench-setup/scripts/cli.mjs";
+import { homeEnvironment, NATIVE_SKILLS, notInstalled, npmInvocation, shellSplit } from "../skills/workbench-setup/scripts/cli.mjs";
 import { runPrune } from "../skills/workbench-setup/scripts/prune.mjs";
 import { runOps } from "../skills/workbench-setup/scripts/ops.mjs";
 import { runEscalate } from "../skills/workbench-setup/scripts/escalate.mjs";
 import { runShare } from "../skills/workbench-setup/scripts/share.mjs";
+import { readUserConfig, selectedPersonalSkill, userConfigDirectory } from "../skills/workbench-setup/scripts/config-source.mjs";
 import { runDecide } from "../skills/workbench-setup/scripts/decide.mjs";
 import { runTriageReport } from "../skills/workbench-setup/scripts/prompt-triage.mjs";
 
@@ -25,12 +26,12 @@ Commands:
   workers    Show effective Worker configuration
   prune      Remove local worktrees and branches with merged PRs
   ops        Run host operations
-  escalate   Prepare an escalation for the Chief PM
+  escalate   Prepare an escalation for the Coordinator or Chief PM
   share      Transfer files through a private R2 bucket
   rules      Evaluate repository policy rules (dry run)
   decide     Evaluate an advisory decision from JSON on stdin
   sync       Fetch and validate the Ostrom lane roster snapshot
-  mode       Set lane identity mode (legacy, shadow, or roster)
+  mode       Set lane identity mode (legacy or shadow)
   triage     Report local Claude prompt triage
   version    Show the awb version
   help       Show this help`;
@@ -38,6 +39,7 @@ Commands:
 const argv = process.argv.slice(2);
 const realHome = path.resolve(os.homedir());
 let home = realHome;
+let explicitHome = false;
 let skillsCmd;
 const args = [];
 for (let i = 0; i < argv.length; i += 1) {
@@ -58,6 +60,7 @@ for (let i = 0; i < argv.length; i += 1) {
       process.exit(2);
     }
     home = path.resolve(argv[++i]);
+    explicitHome = true;
   } else if (argv[i] === "--skills-cmd") {
     if (!argv[i + 1]) {
       console.error("awb: --skills-cmd requires a command");
@@ -95,7 +98,7 @@ if (command === "decide") {
     console.log("Usage: awb decide\n\nRead one JSON item or an array from stdin and print advisory choices as JSON.");
     process.exit(0);
   }
-  process.exit(await runDecide(home));
+  process.exit(await runDecide(explicitHome ? home : undefined));
 }
 
 const script = path.join(home, ".agents", "skills", "workbench-setup", "scripts", "workbench.mjs");
@@ -107,7 +110,7 @@ const run = (executable, parameters, options = {}) => {
   }
   return result.status ?? 1;
 };
-const runWorkbench = (parameters) => run(process.execPath, [script, "--home", home, ...parameters]);
+const runWorkbench = (parameters) => run(process.execPath, [script, ...(explicitHome ? ["--home", home] : []), ...parameters]);
 
 const topic = command === "help" ? args[1] : undefined;
 if (command === "ops" || topic === "ops") {
@@ -144,7 +147,7 @@ if (command === "setup") {
   }
   let personal;
   try {
-    ({ personalSkill: personal } = readOperatorConfig(home));
+    personal = selectedPersonalSkill(home, readUserConfig(userConfigDirectory(explicitHome ? home : undefined), home));
   } catch (error) {
     console.error(`awb: ${error.message}`);
     process.exit(1);

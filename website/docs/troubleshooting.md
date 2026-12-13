@@ -1,0 +1,59 @@
+---
+title: Troubleshooting
+description: Read setup status, review Codex hook trust, and resolve common policy denials.
+---
+
+Use `awb status` to find setup or trust problems, and use the hook's denial message to decide how to continue a task.
+
+## Read status {#status}
+
+```sh
+awb --version
+awb status
+awb status --json
+```
+
+| Signal | What to check |
+| --- | --- |
+| Setup is missing | Run [setup](./install.md) for the home your harness uses. |
+| `installed_release`, `available_release` | These are the release that last applied setup and the release of the running setup code. Older records can have a null `installed_release`. The `installed_version` and `available_version` fields describe the setup state version. |
+| `resolved_workers` is invalid, missing, edited, or outdated | Fix any reported YAML error or missing distributed source, check the effective values with `awb workers --cwd PATH`, then run `awb install` to regenerate the managed configuration. |
+| Native settings or hooks show a conflict | Review the affected file and the reported setting. Resolve conflicting overrides or edits to the managed entry and rerun `awb install`. |
+| `policy_rules_drift` is `drift` | The distributed or compiled typed rules differ from their saved reference. Check your installed skill and reapply a known configuration. `unknown` means there is no usable reference for comparison. |
+
+If `awb` resolves to another tool, use the `agent-workbench` launcher. Follow the PATH hint shown during setup if neither launcher resolves.
+
+## Resolve configuration errors {#config-errors}
+
+| Error | What to do |
+| --- | --- |
+| `AWB_HOME must be an absolute path` | Set it to an absolute directory or unset it to use `~/.awb`. An explicit `--home PATH` selects `PATH/.awb`. |
+| `conflicting setting` or `conflicting decision keys` during install or update | Reconcile the values or move the superseded legacy file aside after checking its contents. See [migration](./upgrade-rollback.md#config-migration). |
+| `could not open decision key` or a key ownership or mode error | Restore the file named in the error. On POSIX it must belong to the current user and have mode `0600`. On Windows, [restrict access with icacls](./decide-config.md#config). Rerun the command that failed. |
+
+## Review Codex hook trust {#codex-trust}
+
+Codex CLI 0.141 or newer can run the AWB hooks. Setup registers them when the default Codex directory exists. A hook can be `applied` in `codex_hooks` and still need your review in `codex_trust`.
+
+Open `/hooks` in Codex and approve the intended entries yourself, or run `awb trust` in a terminal and review its prompt. Use `/hooks` for a custom Codex home or to inspect a `modified` trust entry. Start a new session after setup or configuration changes.
+
+## Repository configuration warnings
+
+The rule dry run and dispatch observation hook read `.awb/config.yml` at the Git worktree root. During the one-release transition, AWB warns when using `.awb.yml` by itself or when both files contain equivalent settings. Different settings are a conflict and AWB rejects the repository layer. Reconcile the settings in `.awb/config.yml` and remove the legacy file in a repository commit. See the [repository migration steps](./repository-config.md#runtime).
+
+The dry run prints detailed diagnostics in the terminal. The hook records `repository-warning` events in the local denial log with a code and the configuration file's basename when available. The codes are `legacy-only`, `equivalent`, `conflict`, `invalid`, and `timeout`. If Git takes more than ten seconds to locate the worktree root, `awb rules test` reports that it skipped the repository layer. Hook warnings do not affect tool decisions or count as denials.
+
+## Resolve a denial {#denials}
+
+Read the exact hook message first. AWB also records denials by UTC date under `agent-workbench/denials/YYYY-MM-DD.jsonl` in its state root. It uses `AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`. Use the `rule` field to identify the check.
+
+| Denial | Next step |
+| --- | --- |
+| `protected-branch` | Work on a task branch based on `origin/main` or your repository's remote default branch. Use an approved merge workflow for integration. |
+| `github-polling` or `sleep-loop` | Get status once. Use your harness's PR watch tool when available, or wait for CI's normal notification. |
+| `manager-work-limit`, `manager-edit`, `manager-shell-write`, or `codex-shell-approval` | Delegate the work to a write-enabled Worker. If direct Manager work is needed, obtain approval before retrying. |
+| `dispatch-approval` | Choose a configured tier that fits the task or get approval and cite it in the Worker brief as the hook requests. |
+| `inherited-model`, `model-override`, or `worker-config` | Check the effective profile with `awb workers --cwd PATH`. For named Claude agents, use the installed tier definition. For Codex and T3 delegation, provide the configured model explicitly. Run `awb install` if the compiled config or generated agent is missing or stale. |
+| `read-only-worker` or `delegation-isolation` | Ask a read-only Worker to report findings in its reply using shared isolation. Assign any edits to a write-enabled Worker. |
+
+See the [policy hook reference](./policy-hooks.md) for tool coverage and differences between harnesses.

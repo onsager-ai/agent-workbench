@@ -12,8 +12,9 @@ import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 
 import { windows, writeNodeTool } from "./fixtures/executables.mjs";
-import { workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
 import { rosterStatus } from "../skills/workbench-setup/scripts/roster-sync.mjs";
+import { warnRepositoryDiscoveryTimeout } from "../skills/workbench-setup/scripts/shared-config.mjs";
+import { RELEASE, workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
 
 const sampleMessageRef = (threadSuffix, ordinal) => [threadSuffix, ordinal].join(":");
 
@@ -34,6 +35,12 @@ after(() => temporaries.forEach((directory) => fs.rmSync(directory, { recursive:
 
 const shellQuote = (value) => `'${value.replaceAll("'", `'"'"'`)}'`;
 
+test("the Git discovery timeout warning carries only a code", () => {
+  const warnings = [];
+  warnRepositoryDiscoveryTimeout((_message, details) => warnings.push(details));
+  assert.deepEqual(warnings, [{ code: "timeout" }]);
+});
+
 describe("policy hook", () => {
   let workers;
   let bundle;
@@ -45,19 +52,29 @@ describe("policy hook", () => {
     fs.writeFileSync(path.join(agents, `${name}.md`), `---\nname: ${name}\nmodel: ${JSON.stringify(model)}\n---\n`);
   }
 
-  beforeEach(() => {
-    directory = tmp();
-    workers = path.join(directory, "workers.json");
-    bundle = workerBundle(WORKERS);
+  function writeBundle(overlays = []) {
+    bundle = workerBundle(WORKERS, overlays);
     for (const name of ["luna", "sol", "terra"]) {
       const tier = bundle.profiles.codex.tiers[name];
       tier.claude_route = `onsager/codex/${tier.model}`;
-      installClaudeTier(name, tier.claude_route);
     }
+    fs.writeFileSync(workers, JSON.stringify(bundle));
+  }
+
+  function setManagerTurnCapMode(mode) {
+    const overlay = path.join(directory, "manager-turn-cap-workers.yml");
+    fs.writeFileSync(overlay, JSON.stringify({ policy: { manager_turn_cap_mode: mode } }));
+    writeBundle([overlay]);
+  }
+
+  beforeEach(() => {
+    directory = tmp();
+    workers = path.join(directory, "workers.json");
+    writeBundle();
+    for (const name of ["luna", "sol", "terra"]) installClaudeTier(name, bundle.profiles.codex.tiers[name].claude_route);
     for (const name of ["haiku", "haiku-review", "sonnet", "sonnet-review", "opus"]) {
       installClaudeTier(name, bundle.base.tiers[name].model);
     }
-    fs.writeFileSync(workers, JSON.stringify(bundle));
   });
 
   function run(payload, { env, args = ["--workers", workers], hook = HOOK } = {}) {
@@ -167,9 +184,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     return path.join(directory, "wbmsg", createHash("sha256").update(thread).digest("hex") + ".seq");
   }
 
-  function configureChief(chief, manager_threads, inbox_intake) {
+  function configureChief(chief, manager_threads, inbox_intake, manager_result_checkpoint) {
     const overlay = path.join(directory, "chief-workers.yml");
-    fs.writeFileSync(overlay, JSON.stringify({ policy: { chief_pm: chief, manager_threads, inbox_intake } }));
+    fs.writeFileSync(overlay, JSON.stringify({ policy: { chief_pm: chief, manager_threads, inbox_intake, manager_result_checkpoint } }));
     bundle = workerBundle(WORKERS, [overlay]);
     fs.writeFileSync(workers, JSON.stringify(bundle));
   }
@@ -181,251 +198,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     fs.writeFileSync(workers, JSON.stringify(bundle));
   }
 
-  function configureRosterMode(lanes) {
-    const root = path.join(directory, "state", "agent-workbench");
-    fs.mkdirSync(root, { recursive: true });
-    fs.writeFileSync(path.join(root, "identity-mode.json"), JSON.stringify({ mode: "roster" }));
-    fs.writeFileSync(path.join(root, "roster.json"), JSON.stringify({
-      schema: "ostrom-roster/v1", generation: 1, as_of: "2026-12-08T00:00:00Z", generated_at: "2026-12-08T00:00:00Z", lanes,
-    }));
-    return root;
-  }
-
-  test("roster mode requires exact environment and top-level lineage for Manager send targets", () => {
-    const manager = "roster-manager";
-    const caller = "roster-child";
-    const env = { ...t3Env(caller), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
-      AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
-    configureRosterMode([{ id: "manager-lane", name: "Manager", state: "active", role: "lane", host: "logical-host",
-      env: "env-1", thread: manager, harness: "claude", previous_threads: [], paths: [], repos: [] }]);
-    mapT3Sessions(env.T3CODE_HOME, caller, { relationshipToParent: "subagent", parentThreadId: "parent" }, [], "claudeAgent");
-    const sendCall = (environmentId) => {
-      const payload = { hook_event_name: "PreToolUse", session_id: "child-session", tool_name: "mcp__t3-code__t3_thread_send",
-        tool_input: { threadId: manager, environmentId, mode: "auto", message: "Checking in." } };
-      const result = run(JSON.stringify(payload), { env, args: ["--workers", workers, "--host", "claude"] });
-      if (environmentId === "env-other") {
-        assert.equal(result.stdout, "", "an environment mismatch is an allow outcome");
-        return { permissionDecision: "allow" };
-      }
-      return JSON.parse(result.stdout).hookSpecificOutput;
-    };
-    assert.match(sendCall("env-1").permissionDecisionReason, /Retry with mode: "queue"/);
-    assert.equal(sendCall("env-other").permissionDecision ?? "allow", "allow");
-  });
-
-  test("unusable explicit roster snapshots preserve queued legacy Chief denial across harnesses", () => {
-    const chief = "configured-legacy-chief";
-    const cases = [
-      ["claude-native", "claude", "claudeAgent"],
-      ["claude-deferred", "claude", "claudeAgent"],
-      ["codex", "codex", "codex"],
-      ["antigravity", "antigravity", "antigravity"],
-    ];
-    for (const state of ["missing", "invalid"]) {
-      let firstDenial;
-      for (const [name, host, driver] of cases) {
-        const manager = `identity-${state}-${name}`;
-        const selectedHome = path.join(directory, `selected-${state}-${name}`);
-        const stateHome = path.join(selectedHome, ".local/state");
-        const identityDirectory = path.join(stateHome, "agent-workbench");
-        fs.mkdirSync(identityDirectory, { recursive: true });
-        fs.writeFileSync(path.join(identityDirectory, "identity-mode.json"), JSON.stringify({ mode: "roster" }));
-        if (state === "invalid") fs.writeFileSync(path.join(identityDirectory, "roster.json"), "{ invalid snapshot");
-        configureChief({ environment: "env-1", thread: chief }, [manager]);
-        const env = { ...t3Env(manager), NODE_OPTIONS: "--disable-warning=ExperimentalWarning", AGENT_WORKBENCH_STATE_HOME: stateHome };
-        mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null },
-          host === "codex" ? [`session-${manager}`] : [], driver);
-        if (host === "codex") {
-          const file = path.join(stateHome, "agent-workbench", "codex-managers.json");
-          fs.mkdirSync(path.dirname(file), { recursive: true });
-          fs.writeFileSync(file, JSON.stringify({ sessions: [`session-${manager}`], threads: [manager] }));
-        } else if (host === "antigravity") {
-          const file = path.join(stateHome, "agent-workbench", "antigravity-managers.json");
-          fs.mkdirSync(path.dirname(file), { recursive: true });
-          fs.writeFileSync(file, JSON.stringify({ threads: [manager] }));
-        }
-        for (const [environmentId, mode, message] of [
-          ["env-1", "queue", "Routine update."],
-          ["env-1", "auto", "Routine update."],
-          ["env-1", "queue", "Please decide.\n\n-- WB_MSG kind=decision-request re=previous"],
-          ["env-other", "queue", "Routine update."],
-        ]) {
-          const input = { threadId: chief, environmentId, mode, message };
-          const event = host === "antigravity" ? { toolCall: { name: "mcp_t3-code_t3_thread_send", args: input } } : {
-            hook_event_name: "PreToolUse", session_id: host === "codex" ? `session-${manager}` : manager,
-            ...(name === "claude-deferred" ? { agent_id: null } : {}),
-            tool_name: name === "claude-deferred" ? "mcp__t3_code_direct__t3_thread_send" : "mcp__t3_code__t3_thread_send",
-            tool_input: input,
-          };
-          const result = run(JSON.stringify(event), { env, args: ["--workers", workers, "--host", host] });
-          if (environmentId === "env-other") {
-            if (host === "antigravity") assert.deepEqual(JSON.parse(result.stdout), { decision: "allow" }, `${state}/${name}: unrelated environment must be explicitly allowed`);
-            else assert.equal(result.stdout, "", `${state}/${name}: unrelated environment must be explicitly allowed`);
-            continue;
-          }
-          const output = JSON.parse(result.stdout);
-          const reason = host === "antigravity" ? output.reason : output.hookSpecificOutput.permissionDecisionReason;
-          const decision = host === "antigravity" ? output.decision : output.hookSpecificOutput.permissionDecision;
-          assert.equal(decision, "deny", `${state}/${name}/${mode}/${message}`);
-          assert.match(reason, /^Chief PM requires a final WB_MSG footer/, `${state}/${name}: ${reason}`);
-          if (firstDenial === undefined) firstDenial = reason;
-          else assert.equal(reason, firstDenial, `${state}/${name} must retain the Chief PM admission denial as the first denial`);
-        }
-      }
-    }
-  });
-
-  test("invalid identity mode status and hook both select legacy policy from the selected state directory", () => {
-    const selectedHome = path.join(directory, "selected-invalid-mode-home");
-    const stateHome = path.join(selectedHome, ".local/state");
-    const identityDirectory = path.join(stateHome, "agent-workbench");
-    fs.mkdirSync(identityDirectory, { recursive: true });
-    fs.writeFileSync(path.join(identityDirectory, "identity-mode.json"), "{ invalid JSON");
-    const status = rosterStatus(selectedHome);
-    assert.equal(status.identity_mode, "legacy");
-    assert.equal(status.identity_mode_state, "invalid");
-    assert.match(status.identity_mode_error, /JSON|read|regular file/i);
-
-    const manager = "selected-state-legacy-manager";
-    const chief = "selected-state-legacy-chief";
-    configureChief({ environment: "env-1", thread: chief }, [manager]);
-    const env = { ...t3Env(manager), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
-      AGENT_WORKBENCH_STATE_HOME: stateHome };
-    const event = { hook_event_name: "PreToolUse", session_id: manager, tool_name: "mcp__t3_code__t3_thread_send",
-      tool_input: { threadId: chief, environmentId: "env-1", mode: "queue", message: "Routine update." } };
-    const output = invoke(JSON.stringify(event), env);
-    assert.equal(output.permissionDecision, "deny");
-    assert.match(output.permissionDecisionReason, /^Chief PM requires a final WB_MSG footer/);
-  });
-
-  test("hook roster state follows AGENT_WORKBENCH_STATE_HOME before XDG_STATE_HOME", () => {
-    const chief = "state-root-chief";
-    configureChief({ environment: "env-1", thread: chief }, []);
-    for (const [name, env] of [
-      ["agent", { AGENT_WORKBENCH_STATE_HOME: path.join(directory, "agent-state"), XDG_STATE_HOME: path.join(directory, "xdg-state") }],
-      ["xdg", { AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: path.join(directory, "xdg-only") }],
-      ["relative-xdg", { AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: path.relative(process.cwd(), path.join(directory, "relative-xdg")) }],
-      ["root-already-selected", { AGENT_WORKBENCH_STATE_HOME: path.join(directory, "already", "agent-workbench"), XDG_STATE_HOME: "" }],
-      ["home", { AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: "", HOME: path.join(directory, "home-fallback"),
-        USERPROFILE: path.join(directory, "home-fallback") }],
-    ]) {
-      const selected = env.AGENT_WORKBENCH_STATE_HOME || env.XDG_STATE_HOME;
-      const resolved = selected || path.join(env.HOME, ".local/state");
-      const selectedDir = path.join(resolved, "agent-workbench");
-      fs.mkdirSync(selectedDir, { recursive: true });
-      fs.writeFileSync(path.join(selectedDir, "identity-mode.json"), JSON.stringify({ mode: "roster" }));
-      if (name === "agent") {
-        const xdgDir = path.join(env.XDG_STATE_HOME, "agent-workbench");
-        fs.mkdirSync(xdgDir, { recursive: true });
-        fs.writeFileSync(path.join(xdgDir, "identity-mode.json"), JSON.stringify({ mode: "legacy" }));
-      }
-      const manager = `state-root-${name}-manager`;
-      const event = { hook_event_name: "PreToolUse", session_id: manager, tool_name: "mcp__t3_code__t3_thread_send",
-        tool_input: { threadId: chief, environmentId: "env-1", mode: "queue",
-          message: "Please decide.\n\n-- WB_MSG kind=decision-request re=previous" } };
-      const output = invoke(JSON.stringify(event), { ...t3Env(manager), ...env, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" });
-      assert.equal(output.permissionDecision, "deny", `${name} selected roster mode`);
-      assert.match(output.permissionDecisionReason, /^Chief PM requires a final WB_MSG footer/);
-    }
-  });
-
-  test("installed hook reads identity modes without Setup installed", () => {
-    const home = path.join(directory, "hook-only-home");
-    const skill = path.join(home, ".agents/skills/orchestrate-harnesses");
-    fs.mkdirSync(path.dirname(skill), { recursive: true });
-    fs.cpSync(path.join(ROOT, "skills/orchestrate-harnesses"), skill, { recursive: true });
-    assert.equal(fs.existsSync(path.join(home, ".agents/skills/workbench-setup")), false);
-    const chief = "hook-only-chief";
-    const manager = "hook-only-manager";
-    configureChief({ environment: "env-1", thread: chief }, [manager]);
-    const managerEnv = t3Env(manager);
-    mapT3Sessions(managerEnv.T3CODE_HOME, manager, { relationshipToParent: null }, [], "claudeAgent");
-    const stateDirectory = path.join(home, ".local/state/agent-workbench");
-    fs.mkdirSync(stateDirectory, { recursive: true });
-    for (const mode of ["legacy", "shadow", "roster"]) {
-      fs.writeFileSync(path.join(stateDirectory, "identity-mode.json"), JSON.stringify({ mode }));
-      if (mode === "roster") {
-        fs.writeFileSync(path.join(stateDirectory, "roster.json"), JSON.stringify({ schema: "ostrom-roster/v1", generation: 1,
-          as_of: "2026-12-08T00:00:00Z", generated_at: "2026-12-08T00:00:00Z", lanes: [
-            { id: "chief", name: "Chief", state: "active", role: "chief_pm", host: "logical-host", env: "env-1",
-              thread: chief, harness: "claude", previous_threads: [], paths: [], repos: [] },
-            { id: "manager", name: "Manager", state: "active", role: "lane", host: "logical-host", env: "env-1",
-              thread: manager, harness: "claude", previous_threads: [], paths: [], repos: [] },
-          ] }));
-      } else if (mode === "shadow") {
-        fs.writeFileSync(path.join(stateDirectory, "roster.json"), JSON.stringify({ schema: "ostrom-roster/v1", generation: 1,
-          as_of: "2026-12-08T00:00:00Z", generated_at: "2026-12-08T00:00:00Z", lanes: [
-            { id: "chief", name: "Chief", state: "active", role: "chief_pm", host: "logical-host", env: "env-1",
-              thread: chief, harness: "claude", previous_threads: [], paths: [], repos: [] },
-            { id: "manager", name: "Manager", state: "active", role: "lane", host: "logical-host", env: "env-1",
-              thread: manager, harness: "claude", previous_threads: [], paths: [], repos: [] },
-          ] }));
-      } else fs.rmSync(path.join(stateDirectory, "roster.json"), { force: true });
-      const env = { ...managerEnv, HOME: home, AGENT_WORKBENCH_STATE_HOME: path.join(home, ".local/state"),
-        NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
-      const event = { hook_event_name: "PreToolUse", session_id: manager, tool_name: "mcp__t3_code__t3_thread_send",
-        tool_input: { threadId: chief, environmentId: "env-1", mode: "queue", message: "Routine update." } };
-      const result = run(JSON.stringify(event), { env, hook: path.join(skill, "scripts/policy-hook"), args: ["--workers", workers, "--host", "claude"] });
-      const decision = JSON.parse(result.stdout).hookSpecificOutput;
-      assert.equal(decision.permissionDecision, "deny", `${mode} mode without Setup`);
-      assert.match(decision.permissionDecisionReason, /^Chief PM requires a final WB_MSG footer/);
-      if (mode === "shadow") {
-        const shadow = fs.readFileSync(path.join(stateDirectory, "roster-shadow.jsonl"), "utf8");
-        assert.match(shadow, /"unavailable":true|"agreement":false|"agreement":true/);
-      }
-    }
-  });
-
-  test("roster Manager send checks preserve lineage across Claude, Codex, and Antigravity", () => {
-    for (const [host, driver] of [["claude", "claudeAgent"], ["codex", "codex"], ["antigravity", "antigravity"]]) {
-      const manager = `roster-${host}-manager`;
-      const caller = `roster-${host}-child`;
-      const env = { ...t3Env(caller), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
-        AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
-      configureRosterMode([{ id: `lane-${host}`, name: host, state: "active", role: "lane", host: "logical-host",
-        env: "env-1", thread: manager, harness: host, previous_threads: [], paths: [], repos: [] }]);
-      mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, [], driver);
-      mapT3Sessions(env.T3CODE_HOME, caller, { relationshipToParent: "subagent", parentThreadId: manager },
-        host === "codex" ? ["roster-worker-session"] : [], driver);
-      const sendInput = { threadId: manager, environmentId: "env-1", mode: "auto", message: "Checking in." };
-      const event = host === "antigravity" ? { toolCall: { name: "mcp_t3-code_t3_thread_send", args: sendInput } } : {
-        hook_event_name: "PreToolUse", session_id: host === "codex" ? "roster-worker-session" : "worker-session",
-        tool_name: "mcp__t3_code__t3_thread_send", tool_input: sendInput,
-      };
-      const result = run(JSON.stringify(event), { env, args: ["--workers", workers, "--host", host] });
-      const output = JSON.parse(result.stdout);
-      const reason = host === "antigravity" ? output.reason : output.hookSpecificOutput.permissionDecisionReason;
-      assert.match(reason, /Worker sends to a Manager must use mode: "queue"/, host);
-    }
-  });
-
-  test("roster Chief correlation accepts a previous owner only within 30 days", () => {
-    const chief = "chief-current";
-    const previous = "chief-old";
-    const env = { ...t3Env(chief), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
-      AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
-    const daysAgo = (days) => new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
-    const makeRoster = (movedAt) => [{ id: "chief-of-staff", name: "Chief", state: "active", role: "chief_pm",
-      host: "logical-host", env: "env-1", thread: chief, harness: "claude",
-      previous_threads: [{ env: "env-old", thread: previous, moved_at: movedAt }], paths: [], repos: [] }];
-    configureChief({ environment: "env-1", thread: "legacy-chief" }, []);
-    const root = configureRosterMode(makeRoster(daysAgo(5)));
-    mapT3Sessions(env.T3CODE_HOME, chief, { relationshipToParent: null }, [], "claudeAgent");
-    const call = () => {
-      const payload = { hook_event_name: "PreToolUse", session_id: "chief-session", tool_name: "mcp__t3-code__t3_thread_send",
-        tool_input: { threadId: chief, environmentId: "env-1", mode: "auto",
-          message: `Done.\n\n-- WB_MSG kind=result id=chief01:1 re=${previous.slice(-8)}:42` } };
-      return run(JSON.stringify(payload), { env, args: ["--workers", workers, "--host", "claude"] });
-    };
-    const current = JSON.parse(call().stdout).hookSpecificOutput;
-    assert.notEqual(current.permissionDecision, "deny");
-    fs.writeFileSync(path.join(root, "roster.json"), JSON.stringify({
-      schema: "ostrom-roster/v1", generation: 2, as_of: "2026-12-08T00:00:00Z", generated_at: "2026-12-08T00:00:00Z", lanes: makeRoster(daysAgo(31)),
-    }));
-    assert.match(JSON.parse(call().stdout).hookSpecificOutput.permissionDecisionReason, /Chief PM requires/);
-  });
-
-  function mapT3Sessions(home, thread, lineage, sessions, driver, ownerNodeId = null) {
+  function mapT3Sessions(home, thread, lineage, sessions, driver, ownerNodeId = null, threadDetails = {}) {
     const file = path.join(home, "userdata/statev2.sqlite");
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const db = new DatabaseSync(file);
@@ -436,7 +209,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           thread_id TEXT NOT NULL, driver TEXT NOT NULL, owner_node_id TEXT, payload_json TEXT NOT NULL
         );
       `);
-      db.prepare("INSERT OR IGNORE INTO orchestration_v2_projection_threads VALUES (?, ?)").run(thread, JSON.stringify({ lineage }));
+      db.prepare("INSERT OR IGNORE INTO orchestration_v2_projection_threads VALUES (?, ?)").run(thread, JSON.stringify({ lineage, ...threadDetails }));
       const insert = db.prepare("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)");
       for (const nativeId of sessions) insert.run(thread, driver, ownerNodeId, JSON.stringify({ nativeThreadRef: { nativeId } }));
     } finally {
@@ -444,11 +217,135 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }
   }
 
+  const rosterLane = (id, thread, harness, fields = {}) => ({ id, name: id, thread, harness, state: "active",
+    role: "lane", host: "example-host", env: "env-1", previous_threads: [], paths: [], repos: [], ...fields });
+  const rosterBytes = (lanes, generation = 1) => JSON.stringify({ schema: "ostrom-roster/v1", generation,
+    as_of: "2026-12-08T00:00:00Z", generated_at: "2026-12-08T00:00:00Z", lanes });
+
+  function writeRosterMode(root, mode) {
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(path.join(root, "identity-mode.json"), JSON.stringify({ mode }));
+  }
+
+  function shadowRows(root) {
+    return fs.readFileSync(path.join(root, "roster-shadow.jsonl"), "utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
+  }
+
+  for (const host of ["claude", "codex", "antigravity"]) {
+    test(`${host} legacy authority and denial order survive roster shadow and rollback`, () => {
+      const manager = "example-manager";
+      const worker = "example-worker";
+      const chief = "example-chief";
+      const env = { ...t3Env(manager), AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state"),
+        NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+      const root = path.join(env.AGENT_WORKBENCH_STATE_HOME, "agent-workbench");
+      writeRosterMode(root, "legacy");
+      configureChief({ environment: "env-1", thread: chief }, [manager], { coordinator: { environment: "env-1", thread: "coord-thread" } });
+      const driver = host === "claude" ? "claudeAgent" : host;
+      mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, ["manager-session"], driver);
+      mapT3Sessions(env.T3CODE_HOME, worker, { relationshipToParent: "subagent", parentThreadId: manager }, ["worker-session"], driver);
+      fs.writeFileSync(path.join(root, "codex-managers.json"), JSON.stringify({ sessions: ["manager-session", "worker-session"] }));
+      fs.writeFileSync(path.join(root, "antigravity-managers.json"), JSON.stringify({ threads: [manager, worker] }));
+      const roster = path.join(root, "roster.json");
+      fs.writeFileSync(roster, rosterBytes([
+        rosterLane("chief", chief, host, { role: "chief_pm" }),
+        rosterLane("manager", manager, host, { env: "other-env" }),
+        rosterLane("worker", worker, host),
+      ]));
+      const log = path.join(root, "roster-shadow.jsonl");
+      const call = (actor, deferred, kind, nativeWorker = false) => {
+        const args = { threadId: chief, environmentId: "env-1", mode: "auto", message: `Example.\n\n-- WB_MSG kind=${kind} re=none` };
+        const operation = deferred ? "tool_call" : "t3_thread_send";
+        const input = deferred ? { name: "t3_thread_send", arguments: args } : args;
+        const event = host === "antigravity" ? { toolCall: { name: `mcp_t3-code_${operation}`, args: input } } : {
+          hook_event_name: "PreToolUse", tool_name: `mcp__t3_code__${operation}`, tool_input: input,
+          session_id: actor === manager ? "manager-session" : "worker-session", ...(nativeWorker && { agent_id: "worker" }),
+        };
+        const result = run(JSON.stringify(event), { env: { ...env, T3CODE_THREAD_ID: actor }, args: ["--workers", workers, "--host", host] });
+        const { decision, reason, hookSpecificOutput } = JSON.parse(result.stdout);
+        assert.equal(decision ?? hookSpecificOutput.permissionDecision, "deny");
+        return reason ?? hookSpecificOutput.permissionDecisionReason;
+      };
+
+      const legacyReason = call(manager, false, "plan");
+      assert.match(legacyReason, /^Chief PM requires a final WB_MSG footer/);
+      assert.equal(fs.existsSync(log), false);
+
+      writeRosterMode(root, "roster");
+      assert.equal(call(manager, true, "plan"), legacyReason, "a mode file from the earlier draft cannot promote authority");
+      assert.equal(fs.existsSync(log), false);
+
+      writeRosterMode(root, "shadow");
+      assert.equal(call(manager, true, "plan"), legacyReason);
+      const [caller, admission] = shadowRows(root);
+      assert.deepEqual([caller.lane, caller.agreement, caller.legacy, caller.roster, caller.live], ["unmatched", false, true, false, true]);
+      assert.deepEqual([admission.lane, admission.agreement, admission.legacy, admission.roster, admission.live], ["chief", false, false, true, false]);
+      for (const marked of host === "antigravity" ? [false] : [false, true]) {
+        assert.match(call(worker, true, "status", marked), /Retry with mode: "queue"/);
+        assert.equal(shadowRows(root).at(-1).roster, false, "a roster match cannot promote a T3 child");
+      }
+      assert.doesNotMatch(fs.readFileSync(log, "utf8"), /Example\.|WB_MSG/);
+
+      const bytes = fs.readFileSync(log);
+      writeRosterMode(root, "legacy");
+      assert.equal(call(manager, false, "plan"), legacyReason);
+      assert.deepEqual(fs.readFileSync(log), bytes);
+      assert.ok(fs.existsSync(roster));
+    });
+  }
+
+  test("installed hook observes previous Chief correlation and unavailable snapshots without Setup", () => {
+    const home = path.join(directory, "hook-only-home");
+    const skill = path.join(home, ".agents/skills/orchestrate-harnesses");
+    fs.mkdirSync(path.dirname(skill), { recursive: true });
+    fs.cpSync(path.join(ROOT, "skills/orchestrate-harnesses"), skill, { recursive: true });
+    const root = path.join(home, ".local/state/agent-workbench");
+    writeRosterMode(root, "shadow");
+    const chief = "current-chief";
+    const previous = "previous-chief";
+    const manager = "example-manager";
+    configureChief({ environment: "env-1", thread: chief }, [manager]);
+    const env = { ...t3Env(manager), HOME: home, USERPROFILE: home, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, ["manager-session"], "claudeAgent");
+    const call = (ref) => {
+      const event = { hook_event_name: "PreToolUse", session_id: "manager-session", tool_name: "mcp__t3_code__t3_thread_send",
+        tool_input: { threadId: chief, environmentId: "env-1", mode: "auto",
+          message: `Forecast.\n\n-- WB_MSG kind=status re=${sampleMessageRef(ref.slice(-8), 42)} eta=2026-12-09T14:30Z` } };
+      const result = run(JSON.stringify(event), { env, hook: path.join(skill, "scripts/policy-hook"), args: ["--workers", workers, "--host", "claude"] });
+      return JSON.parse(result.stdout).hookSpecificOutput;
+    };
+    const roster = path.join(root, "roster.json");
+    const publish = (days, generation) => fs.writeFileSync(roster, rosterBytes([
+      rosterLane("chief", chief, "claude", { role: "chief_pm", previous_threads: [
+        { env: "previous-env", thread: previous, moved_at: new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString() },
+      ] }), rosterLane("manager", manager, "claude"),
+    ], generation));
+
+    publish(5, 1);
+    assert.equal(call(previous).permissionDecision, "deny", "previous owner correlation is shadow only");
+    const comparison = () => {
+      const { generation, agreement, unavailable, legacy, roster, live } = shadowRows(root).at(-1);
+      return { generation, agreement, unavailable, legacy, roster, live };
+    };
+    assert.deepEqual(comparison(), { generation: 1, agreement: false, unavailable: false, legacy: false, roster: true, live: false });
+    assert.notEqual(call(chief).permissionDecision, "deny");
+    assert.equal(comparison().agreement, true);
+    publish(31, 2);
+    assert.equal(call(previous).permissionDecision, "deny");
+    assert.deepEqual(comparison(), { generation: 2, agreement: true, unavailable: false, legacy: false, roster: false, live: false });
+    fs.writeFileSync(roster, "invalid snapshot");
+    assert.equal(call(previous).permissionDecision, "deny");
+    assert.deepEqual(comparison(), { generation: null, agreement: false, unavailable: true, legacy: false, roster: null, live: false });
+    const { roster_shadow: totals } = rosterStatus(home);
+    assert.equal(totals.by_lane_generation["chief@1"].disagreements, 1);
+    assert.equal(totals.unavailable, 2);
+  });
+
   const sendChief = { environment: "env-1", thread: "chief-thread" };
   const sendPeer = "manager-peer";
   const sendParent = "manager-parent";
   const sendInput = (threadId, mode) => ({
-    threadId, ...(mode === undefined ? {} : { mode }), message: "Finished.\n\n-- WB_MSG kind=alert",
+    threadId, ...(mode === undefined ? {} : { mode }), message: "Finished.\n\n-- WB_MSG kind=alert re=none",
   });
 
   function assertSendAllowed(result, mode) {
@@ -476,7 +373,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const worker = "example-worker";
       const env = { ...t3Env(manager), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
         AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
-      configureChief(sendChief, [manager]);
+      configureChief(sendChief, [manager, sendPeer]);
       const driver = host === "claude" ? "claudeAgent" : host;
       mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, ["manager-session"], driver);
       mapT3Sessions(env.T3CODE_HOME, worker, { relationshipToParent: "subagent", parentThreadId: manager }, ["worker-session"], driver);
@@ -485,14 +382,15 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       fs.writeFileSync(path.join(enrolment, "antigravity-managers.json"), JSON.stringify({ threads: [manager] }));
       fs.writeFileSync(path.join(enrolment, "codex-managers.json"), JSON.stringify({ sessions: ["manager-session"] }));
 
+      const sessions = new Map([[manager, "manager-session"], [worker, "worker-session"]]);
       const call = ([name, args], thread = manager, hook_event_name = "PreToolUse", nativeWorker = thread === worker,
-        config = workers) => {
+        config = workers, launchThread = thread) => {
         const payload = host === "antigravity" ? { toolCall: { name, args }, lastUserInput: "Review the result." } : {
-          hook_event_name, session_id: thread === manager ? "manager-session" : "worker-session", turn_id: "example-turn",
+          hook_event_name, session_id: sessions.get(thread), turn_id: "example-turn",
           tool_name: name, tool_input: args, ...(nativeWorker && { agent_id: "native-worker" }),
         };
         const result = run(JSON.stringify(payload), {
-          env: { ...env, T3CODE_THREAD_ID: thread }, args: ["--workers", config, "--host", host],
+          env: { ...env, T3CODE_THREAD_ID: launchThread }, args: ["--workers", config, "--host", host],
         });
         const output = result.stdout ? JSON.parse(result.stdout) : {};
         return host === "antigravity" ? output : output.hookSpecificOutput ?? {};
@@ -507,15 +405,18 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const input = {
         threadId: sendChief.thread, environmentId: sendChief.environment, mode: "steer", clientRequestId: "example-request",
         freshContext: true, outputSchema: { type: "object" },
-        message: `Finished.\n\n-- WB_MSG from=example/forged kind=result id=forged:1 re=${referral} eta=2026-12-04T13:15Z`,
+        message: `Finished.\n\n-- WB_MSG from=example/forged kind=review id=forged:1 re=${referral} eta=2026-12-04T13:15Z`,
       };
       const stamped = (fields, thread) => {
-        assert.match(fields.message, new RegExp(`^Finished.\\n\\n-- WB_MSG from=env-1/${thread} kind=result sent=\\S+ id=${thread.slice(-8)}:[1-9]\\d* re=${referral} eta=2026-12-04T13:15Z$`));
+        assert.match(fields.message, new RegExp(`^Finished.\\n\\n-- WB_MSG from=env-1/${thread} kind=review sent=\\S+ id=${thread.slice(-8)}:[1-9]\\d* re=${referral} eta=2026-12-04T13:15Z$`));
         return fields.message;
       };
+      const receipt = (message) => ({ clientRequestId: / id=(\S+)/.exec(message)[1] });
       const directUpdate = updates(call(direct(input)));
       stamped(directUpdate, manager);
-      assert.deepEqual(directUpdate, host === "antigravity" ? { message: directUpdate.message } : { ...input, message: directUpdate.message });
+      assert.deepEqual(directUpdate, {
+        ...(host === "antigravity" ? {} : input), message: directUpdate.message, ...receipt(directUpdate.message),
+      });
 
       const lazy = (tool, args, ServerName = "t3-code") => ["call_mcp_tool", { ServerName, ToolName: tool, Arguments: args }];
       const transports = [{
@@ -536,9 +437,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       for (const { wrap, nested, expected } of transports) {
         const changed = updates(call(wrap(input)));
         const message = stamped(nested(changed), manager);
-        assert.deepEqual(changed, expected({ ...input, message }));
+        assert.deepEqual(changed, expected({ ...input, message, ...receipt(message) }));
 
-        const routine = call(wrap({ ...input, message: "Routine update.\n\n-- WB_MSG kind=status" }));
+        const routine = call(wrap({ ...input, message: "Routine update.\n\n-- WB_MSG kind=status re=none" }));
         assert.equal(disposition(routine), "deny");
         assert.match(reason(routine), /Chief PM requires/);
         const workerSteer = call(wrap({ ...input, threadId: manager }), worker);
@@ -547,20 +448,80 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         const workerQueue = updates(call(wrap({ ...input, threadId: manager, mode: "queue" }), worker));
         const workerMessage = stamped(nested(workerQueue), worker);
         assert.deepEqual(workerQueue, expected({ ...input, threadId: manager, mode: "queue", message: workerMessage }));
+
+        const planToChief = call(wrap({ ...input, message: "Committed delivery.\n\n-- WB_MSG kind=plan re=none eta=2026-12-09T14:30Z" }));
+        assert.equal(disposition(planToChief), "deny");
+        assert.match(reason(planToChief), /Chief PM requires/);
+        const peerPlan = call(wrap({ ...input, threadId: sendPeer,
+          message: "Committed delivery.\n\n-- WB_MSG kind=plan re=task:7 eta=2026-12-09T14:30Z" }));
+        assert.notEqual(disposition(peerPlan), "deny");
+        assert.match(nested(updates(peerPlan)).message,
+          /kind=plan sent=\S+ id=\S+ re=task:7 eta=2026-12-09T14:30Z$/);
       }
 
       const coordinator = { environment: "coordinator-env", thread: "coordinator-thread" };
       const toCoordinator = { ...input, threadId: coordinator.thread, environmentId: coordinator.environment };
-      const routineStatus = "Lane update.\n\n-- WB_MSG kind=status";
+      const routineStatus = "Lane update.\n\n-- WB_MSG kind=status re=none";
       const { environmentId: omitted, ...localChief } = input;
       const forecast = { ...localChief, message: `Forecast. ETA: 2026-12-04T13:15Z\n\n-- WB_MSG kind=status re=${referral}` };
       const prose = "Status and ETA are available in Ostrom.";
-      const request = "Please check the delivery window.\n\n-- WB_MSG kind=request";
+      const request = "Please check the delivery window.\n\n-- WB_MSG kind=request re=none";
+      const directOverwrite = ({ message, mode, clientRequestId }) => ({
+        message, ...(mode === undefined ? {} : { mode }),
+        ...(clientRequestId === / id=(\S+)/.exec(message)?.[1] && clientRequestId ? { clientRequestId } : {}),
+      });
       const directTransport = {
         wrap: direct, nested: (update) => update,
-        expected: (args) => host === "antigravity" ? { message: args.message, mode: args.mode } : args,
+        expected: (args) => host === "antigravity" ? directOverwrite(args) : args,
       };
       const allTransports = [directTransport, ...transports];
+
+      {
+        const arbitrary = { ...input, threadId: "unregistered-target", environmentId: "other-environment" };
+        const launchThread = host === "codex" ? "stale-launch-thread" : manager;
+        const directAlias = {
+          ...directTransport,
+          wrap: (args) => ["mcp__t3_code_direct__t3_thread_send", args],
+        };
+        for (const { wrap, nested } of [...allTransports, ...(host === "codex" ? [directAlias] : [])]) {
+          const counter = counterPath(manager);
+          const next = Number(fs.readFileSync(counter, "utf8")) + 1;
+          for (const [index, reference, authoredId, requestId] of [
+            [next, "none", "draft:41", { retry: true }],
+            [next + 1, "prior:42", sampleMessageRef(manager.slice(-8), next + 1), sampleMessageRef(manager.slice(-8), next + 1)],
+          ]) {
+            const args = { ...arbitrary, clientRequestId: requestId, message: `Finished.\n\n-- WB_MSG from=wrong/actor kind=review id=${authoredId} re=${reference}` };
+            const update = nested(updates(call(wrap(args), manager, "PreToolUse", false, workers, launchThread)));
+            const id = sampleMessageRef(manager.slice(-8), index);
+            assert.equal(update.clientRequestId, id);
+            assert.match(update.message, new RegExp(`^Finished.\\n\\n-- WB_MSG from=env-1/${manager} kind=review sent=\\S+ id=${id} re=${reference}$`));
+            assert.equal(Number(fs.readFileSync(counter, "utf8")), index);
+          }
+
+          const footer = "-- WB_MSG kind=request re=none";
+          for (const [message, diagnostic] of [
+            ["Finished.", /exactly one final WB_MSG footer/],
+            [`Finished.\n${footer}\nMore.`, /exactly one final WB_MSG footer/],
+            [`Finished.\n  ${footer}\n${footer}`, /exactly one final WB_MSG footer/],
+            ["Finished.\n-- WB_MSG: kind=request re=none", /Malformed WB_MSG footer/],
+            [`Finished.\n${footer} garbage`, /Malformed WB_MSG footer/],
+            ["Finished.\n-- WB_MSG re=none", /one defined kind/],
+            ["Finished.\n-- WB_MSG kind=other re=none", /one defined kind/],
+            [`Finished.\n${footer} kind=`, /duplicate kind/],
+            ["Finished.\n-- WB_MSG kind=request", /requires re=none/],
+            [`Finished.\n${footer} re=`, /duplicate re/],
+            ["Finished.\n-- WB_MSG kind=request re=", /Invalid WB_MSG re=""/],
+            ["Finished.\n-- WB_MSG kind=request re=loose:0", /Invalid WB_MSG re="loose:0"/],
+            [`Finished.\n-- WB_MSG kind=request re=bad\x1b${"x".repeat(80)}`, /Invalid WB_MSG re="bad\\u001b.{60}"…/],
+          ]) {
+            const result = call(wrap({ ...arbitrary, message }));
+            assert.equal(disposition(result), "deny");
+            assert.match(reason(result), diagnostic);
+            assert.equal(updates(result), undefined);
+          }
+          assert.equal(Number(fs.readFileSync(counter, "utf8")), next + 1);
+        }
+      }
 
       const legacyConfig = path.join(directory, "legacy-workers.json");
       const witnessConfig = path.join(directory, "witness-workers.json");
@@ -568,10 +529,11 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const routineReason = "Record routine status, ETAs, progress, and acknowledgments in your Ostrom lane record.";
       const workerModeReason = 'Worker sends to a Manager must use mode: "queue" so they never steer a Manager turn ' +
         'or cancel an open question. Retry with mode: "queue".';
-      const admissionReason = "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, or kind=result with re in Chief PM's WB_MSG ID format. Record routine status and heartbeats in Ostrom or your own thread.";
+      const admissionReason = "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, kind=review, kind=decision, kind=handover, or kind=result with re in Chief PM's WB_MSG ID format. Record routine status and heartbeats in Ostrom or your own thread.";
       const snapshot = (result) => JSON.parse(JSON.stringify({ ...result,
         rule: disposition(result) === "deny" ? denialEntries(env.AGENT_WORKBENCH_STATE_HOME).at(-1)?.rule : undefined,
-      }, (key, value) => key === "message" ? value.replace(/ sent=\S+ id=\S+/g, " sent=<time> id=<stamp>") : value));
+      }, (key, value) => key === "message" ? value.replace(/ sent=\S+ id=\S+/g, " sent=<time> id=<stamp>") :
+        key === "clientRequestId" ? "<stamp>" : value));
 
       configureChief(sendChief, [manager], { coordinator });
       const witness = structuredClone(bundle);
@@ -590,17 +552,22 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         fs.writeFileSync(legacyConfig, JSON.stringify(legacy));
         const cases = setting ? [
           ...[input, toCoordinator].flatMap((target) => ["status", "eta", "progress", "ack"].map((kind) => ({
-            args: { ...target, mode: "queue", message: `Lane update.\n\n-- WB_MSG kind=${kind}` },
-            expectedReason: routineReason, rule: "chief-inbox",
+            args: { ...target, mode: "queue", message: `Lane update.\n\n-- WB_MSG kind=${kind} re=none` },
+            expectedReason: kind === "ack"
+              ? "Record routine results and acknowledgments with `ostrom checkpoint add`."
+              : routineReason,
+            rule: "chief-inbox",
           }))),
           { args: { ...input, mode: "queue", message: `${routineStatus}\nFurther details.` },
-            expectedReason: routineReason, rule: "chief-inbox" },
+            expectedReason: "Add exactly one final WB_MSG footer after the message body.", rule: "wb-msg-footer" },
           { args: { ...input, message: routineStatus }, actor: worker, nativeWorker: host !== "claude",
             expectedReason: workerModeReason, rule: "worker-send-mode" },
           { args: { ...input, mode: "queue", message: routineStatus },
             actor: host === "claude" ? worker : manager, nativeWorker: false, expectedReason: routineReason, rule: "chief-inbox" },
           { args: { ...input, mode: "queue", message: prose },
-            actor: host === "claude" ? worker : manager, nativeWorker: false, expectedReason: admissionReason, rule: "chief-inbox" },
+            actor: host === "claude" ? worker : manager, nativeWorker: false,
+            expectedReason: host === "claude" ? admissionReason : "Add exactly one final WB_MSG footer after the message body.",
+            rule: host === "claude" ? "chief-inbox" : "wb-msg-footer" },
           ...[input, toCoordinator].map((target) => ({ args: { ...target, environmentId: "other-env", message: routineStatus },
             mode: "steer" })),
           { args: input, mode: "queue" },
@@ -621,9 +588,10 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
             } else {
               assert.notEqual(disposition(candidate), "deny", label);
               const update = updates(candidate);
-              const expected = { ...args, mode, message: transport.nested(update).message };
+              const message = transport.nested(update).message;
+              const expected = { ...args, mode, message, ...receipt(message) };
               assert.deepEqual(update, transport === directTransport && host === "antigravity" && mode === args.mode
-                ? { message: expected.message } : transport.expected(expected), label);
+                ? directOverwrite({ ...expected, mode: undefined }) : transport.expected(expected), label);
             }
           }
         }
@@ -647,6 +615,102 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           assert.equal(disposition(queuedRoutine), "deny");
           assert.equal(reason(queuedRoutine), routineReason);
         }
+      }
+
+      // Exercise the opt-in rule through the same installed send envelopes.
+      const routingCoordinator = { environment: "env-1", thread: "routing-coordinator" };
+      const routing = { chief: { allowed_senders: [routingCoordinator] }, failover: { audit: true } };
+      configureChief(sendChief, [manager, routingCoordinator.thread], { coordinator: routingCoordinator });
+      const laneInput = { threadId: sendChief.thread, message:
+        `Request review.\n\n-- WB_MSG from=env-1/${routingCoordinator.thread} kind=alert re=none` };
+      assert.notEqual(disposition(call(direct(laneInput))), "deny", "legacy intake alone leaves this route open");
+      const coordinatorSession = "routing-coordinator-session";
+      sessions.set(routingCoordinator.thread, coordinatorSession);
+      mapT3Sessions(env.T3CODE_HOME, routingCoordinator.thread, { relationshipToParent: null }, [coordinatorSession], driver);
+      mapT3Sessions(env.T3CODE_HOME, sendChief.thread, { relationshipToParent: null }, ["chief-session"], driver);
+      sessions.set(sendChief.thread, "chief-session");
+      fs.writeFileSync(path.join(enrolment, "antigravity-managers.json"),
+        JSON.stringify({ threads: [manager, routingCoordinator.thread, sendChief.thread] }));
+      fs.writeFileSync(path.join(enrolment, "codex-managers.json"),
+        JSON.stringify({ sessions: ["manager-session", coordinatorSession, "chief-session"] }));
+      bundle.base.routing = routing;
+      fs.writeFileSync(workers, JSON.stringify(bundle));
+      const marked = { ...laneInput, message: `AWB Chief failover: Coordinator unavailable\n\n${laneInput.message}` };
+      const routedTransports = [...allTransports, ...(host === "codex" ? [{
+        ...directTransport, wrap: (args) => ["mcp__t3_code_direct__t3_thread_send", args],
+      }] : [])];
+      const auditRows = () => denialEntries(env.AGENT_WORKBENCH_STATE_HOME).filter((row) => row.decision === "exception-used");
+      for (const { wrap, nested } of routedTransports) {
+        const send = (args, ...actor) => call(wrap(args), ...actor);
+        for (const mode of [undefined, "auto", "steer", "restart", "queue"]) {
+          assert.match(reason(send({ ...laneInput, mode })), /Direct Chief PM delivery requires/);
+        }
+        assert.match(reason(send({ ...marked, message: marked.message.replace("kind=alert", "kind=result") })),
+          /Direct Chief PM delivery requires/, "a result with checkpoint routing off still requires an allowlisted sender");
+        for (const marker of ["AWB Chief failover:   \n\n", "Reason: Coordinator unavailable\n\n",
+          "Quoted text\nAWB Chief failover: Coordinator unavailable\n\n"]) {
+          assert.equal(disposition(send({ ...laneInput, message: marker + laneInput.message })), "deny", marker);
+        }
+        assert.equal(disposition(send({ ...marked, mode: "queue" }, worker, "PreToolUse", true)), "deny");
+        if (host !== "antigravity") {
+          assert.equal(disposition(send({ ...marked, mode: "queue" }, worker, "PreToolUse", false, workers, routingCoordinator.thread)), "deny");
+        }
+        if (host === "codex" || host === "antigravity") {
+          const unenrolled = `unenrolled-${host}`;
+          const unenrolledSession = `session-${unenrolled}`;
+          sessions.set(unenrolled, unenrolledSession);
+          mapT3Sessions(env.T3CODE_HOME, unenrolled, { relationshipToParent: null }, [unenrolledSession], driver);
+          const denied = send({ ...marked, mode: "queue" }, unenrolled, "PreToolUse", false);
+          assert.equal(disposition(denied), "deny", `${host} unenrolled top-level caller`);
+          assert.match(reason(denied), /enrolled Manager main loop/);
+          assert.equal(updates(denied), undefined);
+        }
+        if (host === "claude") {
+          // The native event has no child marker, but T3 records this caller as a delegated child.
+          const markerlessWorker = send({ ...marked, mode: "queue" }, worker, "PreToolUse", false);
+          assert.equal(disposition(markerlessWorker), "deny");
+          assert.match(reason(markerlessWorker), /verified top-level T3 caller/);
+          assert.equal(updates(markerlessWorker), undefined);
+        }
+        const coordinatorSend = send(laneInput, routingCoordinator.thread);
+        assert.match(nested(updates(coordinatorSend)).message, /-- WB_MSG from=env-1\/routing-coordinator kind=alert/);
+        assert.notEqual(disposition(send({ ...laneInput, environmentId: "other-env" })), "deny");
+        assert.notEqual(disposition(send({ ...laneInput, threadId: manager }, sendChief.thread)), "deny");
+        assert.notEqual(disposition(send({ ...laneInput, threadId: routingCoordinator.thread })), "deny");
+        const count = auditRows().length;
+        const accepted = nested(updates(send(marked)));
+        assert.match(accepted.message, /^AWB Chief failover: Coordinator unavailable\n/);
+        assert.match(accepted.message, /\n-- WB_MSG from=env-1\/example-manager kind=alert .* re=none$/);
+        assert.equal(accepted.clientRequestId, / id=(\S+)/.exec(accepted.message)[1]);
+        assert.equal(auditRows().length, count + 1);
+        assert.deepEqual(auditRows().at(-1), { host, rule: "chief-routing-failover", decision: "exception-used", origin: "user", scope: "host" });
+      }
+      const environmentFile = path.join(env.T3CODE_HOME, "userdata", "environment-id");
+      fs.renameSync(environmentFile, environmentFile + ".missing");
+      try {
+        const count = auditRows().length;
+        for (const { wrap } of routedTransports) {
+          const unresolved = call(wrap(marked));
+          assert.equal(disposition(unresolved), "deny");
+          assert.match(reason(unresolved), /Could not verify the Chief PM destination environment/);
+          assert.equal(updates(unresolved), undefined);
+          const differentDestination = call(wrap({ ...marked, environmentId: "other-env" }));
+          assert.equal(disposition(differentDestination), "deny");
+          assert.match(reason(differentDestination), /native T3 sender identity/);
+          assert.equal(updates(differentDestination), undefined);
+        }
+        assert.equal(auditRows().length, count);
+      } finally {
+        fs.renameSync(environmentFile + ".missing", environmentFile);
+      }
+      routing.failover.audit = false;
+      routing.chief.allowed_senders = [{ ...routingCoordinator, environment: "other-env" }];
+      fs.writeFileSync(workers, JSON.stringify(bundle));
+      assert.equal(disposition(call(direct(marked))), "deny");
+      assert.match(reason(call(direct(laneInput), routingCoordinator.thread)), /Direct Chief PM delivery requires/);
+      if (host !== "antigravity") {
+        const ownerInput = call([undefined, undefined], sendChief.thread, "UserPromptSubmit");
+        assert.notEqual(disposition(ownerInput), "deny");
       }
 
       for (const setting of [undefined, false]) {
@@ -682,7 +746,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       }
       const offDirectTransport = {
         ...directTransport,
-        expected: (args) => host === "antigravity" ? { message: args.message } : args,
+        expected: (args) => host === "antigravity" ? directOverwrite({ ...args, mode: undefined }) : args,
       };
       for (const transport of [offDirectTransport, ...transports]) assertWorkerQueueContract(transport);
 
@@ -693,7 +757,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       fs.copyFileSync(workers, path.join(cliState, "workers.json"));
       const deadline = "2028-02-29T08:00:00Z";
       const { target, payload, message: escalation } = JSON.parse(execFileSync(process.execPath, [
-        path.join(ROOT, "bin", "awb.mjs"), "escalate", "--home", cliHome, "--json", "--kind", "blocker",
+        path.join(ROOT, "bin", "awb.mjs"), "escalate", "--home", cliHome, "--json", "--to", "chief", "--kind", "blocker",
         "--summary", "Review the delivery window", "--deadline", deadline, "--re", referral,
         "--source-thread", "authored-sender", "--lane", "example-lane",
       ], { env: { ...process.env, ...env }, encoding: "utf8" }));
@@ -705,11 +769,22 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         for (const args of [input, toCoordinator]) {
           const queued = updates(call(wrap(args)));
           const message = stamped(nested(queued), manager);
-          assert.deepEqual(queued, expected({ ...args, mode: "queue", message }));
+          assert.deepEqual(queued, expected({ ...args, mode: "queue", message, ...receipt(message) }));
+
+          const standalone = { ...args, message: "Finished.\n\n-- WB_MSG kind=result re=none" };
+          const sent = call(wrap(standalone));
+          assert.notEqual(disposition(sent), "deny");
+          assert.equal(host === "antigravity" ? sent.reason : sent.additionalContext,
+            "Using the inbox for this result because checkpoint routing is off.");
+          const resultMessage = nested(updates(sent)).message;
+          assert.match(resultMessage, new RegExp(`^Finished.\\n\\n-- WB_MSG from=env-1/${manager} kind=result sent=\\S+ id=${manager.slice(-8)}:[1-9]\\d* re=none$`));
+          assert.deepEqual(updates(sent), expected({ ...standalone, mode: "queue", message: resultMessage, ...receipt(resultMessage) }));
         }
 
+        const acknowledgment = "Lane update.\n\n-- WB_MSG kind=ack re=none";
         for (const message of [
-          ...["status", "eta", "progress", "ack"].map((kind) => `Lane update.\n\n-- WB_MSG kind=${kind}`),
+          ...["status", "eta", "progress"].map((kind) => `Lane update.\n\n-- WB_MSG kind=${kind} re=none`),
+          acknowledgment,
           forecast.message,
           `${routineStatus}\nFurther details.`,
           `Lane update.\n-- WB_MSG kind=alert\n-- WB_MSG kind=progress`,
@@ -717,7 +792,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           for (const args of [input, toCoordinator]) {
             const routine = call(wrap({ ...args, mode: "queue", message }));
             assert.equal(disposition(routine), "deny");
-            assert.match(reason(routine), /in your Ostrom lane record/);
+            const expectedReason = message.split("\n").filter(Boolean).length > 2
+              ? /exactly one final WB_MSG footer/ : /in your Ostrom lane record/;
+            assert.match(reason(routine), message === acknowledgment ? /ostrom checkpoint add/ : expectedReason);
             assert.equal(updates(routine), undefined);
           }
         }
@@ -738,14 +815,13 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.equal(disposition(invalidMode), "deny");
         assert.equal(updates(invalidMode), undefined);
 
-        const unfooted = updates(call(wrap({ ...toCoordinator, message: prose })));
-        assert.deepEqual(unfooted, host === "antigravity" && wrap === direct ? { mode: "queue" } :
-          expected({ ...toCoordinator, mode: "queue", message: prose }));
+        const unfooted = call(wrap({ ...toCoordinator, message: prose }));
+        assert.match(reason(unfooted), /exactly one final WB_MSG footer/);
 
         for (const message of [prose, request]) {
           const blocked = call(wrap({ ...input, mode: "queue", message }));
           assert.equal(disposition(blocked), "deny");
-          assert.match(reason(blocked), /Chief PM requires/);
+          assert.match(reason(blocked), message === prose ? /exactly one final WB_MSG footer/ : /Chief PM requires/);
           assert.doesNotMatch(reason(blocked), /kind=status/);
           assert.equal(updates(blocked), undefined);
         }
@@ -754,7 +830,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         const escalatedMessage = nested(escalated).message;
         assert.equal(escalatedMessage.split("\n").slice(0, -1).join("\n"), escalation.split("\n").slice(0, -1).join("\n"));
         assert.match(escalatedMessage, new RegExp(`\\n-- WB_MSG from=env-1/${manager} kind=blocked .* re=${referral}$`));
-        assert.deepEqual(escalated, expected({ ...input, ...target, mode: "queue", message: escalatedMessage }));
+        assert.deepEqual(escalated, expected({ ...input, ...target, mode: "queue", message: escalatedMessage, ...receipt(escalatedMessage) }));
       }
 
       if (!windows) {
@@ -778,7 +854,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           const payload = ["awb-wb-msg/v1", args.environmentId ?? "env-1", args.threadId,
             message.slice(0, message.lastIndexOf(" sig="))].join("\n");
           assert.equal(verify(null, Buffer.from(payload), publicKey, Buffer.from(signature[2], "base64url")), true);
-          assert.deepEqual(update, expected({ ...args, mode, message }));
+          assert.deepEqual(update, expected({ ...args, mode, message, ...receipt(message) }));
           return message;
         };
         configureChief(sendChief, [manager]);
@@ -805,8 +881,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       configureChief(sendChief, [manager, coordinator.thread], { coordinator });
       const enrolledCoordinator = { ...toCoordinator, environmentId: "other-env", message: prose };
       assert.match(reason(call(dispatch(enrolledCoordinator), worker)), /Retry with mode: "queue"/);
-      const defaultRequest = updates(call(dispatch({ ...toCoordinator, message: prose })));
-      assert.match(defaultRequest.arguments.message, /kind=request/);
+      const defaultRequest = call(dispatch({ ...toCoordinator, message: prose }));
+      assert.match(reason(defaultRequest), /exactly one final WB_MSG footer/);
 
       const counter = counterPath(worker);
       fs.writeFileSync(counter, "invalid counter\n");
@@ -848,6 +924,68 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(reason(overLimit), /counted work call/);
     });
   }
+
+  test("Claude direct alias requires native Manager lineage and no Worker context to enforce the footer", () => {
+    const manager = "alias-manager";
+    const child = "alias-child";
+    const env = { ...t3Env(manager), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, [], "claudeAgent");
+    mapT3Sessions(env.T3CODE_HOME, child, { relationshipToParent: "subagent", parentThreadId: manager }, [], "claudeAgent");
+    const call = (message, thread = manager, event = {}) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: "alias-manager-session", tool_name: "mcp__t3_code_direct__t3_thread_send",
+      tool_input: { threadId: "unregistered-peer", clientRequestId: "authored-request", message }, ...event,
+    }), { ...env, T3CODE_THREAD_ID: thread });
+    const prose = "Handoff complete.";
+    const legacyMessage = prose + "\n\n-- WB_MSG kind=handover";
+    assert.match(call(legacyMessage).permissionDecisionReason, /requires re=none/);
+    const reference = sampleMessageRef("prior", 3);
+    const id = sampleMessageRef(manager.slice(-8), 1);
+    const { updatedInput } = call(legacyMessage + " re=" + reference);
+    assert.equal(updatedInput.clientRequestId, id);
+    assert.match(updatedInput.message, new RegExp(`from=env-1/${manager} kind=handover sent=\\S+ id=${id} re=${reference}$`));
+
+    const workerSession = "alias-brief-worker";
+    invoke(JSON.stringify({
+      hook_event_name: "UserPromptSubmit", session_id: workerSession, prompt: "Role: Worker\nFinish the handoff.",
+    }), env);
+    for (const [thread, event] of [
+      [manager, { session_id: "alias-native-agent", agent_id: "native-agent" }],
+      [manager, { session_id: "alias-native-type", agent_type: "sonnet" }],
+      [manager, { session_id: workerSession }],
+      [child, { session_id: "alias-t3-child" }],
+      ["unmapped", { session_id: "alias-unmapped" }],
+      ["", { session_id: "alias-standalone" }],
+    ]) {
+      assert.equal(call(prose, thread, event), null, event.session_id);
+      if (!thread) continue;
+      const legacy = call(legacyMessage, thread, event).updatedInput;
+      assert.equal(legacy.clientRequestId, "authored-request", event.session_id);
+      assert.match(legacy.message, /kind=handover .*re=none$/);
+    }
+  });
+
+  test("The enrolled footer defines kinds used in both Chief admission decisions", () => {
+    const manager = "catalog-manager";
+    const env = { ...t3Env(manager), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, [], "claudeAgent");
+    configureChief(sendChief, [sendPeer]);
+    const call = (kind, threadId, fields = "re=none") => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: "catalog-session", tool_name: "mcp__t3_code__t3_thread_send",
+      tool_input: { threadId, message: `Message.\n\n-- WB_MSG kind=${kind} ${fields}` },
+    }), env);
+    const denied = call("request", sendChief.thread);
+    assert.equal(denied.permissionDecision, "deny");
+    for (const kind of ["decision-request", "blocked", "alert", "review", "decision", "handover"]) {
+      assert.match(call(kind, sendChief.thread).updatedInput.message, new RegExp(`kind=${kind} `));
+      assert.match(denied.permissionDecisionReason, new RegExp(`kind=${kind}(?:,|$)`));
+    }
+    const reply = "re=" + sampleMessageRef(sendChief.thread.slice(-8), 4);
+    assert.match(call("result", sendChief.thread, reply).updatedInput.message, /kind=result/);
+    assert.ok(call("status", sendChief.thread, reply + " eta=2026-12-04T14:00Z").updatedInput);
+    for (const kind of ["review", "decision", "handover"]) {
+      assert.match(call(kind, sendPeer).updatedInput.message, new RegExp(`kind=${kind} `));
+    }
+  });
 
   test("Claude Worker sends to configured Managers and a T3 parent require queue mode", () => {
     const env = { ...t3Env("claude-child"), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
@@ -894,12 +1032,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const status = "Routine status.\n\n-- WB_MSG kind=status";
     assert.match(call(status).updatedInput.message, /kind=status/);
     configureChief({ environment: "env-1", thread: "chief-thread" });
-    for (const kind of ["decision-request", "blocked", "alert"]) {
+    for (const kind of ["decision-request", "blocked", "alert", "decision"]) {
       const result = call(`Important item.\n\n-- WB_MSG kind=${kind}`);
       assert.equal(result.updatedInput.mode, "queue");
       assert.match(result.updatedInput.message, new RegExp(`kind=${kind}`));
     }
-    for (const message of [status, "Digest without a footer.", "Digest.\n-- WB_MSG kind=decision",
+    for (const message of [status, "Digest without a footer.",
       `Routine status.\n\n-- WB_MSG kind=status re=${sampleMessageRef("a0000001", "1")}`,
       "ETA: 2026-12-04T14:00Z\n\n-- WB_MSG kind=status",
       "Ambiguous.\n-- WB_MSG kind=alert kind=status", "Digest.\n-- WB_MSG kind=alert\nFurther status.",
@@ -910,16 +1048,117 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.match(call(status, { environmentId: "another-env" }).updatedInput.message, /kind=status/);
   });
 
+  test("both inboxes keep acknowledgment and legacy sender restrictions", () => {
+    const chief = { environment: "env-1", thread: "chief-thread" };
+    const coordinator = { environment: "coordinator-env", thread: "coordinator-thread" };
+    configureChief(chief, ["manager-thread"], { coordinator });
+    const env = t3Env("manager-thread");
+    const call = (target, kind, options = {}, eventOptions = {}) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: "manager-session", tool_name: "mcp__t3-code__t3_thread_send",
+      tool_input: { threadId: target.thread, environmentId: target.environment, mode: "queue",
+        message: kind === null ? "No footer baseline." : `Message.\n\n-- WB_MSG kind=${kind}`, ...options },
+      ...eventOptions,
+    }), env);
+
+    for (const target of [chief, coordinator]) {
+      assert.match(call(target, "ack").permissionDecisionReason, /ostrom checkpoint add/);
+      assert.match(call(target, "result").permissionDecisionReason, /native enrolled Manager session/);
+      for (const kind of ["decision-request", "blocked", "alert", "review", "decision", "handover"]) {
+        const allowed = call(target, kind);
+        assert.ok(allowed.updatedInput, `${target.thread}: ${kind}`);
+        assert.match(allowed.updatedInput.message, new RegExp(`kind=${kind}`));
+      }
+    }
+    assert.match(call(chief, null).permissionDecisionReason, /in Ostrom or your own thread/);
+    assert.equal(call(coordinator, null), null,
+      "coordinator's missing-footer behavior stays unchanged");
+    assert.ok(call(chief, "result", { environmentId: "other-env" }).updatedInput,
+      "environment mismatch leaves the destination outside the inbox rule");
+    assert.ok(call({ environment: "other-env", thread: chief.thread }, "result").updatedInput,
+      "configured thread in another environment is outside the inbox rule");
+    assert.ok(call(chief, "result", {}, { agent_id: "nested-worker" }).updatedInput,
+      "nested Worker result sends retain their existing behavior");
+  });
+
+  test("Inbox routing uses native T3 lineage for direct and deferred results", () => {
+    const chief = { environment: "env-1", thread: "chief-thread-a0000001" };
+    const manager = "manager-thread";
+    const child = "claude-child";
+    const env = t3Env(manager);
+    let sessionOrdinal = 0;
+    const noTool = path.join(directory, "no-tool");
+    const toolDir = path.join(directory, "with-tool");
+    fs.mkdirSync(noTool);
+    fs.mkdirSync(toolDir);
+    fs.writeFileSync(path.join(toolDir, windows ? "ostrom.cmd" : "ostrom"), "", { mode: 0o700 });
+    fs.mkdirSync(path.join(noTool, windows ? "ostrom.cmd" : "ostrom"));
+    const coordinator = { environment: "env-1", thread: "coordinator-thread" };
+    mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, [], "claude");
+    mapT3Sessions(env.T3CODE_HOME, child, { relationshipToParent: "subagent", parentThreadId: chief.thread }, [], "claude");
+    for (const [tool_name, wrap] of [
+      ["mcp__t3_code_direct__t3_thread_send", (input) => input],
+      ["mcp__t3_code__tool_call", (input) => ({ name: "t3_thread_send", arguments: input })],
+    ]) {
+      const call = (actor, target, commandPath, fields = "kind=result re=none", environment = env) => invoke(JSON.stringify({
+        hook_event_name: "PreToolUse", session_id: `${actor}-session-${++sessionOrdinal}`, tool_name,
+        tool_input: wrap({ threadId: target.thread, environmentId: target.environment, mode: "queue",
+          message: `Result.\n\n-- WB_MSG ${fields}` }),
+      }), { ...environment, PATH: commandPath, PATHEXT: ".CMD", T3CODE_THREAD_ID: actor,
+        NODE_OPTIONS: "--disable-warning=ExperimentalWarning" });
+      for (const intake of [undefined, { coordinator }]) {
+        for (const target of intake ? [chief, coordinator] : [chief]) {
+          for (const [route, commandPath, hint] of [
+            [undefined, toolDir, /checkpoint routing is off/],
+            [false, toolDir, /checkpoint routing is off/],
+            ["ostrom", noTool, /ostrom is unavailable on PATH/],
+            ["ostrom", toolDir, null],
+          ]) {
+            configureChief(chief, [manager], intake, route);
+            const result = call(manager, target, commandPath);
+            if (!hint) {
+              assert.equal(result.permissionDecision, "deny", tool_name);
+              assert.match(result.permissionDecisionReason, /ostrom checkpoint add/);
+              assert.equal(result.updatedInput, undefined);
+              continue;
+            }
+            assert.notEqual(result.permissionDecision, "deny", tool_name);
+            assert.match(result.additionalContext, hint);
+            const delivered = result.updatedInput.arguments ?? result.updatedInput;
+            assert.match(delivered.message, /from=env-1\/manager-thread kind=result sent=\S+ id=r-thread:[1-9]\d* re=none$/);
+            assert.equal(delivered.mode, "queue");
+            assert.equal(delivered.clientRequestId, / id=(\S+)/.exec(delivered.message)[1]);
+          }
+          for (const directory of [noTool, toolDir]) {
+            const malformed = call(manager, target, directory, "kind=result re=broken");
+            assert.match(malformed.permissionDecisionReason, /Invalid WB_MSG re=/);
+            assert.equal(malformed.updatedInput, undefined);
+          }
+          const missingIdentity = call(manager, target, toolDir, undefined, { ...env, T3CODE_HOME: noTool });
+          assert.match(missingIdentity.permissionDecisionReason, /native enrolled Manager session/);
+          const other = call(manager, { ...target, environment: "elsewhere" }, toolDir);
+          assert.ok(other.updatedInput);
+          assert.equal(other.additionalContext, undefined);
+          const reply = sampleMessageRef("a0000001", "1");
+          const { updatedInput, additionalContext } = call(child, target, toolDir, `kind=result re=${reply}`);
+          assert.match((updatedInput.arguments ?? updatedInput).message,
+            new RegExp(`kind=result .*re=${reply}$`));
+          assert.equal(additionalContext, undefined);
+        }
+      }
+    }
+  });
+
   test("Chief results and ETA replies require the registered WB_MSG ID format without message history", () => {
     const chief = { environment: "chief-env", thread: "chief-thread-a0000001" };
-    const env = t3Env("manager-thread");
+    const thread = "claude-child";
+    const env = { ...t3Env(thread), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
     const call = (footer, kind = "result", input = {}) => invoke(JSON.stringify({
       hook_event_name: "PreToolUse", session_id: "manager-session", tool_name: "mcp__t3-code__t3_thread_send",
-      tool_input: { threadId: chief.thread, environmentId: chief.environment,
+      tool_input: { threadId: chief.thread, environmentId: chief.environment, mode: "queue",
         message: `Result.\n\n-- WB_MSG kind=${kind}${footer}`, ...input },
     }), env);
     configureChief(chief);
-    assert.equal(fs.existsSync(path.join(env.T3CODE_HOME, "userdata/statev2.sqlite")), false);
+    mapT3Sessions(env.T3CODE_HOME, thread, { relationshipToParent: "subagent", parentThreadId: chief.thread }, [], "claude");
     for (const ordinal of [1, 27]) {
       assert.ok(call(` re=a0000001:${ordinal}`).updatedInput.message.endsWith(`re=a0000001:${ordinal}`));
     }
@@ -987,6 +1226,16 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     "ostrom checkpoint list --lane awb",
     `ostrom checkpoint show ${["chk", "a0000007"].join("_")} --json`,
   ];
+  const checkpointOwnerLine = "Tolmap: smoother zoom on phones, speed not yet verified.";
+  const checkpointWithComma = `ostrom checkpoint add --owner-line '${checkpointOwnerLine}'`;
+  const posixCheckpointAdds = [
+    'ostrom checkpoint add --lane example-ops --kind status --summary "Review complete: two items (checked), next review pending."',
+    'ostrom checkpoint add --kind status --ref record-id --summary "Updated 2 checks for docs/readme"',
+    'ostrom checkpoint add --kind status --summary "Updated 2 run-notes."',
+    "ostrom checkpoint add --kind status --summary 'Updated 2 run-notes; see docs/readme'",
+    'ostrom checkpoint add --lane example-ops --kind status --summary "Short status update" --owner-line "Short owner update"',
+  ];
+  const doubleQuotedCheckpointAdd = posixCheckpointAdds.at(-1);
   const rejectedCheckpointCommands = [
     "ostrom checkpoint list && pwd",
     "ostrom checkpoint list | cat",
@@ -999,8 +1248,15 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     "ostrom 2>/dev/null checkpoint list",
     "ostrom &>/dev/null checkpoint list",
     "ostrom checkpoint list 2>&1",
-    'ostrom checkpoint add --kind status --summary "Weekly status"',
+    'ostrom checkpoint add example-ops status "Review complete (two items), next review pending."',
+    "ostrom checkpoint add example-ops status 'Weekly status'",
+    `${doubleQuotedCheckpointAdd} --limit 10`,
+    `${doubleQuotedCheckpointAdd} --config-file settings.json`,
+    `${doubleQuotedCheckpointAdd} >out`,
+    `${doubleQuotedCheckpointAdd}; pwd`,
+    `${doubleQuotedCheckpointAdd} && pwd`,
     'ostrom checkpoint add --kind status --summary "$(date)"',
+    'ostrom checkpoint add --kind status --summary "Weekly status" --owner-line "$OWNER"',
     "ostrom checkpoint add --kind status --summary 'Use ; and | as text'",
     "ostrom checkpoint add --kind status --summary '%USERPROFILE%'",
     "ostrom checkpoint list @args",
@@ -1025,7 +1281,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     "ostrom checkpoint add --file example.txt",
     "ostrom checkpoint add '--stdin-json'",
   ];
-  const escalationJson = "awb escalate --json --kind alert --summary 'Summary includes --json literally'";
+  const escalationJson = "awb escalate --json --to chief --kind alert --summary 'Summary includes --json literally'";
   const nonExemptEscalations = [
     "awb escalate --kind alert --summary '--json'",
     "awb escalate --kind alert --summary=--json",
@@ -1055,27 +1311,39 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   ];
   const githubApiReads = [
     "repos/owner/repo",
+    "repos/o/r/issues --paginate",
     "repos/o/r/issues --paginate --slurp",
     "repos/o/r --include",
     "repos/o/r -i",
     "repos/o/r --silent",
+    "repos/o/r --cache 60s",
+    "repos/o/r --cache=1h",
+    "repos/o/r/collaborators/u/permission --jq .permission",
     "repos/o/r --jq .name",
     "repos/o/r --jq=.name",
     "repos/o/r --jq then",
     "repos/o/r -q .name",
-    "repos/o/r --template .name",
-    "repos/o/r --template=.name",
-    "repos/o/r -t .name",
+    "repos/o/r --jq .environment",
+    "repos/o/r --jq .env",
+    "repos/o/r --jq .input",
+    "repos/o/r --jq .inputs",
+    "repos/o/r --jq .debug",
+    "repos/o/r --jq .stderr",
+    "repos/o/r --jq '{env}'",
+    "repos/o/r -q .inputs_url",
+    "-X GET repos/o/r --jq '.x'",
+    "'repos/o/r/contents/f?ref=abc'",
     "repos/o/r -H Accept:application/vnd.github+json",
-    'repos/o/r --header "accept: application/vnd.github.raw+json"',
-    "repos/o/r --header=X-GitHub-Api-Version:2022-11-28",
+    'repos/o/r -H "accept: application/vnd.github.raw+json"',
     "-X GET /repos/o/r",
     "--method GET repos/o/r",
     "--method=GET repos/o/r",
-    "repos/o/r --cache 5m",
-    "repos/o/r --cache=1h30m",
-    "repos/o/r --hostname api.github.com",
-    "repos/o/r --hostname=api.github.com",
+  ].map((args) => `gh api ${args}`);
+  const posixOnlyGithubApiReads = [
+    'repos/o/r -q ".items[] | .name"',
+    `repos/o/r --jq '."env" | .name'`,
+    '"repos/o/r/issues?per_page=1&state=open" --paginate',
+    "'repos/o/r/issues?per_page=1&state=open'",
   ].map((args) => `gh api ${args}`);
   const rejectedGithubApiCommands = [
     "-- repos/o/r",
@@ -1103,6 +1371,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     "repos/o/r --field a=b --method GET",
     "repos/o/r --raw-field a=b",
     "repos/o/r --input file",
+    "repos/o/r --input=file",
+    "graphql",
+    "-X GET '/graphql?query=example'",
     "repos/o/r -H Authorization:token",
     "repos/o/r -H X-Custom:1",
     "repos/o/r --header=Accept:text/plain",
@@ -1110,12 +1381,38 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     'repos/o/r --header "Accept:  application/json"',
     "repos/o/r --jq",
     "repos/o/r -q -name",
-    "repos/o/r --template=",
-    "repos/o/r -t ''",
-    "repos/o/r --cache 5",
-    "repos/o/r --cache=2d",
-    "repos/o/r --hostname https://example.test",
-    "repos/o/r --hostname=example.test:443",
+    "repos/o/r --jq env",
+    "repos/o/r --jq=env",
+    "repos/o/r -q 'env'",
+    `repos/o/r --jq '"a" | env'`,
+    "repos/o/r --jq '.[]|env'",
+    "repos/o/r --jq '.[] | env'",
+    "repos/o/r --jq '(env)'",
+    "repos/o/r --jq 'range(0;env)'",
+    "repos/o/r --jq '{name: env}'",
+    "repos/o/r --jq 'input'",
+    'repos/o/r -q "inputs"',
+    'repos/o/r --jq ".name | debug"',
+    "repos/o/r -q '(.name | stderr)'",
+    "repos/o/r --jq '(input_filename)'",
+    "repos/o/r --jq input_line_number",
+    "repos/o/r --jq halt_error",
+    "repos/o/r --jq halt",
+    `repos/o/r --jq 'import "x" as $d; $d'`,
+    `repos/o/r --jq 'import "x" as d; .'`,
+    `repos/o/r --jq 'include "x"'`,
+    "repos/o/r --jq get_search_list",
+    "repos/o/r --jq '$ENV'",
+    "repos/o/r --jq '$ ENV'",
+    'repos/o/r -q "$ENV"',
+    "repos/o/r -q '$__loc__'",
+    "repos/o/r --jq '$__prog_args'",
+    `repos/o/r --jq '."env" | (debug)'`,
+    "repos/o/r --template .name",
+    "repos/o/r -t .name",
+    "repos/o/r --cache forever",
+    "repos/o/r --cache",
+    "repos/o/r --hostname api.github.com",
     "repos/o/r then",
     "repos/o/r then -X POST",
     "then -X POST",
@@ -1126,12 +1423,19 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     "repos/o/r elif",
     'repos/o/r "|" -X POST',
     'repos/o/r --jq "$(touch x)"',
-    'repos/o/r --template "`touch x`"',
+    'repos/o/r --jq "`touch x`"',
     "repos/o/r --jq .name#$(touch x)",
     "repos/o/r --jq {.name,-X,POST}",
-    "repos/o/r --template *",
+    "repos/o/r --jq *",
     "repos/o/r --jq '$(touch x)'",
-    "repos/o/r --template '`touch x`'",
+    "repos/o/r --jq '`touch x`'",
+    'repos/o/r --jq "$FILTER"',
+    '"repos/o/r/contents/f?ref=$REF"',
+    "repos/o/r/contents/f?ref=abc",
+    "repos/o/r > out.txt",
+    "repos/o/r < in.txt",
+    "< in.txt repos/o/r",
+    "repos/o/r | tee out.txt",
     "repos/o/r --jq '.name\n.name'",
     "repos/o/r --jq .name\r",
     "--paginate",
@@ -1140,12 +1444,16 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     "https://example.test/repos/o/r",
     "repos/../rate_limit",
   ].map((args) => `gh api ${args}`);
+  const exactHelpCommands = ["ostrom checkpoint add --help", "awb share get --help", "awb share put --help",
+    "agent-workbench share get --help"];
+  const defaultDenialMetadata = { call_id: null, awb_version: RELEASE };
   const readOnlyTask = "Role: Worker\nThis Worker is read-only: no file writes or edits (including write_file and edit_file), commits, pushes, PRs, or other state changes. " +
     "Do not use heredocs, python3 or node scripts, git fetch, or shell redirections. " +
     "Use native read tools or simple read-only commands. Return drafted text or reports in your reply without writing them to disk.\nReview this change.";
 
   function denialEntries(stateHome = path.join(directory, "state")) {
     const out = path.join(stateHome, "agent-workbench", "denials");
+    if (!fs.existsSync(out)) return [];
     const files = fs.readdirSync(out).sort();
     assert.ok(files.every((name) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name)));
     return files.flatMap((name) => fs.readFileSync(path.join(out, name), "utf8").trimEnd().split("\n").map((line) => {
@@ -1160,7 +1468,41 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   const shellReads = ["git status --short", "git show HEAD", "git log -1", "cat notes.md", "grep text notes.md", "gh pr view 1"];
   const shellWrites = ["touch notes.md", "git commit -m change", "echo change > notes.md",
     "rm.exe notes.md", "mv.exe old.md new.md", "cp.exe old.md new.md", "npm.exe install", "gh.exe api repos/o/r"];
-  const goalCommand = `ostrom-goal set lane --statement 'Use ; && | $(literal) as text' --plan '{\n  "goal":"read"\n}'`;
+  const goalCommand = "ostrom-goal set lane --statement 'Use ; && | $(literal) as text' --metric count --target 1 " +
+    "--plan '{\n  \"goal\":\"read\"\n}'";
+  const ostromBookkeepingCommands = [
+    "ostrom checkpoint add --lane example-ops --kind status --summary 'Short status update' --owner-line 'Short owner update'",
+    "ostrom checkpoint add --kind status --summary short-status-update",
+    ...(windows ? [] : posixCheckpointAdds),
+    "ostrom lane checkin --silent-hours 24 --limit 20",
+    "ostrom goal set lane --statement 'Weekly goal' --metric count --target 1 --plan '{\"goal\":\"read\"}'",
+    "ostrom goal complete lane --current 1",
+    "ostrom wait list --limit 10 --json",
+    "ostrom decision create --title 'Review needed' --authority owner --category policy --urgency normal " +
+      "--recommendation 'Review the change' --requested-by awb --evidence '{\"pr\":1}'",
+    goalCommand,
+    "ostrom-goal complete lane --week 2026-12-07 --current 1",
+  ];
+  const windowsOstromBookkeepingCommands = [
+    "ostrom checkpoint add --kind status --summary 'Weekly status'",
+    "ostrom lane checkin --include-parked --limit 20",
+    "ostrom goal set awb --statement 'Weekly goal' --metric count --target 1 --current 0",
+    "ostrom goal complete awb --current 1",
+    "ostrom wait list --limit 10 --json",
+    'ostrom decision create --title "Review needed" --authority owner --category policy --urgency normal ' +
+      '--recommendation "Review --socket usage in the CLI" --requested-by awb',
+  ];
+  const adjacentOstromCommands = [
+    "ostrom checkpoint list",
+    "ostrom decision answer 1 --status approved --answer yes",
+    "ostrom goal get lane",
+    "ostrom decision list",
+    "ostrom wait list --lane awb --limit 10",
+    "ostrom wait list '--db' other.sqlite",
+    'ostrom wait list "--socket=other.sock"',
+    "ostrom wait list -x",
+    "ostrom checkpoint add --kind status -x",
+  ];
   const compoundGoalCommands = ["ostrom-goal complete lane; pwd", "ostrom-goal complete lane && pwd",
     "ostrom-goal complete lane | cat", "pwd; ostrom-goal complete lane", "ostrom-goal complete lane >out",
     "ostrom-goal complete lane\npwd",
@@ -1181,10 +1523,13 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(call("Bash", { command }, "fast").permissionDecisionReason, readOnlyDenial);
       assert.equal(call("Bash", { command }, "standard"), null, command);
     }
-    for (const command of shellReads) assert.equal(call("Bash", { command }, "fast"), null, command);
+    for (const command of [...shellReads, ...githubApiReads, ...exactHelpCommands,
+      ...(windows ? [] : posixOnlyGithubApiReads)]) {
+      assert.equal(call("Bash", { command }, "fast"), null, command);
+    }
     for (const command of [
-      ...githubApiReads,
       ...rejectedGithubApiCommands,
+      "gh api<in.txt repos/o/r",
       "if gh api repos/o/r; then gh api rate_limit; fi",
       "for repo in example; do gh api repos/o/r; done",
       "if false; then pwd; else gh api repos/o/r; fi",
@@ -1215,7 +1560,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
 
   for (const [host, tool, input, rule, role] of [
     ["claude", "Edit", { file_path: "notes.md", new_string: "private text" }, "manager-edit", "manager"],
-    ["codex", "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 }, "unknown-automation", "unknown"],
+    ["codex", "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 }, "worker-automation", "worker"],
     ["antigravity", "schedule", { prompt: "private text" }, "worker-automation", "unknown"],
   ]) {
     test(`${host} denial records contain only metadata with a validated model and normalized lane`, () => {
@@ -1223,21 +1568,25 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       bundle.profiles.codex.policy.manager_models = ["catalog/example-manager"];
       fs.writeFileSync(workers, JSON.stringify(bundle));
       const cases = [
-        { model: " CATALOG/Example-Manager ", cwd: path.join(directory, "--Mixed Case__"), expectedModel: "catalog/example-manager", lane: "mixed-case" },
+        { model: " CATALOG/Example-Manager ", cwd: path.join(directory, "--Mixed Case__"), expectedModel: "catalog/example-manager", lane: "mixed-case", call_id: "call_example-1.2:3", expectedCallId: "call_example-1.2:3" },
         { model: "  GPT-6.2-Sol ", cwd: path.parse(directory).root, expectedModel: "gpt-6.2-sol", lane: null },
-        { model: "secret-token-12345", cwd: os.homedir(), expectedModel: null, lane: null },
+        { model: "secret-token-12345", cwd: os.homedir(), expectedModel: null, lane: null, call_id: false },
+        { expectedModel: null, lane: null, call_id: "example/path" },
+        { expectedModel: null, lane: null, call_id: "a".repeat(129) },
       ];
-      for (const [index, { model, cwd }] of cases.entries()) {
+      for (const [index, { model, cwd, call_id }] of cases.entries()) {
         const session_id = `denial-${host}-${index}`;
         const event = host === "antigravity"
-          ? { toolCall: { name: tool, args: input }, conversationId: session_id }
-          : { hook_event_name: "PreToolUse", tool_name: tool, tool_input: input };
+          ? { toolCall: { name: tool, args: input, id: call_id }, conversationId: session_id }
+          : { hook_event_name: "PreToolUse", tool_name: tool, tool_input: input, tool_use_id: call_id };
         const env = { ...process.env, ...t3Env(session_id), AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
         const result = run(JSON.stringify({ ...event, session_id, model, cwd }), { env, args: ["--workers", workers, "--host", host] });
         const output = JSON.parse(result.stdout);
         assert.equal(host === "antigravity" ? output.decision : output.hookSpecificOutput.permissionDecision, "deny");
       }
-      assert.deepEqual(denialEntries(), cases.map(({ expectedModel, lane }) => ({ host, tool, rule, role, model: expectedModel, lane })));
+      assert.deepEqual(denialEntries(), cases.map(({ expectedModel, lane, expectedCallId = null }) => ({
+        ...defaultDenialMetadata, host, tool, rule, role, model: expectedModel, lane, call_id: expectedCallId,
+      })));
     });
   }
 
@@ -1486,9 +1835,11 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const result = JSON.parse(stdout).hookSpecificOutput;
       const sent = result.updatedInput.message.match(/ sent=(\S+) /)?.[1];
       assert.ok(Number.isFinite(Date.parse(sent)));
+      const id = sampleMessageRef(thread.slice(-8), index + 1);
       assert.deepEqual(result.updatedInput, {
         ...toolInput,
-        message: `Done.\n\n-- WB_MSG from=env-1/${thread} kind=result sent=${sent} id=${thread.slice(-8)}:${index + 1} re=previous:1\n`,
+        message: `Done.\n\n-- WB_MSG from=env-1/${thread} kind=result sent=${sent} id=${id} re=previous:1\n`,
+        ...(harness === "claude" && { clientRequestId: id }),
       });
       assert.equal(result.permissionDecision, undefined);
     }
@@ -1535,6 +1886,31 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const authoredInvalid = send(`Done.\n\n-- WB_MSG kind=result re=${sampleMessageRef("a0000004", "1")} eta=2026-02-30T14:00Z`, env);
     assert.doesNotMatch(authoredInvalid.updatedInput.message, / eta=/);
     assert.match(authoredInvalid.additionalContext, /valid UTC timestamp/);
+  });
+
+  test("plan ETA is preserved from its footer and missing, invalid or duplicate footer ETAs warn without blocking delivery", () => {
+    const env = t3Env();
+    const valid = send("I will deliver it.\n\n-- WB_MSG kind=plan eta=2026-12-09T14:30Z", env);
+    assert.match(valid.updatedInput.message, /kind=plan sent=\S+ id=\S+ re=none eta=2026-12-09T14:30Z$/);
+    assert.equal(valid.additionalContext, undefined);
+
+    const planWarning = /kind=plan needs one valid footer eta=/;
+    for (const message of [
+      "I will deliver it.\n\n-- WB_MSG kind=plan",
+      "I will deliver it.\n\n-- WB_MSG kind=plan eta=2026-02-30T14:30Z",
+      "I will deliver it.\n\n-- WB_MSG kind=plan eta=2026-12-09T14:30Z eta=2026-12-10T14:30Z",
+      "I will deliver it by 2026-12-09T14:30Z.\n\n-- WB_MSG kind=plan",
+    ]) {
+      const result = send(message, env);
+      assert.ok(result.updatedInput, "invalid plan ETA must not block delivery");
+      assert.equal(result.additionalContext.match(/WB_MSG/g)?.length, 1);
+      assert.match(result.additionalContext, planWarning);
+    }
+
+    const completed = send("Delivered on 2026-12-09T14:30Z.\n\n-- WB_MSG kind=result re=task:1", env);
+    assert.equal(completed.additionalContext, undefined);
+    const legacy = send("Old update.\n\n-- WB_MSG kind=status", env);
+    assert.equal(legacy.additionalContext, undefined);
   });
 
   test("thread send without footer or identity is unchanged", () => {
@@ -1756,6 +2132,209 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.match(afterConfigure.permissionDecisionReason, /sixth counted work call \(Read\)/);
     prompt("Manager work approval: https://example.test/chief-pm-message");
     for (let i = 0; i < 7; i++) assert.equal(call("Read"), null);
+  });
+
+  test("advisory Manager turn caps warn, count approved calls, and log overages", () => {
+    const session = "manager-advisory-cap";
+    const stateHome = path.join(directory, "advisory-state");
+    const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: stateHome, T3CODE_HOME: directory, T3CODE_THREAD_ID: "" };
+    setManagerTurnCapMode("advisory");
+    const prompt = (text) => invoke(JSON.stringify({
+      hook_event_name: "UserPromptSubmit", session_id: session, prompt: text,
+    }), env);
+    const call = (tool_name) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: session, tool_name, tool_input: {},
+    }), env);
+    prompt("Review this turn.");
+    for (let index = 0; index < 5; index++) assert.equal(call("Read"), null);
+    const sixth = call("Read");
+    assert.equal(sixth.permissionDecision, undefined);
+    assert.equal(sixth.permissionDecisionReason, undefined);
+    assert.match(sixth.additionalContext, /6 counted calls; limit 5/);
+    prompt("Manager work approval: https://example.test/approval");
+    for (let index = 0; index < 7; index++) assert.equal(call("Read"), null);
+    const state = JSON.parse(fs.readFileSync(path.join(stateHome, "agent-workbench/manager-turns", `${session}.json`), "utf8"));
+    assert.equal(state.count, 7);
+    const events = fs.readFileSync(path.join(stateHome, "agent-workbench/denials", `${new Date().toISOString().slice(0, 10)}.jsonl`), "utf8");
+    assert.equal((events.match(/manager_turn_cap_exceeded/g) ?? []).length, 3);
+    assert.equal((events.match(/\"decision\":\"would-deny\"/g) ?? []).length, 3);
+    assert.match(events, /"approved":true/);
+  });
+
+  test("advisory cap warnings survive successful direct Claude T3 rewrites", () => {
+    setManagerTurnCapMode("advisory");
+    const stateHome = path.join(directory, "direct-alias-cap-state");
+    const env = { ...t3Env("direct-alias-manager"), AGENT_WORKBENCH_STATE_HOME: stateHome,
+      NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    mapT3Sessions(env.T3CODE_HOME, env.T3CODE_THREAD_ID,
+      { relationshipToParent: null, parentThreadId: null }, [], "claude");
+    const prompt = (session_id) => invoke(JSON.stringify({
+      hook_event_name: "UserPromptSubmit", session_id, prompt: "Review this turn.",
+    }), env);
+    const call = (session_id, tool_name, tool_input = {}) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id, tool_name, tool_input,
+    }), env);
+
+    for (const [session, tool, input, checkUpdatedInput] of [
+      ["direct-send-cap", "mcp__t3_code_direct__t3_thread_send", {
+        threadId: "manager-peer", mode: "auto", message: "Done.\n\n-- WB_MSG kind=alert re=none",
+      }, (updatedInput) => assert.match(updatedInput.message, /from=env-1\/direct-alias-manager kind=alert/)],
+      ["direct-delegate-cap", "mcp__t3_code_direct__delegate_task", {
+        task: "Inspect this issue.", target: { model: "gpt-6-luna" },
+      }, (updatedInput) => assert.equal(updatedInput.task, "Role: Worker\nInspect this issue.")],
+    ]) {
+      prompt(session);
+      for (let index = 0; index < 5; index++) assert.equal(call(session, "Read"), null);
+      const response = call(session, tool, input);
+      assert.ok(response.updatedInput, tool);
+      checkUpdatedInput(response.updatedInput);
+      assert.match(response.additionalContext, /6 counted calls; limit 5/, tool);
+      assert.equal(response.permissionDecision, undefined, tool);
+    }
+  });
+
+  test("advisory cap warnings reach unchanged standalone Claude direct sends", () => {
+    setManagerTurnCapMode("advisory");
+    const stateHome = path.join(directory, "standalone-direct-send-state");
+    const thread = "standalone-direct-send";
+    const env = { ...t3Env(thread), AGENT_WORKBENCH_STATE_HOME: stateHome,
+      NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    mapT3Sessions(env.T3CODE_HOME, thread, { relationshipToParent: "other", parentThreadId: null }, [], "claudeAgent");
+    const prompt = (session_id) => invoke(JSON.stringify({
+      hook_event_name: "UserPromptSubmit", session_id, prompt: "Review this turn.",
+    }), env);
+    const send = (session_id) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id, tool_name: "mcp__t3_code_direct__t3_thread_send",
+      tool_input: { threadId: "unconfigured-peer", message: "Finished." },
+    }), env);
+    const read = (session_id) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id, tool_name: "Read", tool_input: {},
+    }), env);
+
+    prompt("standalone-send-normal");
+    assert.equal(send("standalone-send-normal"), null, "normal unchanged sends stay silent");
+
+    prompt("standalone-send-overage");
+    for (let index = 0; index < 5; index++) assert.equal(read("standalone-send-overage"), null);
+    const overage = send("standalone-send-overage");
+    assert.equal(overage.permissionDecision, undefined);
+    assert.equal(overage.permissionDecisionReason, undefined);
+    assert.equal(overage.updatedInput, undefined, "an unenrolled send without a footer is not rewritten");
+    assert.match(overage.additionalContext, /6 counted calls; limit 5/);
+  });
+
+  test("advisory cap warnings do not hide Claude tool denials", () => {
+    setManagerTurnCapMode("advisory");
+    const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: path.join(directory, "advisory-denials") };
+    const prompt = (session_id) => invoke(JSON.stringify({
+      hook_event_name: "UserPromptSubmit", session_id, prompt: "Review this turn.",
+    }), env);
+    const call = (session_id, tool_name, tool_input) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id, tool_name, tool_input, cwd: directory,
+    }), env);
+
+    for (const [session, tool, input, reason, rule] of [
+      ["claude-write-cap", "Write", { file_path: path.join(directory, "output.txt"), content: "work" }, /Manager work approval/, "manager-edit"],
+      ["claude-shell-cap", "Bash", { command: "touch output.txt" }, /Manager work approval/, "manager-shell-write"],
+    ]) {
+      prompt(session);
+      for (let index = 0; index < 5; index++) assert.equal(call(session, "Read", {}), null);
+      const result = call(session, tool, input);
+      assert.equal(result.permissionDecision, "deny", tool);
+      assert.match(result.permissionDecisionReason, reason, tool);
+      assert.doesNotMatch(result.permissionDecisionReason, /Manager turn cap exceeded/, tool);
+      const state = JSON.parse(fs.readFileSync(path.join(env.AGENT_WORKBENCH_STATE_HOME,
+        "agent-workbench/manager-turns", `${session}.json`), "utf8"));
+      assert.equal(state.count, 6, tool);
+      assert.equal(denialEntries(env.AGENT_WORKBENCH_STATE_HOME).at(-1).rule, rule, tool);
+      assert.equal(denialEntries(env.AGENT_WORKBENCH_STATE_HOME).filter((entry) => entry.rule === rule).length,
+        1, tool);
+    }
+  });
+
+  test("block mode writes one manager work-limit denial event per overage", () => {
+    const session = "manager-block-cap-audit";
+    const stateHome = path.join(directory, "block-cap-state");
+    const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const prompt = () => invoke(JSON.stringify({
+      hook_event_name: "UserPromptSubmit", session_id: session, prompt: "Review this turn.",
+    }), env);
+    const call = () => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: session, tool_name: "Read", tool_input: {},
+    }), env);
+
+    prompt();
+    for (let index = 0; index < 5; index++) assert.equal(call(), null);
+    assert.equal(call().permissionDecision, "deny");
+    const events = fs.readFileSync(path.join(stateHome, "agent-workbench/denials", `${new Date().toISOString().slice(0, 10)}.jsonl`), "utf8");
+    const workLimitEvents = events.split("\n").filter((line) => line.includes('"rule":"manager-work-limit"'));
+    assert.equal(workLimitEvents.length, 1);
+    assert.doesNotMatch(workLimitEvents[0], /manager_turn_cap_exceeded|would-deny/);
+  });
+
+  test("advisory counter lock failures do not skip approved Claude protected-branch checks", () => {
+    setManagerTurnCapMode("advisory");
+    const session = "advisory-counter-lock-claude";
+    const stateHome = path.join(directory, "advisory-counter-lock-state");
+    const repo = makeGitRepo(path.join(directory, "protected-main"), "main");
+    const lock = path.join(stateHome, "agent-workbench", "manager-turns", `${session}.json.lock`);
+    const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const approval = invoke(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: session,
+      prompt: APPROVED }), env);
+    assert.equal(approval, null, "approval must be persisted before the counter lock is held");
+    const stateFile = path.join(stateHome, "agent-workbench", "manager-turns", `${session}.json`);
+    assert.equal(JSON.parse(fs.readFileSync(stateFile, "utf8")).approved, true);
+    for (let index = 0; index < 6; index++) {
+      assert.equal(invoke(JSON.stringify({ hook_event_name: "PreToolUse", session_id: session,
+        tool_name: "Read", tool_input: {} }), env), null);
+    }
+    const stateBeforeLock = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.equal(stateBeforeLock.approved, true);
+    assert.equal(stateBeforeLock.count, 6);
+    assert.equal(typeof stateBeforeLock.turn, "string");
+    assert.ok(stateBeforeLock.turn);
+    const overagesBeforeLock = denialEntries(stateHome).filter((entry) =>
+      entry.event === "manager_turn_cap_exceeded");
+    assert.equal(overagesBeforeLock.length, 1);
+    assert.equal(overagesBeforeLock[0].approved, true);
+    assert.equal(overagesBeforeLock[0].decision, "would-deny");
+    fs.mkdirSync(lock, { recursive: true });
+    fs.writeFileSync(path.join(lock, "pid"), String(process.pid));
+
+    const blocked = invoke(JSON.stringify({ hook_event_name: "PreToolUse", session_id: session,
+      tool_name: "Bash", tool_input: { command: "git commit -m x" }, cwd: repo }), env);
+    assert.equal(blocked.permissionDecision, "deny");
+    assert.match(blocked.permissionDecisionReason, /local main branch is protected/);
+    assert.equal(denialEntries(stateHome).at(-1).rule, "protected-branch");
+    const stateAfterLock = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.equal(stateAfterLock.count, stateBeforeLock.count);
+    assert.equal(denialEntries(stateHome).filter((entry) =>
+      entry.event === "manager_turn_cap_exceeded").length, overagesBeforeLock.length);
+  });
+
+  test("Claude advisory counting does not create a turn before the first prompt", () => {
+    setManagerTurnCapMode("advisory");
+    const session = "advisory-before-prompt-claude";
+    const stateHome = path.join(directory, "advisory-before-prompt-state");
+    const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const result = invoke(JSON.stringify({ hook_event_name: "PreToolUse", session_id: session,
+      tool_name: "Read", tool_input: {} }), env);
+    assert.equal(result, null);
+    const stateFile = path.join(stateHome, "agent-workbench", "manager-turns", `${session}.json`);
+    if (fs.existsSync(stateFile)) assert.equal(JSON.parse(fs.readFileSync(stateFile, "utf8")).count, 0);
+    assert.equal(denialEntries(stateHome).filter((entry) =>
+      entry.event === "manager_turn_cap_exceeded").length, 0);
+  });
+
+  test("Claude block mode preserves pre-prompt Manager counting", () => {
+    const session = "block-before-prompt-claude";
+    const stateHome = path.join(directory, "block-before-prompt-state");
+    const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const result = invoke(JSON.stringify({ hook_event_name: "PreToolUse", session_id: session,
+      tool_name: "Read", tool_input: {} }), env);
+    assert.equal(result, null);
+    const stateFile = path.join(stateHome, "agent-workbench", "manager-turns", `${session}.json`);
+    assert.equal(JSON.parse(fs.readFileSync(stateFile, "utf8")).count, 1);
   });
 
   test("Manager delegation lifecycle calls do not use the five-call work allowance", () => {
@@ -2527,8 +3106,13 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   test("worker.dispatch observes repository would-deny without changing enforcement in the installed layout", () => {
     const repository = path.join(directory, "repository");
     fs.mkdirSync(repository);
-    fs.writeFileSync(path.join(repository, ".awb.yml"),
-      "version: 1\nrules:\n  - id: demo-worker-dispatch\n    decide: deny\n");
+    execFileSync("git", ["-C", repository, "init", "--quiet"]);
+    const modern = path.join(repository, ".awb", "config.yml");
+    const legacy = path.join(repository, ".awb.yml");
+    fs.mkdirSync(path.dirname(modern));
+    fs.writeFileSync(modern, "version: 3\npolicy:\n  rules: [{id: demo-worker-dispatch, decide: deny}]\n");
+    const subdirectory = path.join(repository, "src");
+    fs.mkdirSync(subdirectory);
     const installed = path.join(directory, "home", ".agents", "skills");
     fs.mkdirSync(installed, { recursive: true });
     for (const skill of ["workbench-setup", "orchestrate-harnesses"]) {
@@ -2538,13 +3122,14 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const tool = "mcp__t3-code__delegate_task";
     const payload = JSON.stringify({
       hook_event_name: "PreToolUse", tool_name: tool, session_id: "observer-test",
-      cwd: repository,
+      cwd: subdirectory,
       tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
     });
-    const result = run(payload, {
+    const options = {
       hook: path.join(installed, "orchestrate-harnesses/scripts/policy-hook"),
       env: { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome },
-    });
+    };
+    const result = run(payload, options);
     assert.notEqual(result.stdout, "");
     const output = JSON.parse(result.stdout).hookSpecificOutput;
     assert.equal(output.permissionDecision, undefined);
@@ -2552,7 +3137,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
 
     const date = new Date().toISOString().slice(0, 10);
     const audit = path.join(stateHome, "agent-workbench", "denials", `${date}.jsonl`);
-    const entries = fs.readFileSync(audit, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const readEntries = () => fs.readFileSync(audit, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const entries = readEntries();
     assert.deepEqual(entries, [{
       time: entries[0].time, host: "claude", rule: "demo-worker-dispatch",
       decision: "would-deny", origin: "repository", scope: "repository",
@@ -2561,44 +3147,86 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.equal(JSON.stringify(entries[0]).includes(repository), false);
     assert.equal(JSON.stringify(entries[0]).includes("Review the change"), false);
 
+    fs.writeFileSync(legacy, "version: 1\nrules: [{id: demo-worker-dispatch, decide: deny}]\n");
+    assert.equal(run(payload, options).stdout, result.stdout);
+    assert.equal(readEntries()[1].warning, "equivalent");
+    assert.equal(readEntries()[1].file, ".awb.yml");
+
+    fs.unlinkSync(modern);
+    assert.equal(run(payload, options).stdout, result.stdout);
+    const warning = readEntries()[3];
+    assert.equal(warning.decision, "repository-warning");
+    assert.equal(warning.scope, "repository");
+    assert.equal(warning.warning, "legacy-only");
+    assert.equal(warning.file, ".awb.yml");
+    assert.equal(readEntries()[4].decision, "would-deny");
+
+    fs.writeFileSync(modern, "version: 3\npolicy:\n  rules: [{id: demo-worker-dispatch, decide: ask}]\n");
+    assert.equal(run(payload, options).stdout, result.stdout);
+    const allEntries = readEntries();
+    assert.equal(allEntries.length, 6);
+    assert.equal(allEntries[5].decision, "repository-warning");
+    assert.equal(allEntries[5].warning, "conflict");
+    assert.equal(allEntries[5].file, "config.yml");
+    assert.equal(JSON.stringify(allEntries).includes(repository), false);
+
+    fs.unlinkSync(legacy);
+    fs.writeFileSync(modern, "version: 3\npolicy:\n  rules: [{id: demo-worker-dispatch, decide: deny}]\n");
     const unstamped = run(JSON.stringify({
-      hook_event_name: "PreToolUse", tool_name: "mcp__t3_code_direct__delegate_task", session_id: "observer-no-stamp",
-      agent_id: "child-worker", cwd: repository,
-      tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
-    }), {
-      hook: path.join(installed, "orchestrate-harnesses/scripts/policy-hook"),
-      env: { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome },
-    });
+      ...JSON.parse(payload), tool_name: "mcp__t3_code_direct__delegate_task",
+      session_id: "observer-no-stamp", agent_id: "child-worker",
+    }), options);
     assert.equal(unstamped.stdout, "");
-    const allEntries = fs.readFileSync(audit, "utf8").trim().split("\n").map((line) => JSON.parse(line));
-    assert.equal(allEntries.length, 2);
-    assert.deepEqual(allEntries.map(({ decision, rule }) => ({ decision, rule })), [
-      { decision: "would-deny", rule: "demo-worker-dispatch" },
-      { decision: "would-deny", rule: "demo-worker-dispatch" },
-    ]);
+    const last = readEntries().at(-1);
+    assert.equal(last.decision, "would-deny");
+    assert.equal(last.rule, "demo-worker-dispatch");
   });
 
   test("invalid repository observation leaves the worker dispatch decision unchanged", () => {
     const repository = path.join(directory, "repository");
     fs.mkdirSync(repository);
-    fs.writeFileSync(path.join(repository, ".awb.yml"), "version: 1\nrules: not-a-sequence\n");
+    execFileSync("git", ["-C", repository, "init", "--quiet"]);
+    const legacy = path.join(repository, ".awb.yml");
+    const modern = path.join(repository, ".awb", "config.yml");
     const stateHome = path.join(directory, "state");
-    const output = invoke(JSON.stringify({
+    const env = { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const dispatch = (cwd) => invoke(JSON.stringify({
       hook_event_name: "PreToolUse", tool_name: "mcp__t3-code__delegate_task",
-      session_id: "observer-error-test", cwd: repository,
+      session_id: "observer-error-test", cwd,
       tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
-    }), { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome });
-    assert.equal(output.permissionDecision, undefined);
-    assert.equal(output.updatedInput.task, "Role: Worker\nReview the change.");
-    assert.equal(fs.existsSync(path.join(stateHome, "agent-workbench", "denials")), false);
+    }), env);
+    const assertAllowed = (cwd) => {
+      const output = dispatch(cwd);
+      assert.equal(output.permissionDecision, undefined);
+      assert.equal(output.updatedInput.task, "Role: Worker\nReview the change.");
+    };
+    const log = path.join(stateHome, "agent-workbench", "denials");
+    assertAllowed(undefined);
+    assert.equal(fs.existsSync(log), false);
+    assertAllowed(directory);
+    assert.equal(fs.existsSync(log), false);
 
-    const noCwd = invoke(JSON.stringify({
-      hook_event_name: "PreToolUse", tool_name: "mcp__t3-code__delegate_task",
-      session_id: "observer-missing-cwd",
-      tool_input: { task: "Review the change.", target: { model: "gpt-6-luna" } },
-    }), { HOME: path.join(directory, "home"), AGENT_WORKBENCH_STATE_HOME: stateHome });
-    assert.equal(noCwd.updatedInput.task, "Role: Worker\nReview the change.");
-    assert.equal(fs.existsSync(path.join(stateHome, "agent-workbench", "denials")), false);
+    for (const source of ["version: 1\nrules: not-a-sequence\n",
+      "version: 1\nrules: [{id: unknown-rule, decide: deny}]\n"]) {
+      fs.writeFileSync(legacy, source);
+      assertAllowed(repository);
+    }
+    fs.unlinkSync(legacy);
+    fs.mkdirSync(path.dirname(modern));
+    fs.writeFileSync(modern, " ".repeat(64 * 1024 + 1));
+    assertAllowed(repository);
+    const renamed = path.join(repository, "config-backup");
+    fs.renameSync(path.dirname(modern), renamed);
+    fs.symlinkSync(renamed, path.dirname(modern), "junction");
+    assertAllowed(repository);
+
+    const audit = fs.readdirSync(log).flatMap((name) =>
+      fs.readFileSync(path.join(log, name), "utf8").trim().split("\n").map((line) => JSON.parse(line)));
+    assert.deepEqual(audit.map((entry) => [entry.decision, entry.warning, entry.file]), [
+      ["repository-warning", "invalid", ".awb.yml"], ["repository-warning", "invalid", ".awb.yml"],
+      ["repository-warning", "invalid", "config.yml"], ["repository-warning", "invalid", "config.yml"],
+    ]);
+    assert.equal(JSON.stringify(audit).includes(repository), false);
   });
 
   test("delegate_task matches provider tiers only by exact provider and model", () => {
@@ -3602,7 +4230,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         { host: "antigravity", tool: "mcp_t3-code_t3_thread_launch", rule: "thread-launch", role: "unknown", model: writerModel, lane: null },
         { host: "antigravity", tool: "swarm", rule: "native-subagent", role: "unknown", model: writerModel, lane: null },
         { host: "antigravity", tool: "write_to_file", rule: "read-only-worker", role: "worker", model: readerModel, lane: null },
-      ]);
+      ].map((entry) => ({ ...defaultDenialMetadata, ...entry })));
     });
 
     test("lineage database errors and missing database fall back to Worker", () => {
@@ -3708,14 +4336,16 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         `printf x > ${shellQuote(operator)}`,
         `printf '{}\\n' > ${shellQuote(workers)}`, `tee ${shellQuote(workers)}`, `cp tmp ${shellQuote(workers)}`,
         "rm -rf ~/.local/state/agent-workbench/one-shot-claims/example-once",
-        "rm -rf ~/.local/state/agent-workbench/*",
-        `mv ${shellQuote(state)} old-state`, `cd ${shellQuote(personal)} && sed -i 's/x/y/' workers.yml`,
+        `cd ${shellQuote(personal)} && sed -i 's/x/y/' workers.yml`,
         `cd ${shellQuote(personal)} && printf x > workers.yml`, `cp -t ${shellQuote(personal)} workers.yml`,
         `cd ${shellQuote(personal)} && printf x > workers.d/example.yml`,
         `cd ${shellQuote(personal)} && rm automations.d/*.yml`,
         `mv ${shellQuote(path.join(personal, "workers.d"))} old-fragments`,
         `bash -c ${shellQuote(`rm -rf ${shellQuote(claims)}`)}`,
       ]) assert.match(shell(command).reason, expected, command);
+      for (const command of ["rm -rf ~/.local/state/agent-workbench/*", `mv ${shellQuote(state)} old-state`]) {
+        assert.match(shell(command).reason, /cannot change the AWB exception configuration or claims/, command);
+      }
       for (const command of [`cat ${shellQuote(workers)}`, `cp ${shellQuote(workers)} /tmp/worker-snapshot`,
         `cat ${shellQuote(path.join(personal, "automations.d/example.yml"))}`,
         `touch ${shellQuote(path.join(personal, "workers.docs/example.yml"))}`, "touch notes.md"]) {
@@ -3742,6 +4372,103 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(shell(`cd ${shellQuote(personal)} && rm automations.d/*.yml`).reason, expected);
     });
 
+    test("Workers can read exception files but cannot write any known exception or claims path", () => {
+      const home = path.join(directory, "home");
+      const customConfig = path.join(directory, "xdg-config");
+      const customState = path.join(directory, "xdg-state");
+      const overrideState = path.join(directory, "awb-state");
+      const notes = path.join(home, "notes.txt");
+      const redirectedState = path.join(customState, "agent-workbench");
+      const redirectedClaims = path.join(redirectedState, "exception-claims");
+      fs.mkdirSync(home, { recursive: true });
+      fs.mkdirSync(redirectedClaims, { recursive: true });
+      fs.writeFileSync(notes, "notes");
+      const workerEnv = { ...env, HOME: home, USERPROFILE: home, T3CODE_THREAD_ID: writer };
+      const expected = /cannot change the AWB exception configuration or claims/;
+      for (const [config, state, override, configRoot, stateRoot] of [
+        ["", "", "", path.join(home, ".config"), path.join(home, ".local", "state")],
+        [customConfig, customState, "", customConfig, customState],
+        [customConfig, customState, overrideState, customConfig, overrideState],
+        ["relative-config", "relative-state", "relative-awb-state", path.join(home, ".config"), path.join(home, ".local", "state")],
+      ]) {
+        const hookEnv = { ...workerEnv, XDG_CONFIG_HOME: config, XDG_STATE_HOME: state, AGENT_WORKBENCH_STATE_HOME: override };
+        const exceptions = path.join(configRoot, "agent-workbench", "exceptions.yml");
+        const claims = path.join(stateRoot, "agent-workbench", "exception-claims");
+        const claim = path.join(claims, "v1", "sample", "1");
+        const shell = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine, Cwd: home } }, hookEnv);
+        for (const command of [
+          `printf x > ${shellQuote(exceptions)}`, `mkdir -p ${shellQuote(claim)}`, `rm -rf ${shellQuote(claims)}`,
+        ]) assert.match(shell(command).reason, expected, command);
+        for (const target of [exceptions, claim]) {
+          assert.match(antigravity(edit("write_to_file", target), hookEnv).reason, expected, target);
+        }
+        assert.deepEqual(shell(`cat ${shellQuote(exceptions)}`), { decision: "allow" });
+        assert.deepEqual(shell(`ls ${shellQuote(claims)}`), { decision: "allow" });
+        assert.deepEqual(shell("touch exceptions.yml"), { decision: "allow" });
+        assert.deepEqual(shell(`touch ${shellQuote(claims + "-notes")}`), { decision: "allow" });
+        if (state === customState) {
+          assert.deepEqual(shell(`cp ${shellQuote(notes)} ${shellQuote(redirectedState)}`), { decision: "allow" });
+          assert.match(shell(`cp ${shellQuote(notes)} ${shellQuote(redirectedClaims)}`).reason, expected);
+        }
+        const candidates = [
+          path.join(home, ".config", "agent-workbench", "exceptions.yml"),
+          path.join(home, ".local", "state", "agent-workbench", "exception-claims"),
+          path.isAbsolute(config) && path.join(config, "agent-workbench", "exceptions.yml"),
+          ...[state, override].filter((root) => path.isAbsolute(root))
+            .map((root) => path.join(root, "agent-workbench", "exception-claims")),
+        ].filter(Boolean);
+        for (const target of candidates) {
+          assert.match(shell(`touch ${shellQuote(target)}`).reason, expected, target);
+        }
+        if (state === "relative-state") {
+          for (const target of ["relative-config/agent-workbench/exceptions.yml",
+            "relative-state/agent-workbench/exception-claims", "relative-awb-state/agent-workbench/exception-claims"]) {
+            assert.deepEqual(shell(`touch ${shellQuote(path.join(home, target))}`), { decision: "allow" });
+          }
+        }
+      }
+    });
+
+    test("protected destinations compare case and Unicode spelling by platform", () => {
+      const home = path.join(directory, "home");
+      const config = path.join(directory, "Caf\u00e9");
+      const state = path.join(directory, "xdg-state");
+      const stateDestination = path.join(state, "agent-workbench");
+      fs.mkdirSync(stateDestination, { recursive: true });
+      fs.writeFileSync(path.join(directory, "EXCEPTION-CLAIMS"), "claims");
+      fs.writeFileSync(path.join(directory, "notes.txt"), "notes");
+      const hookEnv = { ...env, HOME: home, USERPROFILE: home, T3CODE_THREAD_ID: writer,
+        XDG_CONFIG_HOME: config, XDG_STATE_HOME: state, AGENT_WORKBENCH_STATE_HOME: "" };
+      const shell = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine, Cwd: directory } }, hookEnv);
+      const exceptionDenial = /cannot change the AWB exception configuration or claims/;
+      const jobDenial = /cannot change the installed one-shot job policy/;
+      const configAlias = path.join(directory, "CAFE\u0301", "AGENT-WORKBENCH", "EXCEPTIONS.YML");
+      const editException = antigravity(edit("write_to_file", configAlias), hookEnv);
+      const jobGlob = shell(`rm -rf ${shellQuote(path.join(home, ".local/state/agent-workbench/ONE-SHOT-CLAIM*"))}`);
+      const copy = shell("cp EXCEPTION-CLAIMS xdg-state/agent-workbench");
+      if (windows || process.platform === "darwin") {
+        assert.match(editException.reason, exceptionDenial);
+        assert.match(jobGlob.reason, jobDenial);
+        assert.match(copy.reason, exceptionDenial);
+      } else {
+        for (const result of [editException, jobGlob, copy]) assert.deepEqual(result, { decision: "allow" });
+      }
+      assert.deepEqual(shell("cp notes.txt xdg-state/agent-workbench"), { decision: "allow" });
+    });
+
+    test("Manager work approval does not authorize edits to exception files", () => {
+      const config = path.join(directory, "xdg-config");
+      const managerEnv = { ...env, XDG_CONFIG_HOME: config };
+      const exceptions = path.join(config, "agent-workbench", "exceptions.yml");
+      const expected = /cannot change the AWB exception configuration or claims/;
+      const approved = { lastUserInput: approval };
+      assert.match(antigravity(edit("write_to_file", exceptions), managerEnv, approved).reason, expected);
+      const run = { name: "run_command", args: { CommandLine: `tee ${shellQuote(exceptions)}` } };
+      assert.match(antigravity(run, managerEnv, approved).reason, expected);
+      assert.deepEqual(antigravity(edit("write_to_file", path.join(path.dirname(exceptions), "workers.yml")),
+        managerEnv, approved), { decision: "allow" });
+    });
+
     test("a hook configured for another home protects that home's bootstrap, policies, and claims", () => {
       const selected = path.join(directory, "selected");
       const state = path.join(selected, ".local/state/agent-workbench");
@@ -3750,7 +4477,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       fs.writeFileSync(selectedWorkers, JSON.stringify(bundle));
       const hookEnv = { ...process.env, ...env, T3CODE_THREAD_ID: writer,
         HOME: path.join(directory, "login-home"), USERPROFILE: path.join(directory, "login-home"),
-        XDG_CONFIG_HOME: path.join(directory, "xdg-config"),
+        XDG_CONFIG_HOME: path.join(directory, "xdg-config"), XDG_STATE_HOME: "", AGENT_WORKBENCH_STATE_HOME: "",
       };
       for (const target of [selectedWorkers, path.join(state, "one-shot-claims/example"),
         path.join(selected, ".config/agent-workbench/operator.json"),
@@ -3760,6 +4487,16 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           env: hookEnv, args: ["--workers", selectedWorkers, "--host", "antigravity"],
         });
         assert.match(JSON.parse(result.stdout).reason, /cannot change the installed one-shot job policy/, target);
+      }
+      for (const target of [path.join(selected, ".config/agent-workbench/exceptions.yml"),
+        path.join(state, "exception-claims/v1/sample/1")]) {
+        const command = `*** Begin Patch\n*** Add File: ${target}\n+content\n*** End Patch`;
+        const result = run(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "apply_patch",
+          session_id: "worker-patch", tool_input: { command } }), {
+          env: hookEnv, args: ["--host", "codex", "--workers", selectedWorkers],
+        });
+        assert.match(JSON.parse(result.stdout).hookSpecificOutput.permissionDecisionReason,
+          /cannot change the AWB exception configuration or claims/, target);
       }
     });
 
@@ -3800,15 +4537,27 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.equal(antigravity(run(command), env, { lastUserInput: `Goal check ${index}` }).decision, "deny", command);
       }
       const turn = { lastUserInput: "Record weekly goals." };
-      for (let index = 0; index < 8; index++) assert.deepEqual(antigravity(run(goalCommand), env, turn), { decision: "allow" });
-      const ninth = antigravity(run(goalCommand), env, turn);
+      for (let index = 0; index < 8; index++) assert.deepEqual(antigravity(run("pwd"), env, turn), { decision: "allow" });
+      const ninth = antigravity(run("pwd"), env, turn);
       assert.equal(ninth.decision, "deny");
       assert.match(ninth.reason, /The ninth counted work call \(run_command\)/);
       assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
       assert.match(antigravity(run(goalCommand), { ...env, T3CODE_THREAD_ID: child }).reason, readOnlyDenial);
     });
 
-    test("Antigravity checkpoint calls count normally and JSON escalation works at the limit", () => {
+    test("Antigravity advisory turn caps allow overages with a native reason warning", () => {
+      setManagerTurnCapMode("advisory");
+      const run = (promptText) => antigravity(
+        { name: "run_command", args: { CommandLine: "pwd" } }, env, { lastUserInput: promptText });
+      const promptText = "Advisory Manager cap.";
+      for (let index = 0; index < 8; index++) assert.deepEqual(run(promptText), { decision: "allow" });
+      assert.deepEqual(run(promptText), {
+        decision: "allow",
+        reason: "Manager turn cap exceeded: 9 counted calls; limit 8 for Antigravity.",
+      });
+    });
+
+    test("Antigravity checkpoint add is uncounted while other checkpoint commands count", () => {
       const run = (command, thread = manager, promptText = "Record status.") => antigravity(
         { name: "run_command", args: { CommandLine: command } }, { ...env, T3CODE_THREAD_ID: thread },
         { lastUserInput: promptText });
@@ -3816,15 +4565,16 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       for (const command of checkpointCommands) {
         assert.deepEqual(run(command), { decision: "allow" }, command);
       }
+      assert.equal(run(checkpointWithComma).decision, windows ? "deny" : "allow");
       for (const command of rejectedCheckpointCommands) {
         const result = run(command);
         assert.equal(result.decision, "deny", command);
         assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint", command);
       }
       for (let index = 0; index < 8; index++) {
-        assert.deepEqual(run(checkpoint, manager, "Checkpoint budget."), { decision: "allow" });
+        assert.deepEqual(run("ostrom checkpoint list", manager, "Checkpoint budget."), { decision: "allow" });
       }
-      const overBudget = run(checkpoint, manager, "Checkpoint budget.");
+      const overBudget = run("ostrom checkpoint list", manager, "Checkpoint budget.");
       assert.equal(overBudget.decision, "deny");
       assert.match(overBudget.reason, /ninth counted work call/);
 
@@ -3839,6 +4589,30 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       for (const thread of [child, writer, "thread-unenrolled"]) {
         assert.equal(run(checkpoint, thread).decision, "deny", thread);
         assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint", thread);
+      }
+    });
+
+    test("Antigravity Managers can record named Ostrom bookkeeping at the call limit", () => {
+      const run = (command, promptText) => antigravity(
+        { name: "run_command", args: { CommandLine: command } }, env, { lastUserInput: promptText });
+      const threadHash = createHash("sha256").update(manager).digest("hex");
+      const state = path.join(path.dirname(enrolment), "manager-turns", `antigravity-${threadHash}.json`);
+      const commands = windows ? windowsOstromBookkeepingCommands : ostromBookkeepingCommands;
+      for (const [index, command] of commands.entries()) {
+        const turn = `Ostrom bookkeeping ${index}.`;
+        for (let count = 0; count < 8; count++) assert.deepEqual(run("pwd", turn), { decision: "allow" });
+        assert.deepEqual(run(command, turn), { decision: "allow" }, command);
+        assert.equal(JSON.parse(fs.readFileSync(state, "utf8")).count, 8, command);
+        assert.match(run("pwd", turn).reason, /ninth counted work call/);
+      }
+      const turn = "Adjacent Ostrom command boundary.";
+      for (let count = 0; count < 8; count++) assert.deepEqual(run("pwd", turn), { decision: "allow" });
+      for (const command of adjacentOstromCommands) {
+        assert.equal(run(command, turn).decision, "deny", command);
+      }
+      if (windows) {
+        const ambiguous = "ostrom decision create --recommendation 'Use --socket=other.sock here'";
+        assert.equal(run(ambiguous, turn).decision, "deny", ambiguous);
       }
     });
 
@@ -4001,7 +4775,10 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const read = { name: "view_file", args: { AbsolutePath: "/workspace/file.mjs" } };
       const prompt = { lastUserInput: "Review this." };
       for (let i = 0; i < 8; i++) assert.deepEqual(antigravity(read, env, prompt), { decision: "allow" });
-      assert.deepEqual(antigravity(call("t3_thread_send"), env, prompt), { decision: "allow" });
+      fs.writeFileSync(path.join(env.T3CODE_HOME, "userdata/environment-id"), "env-1\n");
+      const sent = antigravity(call("t3_thread_send", sendInput("any-target", "queue")), env, prompt);
+      assert.equal(sent.decision, "allow");
+      assert.equal(sent.overwrite.clientRequestId, / id=(\S+)/.exec(sent.overwrite.message)[1]);
       const ninth = antigravity(read, env, prompt);
       assert.equal(ninth.decision, "deny");
       assert.match(ninth.reason, /The ninth counted work call \(view_file\)/);
@@ -4051,12 +4828,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       fs.writeFileSync(path.join(env.T3CODE_HOME, "userdata/environment-id"), "local-env\n");
       const sendToChief = (kind) => antigravity(call("t3_thread_send", {
         environmentId: "chief-env", threadId: "chief-thread", mode: "queue",
-        message: `Lane update.\n\n-- WB_MSG kind=${kind}`,
+        message: `Lane update.\n\n-- WB_MSG kind=${kind} re=none`,
       }), env);
       assert.equal(sendToChief("status").decision, "deny");
       const alert = sendToChief("alert");
       assert.equal(alert.decision, "allow");
-      assert.deepEqual(Object.keys(alert.overwrite), ["message"]);
+      assert.deepEqual(Object.keys(alert.overwrite), ["message", "clientRequestId"]);
       assert.match(alert.overwrite.message, /kind=alert/);
     });
 
@@ -4269,6 +5046,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }, t3Env("denial-antigravity-command"), { cwd: path.join(directory, "Workspace Checkout") });
     assert.equal(result.decision, "deny");
     assert.deepEqual(denialEntries(), [{
+      ...defaultDenialMetadata,
       host: "antigravity", tool: "run_command", rule: "github-polling", role: "unknown", model: null, lane: "workspace-checkout",
     }]);
   });
@@ -4279,6 +5057,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       decision: "deny", reason: "Blocking GitHub waits are disabled. Use watch_pull_request for waiting and single-call reads for status or logs (see orchestrate-harnesses' GitHub API budget section).",
     });
     assert.deepEqual(antigravity({ name: "run_command", args: { CommandLine: "git status --short" } }), { decision: "allow" });
+    for (const CommandLine of exactHelpCommands) {
+      assert.deepEqual(antigravity({ name: "run_command", args: { CommandLine } }), { decision: "allow" });
+    }
     assert.deepEqual(antigravity({ name: "run_command", args: { CommandLine: "gh run watch --help" } }), {
       decision: "deny", reason: "Blocking GitHub waits are disabled. Use watch_pull_request for waiting and single-call reads for status or logs (see orchestrate-harnesses' GitHub API budget section).",
     });
@@ -4325,13 +5106,30 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
   });
 
-  test("Claude Managers can record goals with standalone counted commands", () => {
+  test("Claude Managers can record Ostrom bookkeeping at the call limit", () => {
     for (const [index, command] of compoundGoalCommands.entries()) {
       assert.equal(browserCall(`goal-compound-${index}`, "Bash", { command }).permissionDecision, "deny", command);
     }
-    const call = (command) => browserCall("goal-counted", "Bash", { command });
-    for (let index = 0; index < 5; index++) assert.equal(call(goalCommand), null);
-    assert.match(call(goalCommand).permissionDecisionReason, /sixth counted work call/);
+    for (const shell of windows ? ["Bash", "PowerShell"] : ["Bash"]) {
+      const commands = shell === "PowerShell" ? windowsOstromBookkeepingCommands : ostromBookkeepingCommands;
+      for (const [index, command] of commands.entries()) {
+        const session = `ostrom-bookkeeping-${shell}-${index}`;
+        browserPrompt(session, "Record lane bookkeeping.");
+        const call = (text) => browserCall(session, shell, { command: text });
+        const state = path.join(directory, "state", "agent-workbench", "manager-turns", `${session}.json`);
+        for (let count = 0; count < 5; count++) assert.equal(call("pwd"), null);
+        assert.equal(call(command), null, command);
+        assert.equal(JSON.parse(fs.readFileSync(state, "utf8")).count, 5, command);
+        assert.match(call("pwd").permissionDecisionReason, /sixth counted work call/);
+      }
+      const session = `ostrom-boundary-${shell}`;
+      browserPrompt(session, "Check an adjacent Ostrom command.");
+      const call = (text) => browserCall(session, shell, { command: text });
+      for (let count = 0; count < 5; count++) assert.equal(call("pwd"), null);
+      for (const command of adjacentOstromCommands) {
+        assert.equal(call(command).permissionDecision, "deny", command);
+      }
+    }
   });
 
   test("Claude Manager shell checkpoints stay standalone and escalation JSON survives the call limit", () => {
@@ -4341,6 +5139,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     for (const command of [...checkpointCommands, "echo 'ostrom checkpoint list'"]) {
       assert.equal(call("checkpoint-literal", command), null, command);
     }
+    assert.equal(call("checkpoint-literal", checkpointWithComma)?.permissionDecision, windows ? "deny" : undefined);
     browserPrompt("checkpoint-compounds", "Manager work approval: https://example.test/approval");
     for (const command of rejectedCheckpointCommands) {
       const denied = call("checkpoint-compounds", command);
@@ -4351,8 +5150,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.equal(call("checkpoint-connect", mixed).permissionDecision, "deny");
     assert.equal(denialEntries().at(-1).rule, "ostrom-connect");
     browserPrompt("checkpoint-budget", "Record status.");
-    for (let index = 0; index < 5; index++) assert.equal(call("checkpoint-budget", checkpoint), null);
-    assert.match(call("checkpoint-budget", checkpoint).permissionDecisionReason, /sixth counted work call/);
+    for (let index = 0; index < 5; index++) assert.equal(call("checkpoint-budget", "ostrom checkpoint list"), null);
+    assert.match(call("checkpoint-budget", "ostrom checkpoint list").permissionDecisionReason, /sixth counted work call/);
 
     browserPrompt("escalation-budget", "Escalate if needed.");
     assert.equal(call("escalation-budget", escalationJson), null);
@@ -4385,6 +5184,18 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
   });
 
+  test("the POSIX checkpoint literal reaches the local executable as one owner-line argument", { skip: windows }, () => {
+    fs.writeFileSync(path.join(directory, "ostrom"), "#!/bin/sh\nprintf '%s\\n' \"$@\"\n", { mode: 0o755 });
+    const shells = ["/bin/sh", "/bin/bash"];
+    if (process.platform === "darwin") shells.push("/bin/zsh");
+    for (const shell of shells) {
+      const args = execFileSync(shell, ["-c", checkpointWithComma], {
+        cwd: directory, env: { PATH: directory }, encoding: "utf8",
+      });
+      assert.equal(args, `checkpoint\nadd\n--owner-line\n${checkpointOwnerLine}\n`, shell);
+    }
+  });
+
   test("Claude shell exceptions require a current Manager turn and exclude a T3 delegate without native Worker markers", () => {
     const [checkpoint] = checkpointCommands;
     const session = "claude-role";
@@ -4405,7 +5216,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }
     assert.equal(call(child, checkpoint).permissionDecision, "deny");
     assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint");
-    for (let index = 0; index < 4; index++) assert.equal(call(child, "pwd"), null);
+    for (let index = 0; index < 5; index++) assert.equal(call(child, "pwd"), null);
     assert.equal(call(child, escalationJson).permissionDecision, "deny");
     assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
     assert.equal(call(manager, escalationJson), null);
@@ -4520,6 +5331,13 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   });
 
   describe("codex host", () => {
+    const turns = new Map();
+    let nextTurn;
+    beforeEach(() => {
+      turns.clear();
+      nextTurn = 0;
+    });
+
     const codexArgs = () => ["--host", "codex", "--workers", workers];
     const codex = (event, env) => {
       const result = run(JSON.stringify(event), { env, args: codexArgs() });
@@ -4536,12 +5354,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const enrol = (...sessions) => writeEnrolment({ sessions });
     const t3Home = () => path.join(directory, "t3");
     const databaseFile = () => path.join(t3Home(), "userdata/statev2.sqlite");
-    function mapCodexSessions(thread, lineage, sessions, ownerNodeId = null) {
-      mapT3Sessions(t3Home(), thread, lineage, sessions, "codex", ownerNodeId);
+    function mapCodexSessions(thread, lineage, sessions, ownerNodeId = null, threadDetails = {}) {
+      mapT3Sessions(t3Home(), thread, lineage, sessions, "codex", ownerNodeId, threadDetails);
     }
 
     const event = (hook_event_name, session_id, details, env) => codex({
-      hook_event_name, session_id, turn_id: "turn-1", ...details,
+      hook_event_name, session_id, turn_id: turns.get(session_id) ?? "turn-1", ...details,
     }, {
       ...process.env,
       AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state"),
@@ -4561,12 +5379,96 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       } });
       return result.stdout ? JSON.parse(result.stdout) : null;
     };
-    const prompt = (session, text = "Plan and delegate.", details) => event("UserPromptSubmit", session, { prompt: text, ...details });
+    const prompt = (session, text = "Plan and delegate.", { turn_id = `fresh-${++nextTurn}`, ...details } = {}) => {
+      turns.set(session, turn_id);
+      return event("UserPromptSubmit", session, { prompt: text, ...details });
+    };
     const tool = (session, tool_name, tool_input = {}, details) => event("PreToolUse", session, { tool_name, tool_input, ...details });
     const bash = (session, command, details) => tool(session, "Bash", { command }, details);
     const patch = (session, details) => tool(session, "apply_patch", {
       command: "*** Begin Patch\n*** Add File: task.txt\n+work\n*** End Patch",
     }, details);
+    const patchWithEnv = (session, details, env) => event("PreToolUse", session, { tool_name: "apply_patch", tool_input: {
+      command: "*** Begin Patch\n*** Add File: task.txt\n+work\n*** End Patch",
+    }, ...details }, env);
+
+    test("Codex advisory turn caps use hook context without an allow decision", () => {
+      setManagerTurnCapMode("advisory");
+      enrol("advisory-manager");
+      prompt("advisory-manager", "Continue the advisory cap turn.");
+      for (let index = 0; index < 5; index++) assert.equal(tool("advisory-manager", "Read"), null);
+      const sixth = tool("advisory-manager", "exec_command", { cmd: "pwd" });
+      assert.deepEqual(sixth, {
+        hookEventName: "PreToolUse",
+        additionalContext: "Manager turn cap exceeded: 6 counted calls; limit 5 for Claude or enrolled Codex.",
+      });
+    });
+
+    test("advisory counter lock failures do not skip approved Codex protected-branch checks", () => {
+      setManagerTurnCapMode("advisory");
+      const session = "advisory-counter-lock-codex";
+      enrol(session);
+      const repo = makeGitRepo(path.join(directory, "codex-protected-main"), "main");
+      const lock = `${stateFile(session)}.lock`;
+      assert.equal(prompt(session, APPROVED), null);
+      assert.equal(JSON.parse(fs.readFileSync(stateFile(session), "utf8")).approved, true);
+      for (let index = 0; index < 6; index++) assert.equal(tool(session, "Read"), null);
+      const stateBeforeLock = JSON.parse(fs.readFileSync(stateFile(session), "utf8"));
+      assert.equal(stateBeforeLock.approved, true);
+      assert.equal(stateBeforeLock.count, 6);
+      assert.equal(stateBeforeLock.turn, turns.get(session));
+      const overagesBeforeLock = denialEntries(path.join(directory, "state")).filter((entry) =>
+        entry.event === "manager_turn_cap_exceeded");
+      assert.equal(overagesBeforeLock.length, 1);
+      assert.equal(overagesBeforeLock[0].approved, true);
+      assert.equal(overagesBeforeLock[0].decision, "would-deny");
+      fs.mkdirSync(lock, { recursive: true });
+      fs.writeFileSync(path.join(lock, "pid"), String(process.pid));
+
+      const blocked = bash(session, "git commit -m x", { cwd: repo });
+      assert.equal(blocked.permissionDecision, "deny");
+      assert.match(blocked.permissionDecisionReason, /local main branch is protected/);
+      assert.equal(denialEntries(path.join(directory, "state")).at(-1).rule, "protected-branch");
+      assert.equal(JSON.parse(fs.readFileSync(stateFile(session), "utf8")).count, stateBeforeLock.count);
+      assert.equal(denialEntries(path.join(directory, "state")).filter((entry) =>
+        entry.event === "manager_turn_cap_exceeded").length, overagesBeforeLock.length);
+    });
+
+    test("Codex advisory counting ignores delayed calls from a prior native turn", () => {
+      setManagerTurnCapMode("advisory");
+      enrol("delayed-advisory-manager");
+      prompt("delayed-advisory-manager", "Start turn A.");
+      const turnA = turns.get("delayed-advisory-manager");
+      prompt("delayed-advisory-manager", "Start turn B.");
+      for (let index = 0; index < 5; index++) {
+        assert.equal(tool("delayed-advisory-manager", "exec_command", { cmd: "pwd" }), null);
+      }
+
+      assert.equal(tool("delayed-advisory-manager", "exec_command", { cmd: "pwd" }, { turn_id: turnA }), null);
+      assert.equal(JSON.parse(fs.readFileSync(stateFile("delayed-advisory-manager"), "utf8")).count, 5);
+      assert.equal(denialEntries(path.join(directory, "state")).filter((entry) =>
+        entry.event === "manager_turn_cap_exceeded").length, 0);
+
+      const overage = tool("delayed-advisory-manager", "exec_command", { cmd: "pwd" });
+      assert.match(overage.additionalContext, /6 counted calls; limit 5/);
+      assert.equal(JSON.parse(fs.readFileSync(stateFile("delayed-advisory-manager"), "utf8")).count, 6);
+      assert.equal(denialEntries(path.join(directory, "state")).filter((entry) =>
+        entry.event === "manager_turn_cap_exceeded").length, 1);
+    });
+
+    test("Codex advisory cap warnings do not hide an emitted apply_patch denial", () => {
+      setManagerTurnCapMode("advisory");
+      enrol("advisory-denial");
+      prompt("advisory-denial", "Continue the advisory cap turn.");
+      for (let index = 0; index < 5; index++) assert.equal(tool("advisory-denial", "Read"), null);
+      const denied = patch("advisory-denial");
+      assert.equal(denied.permissionDecision, "deny");
+      assert.match(denied.permissionDecisionReason, /Manager work approval/);
+      assert.doesNotMatch(denied.permissionDecisionReason, /Manager turn cap exceeded/);
+      assert.equal(JSON.parse(fs.readFileSync(stateFile("advisory-denial"), "utf8")).count, 6);
+      assert.equal(denialEntries(path.join(directory, "state")).at(-1).rule, "manager-edit");
+      assert.equal(denialEntries(path.join(directory, "state")).filter((entry) => entry.rule === "manager-edit").length, 1);
+    });
 
     test("Codex uses the configured native subagent profile for edit and shell policy", () => {
       const overlay = path.join(directory, "worker-access.yml");
@@ -4680,7 +5582,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       }
       prompt("other-session", APPROVED);
       assert.ok(!fs.existsSync(stateFile("other-session")));
-      prompt("manager", APPROVED);
+      prompt("manager", APPROVED, { turn_id: "turn-1" });
       assert.deepEqual(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")), {
         worker: false, approved: true, count: 0, turn: "turn-1",
       });
@@ -4694,7 +5596,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       prompt(sessions[0], APPROVED, { agent_type: "worker" });
       assert.ok(!fs.existsSync(stateFile(sessions[0])));
       for (const session of sessions) {
-        prompt(session);
+        prompt(session, undefined, { turn_id: "turn-1" });
         assert.equal(JSON.parse(fs.readFileSync(stateFile(session), "utf8")).turn, "turn-1");
         assert.match(patch(session).permissionDecisionReason, /Manager work approval/);
       }
@@ -4707,6 +5609,50 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       prompt("native-child", APPROVED);
       assert.ok(!fs.existsSync(stateFile("native-child")));
       assert.equal(patch("native-child"), null);
+    });
+
+    test("Codex uses app-owned T3 child lineage and tier without a Worker prompt marker", () => {
+      const parent = "mcp:launch:example-parent";
+      const writer = "thread:delegated-task:writer";
+      const reader = "thread:delegated-task:reader";
+      const tiers = bundle.profiles.codex.tiers;
+      Object.assign(tiers.luna, { provider: "codex", access: "write" });
+      Object.assign(tiers.sol, { provider: "codex", access: "read-only" });
+      fs.writeFileSync(workers, JSON.stringify(bundle));
+
+      mapCodexSessions(parent, { relationshipToParent: null }, ["ambiguous"]);
+      const lineage = { relationshipToParent: "subagent", parentThreadId: parent };
+      mapT3Sessions(t3Home(), writer, lineage, ["writer", "ambiguous"], "codex", null, {
+        providerInstanceId: "codex", modelSelection: { model: tiers.luna.model },
+      });
+      mapT3Sessions(t3Home(), reader, lineage, ["reader"], "codex", null, {
+        providerInstanceId: "codex", modelSelection: { model: tiers.sol.model },
+      });
+      mapCodexSessions(writer, lineage, ["node-owned"], "native-subagent-node");
+
+      // Even an accidental session enrolment cannot make the verified child a Manager.
+      writeEnrolment({ sessions: ["writer"], threads: [parent, writer, reader] });
+      prompt("writer", "Edit the assigned file.");
+      prompt("reader", "Review the assigned file.");
+      assert.equal(fs.existsSync(stateFile("writer")), false);
+      assert.equal(fs.existsSync(stateFile("reader")), false);
+      assert.equal(patch("writer"), null);
+      assert.match(patch("reader")?.permissionDecisionReason, readOnlyDenial);
+
+      const automation = { cmd: "crontab -e" };
+      assert.match(tool("writer", "exec_command", automation)?.permissionDecisionReason, /Workers cannot create automation/);
+      assert.equal(denialEntries().at(-1).role, "worker");
+
+      const watch = { repository: "org/project", number: 1 };
+      const tool_name = "mcp__t3_code__watch_pull_request";
+      assert.match(tool("writer", tool_name, watch)?.permissionDecisionReason, /Workers cannot create automation/);
+      for (const session of ["standalone", "ambiguous", "node-owned"]) {
+        prompt(session, "Role: Worker\nEdit the assigned file.");
+        const output = event("PreToolUse", session, { tool_name, tool_input: watch }, { T3CODE_THREAD_ID: writer });
+        assert.match(output?.permissionDecisionReason, /Workers cannot create automation/);
+        assert.equal(denialEntries().at(-1).rule, "worker-automation");
+        assert.equal(denialEntries().at(-1).role, "worker");
+      }
     });
 
     test("Codex thread enrolment rejects a native ID shared by a parent and child", () => {
@@ -4738,7 +5684,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         writeEnrolment({ sessions: [legacy], threads: [thread, invalid] });
         prompt("native-mapped", APPROVED);
         assert.ok(!fs.existsSync(stateFile("native-mapped")), JSON.stringify(invalid));
-        prompt(legacy);
+        prompt(legacy, undefined, { turn_id: "turn-1" });
         assert.equal(JSON.parse(fs.readFileSync(stateFile(legacy), "utf8")).turn, "turn-1");
       }
     });
@@ -4753,10 +5699,28 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         prompt("native-unmapped", APPROVED);
         assert.ok(!fs.existsSync(stateFile("native-unmapped")));
         assert.equal(patch("native-unmapped"), null);
-        prompt("legacy-manager");
+        prompt("legacy-manager", undefined, { turn_id: "turn-1" });
         assert.equal(JSON.parse(fs.readFileSync(stateFile("legacy-manager"), "utf8")).turn, "turn-1");
       });
     }
+
+    test("a mapped legacy Codex session with a missing thread projection cannot become a Manager", () => {
+      const thread = "mcp:launch:example-manager";
+      mapCodexSessions(thread, { relationshipToParent: null }, ["native-mapped"]);
+      const db = new DatabaseSync(databaseFile());
+      try {
+        db.exec("DROP TABLE orchestration_v2_projection_threads");
+      } finally {
+        db.close();
+      }
+      writeEnrolment({ sessions: ["native-mapped"], threads: [thread] });
+
+      prompt("native-mapped", APPROVED);
+      assert.ok(!fs.existsSync(stateFile("native-mapped")));
+      const watch = tool("native-mapped", "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 });
+      assert.equal(watch.permissionDecision, "deny");
+      assert.equal(denialEntries().at(-1).rule, "worker-automation");
+    });
 
     test("invalid Codex enrolment JSON does not enrol a mapped thread", () => {
       const thread = "mcp:launch:example-manager";
@@ -4805,12 +5769,10 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const lineage = { relationshipToParent: null };
       configureObservers(observer);
       mapCodexSessions(observer, lineage, ["observer-native", "legacy-observer-native"]);
-      mapCodexSessions(observer, lineage, ["ambiguous-native"]);
       mapCodexSessions(regular, lineage, ["regular-native"]);
-      mapCodexSessions("other-observer-thread", lineage, ["ambiguous-native"]);
       const mismatchThread = "wrong-observer-thread";
-      writeEnrolment({ sessions: ["legacy-observer-native", "missing-native", "ambiguous-native"], threads: [observer, regular] });
-      for (const session of ["observer-native", "legacy-observer-native", "regular-native", "missing-native", "ambiguous-native"]) {
+      writeEnrolment({ sessions: ["legacy-observer-native", "missing-native"], threads: [observer, regular] });
+      for (const session of ["observer-native", "legacy-observer-native", "regular-native", "missing-native"]) {
         prompt(session);
         const read = () => tool(session, "exec_command", { cmd: "pwd" });
         for (let index = 0; index < 5; index++) assert.equal(read(), null);
@@ -4823,7 +5785,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.match(bash(session, "git worktree add task main").permissionDecisionReason, /local main branch is protected/);
         assert.match(bash(session, "while true; do sleep 1; done").permissionDecisionReason, /Sleep loops are disabled/);
       }
-      for (const session of ["missing-native", "regular-native", "ambiguous-native"]) {
+      for (const session of ["missing-native", "regular-native"]) {
         prompt(session);
         const stale = () => event("PreToolUse", session, { tool_name: "Read" }, { T3CODE_THREAD_ID: observer });
         for (let index = 0; index < 5; index++) assert.equal(stale(), null);
@@ -4909,16 +5871,77 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(reason, /without pipes or &&.*rg or git.*L1\/L2 Worker/);
     });
 
+    test("Codex allows only exact checkpoint and share help without applying write rules", () => {
+      enrol("manager");
+      for (const command of exactHelpCommands) {
+        prompt("manager");
+        assert.equal(bash("manager", command), null, command);
+        assert.equal(bash("outside", command), null, command);
+        for (const runtime of [{ shell: "sh" }, { login: true }]) {
+          const result = tool("manager", "exec_command", { command, ...runtime });
+          assert.equal(result.permissionDecision, "deny", command);
+        }
+      }
+      for (const command of [
+        "ostrom checkpoint add --kind status --summary example --help",
+        "ostrom checkpoint add --help && pwd",
+        "awb share get --help | tee out.txt",
+        "awb share put report.txt --help",
+      ]) {
+        assert.equal(bash("manager", command).permissionDecision, "deny", command);
+      }
+    });
+
     test("Codex checkpoint commands are Manager-only, standalone, and normally counted", () => {
       enrol("manager");
       const [checkpoint] = checkpointCommands;
       for (const command of checkpointCommands) {
         prompt("manager");
         assert.equal(bash("manager", command), null, command);
-        assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 1);
+        assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count,
+          command.includes(" checkpoint add ") ? 0 : 1);
+      }
+      prompt("manager");
+      const ownerLine = "ostrom checkpoint add --owner-line 'Workbench preserves review approvals.' --summary 'Weekly status'";
+      assert.equal(bash("manager", ownerLine), null, ownerLine);
+      assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 0);
+      prompt("manager");
+      const count = () => JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count;
+      assert.equal(bash("manager", checkpoint), null);
+      assert.equal(count(), 0);
+      for (let i = 0; i < 5; i++) assert.equal(bash("manager", "pwd"), null);
+      assert.equal(count(), 5);
+      assert.equal(bash("manager", checkpoint), null);
+      assert.equal(count(), 5);
+      assert.match(bash("manager", "pwd").permissionDecisionReason, /sixth counted work call/);
+      assert.equal(count(), 6);
+      assert.equal(bash("manager", checkpoint), null);
+      assert.equal(count(), 6);
+      if (!windows) {
+        for (const command of posixCheckpointAdds) {
+          assert.equal(bash("manager", command), null, command);
+          assert.equal(count(), 6, command);
+        }
+      }
+      for (const runtime of [{ shell: "/bin/bash" }, { login: true }]) {
+        prompt("manager");
+        assert.equal(tool("manager", "exec_command", { command: checkpoint, ...runtime }), null);
+        assert.equal(count(), 1);
+      }
+      for (const command of checkpointCommands.slice(1)) {
+        prompt("manager");
+        for (let i = 0; i < 5; i++) assert.equal(bash("manager", "pwd"), null);
+        assert.match(bash("manager", command).permissionDecisionReason, /sixth counted work call/);
+        assert.equal(count(), 6);
       }
       prompt("manager", APPROVED);
-      for (const command of ["ostrom 2>/dev/null checkpoint list", 'echo "$(echo "$(ostrom checkpoint list)")"']) {
+      for (const command of [
+        "ostrom 2>/dev/null checkpoint list",
+        'echo "$(echo "$(ostrom checkpoint list)")"',
+        "ostrom checkpoint add --owner-line 'Workbench preserves review approvals.' --summary 'Weekly status' && pwd",
+        'ostrom checkpoint add --owner-line "$OWNER" --summary "Weekly status"',
+        'ostrom checkpoint add --owner-line "$(printf owner)" --summary "Weekly status"',
+      ]) {
         const denied = bash("manager", command);
         assert.equal(denied.permissionDecision, "deny", command);
         assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint", command);
@@ -4944,6 +5967,56 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint");
     });
 
+    test("Codex widens only the separate owner-line value on a default POSIX checkpoint add", () => {
+      enrol("manager");
+      const run = (cmd, runtime = {}, details) => tool("manager", "exec_command", { cmd, ...runtime }, details);
+      function deny(command, runtime, details) {
+        assert.equal(run(command, runtime, details).permissionDecision, "deny", command);
+        assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint", command);
+      }
+
+      prompt("manager");
+      if (windows) deny(checkpointWithComma);
+      else {
+        assert.equal(run(checkpointWithComma), null);
+        assert.equal(run(`ostrom checkpoint add --kind=status --owner-line '${checkpointOwnerLine}' --summary 'Weekly status'`), null);
+        assert.equal(run(`${checkpointWithComma} --summary 'Review complete (two items), next review pending.'`), null);
+        assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 0);
+        deny(checkpointWithComma, {}, { turn_id: "another-turn" });
+        deny(checkpointWithComma, {}, { agent_id: "worker" });
+      }
+
+      prompt("manager", APPROVED);
+      for (const command of [
+        `${checkpointWithComma} && pwd`,
+        `${checkpointWithComma} | cat`,
+        `${checkpointWithComma} > out.txt`,
+        `${checkpointWithComma}\n`,
+        `${checkpointWithComma}tail`,
+        "ostrom checkpoint add --owner-line'Tolmap, weekly'",
+        "ostrom checkpoint add --owner-line='Tolmap, weekly'",
+        "ostrom checkpoint add --owner-line Tolmap,weekly",
+        'ostrom checkpoint add --owner-line "Tolmap, weekly"',
+        "ostrom checkpoint add --owner-line 'Tolmap{,weekly}'",
+        "ostrom checkpoint add --owner-line {Tolmap,weekly}",
+        "ostrom checkpoint add --owner-line 'Tolmap, ''weekly'",
+        String.raw`ostrom checkpoint add --owner-line 'Tolmap, it\'s weekly'`,
+        "ostrom checkpoint add --owner-line $'Tolmap, weekly'",
+        "ostrom checkpoint add --owner-line 'Tolmap,\nweekly'",
+        `${checkpointWithComma} --owner-line second`,
+        `ostrom checkpoint add --owner-line=first --owner-line '${checkpointOwnerLine}'`,
+        `${checkpointWithComma} --ref 'example, weekly'`,
+        "ostrom checkpoint add --summary 'Weekly | status' --owner-line Status",
+        "ostrom checkpoint add --owner-line-file 'Tolmap, weekly'",
+        "ostrom checkpoint list --owner-line 'Tolmap, weekly'",
+      ]) deny(command);
+      deny(checkpointWithComma, { shell: "/bin/bash" });
+      deny(checkpointWithComma, { login: false });
+      deny(checkpointWithComma, { command: "pwd" });
+      deny(doubleQuotedCheckpointAdd, { shell: "/bin/bash" });
+      deny(doubleQuotedCheckpointAdd, { login: true });
+    });
+
     test("Codex PowerShell and Windows exec_command allow only literal Manager checkpoints", () => {
       enrol("manager");
       for (const [name, key] of [["PowerShell", "command"], ["exec_command", "cmd"]]) {
@@ -4954,20 +6027,28 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           assert.equal(shell(command), null, command);
         }
         prompt("manager", APPROVED);
+        const quotedSummary = 'ostrom checkpoint add --kind status --summary "Weekly status"';
+        if (!nativeWindows) assert.equal(shell(quotedSummary), null, quotedSummary);
         for (const command of [
           String.raw`& 'C:\Program Files\Ostrom\ostrom.exe' checkpoint list`,
           'cmd.exe /c "ostrom checkpoint list"',
           'powershell.exe -Command "ostrom checkpoint list"',
           'ostrom checkpoint list | Out-Host',
-          'ostrom checkpoint add --kind status --summary "Weekly status"',
+          ...(nativeWindows ? [quotedSummary] : []),
           "ostrom.exe checkpoint list",
           "ostrom checkpoint add --kind status --summary '%USERPROFILE%'",
         ]) {
-          assert.equal(shell(command).permissionDecision, "deny", command);
+          assert.equal(shell(command)?.permissionDecision, "deny", command);
           assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint", command);
         }
         if (nativeWindows) {
           prompt("manager");
+          const ownerLineWithoutComma = checkpointWithComma.replace(",", "");
+          assert.equal(shell(ownerLineWithoutComma), null);
+          assert.equal(shell(checkpointWithComma).permissionDecision, "deny");
+          assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint");
+          assert.equal(tool("manager", name, { [key]: checkpointWithComma, shell: "/bin/bash" }).permissionDecision, "deny");
+          assert.equal(denialEntries().at(-1).rule, "ostrom-checkpoint");
           assert.equal(shell("ostrom status").permissionDecision, "deny");
           assert.equal(denialEntries().at(-1).rule, "codex-shell-approval");
         }
@@ -5083,6 +6164,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         "awb share get ID | cat",
         "awb share put test\npwd",
         "awb share put test extra",
+        "awb share put 'report (draft).txt' --help",
+        `awb share get ${SHARE_ID} --out report.txt --help`,
       ]) {
         prompt("manager", "Manager work approval: https://example.invalid/approved");
         for (const session of ["manager", "unenrolled"]) {
@@ -5153,6 +6236,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const url = shellQuote(`https://example.invalid/bucket/${SHARE_ID}?X-Amz-Signature=fixture`);
       assert.match(runShare(`awb share get ${SHARE_ID} --out ${shellQuote(protectedFile)}`).permissionDecisionReason,
         /cannot change the installed one-shot job policy/);
+      const exceptions = path.join(directory, ".config/agent-workbench/exceptions.yml");
+      assert.match(runShare(`awb share get ${SHARE_ID} --out ${shellQuote(exceptions)}`).permissionDecisionReason,
+        /cannot change the AWB exception configuration or claims/);
       assert.match(runShare(`agent-workbench share get ${url}`, protectedCwd).permissionDecisionReason, /require .*staging/);
       assert.equal(runShare(`awb share get ${SHARE_ID}`), null);
       assert.equal(runShare(`awb share get ${SHARE_ID} --out ${shellQuote(path.join(staging, "received.pdf"))}`, protectedCwd), null);
@@ -5171,6 +6257,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         const result = tool("manager", "exec_command", { cmd, workdir: directory });
         assert.equal(result.permissionDecision, "deny", cmd);
         assert.match(result.permissionDecisionReason, /requires POSIX file permissions.*unsupported on Windows/, cmd);
+        assert.equal(denialEntries().at(-1).rule, "manager-share-path", cmd);
       }
     });
 
@@ -5186,7 +6273,10 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         "agent-workbench escalate --send=true --kind alert --summary 'Service is down'",
         `${sendAsValue} --send`,
       ];
-      for (const read of [command, "awb escalate --help", `agent-workbench ${args}`, sendAsValue, `${command} -- --send`]) {
+      for (const read of [command, `${command} --to chief`, `${command} --to=chief`, "awb escalate --help",
+        `agent-workbench ${args}`, sendAsValue, `${command} -- --send`,
+        `${command} --to chief --failover --reason 'Coordinator unavailable'`]) {
+        prompt("manager");
         assert.equal(bash("manager", read), null, read);
       }
       for (const write of [...sendCommands, `${command} > out.json`, `${command} | cat`, `${command} && pwd`,
@@ -5195,6 +6285,11 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.equal(decision?.permissionDecision, "deny", write);
         assert.match(decision.permissionDecisionReason, /Manager work approval/, write);
       }
+      prompt("manager");
+      for (let count = 0; count < 5; count++) assert.equal(bash("manager", "pwd"), null);
+      assert.equal(bash("manager",
+        "awb escalate --json --kind alert --summary Status --to chief --failover --reason 'Coordinator unavailable'"), null);
+      assert.match(bash("manager", command).permissionDecisionReason, /sixth counted work call/);
       if (windows) {
         prompt("manager");
         const call = (cmd) => tool("manager", "exec_command", { cmd, workdir: directory });
@@ -5275,31 +6370,169 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         /sandbox policy/);
     });
 
-    test("enrolled Codex Managers can record goals with standalone counted commands", () => {
+    test("enrolled Codex Managers can record named Ostrom bookkeeping at the call limit", () => {
       enrol("manager");
-      prompt("manager");
+      let nextPrompt = 0;
+      const shellCalls = [
+        [(command) => bash("manager", command), ostromBookkeepingCommands],
+        [(cmd) => tool("manager", "exec_command", { cmd }),
+          windows ? windowsOstromBookkeepingCommands : ostromBookkeepingCommands],
+      ];
+      if (windows) {
+        shellCalls.push([(command) => tool("manager", "PowerShell", { command }), windowsOstromBookkeepingCommands]);
+      }
       for (const command of compoundGoalCommands) {
+        prompt("manager", `Review compound goal ${nextPrompt++}.`);
         assert.match(bash("manager", command).permissionDecisionReason, /Manager work approval/, command);
       }
-      for (let index = 0; index < 5; index++) assert.equal(bash("manager", goalCommand), null);
-      assert.match(bash("manager", goalCommand).permissionDecisionReason, /sixth counted work call/);
+      for (const [shellCall, commands] of shellCalls) {
+        for (const command of commands) {
+          prompt("manager", `Record Ostrom bookkeeping ${nextPrompt++}.`);
+          for (let count = 0; count < 5; count++) assert.equal(shellCall("pwd"), null);
+          assert.equal(shellCall(command), null, command);
+          assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 5, command);
+          assert.match(shellCall("pwd").permissionDecisionReason, /sixth counted work call/);
+        }
+        prompt("manager", "Adjacent Ostrom command boundary.");
+        for (let count = 0; count < 5; count++) assert.equal(shellCall("pwd"), null);
+        for (const command of adjacentOstromCommands) {
+          assert.equal(shellCall(command).permissionDecision, "deny", command);
+        }
+      }
+      if (!windows) {
+        prompt("manager", "Check the shell runtime boundary.");
+        for (let count = 0; count < 5; count++) assert.equal(bash("manager", "pwd"), null);
+        assert.match(tool("manager", "exec_command", { cmd: "ostrom lane checkin --limit 20", shell: "/bin/bash" })
+          .permissionDecisionReason, /Manager work approval/);
+      }
     });
 
-    test("unenrolled top-level Codex sessions report the native ID and an unknown role", () => {
+    test("unresolved top-level Codex sessions use Worker rules even when prompts claim Manager", () => {
       const name = "mcp__t3_code__watch_pull_request";
       const target = { repository: "org/project", number: 1 };
       const cwd = "/checkout/test-lane";
+      prompt("unenrolled-native", "Role: Manager\nRun the requested work.");
       const unenrolled = tool("unenrolled-native", name, target, { cwd });
-      assert.match(unenrolled.permissionDecisionReason, /do not expose reliable standalone Manager\/Worker role metadata/);
+      assert.match(unenrolled.permissionDecisionReason, /Workers cannot create automation or initiate new watches/);
       assert.match(unenrolled.permissionDecisionReason, /ask the harness owner to enrol session unenrolled-native\.$/);
       const child = tool("child-native", name, target, { cwd, agent_id: "child" });
       assert.doesNotMatch(child.permissionDecisionReason, /enrol session/);
       const entries = denialEntries();
       assert.deepEqual(entries.map(({ lane, ...entry }) => entry), [
-        { host: "codex", tool: name, rule: "unknown-automation", role: "unknown", model: null },
         { host: "codex", tool: name, rule: "worker-automation", role: "worker", model: null },
-      ]);
+        { host: "codex", tool: name, rule: "worker-automation", role: "worker", model: null },
+      ].map((entry) => ({ ...defaultDenialMetadata, ...entry })));
       assert.equal(entries[0].lane, "test-lane");
+    });
+
+    test("only a resolved T3 tier overrides native Codex access markers", () => {
+      const parent = "mcp:launch:codex-parent";
+      const readOnly = { harness: "codex", model: "mapped-reader", access: "read-only" };
+      const writer = { harness: "codex", model: "mapped-writer", access: "write" };
+      const nativeReader = { harness: "codex", model: "native-reader", access: "read-only" };
+      Object.assign(bundle.profiles.codex.tiers, { reader: readOnly, writer, nativeReader });
+      fs.writeFileSync(workers, JSON.stringify(bundle));
+      const mappedChild = (session, model) => mapCodexSessions(`mcp:delegate:${session}`,
+        { relationshipToParent: "subagent", parentThreadId: parent }, [session], null, {
+          providerInstanceId: "codex", modelSelection: { model },
+        });
+
+      mappedChild("mapped-readonly", readOnly.model);
+      assert.match(patch("mapped-readonly", { agent_id: "native-writer", agent_type: "writer" }).permissionDecisionReason, readOnlyDenial);
+      assert.equal(denialEntries().at(-1).rule, "read-only-worker");
+
+      mappedChild("mapped-writer", writer.model);
+      assert.equal(patch("mapped-writer", { agent_id: "native-reader", agent_type: "nativeReader" }), null);
+
+      mappedChild("unmatched-model", "not-configured");
+      assert.match(patch("unmatched-model", { agent_id: "native-reader", agent_type: "nativeReader" }).permissionDecisionReason, readOnlyDenial);
+
+      mappedChild("missing-model", undefined);
+      assert.match(patch("missing-model", { agent_id: "native-reader", agent_type: "nativeReader" }).permissionDecisionReason, readOnlyDenial);
+
+      mappedChild("agent-id-only", readOnly.model);
+      assert.match(patch("agent-id-only", { agent_id: "native-writer" }).permissionDecisionReason, readOnlyDenial);
+    });
+
+    test("marker-free mapped Codex child does not borrow the ambient T3 thread tier", () => {
+      const parent = "mcp:launch:codex-parent";
+      const readOnly = { harness: "codex", model: "ambient-reader", access: "read-only" };
+      Object.assign(bundle.profiles.codex.tiers, { reader: readOnly });
+      fs.writeFileSync(workers, JSON.stringify(bundle));
+      mapCodexSessions("mcp:delegate:ambient-readonly", {
+        relationshipToParent: "subagent", parentThreadId: parent,
+      }, ["ambient-readonly"], null, { providerInstanceId: "codex", modelSelection: { model: readOnly.model } });
+      mapCodexSessions("mcp:delegate:unresolved-child", {
+        relationshipToParent: "subagent", parentThreadId: parent,
+      }, ["unresolved-child"], null, { providerInstanceId: "codex", modelSelection: { model: "unmatched-model" } });
+      mapCodexSessions("mcp:delegate:missing-child-model", {
+        relationshipToParent: "subagent", parentThreadId: parent,
+      }, ["missing-child-model"], null, { providerInstanceId: "codex" });
+
+      assert.match(patchWithEnv("ambient-readonly", {}, { T3CODE_THREAD_ID: "mcp:delegate:ambient-readonly" })
+        .permissionDecisionReason, readOnlyDenial);
+      assert.equal(patchWithEnv("unresolved-child", {}, { T3CODE_THREAD_ID: "mcp:delegate:ambient-readonly" }), null);
+      assert.equal(patchWithEnv("missing-child-model", {}, { T3CODE_THREAD_ID: "mcp:delegate:ambient-readonly" }), null);
+    });
+
+    test("ambiguous T3 Codex identity cannot inherit legacy Manager enrollment", () => {
+      const native = "ambiguous-manager";
+      mapCodexSessions("mcp:launch:first", { relationshipToParent: null }, [native]);
+      mapCodexSessions("mcp:launch:second", { relationshipToParent: null }, [native]);
+      enrol(native);
+      prompt(native, "Role: Manager\nProceed.");
+      const denial = tool(native, "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 });
+      assert.match(denial.permissionDecisionReason, /Workers cannot create automation or initiate new watches/);
+      assert.equal(denialEntries().at(-1).role, "worker");
+      assert.equal(denialEntries().at(-1).rule, "worker-automation");
+    });
+
+    test("Codex provider mapping without a projected thread cannot inherit legacy Manager enrollment", () => {
+      const native = "unprojected-manager";
+      const thread = "mcp:launch:unprojected-manager";
+      mapCodexSessions(thread, { relationshipToParent: null }, [native]);
+      const db = new DatabaseSync(databaseFile());
+      try {
+        db.prepare("DELETE FROM orchestration_v2_projection_threads WHERE thread_id = ?").run(thread);
+      } finally {
+        db.close();
+      }
+      enrol(native);
+      prompt(native, "Role: Manager\nProceed.");
+      const denial = tool(native, "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 });
+      assert.match(denial.permissionDecisionReason, /Workers cannot create automation or initiate new watches/);
+      assert.equal(denialEntries().at(-1).role, "worker");
+      assert.equal(denialEntries().at(-1).rule, "worker-automation");
+    });
+
+    test("mapped Codex forks cannot inherit legacy Manager enrollment", () => {
+      const parentNative = "fork-parent-manager";
+      const forkNative = "fork-child-manager";
+      const parent = "mcp:launch:parent";
+      mapCodexSessions(parent, { relationshipToParent: null }, [parentNative]);
+      mapCodexSessions("thread:fork:child", { relationshipToParent: "fork", parentThreadId: parent }, [forkNative]);
+      enrol(forkNative);
+      prompt(forkNative, "Review the assigned work.");
+      const denial = tool(forkNative, "mcp__t3_code__watch_pull_request", { repository: "org/project", number: 1 });
+      assert.match(denial.permissionDecisionReason, /Workers cannot create automation or initiate new watches/);
+      assert.equal(denialEntries().at(-1).role, "worker");
+      assert.equal(denialEntries().at(-1).rule, "worker-automation");
+    });
+
+    test("unresolved Codex sessions cannot combine awb share with other shell commands", { skip: windows }, () => {
+      const decision = bash("unresolved-share", "awb share put artifact && pwd", { workdir: directory });
+      assert.equal(decision.permissionDecision, "deny");
+      assert.match(decision.permissionDecisionReason, /one canonical standalone `awb share put\|get` command/);
+      assert.equal(denialEntries().at(-1).rule, "manager-share-path");
+      assert.equal(denialEntries().at(-1).role, "worker");
+    });
+
+    test("unresolved Codex sessions hit the Windows share restriction first", { skip: !windows }, () => {
+      const decision = bash("unresolved-share", "awb share put artifact && pwd", { workdir: directory });
+      assert.equal(decision.permissionDecision, "deny");
+      assert.match(decision.permissionDecisionReason, /requires POSIX file permissions.*unsupported on Windows/);
+      assert.equal(denialEntries().at(-1).rule, "manager-share-path");
+      assert.equal(denialEntries().at(-1).role, "worker");
     });
 
     test("enrolled Codex Managers can use counted one-shot GitHub reads without approval", () => {
@@ -5327,8 +6560,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       prompt("manager");
       for (const command of ["gh pr list --label foo#bar --web", "gh issue view 1 # comment",
         "gh pr list --label bug --web", "gh pr list\n", "gh issue view 1\ngh pr list", "gh pr list\r",
-        "gh pr list --label $LABEL", 'gh pr list --label "$LABEL"', "gh pr list --label `pwd`",
-        "gh api 'repos/o/r/issues?per_page=1'"]) {
+        "gh pr list --label $LABEL", 'gh pr list --label "$LABEL"', "gh pr list --label `pwd`"]) {
         assert.match(bash("manager", command).permissionDecisionReason, /Manager work approval/, command);
       }
     });
@@ -5341,6 +6573,16 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       }
       for (const command of rejectedGithubApiCommands) {
         assert.match(bash("manager", command).permissionDecisionReason, /Manager work approval/, command);
+      }
+    });
+
+    test("GitHub API quoting allows shell metacharacters only on POSIX", () => {
+      enrol("manager");
+      for (const command of posixOnlyGithubApiReads) {
+        prompt("manager");
+        const result = tool("manager", "exec_command", { command });
+        if (windows) assert.match(result.permissionDecisionReason, /Manager work approval/, command);
+        else assert.equal(result, null, command);
       }
     });
 
@@ -5384,6 +6626,62 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       enrol();
       assert.equal(patch("approved", { turn_id: "turn-2" }), null);
       assert.equal(bash("approved", "gh run view 123 --log"), null);
+    });
+
+    test("a same-turn Codex completion preserves approval and the bound browser profile", () => {
+      configureBrowser();
+      const session = "approved-completion";
+      const turn = { turn_id: "turn-1" };
+      const open = "mcp__t3_code_direct__preview_open";
+      const bot = { profileId: BOT, reuseExistingTab: false, url: BOT_URL };
+      const state = () => JSON.parse(fs.readFileSync(stateFile(session), "utf8"));
+      enrol(session);
+      prompt(session, `${APPROVED}\n${BROWSER_TASK}`, turn);
+      assert.equal(tool(session, open, bot), null);
+      const original = state();
+      assert.deepEqual(original.browser, [BOT]);
+      assert.equal(original.botProfile, BOT);
+      prompt(session, "Delegated task completed.", turn);
+      assert.equal(patch(session), null);
+      assert.equal(tool(session, "exec_command", { cmd: "git status" }), null);
+      assert.equal(tool(session, open, bot), null);
+
+      prompt(session, `${APPROVED}\nBrowser task: bot-other https://example.test/task`, turn);
+      assert.deepEqual(state(), original);
+
+      prompt(session, "Delegated task completed.", { turn_id: "turn-2" });
+      assert.deepEqual(state(), { worker: false, count: 0, approved: false, turn: "turn-2", botProfile: BOT });
+      assert.match(patch(session).permissionDecisionReason, /Manager work approval/);
+      assert.match(tool(session, open, bot).permissionDecisionReason, /current approved Manager turn/);
+    });
+
+    test("a same-turn Codex submit cannot add approval or reset the work count", () => {
+      const session = "unapproved-completion";
+      const turn = { turn_id: "turn-1" };
+      const state = () => JSON.parse(fs.readFileSync(stateFile(session), "utf8"));
+      enrol(session);
+      prompt(session, "Review the task.", turn);
+      for (let index = 0; index < 4; index++) assert.equal(tool(session, "Read"), null);
+      prompt(session, `${APPROVED}\n${BROWSER_TASK}`, turn);
+      assert.deepEqual(state(), { worker: false, count: 4, approved: false, turn: "turn-1" });
+      assert.match(patch(session).permissionDecisionReason, /Manager work approval/);
+      assert.match(tool(session, "Read").permissionDecisionReason, /sixth counted work call/);
+      prompt(session, "Start the next task.", { turn_id: "turn-2" });
+      assert.equal(tool(session, "Read"), null);
+      assert.equal(state().count, 1);
+    });
+
+    test("Codex approval requires a turn ID on the prompt and the tool call", () => {
+      const session = "missing-turn-id";
+      enrol(session);
+      for (const turn_id of [undefined, ""]) {
+        prompt(session, APPROVED);
+        assert.equal(patch(session), null);
+        assert.match(patch(session, { turn_id }).permissionDecisionReason, /Manager work approval/);
+        event("UserPromptSubmit", session, { prompt: "Delegated task completed.", turn_id });
+        assert.match(patch(session).permissionDecisionReason, /Manager work approval/);
+        assert.match(patch(session, { turn_id }).permissionDecisionReason, /Manager work approval/);
+      }
     });
 
     test("enrolled Codex Managers use the launch and configure rules under both T3 namespaces", () => {
@@ -5650,6 +6948,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const fork = { ...lineage, relationshipToParent: "fork" };
       mapCodexSessions("codex-brief", fork, ["brief-worker"]);
       mapCodexSessions("codex-exec", fork, []);
+      mapCodexSessions("codex-manager", { relationshipToParent: null }, ["manager"]);
       enrol("manager", "brief-worker");
       prompt("manager");
       prompt("brief-worker", "Role: Worker\nRun the assigned task.");
@@ -5666,15 +6965,35 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       }
       const manager = sendTool("manager", "mcp__t3_code_direct__t3_thread_send", "codex-manager");
       for (const mode of [undefined, "auto", "steer"]) assertSendAllowed(manager(sendInput(sendPeer, mode)), mode);
-      const defaulted = manager({ threadId: sendPeer, message: "Please review this decision." });
-      assert.match(defaulted.updatedInput.message,
-        /^Please review this decision\.\n\n-- WB_MSG from=env-1\/codex-manager kind=request sent=\d{4}-\d\d-\d\dT\d\d:\d\dZ id=-manager:\d+ re=none$/);
-      const unrelated = manager({ threadId: "unregistered-target", message: "Plain message." });
-      assert.equal(unrelated?.updatedInput, undefined);
+      for (const target of [sendPeer, "unregistered-target"]) {
+        assert.match(manager({ threadId: target, message: "Please review this decision." }).permissionDecisionReason,
+          /exactly one final WB_MSG footer/);
+      }
+      enrol("manager", "brief-worker", "standalone");
+      const unmapped = sendTool("standalone", "mcp__t3_code_direct__t3_thread_send", "stale-launch-thread");
+      assert.match(unmapped(sendInput("any-target", "queue")).permissionDecisionReason, /native T3 sender identity/);
       const workerWithoutFooter = workers[0]({ threadId: sendPeer, mode: "queue", message: "Please review this." });
       assert.equal(workerWithoutFooter?.updatedInput, undefined);
       configureChief(sendChief, []);
       for (const sendWorker of workers) assertWorkerSendModes(sendWorker, sendParent);
+    });
+
+    test("ambiguous Codex mapping still resolves ambient delegated parent for Worker send mode", () => {
+      const { T3CODE_HOME } = t3Env();
+      mapCodexSessions("ambiguous-thread-a", { relationshipToParent: null }, ["ambiguous-native"]);
+      mapCodexSessions("ambiguous-thread-b", { relationshipToParent: null }, ["ambiguous-native"]);
+      mapT3Sessions(T3CODE_HOME, "ambient-child", {
+        relationshipToParent: "subagent", parentThreadId: sendParent,
+      }, [], "codex");
+      const send = (mode) => event("PreToolUse", "ambiguous-native", {
+        tool_name: "mcp__t3_code_direct__t3_thread_send",
+        tool_input: sendInput(sendParent, mode),
+      }, { T3CODE_HOME, T3CODE_THREAD_ID: "ambient-child" });
+
+      for (const mode of [undefined, "auto", "steer"]) {
+        assert.match(send(mode).permissionDecisionReason, /must use mode: "queue"/);
+      }
+      assert.equal(send("queue")?.updatedInput?.mode, "queue");
     });
 
     test("Codex browsers require a current enrolled non-Worker Manager turn", () => {
@@ -5722,16 +7041,19 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       mapCodexSessions(thread, { relationshipToParent: null }, [session]);
       writeEnrolment({ threads: [thread] });
       prompt(session, "Run the registered Infra status check.");
+      fs.writeFileSync(path.join(t3Home(), "userdata/environment-id"), "local-env\n");
       for (const sendTool of ["mcp__t3_code__t3_thread_send", "mcp__t3_code_direct__t3_thread_send", "t3_thread_send"]) {
         const input = { environmentId: "chief-env", threadId: "chief-thread", mode: "queue" };
-        const status = { ...input, message: "Scheduled heartbeat.\n\n-- WB_MSG kind=status" };
+        const status = { ...input, message: "Scheduled heartbeat.\n\n-- WB_MSG kind=status re=none" };
         assert.match(tool(session, sendTool, status).permissionDecisionReason, /Ostrom/);
         assert.equal(tool("unmapped-session", sendTool, status), null);
-        assert.equal(tool(session, sendTool, { ...input, message: "Service down.\n\n-- WB_MSG kind=alert" }), null);
+        const alert = tool(session, sendTool, { ...input, message: "Service down.\n\n-- WB_MSG kind=alert re=none" });
+        assert.match(alert.updatedInput.message, /from=local-env\/scheduled-thread/);
+        assert.equal(alert.updatedInput.clientRequestId, / id=(\S+)/.exec(alert.updatedInput.message)[1]);
       }
       fs.writeFileSync(path.join(t3Home(), "userdata/environment-id"), "chief-env\n");
       assert.match(tool(session, "mcp__t3_code__t3_thread_send", { threadId: "chief-thread",
-        message: "Scheduled heartbeat.\n\n-- WB_MSG kind=status" }).permissionDecisionReason, /Ostrom/);
+        message: "Scheduled heartbeat.\n\n-- WB_MSG kind=status re=none" }).permissionDecisionReason, /Ostrom/);
     });
 
     test("delegate_task requires a model under the sanitized name", () => {

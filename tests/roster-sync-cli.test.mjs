@@ -55,17 +55,28 @@ process.exit(code);
   }
 });
 
-test("public awb mode command writes selected-home identity state", () => {
+test("public awb mode command allows shadow and rollback but blocks roster promotion", () => {
   const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "awb-mode-cli-"));
   installRosterDependencies(home);
   try {
     const roster = path.join(home, ".local/state/agent-workbench/roster.json");
     fs.mkdirSync(path.dirname(roster), { recursive: true });
     fs.writeFileSync(roster, makeSnapshot());
-    const result = spawnSync(process.execPath, [CLI, "--home", home, "mode", "roster"], { encoding: "utf8", env: { ...process.env, HOME: home, AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: "" } });
+    const run = (mode) => spawnSync(process.execPath, [CLI, "--home", home, "mode", mode], {
+      encoding: "utf8", env: { ...process.env, HOME: home, AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: "" },
+    });
+    const modeFile = path.join(path.dirname(roster), "identity-mode.json");
+    const result = run("shadow");
     assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /lane identity mode: roster/);
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(path.dirname(roster), "identity-mode.json"), "utf8")).mode, "roster");
+    assert.match(result.stdout, /lane identity mode: shadow/);
+    const promotion = run("roster");
+    assert.equal(promotion.status, 1);
+    assert.match(promotion.stderr, /roster authority is disabled/);
+    assert.equal(JSON.parse(fs.readFileSync(modeFile, "utf8")).mode, "shadow");
+    const rollback = run("legacy");
+    assert.equal(rollback.status, 0, rollback.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(modeFile, "utf8")).mode, "legacy");
+    assert.deepEqual(fs.readFileSync(roster), makeSnapshot());
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -88,9 +99,9 @@ test("public sync and mode use one roster directory with environment precedence"
     const selectedRoster = path.join(agentRoot, "agent-workbench/roster.json");
     fs.mkdirSync(path.dirname(selectedRoster), { recursive: true });
     fs.writeFileSync(selectedRoster, makeSnapshot());
-    const mode = run(["mode", "roster"]);
+    const mode = run(["mode", "shadow"]);
     assert.equal(mode.status, 0, mode.stderr);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(path.dirname(selectedRoster), "identity-mode.json"), "utf8")).mode, "roster");
+    assert.equal(JSON.parse(fs.readFileSync(path.join(path.dirname(selectedRoster), "identity-mode.json"), "utf8")).mode, "shadow");
     assert.equal(fs.existsSync(path.join(xdgRoot, "agent-workbench/identity-mode.json")), false);
     if (!windows) {
       const synced = run(["sync"]);
@@ -101,20 +112,20 @@ test("public sync and mode use one roster directory with environment precedence"
     const xdgRoster = path.join(xdgRoot, "agent-workbench/roster.json");
     fs.mkdirSync(path.dirname(xdgRoster), { recursive: true });
     fs.writeFileSync(xdgRoster, makeSnapshot());
-    const xdgOnly = run(["mode", "roster"], { AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: xdgRoot });
+    const xdgOnly = run(["mode", "shadow"], { AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: xdgRoot });
     assert.equal(xdgOnly.status, 0, xdgOnly.stderr);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(path.dirname(xdgRoster), "identity-mode.json"), "utf8")).mode, "roster");
+    assert.equal(JSON.parse(fs.readFileSync(path.join(path.dirname(xdgRoster), "identity-mode.json"), "utf8")).mode, "shadow");
 
     const directRoot = path.join(home, "already-agent-workbench");
     fs.mkdirSync(directRoot);
     const suffixedRoot = path.join(directRoot, "agent-workbench");
     fs.mkdirSync(suffixedRoot);
     fs.writeFileSync(path.join(suffixedRoot, "roster.json"), makeSnapshot());
-    const direct = run(["mode", "roster"], { AGENT_WORKBENCH_STATE_HOME: directRoot, XDG_STATE_HOME: "" });
+    const direct = run(["mode", "shadow"], { AGENT_WORKBENCH_STATE_HOME: directRoot, XDG_STATE_HOME: "" });
     assert.equal(direct.status, 0, direct.stderr);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(suffixedRoot, "identity-mode.json"), "utf8")).mode, "roster");
+    assert.equal(JSON.parse(fs.readFileSync(path.join(suffixedRoot, "identity-mode.json"), "utf8")).mode, "shadow");
 
-    const relative = run(["mode", "roster"], { AGENT_WORKBENCH_STATE_HOME: "relative-state", XDG_STATE_HOME: xdgRoot });
+    const relative = run(["mode", "shadow"], { AGENT_WORKBENCH_STATE_HOME: "relative-state", XDG_STATE_HOME: xdgRoot });
     assert.notEqual(relative.status, 0);
     assert.match(relative.stderr, /winning state-home override to be absolute/);
     const relativeSync = run(["sync"], { AGENT_WORKBENCH_STATE_HOME: "relative-state", XDG_STATE_HOME: xdgRoot });

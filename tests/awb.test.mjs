@@ -645,7 +645,7 @@ test("setup skips personal refresh on invalid lock JSON and reports the install 
   assert.equal(setup.status, 1, setup.stderr);
   assert.deepEqual(skillsCalls(f.home).map(([command]) => command), ["add"]);
   assert.match(setup.stderr, /^awb: skipping personal skill refresh because the native skills lock is unreadable or invalid$/m);
-  assert.match(setup.stderr, /^awb: unknown keys in defaults: unknown/m);
+  assert.match(setup.stderr, /^awb: .*unknown keys in defaults: unknown/m);
 });
 
 test("skills failure stops setup and preserves its exit code", (t) => {
@@ -667,6 +667,11 @@ test("status forwards to the installed workbench command", (t) => {
   assert.equal(status.status, 0, status.stderr);
   assert.match(status.stdout, /^AWB version: /m);
   assert.match(status.stdout, /^\d+ ok$/m);
+  const json = run(f.home, ["status", "--json"], {
+    ...f.env, AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: "",
+  });
+  assert.equal(json.status, 0, json.stderr);
+  assert.equal(JSON.parse(json.stdout).identity_mode, "legacy");
 });
 
 test("setup rejects a linked operator config parent before invoking the skills CLI", (t) => {

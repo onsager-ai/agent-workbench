@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { compareRosterSnapshots, decodeRosterSnapshot, readIdentityMode as readSharedIdentityMode,
+import { compareRosterSnapshots, decodeRosterSnapshot, readBoundedRosterState, readIdentityMode as readSharedIdentityMode,
   rosterStateDirectory as sharedRosterStateDirectory } from "../../orchestrate-harnesses/scripts/roster-identity.mjs";
 
 const MAX_BYTES = 40 * 1024;
@@ -11,16 +11,6 @@ const recordPath = (home) => path.join(stateRoot(home), "roster-status.json");
 const modePath = (home) => path.join(stateRoot(home), "identity-mode.json");
 const codexRosterPath = (home) => path.join(stateRoot(home), "roster-codex-managers.json");
 const antigravityRosterPath = (home) => path.join(stateRoot(home), "roster-antigravity-managers.json");
-
-function readBounded(file, limit) {
-  const noFollow = fs.constants.O_NOFOLLOW ?? 0;
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | noFollow);
-  try {
-    const info = fs.fstatSync(fd);
-    if (!info.isFile() || info.size > limit) throw new Error("local state file is not a bounded regular file");
-    return fs.readFileSync(fd);
-  } finally { fs.closeSync(fd); }
-}
 
 function atomic(file, bytes) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -34,7 +24,7 @@ function atomic(file, bytes) {
 }
 
 function readRecord(home) {
-  try { return JSON.parse(readBounded(recordPath(home), 64 * 1024).toString("utf8")); }
+  try { return JSON.parse(readBoundedRosterState(recordPath(home), 64 * 1024).toString("utf8")); }
   catch { return {}; }
 }
 
@@ -45,7 +35,7 @@ function localFilePresent(file) {
 
 export function readLocalRoster(home) {
   try {
-    const bytes = readBounded(rosterPath(home), MAX_BYTES);
+    const bytes = readBoundedRosterState(rosterPath(home), MAX_BYTES);
     return { ...decodeRosterSnapshot(bytes), path: rosterPath(home) };
   } catch { return undefined; }
 }
@@ -76,8 +66,8 @@ export function identityMode(home) {
 }
 
 export function setIdentityMode(home, mode) {
-  if (!["legacy", "shadow", "roster"].includes(mode)) throw new Error("mode must be legacy, shadow, or roster");
-  if (mode === "roster" && !readLocalRoster(home)) throw new Error("roster mode requires a valid local roster; run awb sync first");
+  if (mode === "roster") throw new Error("roster authority is disabled during shadow rollout");
+  if (!["legacy", "shadow"].includes(mode)) throw new Error("mode must be legacy or shadow");
   atomic(modePath(home), Buffer.from(JSON.stringify({ mode, updated_at: new Date().toISOString() }) + "\n"));
 }
 

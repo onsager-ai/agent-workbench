@@ -9,7 +9,15 @@ English | [简体中文](README.zh-CN.md)
 
 # Agent Workbench
 
-CLI skills and policy hooks that help Claude Code and Codex delegate coding tasks and check the results.
+Think of AI coding tools like Claude Code or Codex as factories. They run the AI workers that write your code. Agent Workbench gives your main chat a foreman’s playbook and work rules for splitting up a job, assigning it to workers, and checking their results.
+
+Install those rules into Claude Code or Codex with one command.
+
+```sh
+npx @onsager/awb setup
+```
+
+CLI skills and policy hooks for Claude Code and Codex.
 
 [onsager-ai/agent-workbench on GitHub](https://github.com/onsager-ai/agent-workbench) · [`@onsager/awb` on npm](https://www.npmjs.com/package/@onsager/awb)
 
@@ -49,11 +57,10 @@ You’ll need Linux, macOS, or Windows, Node.js 22.20 or newer, Git, and Claude 
 1. Install the skills and apply the shared setup.
 
    ```sh
-   npm install -g @onsager/awb
-   awb setup
+   npx @onsager/awb setup
    ```
 
-   For setup without a global npm install, run `npx @onsager/awb setup` and follow the PATH hint if shown. `agent-workbench` remains available as a compatibility alias.
+   For a global npm install, run `npm install -g @onsager/awb` and then `awb setup`. Follow the PATH hint if shown. `agent-workbench` remains available as a compatibility alias.
 
 2. If you use Codex, approve the hooks with `/hooks` in Codex or run the explicit trust command.
 
@@ -83,7 +90,7 @@ You’ll need Linux, macOS, or Windows, Node.js 22.20 or newer, Git, and Claude 
    awb lanes
    ```
 
-For handoffs and comparisons with other tools, see the [overview](docs/overview.md). For manual and project-local installs, updates, and branch cleanup, see the [reference](docs/reference.md). It also explains how to set up [Worker profiles for switching providers](docs/reference.md#neutral-profile-for-provider-switching).
+For provider-specific setup with Claude Pro/Max, ChatGPT Plus/Pro, or DeepSeek API, see the [Worker provider setup guide](docs/worker-provider-setup.md). T3 is optional for local Claude Code and Codex. It adds cross-provider Worker delegation. For handoffs and comparisons with other tools, see the [overview](docs/overview.md). For manual and project-local installs, updates, and branch cleanup, see the [reference](docs/reference.md). It also explains how to set up [Worker profiles for switching providers](docs/reference.md#neutral-profile-for-provider-switching).
 
 ## What setup changes
 
@@ -99,6 +106,8 @@ Setup writes to your home directory. It installs the skills and launcher, adds s
 
 See the [hook rules and Codex differences](docs/reference.md#profiles-and-worker-ladder).
 
+An opt-in preview for the local GitHub Copilot CLI checks protected-branch shell commands. It is off by default and has not been tested with a live Copilot CLI; see the [preview guide](docs/reference.md#local-github-copilot-cli-preview) for its limits and manual setup.
+
 ## Skills
 
 The skills are published on [skills.sh](https://skills.sh/onsager-ai/agent-workbench). A skills-only install copies the skill files and leaves hooks and global instructions for you to apply. Run `npx @onsager/awb setup` to install the skills and apply both, or run `awb install` if you already have the launcher and skill files.
@@ -108,8 +117,6 @@ The skills are published on [skills.sh](https://skills.sh/onsager-ai/agent-workb
 - **prompt-for-decisions** presents choices with a recommendation.
 - **host-ops** manages CPU-heavy work and disk space.
 - **workbench-setup** applies shared instructions while preserving your own text.
-- **review-storybook** is optional and covers reviewing Storybook previews on mobile.
-- **app-build-publish** provides an Expo starter and guides native builds, sign-in, and distribution.
 
 ## Thermal helper (Linux)
 
@@ -121,7 +128,7 @@ If you enabled the optional thermal logger, run `awb ops thermal uninstall` firs
 
 ```sh
 awb uninstall
-npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup review-storybook app-build-publish
+npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup
 ```
 
 The first command rolls back managed setup and preserves your own edits. The second removes the Agent Workbench skills. To remove every global skill, use `npx skills remove -g --all`.

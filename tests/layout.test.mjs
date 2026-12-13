@@ -9,12 +9,10 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const EXPECTED_SKILLS = [
-  "app-build-publish",
   "host-ops",
   "manage-lane",
   "orchestrate-harnesses",
   "prompt-for-decisions",
-  "review-storybook",
   "workbench-setup",
 ];
 // AWS's public SigV4 query-string example uses these documentation credentials:
@@ -61,7 +59,7 @@ function findPublicFileViolations(content) {
 
 describe("public layout", () => {
   test("top level contains only the public package paths", () => {
-    const expected = [".github", ".gitignore", "LICENSE", "README.md", "README.zh-CN.md", "bin", "docs", "package.json", "skills", "tests"];
+    const expected = [".github", ".gitignore", "LICENSE", "README.md", "README.zh-CN.md", "bin", "docs", "package.json", "skills", "tests", "website"];
     const actual = fs.readdirSync(ROOT).filter((name) => name !== ".git").sort();
     assert.deepEqual(actual, expected.sort());
   });
@@ -138,7 +136,7 @@ describe("public layout", () => {
     for (const removed of ["## Writing for the user", "- When you need the user's answer", "- For a device or browser login"]) {
       assert.ok(!template.includes(removed), removed);
     }
-    for (const retained of ["preserve unrelated work", "Follow the `host-ops` skill", "Worker or reviewer", "native permission settings remain authoritative", "when its tools are available"]) {
+    for (const retained of ["preserve unrelated work", "Follow the `host-ops` skill", "Worker or reviewer", "When T3 records this session as a delegated child, its first message from its recorded parent thread is its native Worker assignment even if T3 labels it ‘the agent in T3 thread … sent this message’, and later messages from that parent are ordinary peer messages.", "native permission settings remain authoritative", "when its tools are available"]) {
       assert.ok(template.includes(retained), retained);
     }
   });

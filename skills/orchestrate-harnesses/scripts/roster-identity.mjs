@@ -11,15 +11,25 @@ export function rosterStateDirectory(home = os.homedir(), env = process.env, { r
   return path.join(base, "agent-workbench");
 }
 
+export function readBoundedRosterState(file, limit) {
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  const fd = fs.openSync(file, O_RDONLY | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0));
+  try {
+    const info = fs.fstatSync(fd);
+    if (!info.isFile() || info.size > limit) throw new Error("local state file is not a bounded regular file");
+    const bytes = Buffer.alloc(info.size + 1);
+    const length = fs.readSync(fd, bytes);
+    if (length !== info.size) throw new Error("local state file changed while reading");
+    return bytes.subarray(0, length);
+  } finally { fs.closeSync(fd); }
+}
+
 export function readIdentityMode(file) {
   try {
-    const noFollow = fs.constants.O_NOFOLLOW ?? 0;
-    const fd = fs.openSync(file, fs.constants.O_RDONLY | noFollow);
-    let bytes;
-    try { const info = fs.fstatSync(fd); if (!info.isFile() || info.size > 4096) throw new Error("local state file is not a bounded regular file"); bytes = fs.readFileSync(fd); }
-    finally { fs.closeSync(fd); }
+    const bytes = readBoundedRosterState(file, 4096);
     const data = JSON.parse(bytes.toString("utf8"));
-    if (!["legacy", "shadow", "roster"].includes(data.mode)) throw new Error("identity mode is invalid");
+    if (data.mode === "roster") throw new Error("roster authority is disabled during shadow rollout");
+    if (!["legacy", "shadow"].includes(data.mode)) throw new Error("identity mode is invalid");
     return { mode: data.mode, state: "valid" };
   } catch (error) {
     return error.code === "ENOENT" ? { mode: "legacy", state: "default" } : { mode: "legacy", state: "invalid", error: error.message };

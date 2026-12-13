@@ -3,38 +3,59 @@
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import tty from "node:tty";
 import { isDeepStrictEqual } from "node:util";
 import { runOps, opsHelp } from "./ops.mjs";
 import { runOnceCommand, validOneShotJob, validOneShotThermalHosts } from "./run-once.mjs";
 import { showLanes } from "./lanes.mjs";
-import { Conflict, homeEnvironment, inspect, isRelativeTo, isSymlink, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, operatorConfigPath, present, readOperatorConfig, runFixedCommand, shellSplit, whichAll, workbenchStateDir } from "./cli.mjs";
+import { Conflict, homeEnvironment, inspect, isRelativeTo, isSymlink, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, present, runFixedCommand, shellSplit, warnLegacyConfig, whichAll, workbenchStateDir } from "./cli.mjs";
 import { runPrune } from "./prune.mjs";
-import { escalateHelp, runEscalate } from "./escalate.mjs";
+import { isChiefRoutingEntry, validateChiefRouting } from "./chief-routing.mjs";
+import { escalateHelp, isEscalationAddress, runEscalate } from "./escalate.mjs";
 import { runShare, shareHelp } from "./share.mjs";
-import { runRulesTest } from "./rules-test.mjs";
+import { composeSourceRules, runRulesTest } from "./rules-test.mjs";
 import { CLAUDE_T3_SEND_MATCHER } from "./claude-hook-matchers.mjs";
 import { runDecide } from "./decide.mjs";
+import { inspectConfigFile, legacyConfigAvailable, migrationMarker, readConfig, readUserConfig,
+  selectedPersonalSkill, userConfigDirectory } from "./config-source.mjs";
+import { planConfigMigration } from "./config-migration.mjs";
+import { sourceRules, validateLayer } from "./shared-config.mjs";
 import { runTriageReport, triageHelp } from "./prompt-triage.mjs";
 import { validateRules } from "./typed-rules.mjs";
+import { readPolicyExceptions } from "./policy-exceptions.mjs";
+import { RepositoryConfigError } from "./repository-config.mjs";
+import { missingRuleDependencies, ruleDependencyWarning } from "./rule-dependencies.mjs";
+import { isMergeKey } from "../vendor/yaml/dist/schema/yaml-1.1/merge.js";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
   console.error(`awb: Node 22.20 or newer is required (found ${process.versions.node}).`);
   process.exit(1);
 }
-const { isScalar, parseDocument, visit } = await import("../vendor/yaml/index.js");
+const { isAlias, isMap, isScalar, isSeq, LineCounter, parseDocument, visit } = await import("../vendor/yaml/index.js");
 const { parse: parseToml } = await import("../vendor/smol-toml/index.js");
 
 export const VERSION = "1";
 // Agent Workbench release; tests keep it equal to package.json.
-export const RELEASE = "0.2.73";
+export const RELEASE = "0.3.3";
 const SOURCE = "onsager-ai/agent-workbench";
+const RETIRED_PUBLIC_SKILLS = {
+  "review-storybook": {
+    skillPath: "skills/review-storybook/SKILL.md",
+    hashes: ["24414d23c4dd200e8075a4dd3e7de42bdc68ccac82a3c4b46de8cb793eda1cec"],
+  },
+  "app-build-publish": {
+    skillPath: "skills/app-build-publish/SKILL.md",
+    hashes: ["99d6b31441c6e25a1a3492674a78ced3ef1a49a1b184a79793a5d90c260e6588"],
+  },
+};
 const RULES_SKILL = "orchestrate-harnesses";
 const RULES_SOURCE_DIR = `skills/${RULES_SKILL}`;
+const require = createRequire(import.meta.url);
 const WORKERS_SOURCE_MISSING = "regeneration needs workers.yml restored";
 const serializeWorkers = (bundle) => Buffer.from(dumps(bundle, { indent: 2 }) + "\n");
 const BEGIN = Buffer.from("<!-- BEGIN agent-workbench -->");
@@ -113,18 +134,23 @@ const powershellQuote = (word) => "'" + word.replaceAll("'", "''") + "'";
 const CONTEXT_INTEGER_KEYS = ["max_tokens", "gateway_window", "codex_window", "manager_window", "worker_window"];
 const INTEGER_KEYS = new Set(["version", "timeout_s", "max_auto_rework", "everyMs", "cpu_quota_percent", ...CONTEXT_INTEGER_KEYS]);
 
+class WorkerYamlIntegerError extends Error {}
+
 // Parse like PyYAML's safe_load: YAML 1.1, repeated keys keep the last value, keys must be strings
 // (YAML 1.1 reads `no`, `on` and `null` as non-strings), and floats are not accepted in integer fields.
-function parseWorkersYaml(text) {
-  const document = parseDocument(text, { version: "1.1", uniqueKeys: false, intAsBigInt: true });
+function parseWorkersDocument(text, lineCounter) {
+  const document = parseDocument(text, { version: "1.1", uniqueKeys: false, intAsBigInt: true,
+    lineCounter, prettyErrors: !lineCounter });
   if (document.errors.length) throw document.errors[0];
+  if (lineCounter) document.options.logLevel = "silent";
   visit(document, {
     Pair(_, pair) {
       if (isScalar(pair.key) && typeof pair.key.value !== "string") {
         throw new Error(`mapping keys must be strings: ${pair.key.value}`);
       }
-      if (isScalar(pair.key) && INTEGER_KEYS.has(pair.key.value) && isScalar(pair.value) && typeof pair.value.value === "number") {
-        throw new Error(`${pair.key.value} must be an integer`);
+      if (isScalar(pair.key) && INTEGER_KEYS.has(pair.key.value) &&
+          isScalar(pair.value) && typeof pair.value.value === "number") {
+        throw new WorkerYamlIntegerError(`${pair.key.value} must be an integer`);
       }
     },
   });
@@ -134,7 +160,11 @@ function parseWorkersYaml(text) {
     if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, plain(item)]));
     return value;
   };
-  return plain(document.toJS());
+  return { config: plain(document.toJS()), document };
+}
+
+function parseWorkersYaml(text) {
+  return parseWorkersDocument(text).config;
 }
 
 const isDict = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -147,12 +177,72 @@ function rulesFromPolicy(config) {
   return config.policy && has(config.policy, "rules") ? config.policy.rules : [];
 }
 
-function recentDenialSummary(now = Date.now(), stateRoot = workbenchStateDir(os.homedir())) {
+function resolveAlias(document, node) {
+  return isAlias(node) ? node.resolve(document) : node;
+}
+
+// Follow the YAML converter's map order, including repeated keys and merge sources.
+function workerYamlValue(document, node, key) {
+  const map = resolveAlias(document, node);
+  if (!isMap(map)) return undefined;
+  let found;
+  for (const pair of map.items) {
+    if (pair.key?.addToJSMap || isMergeKey({ doc: document }, pair.key)) {
+      if (found !== undefined) continue;
+      const sources = resolveAlias(document, pair.value);
+      for (const source of isSeq(sources) ? sources.items : [sources]) {
+        found = workerYamlValue(document, source, key);
+        if (found !== undefined) break;
+      }
+    } else if (resolveAlias(document, pair.key)?.value === key) {
+      found = pair.value;
+    }
+  }
+  return found;
+}
+
+export function readWorkerRuleSource(file) {
+  const lines = new LineCounter();
+  let config;
+  let document;
+  try {
+    ({ config, document } = parseWorkersDocument(utf8(read(file)), lines));
+  } catch (error) {
+    const position = error.pos ? lines.linePos(error.pos[0]) : undefined;
+    const message = error instanceof WorkerYamlIntegerError ? error.message : "invalid Worker YAML";
+    throw new RepositoryConfigError(file, message, { position });
+  }
+  const policyNode = workerYamlValue(document, document.contents, "policy");
+  const rulesNode = workerYamlValue(document, policyNode, "rules");
+  let rules;
+  try {
+    rules = rulesFromPolicy(config);
+    validateRules(rules);
+  } catch {
+    const node = rulesNode ?? policyNode ?? document.contents;
+    const position = node?.range ? lines.linePos(node.range[0]) : undefined;
+    throw new RepositoryConfigError(file, "invalid Worker policy.rules", { position });
+  }
+  const sequence = resolveAlias(document, rulesNode);
+  const locations = rules.map((_, index) => {
+    // An aliased rule's source is its use site, not the aliased anchor definition.
+    const { line, col } = lines.linePos(sequence.items[index].range[0]);
+    return { file, line, column: col };
+  });
+  return { config, layer: { rules, locations } };
+}
+
+function policyStateDirectory(home = os.homedir()) {
+  const root = process.env.AGENT_WORKBENCH_STATE_HOME || process.env.XDG_STATE_HOME;
+  return root ? path.join(root, "agent-workbench") : workbenchStateDir(home);
+}
+
+function recentDenialSummary(now = Date.now()) {
   const day = 24 * 60 * 60 * 1000;
   const cutoff = now - day;
   const today = new Date(now).toISOString().slice(0, 10);
   const yesterday = new Date(now - day).toISOString().slice(0, 10);
-  const directory = path.join(stateRoot, "denials");
+  const directory = path.join(policyStateDirectory(), "denials");
   const groups = new Map();
   const lanes = new Map();
   let unlabeled = 0;
@@ -220,7 +310,7 @@ function recentDenialSummary(now = Date.now(), stateRoot = workbenchStateDir(os.
       const time = typeof entry?.time === "string" ? Date.parse(entry.time) : NaN;
       if (!Number.isFinite(time)) { incomplete = true; continue; }
       if (time < cutoff || time > now) continue;
-      if (entry?.decision === "would-deny") continue;
+      if (["would-deny", "repository-warning", "exception-used"].includes(entry?.decision)) continue;
       if (!isDict(entry) || typeof entry.rule !== "string" || !entry.rule.trim() || typeof entry.host !== "string" || !entry.host.trim()) {
         incomplete = true;
         continue;
@@ -317,7 +407,7 @@ function keys(value, allowed, where) {
 const positive = (value) => typeof value === "number" && Number.isFinite(value) && value > 0;
 const nonEmptyString = (value) => typeof value === "string" && value !== "";
 
-function validateWorkerShape(config, { profile = false, allowRules = false } = {}) {
+export function validateWorkerShape(config, { profile = false, allowRules = false } = {}) {
   keys(config, profile ? ["defaults", "tiers", "ladder", "policy", "routing"] :
     ["version", "defaults", "tiers", "ladder", "policy", "routing", "profiles", "profile", "select"], "workers");
   if (has(config, "defaults")) keys(config.defaults, ["effort", "timeout_s", "budget_usd"], "defaults");
@@ -332,9 +422,9 @@ function validateWorkerShape(config, { profile = false, allowRules = false } = {
     }
   }
   if (has(config, "policy")) {
-    keys(config.policy, ["max_auto_rework", "thread_limits", "context", "stop_classifier", "browser", "schedules", "manager_models",
+    keys(config.policy, ["max_auto_rework", "thread_limits", "manager_turn_cap_mode", "context", "stop_classifier", "browser", "schedules", "manager_models",
       "manager_threads", "observer_threads", "manager_model_pairs", "one_shot_jobs", "one_shot_thermal_hosts", "chief_pm",
-      "prompt_triage", "inbox_intake", "rules"], "policy");
+      "prompt_triage", "inbox_intake", "manager_result_checkpoint", "rules"], "policy");
     if (has(config.policy, "rules")) {
       if (!allowRules) throw new Conflict("policy.rules belongs in the distributed base workers.yml");
       try { validateRules(config.policy.rules); }
@@ -352,10 +442,13 @@ function validateWorkerShape(config, { profile = false, allowRules = false } = {
         }
       }
     }
+    if (has(config.policy, "manager_turn_cap_mode") && !["block", "advisory"].includes(config.policy.manager_turn_cap_mode)) {
+      throw new Conflict("policy.manager_turn_cap_mode must be block or advisory; correct it in workers.yml");
+    }
     if (has(config.policy, "chief_pm")) {
       const chief = config.policy.chief_pm;
       keys(chief, ["environment", "thread"], "policy.chief_pm");
-      if (![chief.environment, chief.thread].every((id) => typeof id === "string" && /^\S+$/.test(id))) {
+      if (!isEscalationAddress(chief)) {
         throw new Conflict("policy.chief_pm requires exact nonblank environment and thread IDs");
       }
     }
@@ -363,9 +456,13 @@ function validateWorkerShape(config, { profile = false, allowRules = false } = {
       const intake = config.policy.inbox_intake;
       keys(intake, ["coordinator"], "policy.inbox_intake");
       keys(intake.coordinator, ["environment", "thread"], "policy.inbox_intake.coordinator");
-      if (![intake.coordinator.environment, intake.coordinator.thread].every((id) => typeof id === "string" && /^\S+$/.test(id))) {
+      if (!isEscalationAddress(intake.coordinator)) {
         throw new Conflict("policy.inbox_intake.coordinator requires exact nonblank environment and thread IDs");
       }
+    }
+    if (has(config.policy, "manager_result_checkpoint") &&
+        config.policy.manager_result_checkpoint !== false && config.policy.manager_result_checkpoint !== "ostrom") {
+      throw new Conflict("policy.manager_result_checkpoint must be false or ostrom in the base policy");
     }
     if (has(config.policy, "one_shot_thermal_hosts") && !validOneShotThermalHosts(config.policy.one_shot_thermal_hosts)) {
       throw new Conflict("policy.one_shot_thermal_hosts must be a list of short hostnames; correct it in workers.yml");
@@ -561,7 +658,15 @@ export function resolveWorkerConfig(config, { allowRules = false } = {}) {
   }
   if (has(result, "routing")) {
     keys(result.routing, result.routing, "routing");
+    try {
+      if (validateChiefRouting(result.routing) && !isEscalationAddress(result.policy?.chief_pm)) {
+        throw new Error("routing.chief requires policy.chief_pm");
+      }
+    } catch (error) {
+      throw new Conflict(error.message);
+    }
     for (const [kind, names] of Object.entries(result.routing)) {
+      if (isChiefRoutingEntry(kind, names)) continue;
       if (!Array.isArray(names) || names.some((name) => typeof name !== "string" || !has(tiers, name))) {
         throw new Conflict(`routing for ${kind} must be a list of configured tier names; correct it in workers.yml`);
       }
@@ -611,10 +716,9 @@ export function resolveWorkerConfig(config, { allowRules = false } = {}) {
   return result;
 }
 
-const FRAGMENT_POLICY_KEYS = ["schedules", "manager_threads", "manager_model_pairs"];
+export const FRAGMENT_POLICY_KEYS = ["schedules", "manager_threads", "manager_model_pairs"];
 
-function personalWorkerConfig(personal, fragments, load) {
-  const config = present(personal) ? load(personal) : {};
+export function mergePersonalWorkerFragments(config, personal, fragments, load) {
   if (!fragments.length) return config;
   const sources = [[personal, config.policy ?? {}], ...fragments.map((file) => [file, load(file, { fragment: true }).policy])];
   config.policy ??= {};
@@ -649,48 +753,79 @@ function personalWorkerConfig(personal, fragments, load) {
   return config;
 }
 
-export function workerBundle(distributed, overlays = [], home = null, { personal, fragments = [] } = {}) {
-  const load = (file, { fragment = false, distributedBase = false } = {}) => {
-    let config;
+export function validateWorkerProfiles(config) {
+  const profiles = has(config, "profiles") ? config.profiles : {};
+  keys(profiles, profiles, "profiles");
+  for (const [name, profile] of Object.entries(profiles)) {
+    if (!name) throw new Conflict("profile name must be a nonempty string; assign a name in workers.yml");
+    validateWorkerShape(profile, { profile: true });
+    if (isDict(profile.routing) && Object.entries(profile.routing).some(([key, value]) => isChiefRoutingEntry(key, value))) {
+      throw new Conflict("Chief routing belongs in base routing in workers.yml");
+    }
+    for (const key of ["one_shot_jobs", "one_shot_thermal_hosts", "inbox_intake", "manager_result_checkpoint"]) {
+      if (profile.policy && has(profile.policy, key)) {
+        throw new Conflict(`policy.${key} belongs in the base policy; move it out of the profile in workers.yml`);
+      }
+    }
+    if (profile.policy && has(profile.policy, "chief_pm")) {
+      throw new Conflict("policy.chief_pm belongs in the base policy; move it out of the profile in workers.yml");
+    }
+    if (profile.policy && has(profile.policy, "prompt_triage")) {
+      throw new Conflict("policy.prompt_triage belongs in the base policy; move it out of the profile in workers.yml");
+    }
+  }
+}
+
+function loadWorkerConfig(file, { fragment = false, distributedBase = false, config, modern = false } = {}) {
+  if (modern) return validateLayer(readConfig(file), distributedBase ? "shipped" : fragment ? "fragment" : "team");
+  if (config === undefined) {
     try {
-      config = parseWorkersYaml(read(file).toString("utf8"));
+      config = parseWorkersYaml(utf8(read(file)));
     } catch (error) {
       throw new Conflict(`invalid YAML in ${file}: ${error.message}; correct the file and rerun the command`);
     }
-    if (fragment) {
-      try {
-        keys(config, ["version", "policy"], "workers fragment");
-        keys(config.policy, FRAGMENT_POLICY_KEYS, "fragment policy");
-        validateWorkerShape(config);
-      } catch (error) {
-        if (!(error instanceof Conflict)) throw error;
-        throw new Conflict(`${file}: ${error.message}`);
-      }
-    } else validateWorkerShape(config, { allowRules: distributedBase });
-    if (has(config, "version") && config.version !== 2) throw new Conflict(`${file}: version must be 2; correct the file and rerun the command`);
-    const profiles = has(config, "profiles") ? config.profiles : {};
-    keys(profiles, profiles, "profiles");
-    for (const [name, profile] of Object.entries(profiles)) {
-      if (!name) throw new Conflict("profile name must be a nonempty string; assign a name in workers.yml");
-      validateWorkerShape(profile, { profile: true });
-      for (const key of ["one_shot_jobs", "one_shot_thermal_hosts", "inbox_intake"]) {
-        if (profile.policy && has(profile.policy, key)) {
-          throw new Conflict(`policy.${key} belongs in the base policy; move it out of the profile in workers.yml`);
-        }
-      }
-      if (profile.policy && has(profile.policy, "chief_pm")) {
-        throw new Conflict("policy.chief_pm belongs in the base policy; move it out of the profile in workers.yml");
-      }
-      if (profile.policy && has(profile.policy, "prompt_triage")) {
-        throw new Conflict("policy.prompt_triage belongs in the base policy; move it out of the profile in workers.yml");
-      }
+  }
+  if (fragment) {
+    try {
+      keys(config, ["version", "policy"], "workers fragment");
+      keys(config.policy, FRAGMENT_POLICY_KEYS, "fragment policy");
+      validateWorkerShape(config);
+    } catch (error) {
+      if (!(error instanceof Conflict)) throw error;
+      throw new Conflict(`${file}: ${error.message}`);
     }
-    return config;
-  };
-  let config = load(distributed, { distributedBase: true });
-  if (personal) config = mergeWorkers(config, personalWorkerConfig(personal, fragments, load));
-  for (const overlay of overlays) if (present(overlay)) config = mergeWorkers(config, load(overlay));
-  if (config.version !== 2) throw new Conflict("workers version must be 2; update workers.yml");
+  } else validateWorkerShape(config, { allowRules: distributedBase });
+  if (has(config, "version") && config.version !== 2) throw new Conflict(`${file}: version must be 2; correct the file and rerun the command`);
+  validateWorkerProfiles(config);
+  return config;
+}
+
+export function workerBundle(distributed, overlays = [], home = null, {
+  personal, fragments = [], localOverride, userLayer, team, modernBase = false,
+} = {}) {
+  const local = userLayer
+    ? { config: validateLayer(userLayer, "user"), layer: sourceRules(userLayer) }
+    : localOverride && present(localOverride) ? readWorkerRuleSource(localOverride) : null;
+  let distributedSource;
+  if (local?.layer.rules.length) {
+    distributedSource = modernBase ? { layer: sourceRules(readConfig(distributed)) } : readWorkerRuleSource(distributed);
+    composeSourceRules({ distributed: distributedSource.layer, personal: local.layer });
+  }
+  // User rules are evaluated by the dry run. The existing hook bundle uses distributed rules.
+  if (local?.config.policy) {
+    local.config.policy = { ...local.config.policy };
+    delete local.config.policy.rules;
+  }
+  let config = loadWorkerConfig(distributed, { distributedBase: true, modern: modernBase, config: distributedSource?.config });
+  if (config.version !== (modernBase ? 3 : 2)) throw new Conflict(`${distributed}: invalid distributed Worker configuration version`);
+  if (personal) config = mergeWorkers(config, mergePersonalWorkerFragments(present(personal) ? loadWorkerConfig(personal) : {}, personal, fragments, loadWorkerConfig));
+  if (team) config = mergeWorkers(config, team);
+  for (const overlay of overlays) if (present(overlay)) config = mergeWorkers(config, loadWorkerConfig(overlay));
+  if (local) config = mergeWorkers(config, userLayer ? local.config : loadWorkerConfig(localOverride, { config: local.config }));
+  return resolveWorkerBundle(config, home);
+}
+
+export function resolveWorkerBundle(config, home) {
   const base = {};
   for (const key of ["defaults", "tiers", "ladder", "policy", "routing"]) if (has(config, key)) base[key] = config[key];
   const { chief_pm: chief, inbox_intake: intake } = base.policy ?? {};
@@ -737,6 +872,37 @@ export function effectiveWorkers(bundle, cwd) {
 }
 
 const digest = (data) => crypto.createHash("sha256").update(data).digest("hex");
+
+function retiredSkillDigest(directory) {
+  const files = [];
+  let total = 0;
+  function collect(current, prefix = "") {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const file = path.join(current, entry.name);
+      if (entry.isSymbolicLink()) return false;
+      if (entry.isDirectory()) {
+        if (fs.readdirSync(file).length === 0) return false;
+        if (!collect(file, `${prefix}${entry.name}/`)) return false;
+      } else if (entry.isFile()) {
+        const info = fs.lstatSync(file);
+        if (info.size > LIMIT || (total += info.size) > LIMIT) return false;
+        const content = fs.readFileSync(file);
+        files.push([Buffer.from(`${prefix}${entry.name}`), content]);
+      } else return false;
+    }
+    return true;
+  }
+  if (!collect(directory) || files.length === 0) return null;
+  const hash = crypto.createHash("sha256");
+  for (const [name, content] of files.sort(([a], [b]) => Buffer.compare(a, b))) {
+    hash.update(name);
+    hash.update("\0");
+    hash.update(String(content.length));
+    hash.update("\0");
+    hash.update(content);
+  }
+  return hash.digest("hex");
+}
 const personalIdentityMatches = (saved, current) => isDict(saved) && isDict(current) && saved.name === current.name &&
   ["source", "sourceType", "skillPath"].every((key) => typeof current[key] !== "string" || saved[key] === current[key]);
 const sha256File = (file) => {
@@ -1006,7 +1172,7 @@ function syncDir(directory) {
 
 const temporaryName = (directory) => path.join(directory, `.agent-workbench-${crypto.randomBytes(6).toString("hex")}`);
 
-function atomic(target, data, mode = 0o600, publish = null) {
+export function atomic(target, data, mode = 0o600, publish = null) {
   if (!publish && present(target) && !isSymlink(target) && read(target).equals(data)) return false;
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const name = temporaryName(path.dirname(target));
@@ -1210,8 +1376,11 @@ function claudeSettingParent(settings, segments, { create = false } = {}) {
 }
 
 export class Setup {
-  constructor(home, { antigravity = false } = {}) {
+  constructor(home, { antigravity = false, explicitHome = true, uninstall = false } = {}) {
     this.home = path.resolve(home);
+    this.explicitHome = explicitHome;
+    this.isRealHome = path.relative(this.home, os.homedir()) === "";
+    this.configDirectory = userConfigDirectory(explicitHome ? this.home : undefined);
     this.antigravity = antigravity;
     const at = (...parts) => path.join(this.home, ...parts);
     this.shared = at(".agents/AGENTS.md");
@@ -1232,24 +1401,26 @@ export class Setup {
     this.claudeSettings = at(".claude/settings.json");
     this.codexSettings = at(".codex/config.toml");
     this.codexHooks = at(".codex/hooks.json");
-    this.models = path.join(orchestration, "workers.yml");
-    this.personalName = readOperatorConfig(this.home).personalSkill;
-    if (this.personalName) {
-      this.personal = at(".agents", "skills", this.personalName);
-      this.personalWorkers = path.join(this.personal, "workers.yml");
-      this.personalWorkersDir = path.join(this.personal, "workers.d");
-      this.personalInstructions = path.join(this.personal, "AGENTS.md");
-    }
+    this.legacyModels = path.join(orchestration, "workers.yml");
+    const modernModels = path.join(orchestration, "config.yml");
+    this.models = present(modernModels) ? modernModels : this.legacyModels;
+    this.userConfig = uninstall ? null : readUserConfig(this.configDirectory, this.home);
+    this.selectPersonal(uninstall ? undefined : selectedPersonalSkill(this.home, this.userConfig));
     this.gemini = at(".gemini/AGENTS.md");
     this.workersPath = path.join(this.root, "workers.json");
     this.worker = path.join(orchestration, "references/worker.md");
     this.policyHook = path.join(orchestration, "scripts/policy-hook");
     this.nativePolicyHook = windows ? this.policyHook + ".mjs" : this.policyHook;
     this.lockPath = path.join(this.root, "lock.d");
-    this.isRealHome = path.relative(this.home, os.homedir()) === "";
     const xdg = process.env.XDG_CONFIG_HOME ?? "";
     const config = this.isRealHome && xdg && path.isAbsolute(xdg) ? xdg : at(".config");
     this.override = path.join(config, "agent-workbench/workers.yml");
+  }
+
+  selectPersonal(name) {
+    this.personalName = name;
+    this.personal = name ? path.join(this.home, ".agents", "skills", name) : undefined;
+    this.personalInstructions = this.personal ? path.join(this.personal, "AGENTS.md") : undefined;
   }
 
   launcherBytes() {
@@ -1257,11 +1428,11 @@ export class Setup {
       const [node, script, home] = [process.execPath, this.script, this.home].map((file) => '"' + file.replaceAll("%", "%%") + '"');
       return Buffer.from(["@echo off", "setlocal DisableDelayedExpansion",
         "rem Managed by agent-workbench; ownership is recorded in state.json.",
-        [node, script, "--home", home, "%*"].join(" "), ""].join("\r\n"));
+        [node, script, ...(this.isRealHome ? [] : ["--home", home]), "%*"].join(" "), ""].join("\r\n"));
     }
     return Buffer.from("#!/bin/sh\n" +
       "# Managed by agent-workbench; ownership is recorded in state.json.\n" +
-      `exec node ${shellQuote(this.script)} --home ${shellQuote(this.home)} "$@"\n`);
+      `exec node ${shellQuote(this.script)}${this.isRealHome ? "" : " --home " + shellQuote(this.home)} "$@"\n`);
   }
 
   awbLauncherKind(state) {
@@ -1309,28 +1480,81 @@ export class Setup {
     return path.join(this.agents, name + ".md");
   }
 
-  personalWorkerFragments() {
-    if (!this.personalWorkersDir) return [];
-    inspect(this.personalWorkersDir, this.home, { directory: true });
-    if (!present(this.personalWorkersDir)) return [];
-    const files = fs.readdirSync(this.personalWorkersDir, { withFileTypes: true })
-      .filter((entry) => entry.name.endsWith(".yml") && !entry.isDirectory())
-      .map((entry) => path.join(this.personalWorkersDir, entry.name)).sort();
-    for (const file of files) inspect(file, this.home);
-    return files;
+  personalWorkerLayout() {
+    if (!this.personal) return null;
+    const layout = (modern) => {
+      const stem = modern ? "config" : "workers";
+      const file = path.join(this.personal, stem + ".yml");
+      const dir = path.join(this.personal, stem + ".d");
+      inspect(file, this.home);
+      inspect(dir, this.home, { directory: true });
+      const fragments = present(dir) ? fs.readdirSync(dir, { withFileTypes: true })
+        .filter((entry) => entry.name.endsWith(".yml") && !entry.isDirectory())
+        .map((entry) => path.join(dir, entry.name)).sort() : [];
+      const files = present(file) ? [file, ...fragments] : fragments;
+      const load = () => {
+        if (!modern) for (const source of files) warnLegacyConfig(source);
+        for (const fragment of fragments) inspect(fragment, this.home);
+        const { version, ...base } = present(file) ? loadWorkerConfig(file, { modern }) : {};
+        return mergePersonalWorkerFragments(base, file, fragments,
+          (source) => loadWorkerConfig(source, { fragment: true, modern }));
+      };
+      return { file, dir, files, load };
+    };
+    const modern = layout(true);
+    const legacy = layout(false);
+    const selected = modern.files.length ? modern : legacy;
+    const config = selected.load();
+    if (selected === modern && legacy.files.length && !isDeepStrictEqual(config, legacy.load())) {
+      throw new Conflict(`${modern.file} and ${legacy.file}: conflicting team configuration layouts`);
+    }
+    return { ...selected, config };
   }
 
-  workersBundle({ config = true, fragments } = {}) {
+  inspectWorkerRuleSources() {
     inspect(this.models, this.home);
-    if (this.personalWorkers) inspect(this.personalWorkers, this.home);
-    if (present(this.override)) {
-      inspect(this.override, isRelativeTo(this.override, this.home) ? this.home : path.dirname(this.override));
+    if (this.models !== this.legacyModels && present(this.legacyModels)) {
+      inspect(this.legacyModels, this.home);
+      warnLegacyConfig(this.legacyModels);
+      const { version: oldVersion, ...legacy } = loadWorkerConfig(this.legacyModels, { distributedBase: true });
+      const { version: newVersion, ...modern } = loadWorkerConfig(this.models, { distributedBase: true, modern: true });
+      if (oldVersion !== 2 || !isDeepStrictEqual(modern, legacy)) {
+        throw new Conflict(`${this.models} and ${this.legacyModels}: conflicting distributed configuration layouts`);
+      }
     }
+  }
+
+  legacyWorkerOverride() {
+    if (this.userConfig || !legacyConfigAvailable(this.home, this.override)) return undefined;
+    inspectConfigFile(this.override, this.home);
+    warnLegacyConfig(this.override);
+    return this.override;
+  }
+
+  workerRuleInputs(cwd) {
+    this.inspectWorkerRuleSources();
+    if (!present(this.models)) throw new Conflict("missing Worker configuration; distribute orchestrate-harnesses first");
+    const localOverride = this.legacyWorkerOverride();
+    if (this.userConfig) validateLayer(this.userConfig, "user");
+    const layers = {
+      distributed: this.models === this.legacyModels
+        ? readWorkerRuleSource(this.models).layer : sourceRules(readConfig(this.models)),
+      ...(this.userConfig ? { personal: sourceRules(this.userConfig) }
+        : localOverride ? { personal: readWorkerRuleSource(localOverride).layer } : {}),
+    };
+    const { policy } = effectiveWorkers(this.workersBundle({ localOverride }), cwd);
+    return { layers, policy };
+  }
+
+  workersBundle({ config = true, layout, localOverride } = {}) {
+    this.inspectWorkerRuleSources();
     if (!config || !present(this.models)) return null;
-    const bundle = workerBundle(this.models, [this.override], this.home, {
-      personal: this.personalWorkers, fragments: fragments ?? this.personalWorkerFragments(),
+    layout ??= this.personalWorkerLayout();
+    const bundle = workerBundle(this.models, [], this.home, {
+      localOverride: localOverride ?? this.legacyWorkerOverride(), userLayer: this.userConfig, team: layout?.config,
+      modernBase: this.models !== this.legacyModels,
     });
-    bundle.personalPolicyPaths = this.personal ? [this.personalWorkers, this.personalWorkersDir,
+    bundle.personalPolicyPaths = layout ? [layout.file, layout.dir,
       path.join(this.personal, "automations.yml"), path.join(this.personal, "automations.d")] : [];
     return bundle;
   }
@@ -1425,9 +1649,9 @@ export class Setup {
   }
 
   checkPersonalBootstrap(state) {
-    if (this.personal || !state) return;
+    if (this.personal || !state || this.userConfig || present(migrationMarker(this.home))) return;
     const missing = () => new Conflict(
-      `set personalSkill in operator.json at ${operatorConfigPath(this.home)} to preserve the installed personal configuration`);
+      `set personal_skill in ${path.join(this.configDirectory, "config.yml")} to preserve the installed personal configuration`);
     if (state.personal_files.length) throw missing();
 
     inspect(this.workersPath, this.home);
@@ -2000,7 +2224,7 @@ export class Setup {
       }
       if (!Array.isArray(need(state, "personal_files"))
           || state.personal_files.some((name) => typeof name !== "string" ||
-            (!["workers.yml", "AGENTS.md"].includes(name) && !/^workers\.d\/[^/]*\.yml$/.test(name)))) {
+            (!["workers.yml", "config.yml", "AGENTS.md"].includes(name) && !/^(workers|config)\.d\/[^/]*\.yml$/.test(name)))) {
         throw invalid("invalid personal file metadata");
       }
       if (has(state, "personal")) {
@@ -2247,8 +2471,7 @@ export class Setup {
     }
   }
 
-  async loadRoster({ requireAbsoluteOverride = false, allowMissing = false } = {}) {
-    if (this.rosterModule) return this.rosterModule;
+  loadRoster({ requireAbsoluteOverride = false, allowMissing = false } = {}) {
     const skillRoot = path.join(this.home, ".agents", "skills");
     const orchestration = path.join(skillRoot, RULES_SKILL);
     const identityPath = path.join(orchestration, "scripts", "roster-identity.mjs");
@@ -2256,16 +2479,14 @@ export class Setup {
       if (allowMissing) return null;
       throw new Conflict("orchestrate-harnesses is not installed; install it before using lane roster commands");
     }
-    const identity = await import(pathToFileURL(identityPath).href);
-    const override = process.env.AGENT_WORKBENCH_STATE_HOME || process.env.XDG_STATE_HOME;
-    const env = override ? process.env : {};
+    const { rosterStateDirectory } = require(identityPath);
     try {
-      this.rosterRoot = path.resolve(identity.rosterStateDirectory(this.home, env, { requireAbsoluteOverride }));
+      this.rosterRoot = path.resolve(rosterStateDirectory(this.home, process.env, { requireAbsoluteOverride }));
     } catch (error) {
       throw new Conflict(error.message);
     }
     const rosterPath = path.join(skillRoot, "workbench-setup", "scripts", "roster-sync.mjs");
-    this.rosterModule = { ...await import(pathToFileURL(rosterPath).href), identity };
+    this.rosterModule = require(rosterPath);
     return this.rosterModule;
   }
 
@@ -2339,15 +2560,26 @@ export class Setup {
   }
 
   install({ skipWorkspace, fromSetup = false, rulesReference } = {}) {
-    this.preflight();
+    this.preflight({ config: false });
     let changed = false;
     let desired;
     let needsTrust = false;
     let collision;
     let workersAside;
     let preserveCodex;
+    let dependencyWarnings;
     this.withLock(() => {
+      const migration = planConfigMigration({ home: this.home, directory: this.configDirectory, override: this.override,
+        user: readUserConfig(this.configDirectory, this.home) });
+      this.userConfig = migration.user;
+      this.selectPersonal(selectedPersonalSkill(this.home, this.userConfig));
       const [state, oldBlock, private_] = this.preflight();
+      let nativeLock;
+      try {
+        const lockFile = this.nativeLockPath();
+        if (present(lockFile)) nativeLock = JSON.parse(utf8(read(lockFile)));
+      } catch {}
+      if (nativeLock) this.retirePublicSkills(nativeLock);
       // Saving the new release completes the one-time transition.
       preserveCodex = state?.release === "0.2.65" && state.codex_hooks?.length > 0;
       const codexBefore = windows ? snapshot(this.codex) : null;
@@ -2422,10 +2654,11 @@ export class Setup {
         codexTrustRecord = codexTrustRecord.filter((entry) =>
           trustItems.some((item) => item.key === entry.key && item.hash === entry.hash));
       }
-      desired = this.desiredAgents();
+      const layout = present(this.models) ? this.personalWorkerLayout() : null;
+      const bundle = this.workersBundle({ layout });
+      desired = this.desiredAgents({ bundle });
       this.checkAgents(state, Object.keys(desired));
-      const fragments = present(this.models) ? this.personalWorkerFragments() : [];
-      const bundle = this.workersBundle({ fragments });
+      dependencyWarnings = missingRuleDependencies(bundle?.base.policy);
       const workersBytes = bundle ? serializeWorkers(bundle) : null;
       const currentWorkers = present(this.workersPath) ? read(this.workersPath) : null;
       let reference = state?.policy_rules_reference;
@@ -2439,6 +2672,7 @@ export class Setup {
         const timestamp = new Date().toISOString();
         workersAside = `${this.workersPath}.edited-${windows ? timestamp.replaceAll(":", "-") : timestamp}`;
       }
+      migration.publish?.();
       for (const name of ["shared", "codex", "claude", "launcher"]) this.backup(name, this[name]);
       if (installAwb) this.backup("awb_launcher", this.awbLauncher);
       for (const file of nativePlans.keys()) this.backup(this.backupName(file), file);
@@ -2449,8 +2683,7 @@ export class Setup {
         native: nativeRecord, hooks: hookRecord, codex_hooks: codexHookRecord, codex_trust: codexTrustRecord,
         schema: 2, version: VERSION, release: RELEASE, template_hash: digest(template),
         personal_block: personalBlock !== null ? { hash: digest(personalBlock), text: personalBlock.toString("utf8") } : null,
-        personal_files: [...(bundle && present(this.personalWorkers) ? ["workers.yml"] : []),
-          ...fragments.map((file) => `workers.d/${path.basename(file)}`),
+        personal_files: [...(layout?.files ?? []).map((file) => path.relative(this.personal, file).split(path.sep).join("/")),
           ...(personalBlock !== null ? ["AGENTS.md"] : [])],
         block_hash: digest(block), block_text: block.toString("utf8"), target: this.target,
         launcher_hash: maintainAlias ? digest(launcher) : null,
@@ -2601,6 +2834,7 @@ export class Setup {
     console.log(`claude agents: ${names.join(", ") || "none"}`);
     if (!names.length) console.log("no Claude agents generated: orchestrate-harnesses is not installed");
     if (collision) console.warn(`warning: foreign awb found at ${collision}; use agent-workbench instead.`);
+    if (!fromSetup) for (const warning of dependencyWarnings) console.warn(`warning: ${ruleDependencyWarning(warning)}`);
     const name = collision ? "agent-workbench" : "awb";
     const { command, onPath } = this.launcherHint(name);
     if (!fromSetup && needsTrust) {
@@ -2608,16 +2842,17 @@ export class Setup {
     }
     if (this.isRealHome && !onPath) this.printPathHint(name);
     refreshAntigravityWorkspaces(this, { skipWorkspace });
+    if (fromSetup) this.status({ internalSetup: true });
     if (preserveCodex || (fromSetup && needsTrust)) {
       console.log("Open /hooks in Codex to review awb's hook registrations.");
     }
     return command;
   }
 
-  async status({ json = false, verbose = false, internalSetup = false } = {}) {
+  status({ json = false, verbose = false, internalSetup = false } = {}) {
     const [state, , private_] = this.preflight({ status: true, config: false });
     if (!state) throw new Conflict(notInstalled(this.home));
-    const roster = internalSetup ? null : await this.loadRoster({ allowMissing: true });
+    const roster = internalSetup ? null : this.loadRoster({ allowMissing: true });
     const template = read(this.template);
     const errors = [];
     const currentWorkers = present(this.workersPath) ? read(this.workersPath) : null;
@@ -2653,6 +2888,23 @@ export class Setup {
     catch (error) { codexHookStatus = { error: error.message }; }
     const latestRelease = json || internalSetup ? null : latestPublishedRelease();
     const { commit: rulesCommit, drift: rulesDrift } = this.policyRulesStatus(state, currentWorkers);
+    let installedRules = [];
+    if (state.workers_hash && !workersDrift && currentWorkers) {
+      try {
+        const rules = rulesFromPolicy(JSON.parse(utf8(currentWorkers)).base);
+        validateRules(rules);
+        installedRules = rules;
+      } catch {
+        // Missing or invalid installed policy leaves no rule eligible for an exception.
+      }
+    }
+    const exceptionStateRoot = [process.env.AGENT_WORKBENCH_STATE_HOME, process.env.XDG_STATE_HOME]
+      .find((root) => root && path.isAbsolute(root));
+    const exceptions = readPolicyExceptions(path.join(path.dirname(this.override), "exceptions.yml"), {
+      rules: installedRules,
+      stateDirectory: exceptionStateRoot ? path.join(exceptionStateRoot, "agent-workbench") : workbenchStateDir(this.home),
+      host: os.hostname(),
+    });
     const report = {
       installed_version: state.version, available_version: VERSION,
       ...(roster ? roster.rosterStatus(this.home) : {}),
@@ -2664,6 +2916,8 @@ export class Setup {
       resolved_workers: workersStatus,
       policy_rules_commit: rulesCommit,
       policy_rules_drift: rulesDrift,
+      policy_rule_dependency_warnings: missingRuleDependencies(bundle?.base.policy),
+      ...(exceptions === undefined ? {} : { policy_exceptions: exceptions }),
       personal_package: { present: present(this.personal), applied_files: state.personal_files,
         ...(personalError ? { error: personalError } : {}) },
       personal: { commit: state.personal?.commit ?? null, manifest_sha256: state.personal?.manifest_sha256 ?? null, local_match: null },
@@ -2713,9 +2967,18 @@ export class Setup {
         setupCurrent ? "" : "run awb install");
       if (roster) {
         const identity = report.roster;
-        add(identity.state === "valid" ? "ok" : "action needed", "Lane roster",
-          `${report.identity_mode} (${report.identity_mode_state}); ${identity.state}${identity.generation ? `, generation ${identity.generation}` : ""}${report.roster_last_failure ? `; last sync failed: ${report.roster_last_failure}` : ""}${report.roster_stale ? "; last successful sync is missing or older than 24 hours" : ""}${report.roster_enrolment_warning ? `; warning: ${report.roster_enrolment_warning}` : ""}`,
-          identity.state === "valid" ? "run awb sync to refresh" : "run awb sync");
+        const modeError = report.identity_mode_error;
+        const attention = identity.state !== "valid" || modeError || report.roster_last_failure || report.roster_stale || report.roster_enrolment_warning;
+        const detail = [
+          `${report.identity_mode} (${report.identity_mode_state})`,
+          `${identity.state}${identity.generation ? `, generation ${identity.generation}` : ""}`,
+          modeError,
+          report.roster_last_failure && `last sync failed: ${report.roster_last_failure}`,
+          report.roster_stale && "last successful sync is missing or older than 24 hours",
+          report.roster_enrolment_warning,
+        ].filter(Boolean).join("; ");
+        add(attention ? "action needed" : "ok", "Lane roster", detail,
+          modeError ? "run awb mode legacy or awb mode shadow" : attention ? "run awb sync" : "");
         add("ok", "Roster root", this.rosterRoot);
       } else if (!internalSetup) add("optional", "roster", "orchestration not installed");
       if (windows) add(report.codex_instructions === "applied" ? "ok" : "action needed", "Codex instructions",
@@ -2726,6 +2989,9 @@ export class Setup {
         workersStatus.startsWith("invalid") ? "resolve the Worker configuration, then run awb install" : "run awb install");
       add(rulesDrift === "drift" ? "action needed" : "optional", "Policy rules drift",
         rulesCommit ? `${rulesDrift} (${rulesCommit})` : "unknown (installed commit unavailable)");
+      for (const warning of report.policy_rule_dependency_warnings) {
+        add("warning", "Policy rule dependency", ruleDependencyWarning(warning));
+      }
       for (const [kind, settings] of Object.entries(nativeStatus)) {
         if (kind === "error") add("action needed", "Native settings", settings, "resolve the configuration, then run awb install");
         else if (typeof settings === "string") {
@@ -2788,23 +3054,29 @@ export class Setup {
         if (!verbose && row.state === "ok") continue;
         console.log(`${row.state}  ${row.name}: ${row.detail}${row.action ? `; ${row.action}` : ""}`);
       }
-      if (roster) {
-        const recent = recentDenialSummary(Date.now(), this.rosterRoot);
-        if (recent.total || recent.incomplete) {
-          console.log(`Recent policy denials (past 24h): ${recent.total}${recent.incomplete ? " (incomplete)" : ""}`);
-        } else if (recent.exists) {
-          console.log("Recent policy denials (past 24h): none");
+      for (const exception of report.policy_exceptions ?? []) {
+        const name = exception.id ?? (exception.entry ? `entry ${exception.entry}` : "exceptions.yml");
+        const detail = exception.status === "invalid" ? exception.reason :
+          `rule ${JSON.stringify(exception.rule)}, host ${exception.host}${exception.thread === undefined ? "" : `, thread ${JSON.stringify(exception.thread)}`}, ` +
+          `${exception.remaining_uses} uses remaining, expires ${exception.expires_at}`;
+        const reason = exception.status !== "invalid" && exception.reason ? ` (${exception.reason})` : "";
+        console.log(`Policy exception ${name}: ${exception.status}${reason} (${detail})`);
+      }
+      const recent = recentDenialSummary();
+      if (recent.total || recent.incomplete) {
+        console.log(`Recent policy denials (past 24h): ${recent.total}${recent.incomplete ? " (incomplete)" : ""}`);
+      } else if (recent.exists) {
+        console.log("Recent policy denials (past 24h): none");
+      }
+      if (verbose && recent.total) {
+        for (const [rule, group] of [...recent.groups].sort(([left], [right]) => left.localeCompare(right))) {
+          console.log(`  ${rule}: ${group.count} (${group.count === 1 ? "denial" : "denials"}; harnesses: ${[...group.harnesses].sort().join(", ")})`);
         }
-        if (verbose && recent.total) {
-          for (const [rule, group] of [...recent.groups].sort(([left], [right]) => left.localeCompare(right))) {
-            console.log(`  ${rule}: ${group.count} (${group.count === 1 ? "denial" : "denials"}; harnesses: ${[...group.harnesses].sort().join(", ")})`);
-          }
-          for (const [lane, count] of [...recent.lanes].sort(([left], [right]) => left.localeCompare(right))) {
-            console.log(`  lane ${lane}: ${count} ${count === 1 ? "denial" : "denials"}`);
-          }
-          if (recent.unlabeled) {
-            console.log(`  unlabeled lane: ${recent.unlabeled} ${recent.unlabeled === 1 ? "denial" : "denials"}`);
-          }
+        for (const [lane, count] of [...recent.lanes].sort(([left], [right]) => left.localeCompare(right))) {
+          console.log(`  lane ${lane}: ${count} ${count === 1 ? "denial" : "denials"}`);
+        }
+        if (recent.unlabeled) {
+          console.log(`  unlabeled lane: ${recent.unlabeled} ${recent.unlabeled === 1 ? "denial" : "denials"}`);
         }
       }
     }
@@ -2895,7 +3167,56 @@ export class Setup {
     console.log(`uninstalled from ${this.home}; current private instructions and private backups retained`);
     if (!this.isRealHome) return;
     const removeNpm = whichAll("awb").some(isOwnAwbBin) ? "; remove the npm CLI with npm uninstall -g @onsager/awb" : "";
-    console.log(`Optional: remove the skills with npx skills remove -g host-ops manage-lane orchestrate-harnesses prompt-for-decisions review-storybook workbench-setup${removeNpm}`);
+    console.log(`Optional: remove the skills with npx skills remove -g host-ops manage-lane orchestrate-harnesses prompt-for-decisions workbench-setup${removeNpm}`);
+  }
+
+  retirePublicSkills(lock) {
+    if (lock?.version !== 3 || !isDict(lock.skills)) return [];
+    const removed = [];
+    const lockFile = this.nativeLockPath();
+    for (const [name, baseline] of Object.entries(RETIRED_PUBLIC_SKILLS)) {
+      const entry = lock.skills[name];
+      if (!isDict(entry) || entry.source !== SOURCE || entry.sourceType !== "github" || entry.skillPath !== baseline.skillPath) continue;
+      const canonical = path.join(this.home, ".agents/skills", name);
+      const claudeHome = process.env.CLAUDE_CONFIG_DIR || path.join(this.home, ".claude");
+      const codexHome = process.env.CODEX_HOME || path.join(this.home, ".codex");
+      const candidates = [canonical, path.join(claudeHome, "skills", name), path.join(codexHome, "skills", name)];
+      const verified = [];
+      let ambiguous = false;
+      for (const candidate of candidates) {
+        if (!present(candidate)) continue;
+        const candidateBase = path.dirname(candidate);
+        if (isSymlink(candidateBase)) {
+          const baseTarget = path.resolve(path.dirname(candidateBase), fs.readlinkSync(candidateBase));
+          if (baseTarget === path.join(this.home, ".agents/skills")) continue;
+        }
+        try { inspect(candidate, this.home, { link: true, directory: true }); }
+        catch { ambiguous = true; continue; }
+        const info = fs.lstatSync(candidate);
+        if (info.isSymbolicLink()) {
+          const target = path.resolve(path.dirname(candidate), fs.readlinkSync(candidate));
+          if (candidate !== canonical && target === canonical) verified.push([candidate, "link"]);
+          else ambiguous = true;
+        } else if (candidate === canonical || candidate === candidates[1] || candidate === candidates[2]) {
+          if (baseline.hashes.includes(retiredSkillDigest(candidate))) verified.push([candidate, "directory"]);
+          else ambiguous = true;
+        }
+      }
+      if (!verified.some(([, type]) => type === "directory")) continue;
+      const canonicalVerified = verified.some(([file, type]) => file === canonical && type === "directory");
+      for (const [file, type] of verified.sort((a, b) => (a[1] === "link" ? -1 : 0) - (b[1] === "link" ? -1 : 0))) {
+        if (type === "link" && !canonicalVerified) continue;
+        if (type === "link") fs.unlinkSync(file);
+        else fs.rmSync(file, { recursive: true });
+        removed.push(file);
+      }
+      if (!ambiguous && verified.length > 0) delete lock.skills[name];
+    }
+    if (removed.length) {
+      atomic(lockFile, Buffer.from(`${JSON.stringify(lock, null, 2)}\n`), fs.statSync(lockFile).mode & 0o777);
+      console.log(`retired verified AWB skill copies: ${removed.join(", ")}`);
+    }
+    return removed;
   }
 
   update(command) {
@@ -2904,30 +3225,32 @@ export class Setup {
     if (!this.isRealHome && !command) throw new Conflict("alternate --home requires --skills-cmd; real-user npx was not invoked; rerun with --skills-cmd COMMAND");
     const lockFile = this.nativeLockPath();
     if (!present(lockFile)) throw new Conflict("native skills lock is missing; install global skills first, then rerun awb update");
-    let names;
-    let native;
     const personalName = this.personalName;
-    try {
-      native = JSON.parse(utf8(read(lockFile)));
-      const skills = native.skills;
-      if (native.version !== 3 || !isDict(skills)) throw new TypeError("unsupported lock");
-      names = Object.entries(skills).filter(([name, item]) => {
-        if (!isDict(item)) throw new TypeError("invalid skill entry");
-        return name === personalName || (item.source === SOURCE && item.sourceType === "github");
-      }).map(([name]) => name).sort();
-      if (!names.includes("workbench-setup") || names.some((name) => !name || name.startsWith("-") || name.includes("/"))) {
-        throw new TypeError("setup ownership is missing or names are invalid");
-      }
-    } catch {
-      throw new Conflict("unsupported native skills lock or missing repository ownership; restore a supported native skills lock, then rerun awb update");
-    }
-    // Skills removed upstream and already deleted locally would make the native update warn every run.
-    const stale = names.filter((name) => name !== "workbench-setup" && name !== personalName &&
-      !present(path.join(this.home, ".agents/skills", name)));
     const args = command ? shellSplit(command) : ["npx", "--yes", NATIVE_SKILLS];
     if (!args.length) throw new Conflict("empty skills command; provide an executable command with --skills-cmd");
     this.withLock(() => {
       this.preflight({ config: false });
+      let names;
+      let native;
+      try {
+        native = JSON.parse(utf8(read(lockFile)));
+        const skills = native.skills;
+        if (native.version !== 3 || !isDict(skills)) throw new TypeError("unsupported lock");
+        names = Object.entries(skills).filter(([name, item]) => {
+          if (!isDict(item)) throw new TypeError("invalid skill entry");
+          return name === personalName || (item.source === SOURCE && item.sourceType === "github");
+        }).map(([name]) => name).sort();
+        if (!names.includes("workbench-setup") || names.some((name) => !name || name.startsWith("-") || name.includes("/"))) {
+          throw new TypeError("setup ownership is missing or names are invalid");
+        }
+      } catch {
+        throw new Conflict("unsupported native skills lock or missing repository ownership; restore a supported native skills lock, then rerun awb update");
+      }
+      this.retirePublicSkills(native);
+      names = names.filter((name) => !Object.hasOwn(RETIRED_PUBLIC_SKILLS, name));
+      // Skills removed upstream and already deleted locally would make the native update warn every run.
+      const stale = names.filter((name) => !Object.hasOwn(RETIRED_PUBLIC_SKILLS, name) && name !== "workbench-setup" && name !== personalName &&
+        !present(path.join(this.home, ".agents/skills", name)));
       if (stale.length) {
         for (const name of stale) delete native.skills[name];
         const temporary = `${lockFile}.${process.pid}.tmp`;
@@ -2949,7 +3272,7 @@ export class Setup {
       this.preflight({ config: false });
     });
     // Fresh process loads the newly distributed code, after releasing our lock.
-    const installed = spawnSync(process.execPath, [this.script, "--home", this.home, "install"], { stdio: "inherit" });
+    const installed = spawnSync(process.execPath, [this.script, ...(this.explicitHome ? ["--home", this.home] : []), "install"], { stdio: "inherit" });
     if (installed.error) throw installed.error;
     return installed.status ?? 1;
   }
@@ -3143,14 +3466,14 @@ const COMMANDS = {
   workers: "Show effective worker configuration",
   prune: "Remove local worktrees and branches with merged PRs",
   ops: "Run host operations",
-  escalate: "Prepare an escalation for the Chief PM",
+  escalate: "Prepare an escalation for the Coordinator or Chief PM",
   share: "Transfer files through a private R2 bucket",
   rules: "Evaluate repository policy rules (dry run)",
   decide: "Evaluate a decision from JSON on stdin using the configured System One provider",
   triage: "Report local Claude prompt triage",
   version: "Print the installed Agent Workbench version",
   sync: "Fetch and validate the Ostrom lane roster snapshot",
-  mode: "Set lane identity mode (legacy, shadow, or roster)",
+  mode: "Set lane identity mode (legacy or shadow)",
 };
 const USAGE = "usage: awb [--home HOME] [--skills-cmd SKILLS_CMD] [--cwd CWD] " +
   `{${Object.keys(COMMANDS).join(",")}}`;
@@ -3179,14 +3502,11 @@ function parseArguments(argv) {
       const value = inline ?? argv[++index];
       if (value === undefined) fail(`argument ${flag}: expected one argument`);
       options[flags[flag]] = value;
+      if (flag === "--home") options.explicitHome = true;
     } else if (flag.startsWith("-")) {
       fail(`unrecognized arguments: ${argv[index]}`);
     } else if (options.command === undefined) {
       options.command = flag;
-      if (flag === "mode") {
-        options.subcommandArgs = [argv[++index]].filter((value) => value !== undefined);
-        continue;
-      }
       if (["ops", "prune", "escalate", "share", "rules", "decide", "triage"].includes(flag)) {
         options.subcommandArgs = argv.slice(index + 1);
         if (flag === "decide" && options.subcommandArgs.some((arg) => arg === "--help" || arg === "-h")) {
@@ -3197,6 +3517,8 @@ function parseArguments(argv) {
       }
     } else if (options.command === "help") {
       options.helpCommand = flag;
+    } else if (options.command === "mode" && options.subcommandArgs === undefined) {
+      options.subcommandArgs = [flag];
     } else {
       fail(`unrecognized arguments: ${flag}`);
     }
@@ -3236,7 +3558,7 @@ function printHelp(command) {
   } else if (command === "sync") {
     console.log("usage: awb sync [--home HOME]\n\nFetch a validated roster snapshot using ostrom roster snapshot.");
   } else if (command === "mode") {
-    console.log("usage: awb mode <legacy|shadow|roster> [--home HOME]");
+    console.log("usage: awb mode <legacy|shadow> [--home HOME]");
   } else if (!command) {
     console.log(`${USAGE}\n\nCommands:`);
     for (const [name, description] of Object.entries(COMMANDS)) console.log(`  ${name.padEnd(10)} ${description}`);
@@ -3262,7 +3584,7 @@ export async function main(argv = process.argv.slice(2)) {
     if (args.command === "version") { console.log(RELEASE); return 0; }
     if (args.command === "sync") {
       const setup = new Setup(args.home);
-      await setup.loadRoster({ requireAbsoluteOverride: true });
+      setup.loadRoster({ requireAbsoluteOverride: true });
       setup.prepareRosterRoot();
       const result = setup.withLock(() => setup.syncRoster(), path.join(setup.rosterRoot, "lock.d"));
       console.log(`roster ${result.unchanged ? "unchanged" : "accepted"} at generation ${result.generation}`);
@@ -3271,14 +3593,13 @@ export async function main(argv = process.argv.slice(2)) {
     if (args.command === "mode") {
       const mode = args.subcommandArgs?.[0];
       if (args.subcommandArgs?.length !== 1 || !["legacy", "shadow", "roster"].includes(mode)) {
-        throw new Conflict("usage: awb mode <legacy|shadow|roster>");
+        throw new Conflict("usage: awb mode <legacy|shadow>");
       }
       const setup = new Setup(args.home);
-      const roster = await setup.loadRoster({ requireAbsoluteOverride: true });
+      const roster = setup.loadRoster({ requireAbsoluteOverride: true });
       setup.prepareRosterRoot();
       setup.withLock(() => {
         inspect(path.join(setup.rosterRoot, "identity-mode.json"), setup.rosterRoot);
-        inspect(path.join(setup.rosterRoot, "roster.json"), setup.rosterRoot);
         roster.setIdentityMode(setup.home, mode);
       }, path.join(setup.rosterRoot, "lock.d"));
       console.log(`lane identity mode: ${mode}`);
@@ -3294,9 +3615,11 @@ export async function main(argv = process.argv.slice(2)) {
         console.error("awb: rules requires the 'test' subcommand");
         return 2;
       }
-      return runRulesTest(testArgs);
+      const explicitHome = Boolean(args.explicitHome);
+      return runRulesTest(testArgs, (cwd) => new Setup(args.home, { explicitHome }).workerRuleInputs(cwd),
+        { home: explicitHome ? path.resolve(args.home) : undefined });
     }
-    if (args.command === "decide") return await runDecide(args.home);
+    if (args.command === "decide") return await runDecide(args.explicitHome ? path.resolve(args.home) : undefined);
     if (args.command === "triage") return runTriageReport(args.subcommandArgs, args.home);
     if (args.command === "ops") {
       const home = path.resolve(args.home);
@@ -3311,10 +3634,10 @@ export async function main(argv = process.argv.slice(2)) {
     }
     if (args.command === "lanes") { showLanes(args); return 0; }
     if (args.workspace !== undefined && args.command === "uninstall") {
-      antigravityWorkspace(args.workspace, new Setup(args.home), true);
+      antigravityWorkspace(args.workspace, new Setup(args.home, { explicitHome: Boolean(args.explicitHome), uninstall: true }), true);
       return 0;
     }
-    const setup = new Setup(args.home, { antigravity: args.antigravity });
+    const setup = new Setup(args.home, { antigravity: args.antigravity, explicitHome: Boolean(args.explicitHome), uninstall: args.command === "uninstall" });
     if (args.command === "setup") {
       const state = setup.load();
       if (!state) throw new Conflict(notInstalled(setup.home));
@@ -3322,12 +3645,11 @@ export async function main(argv = process.argv.slice(2)) {
       console.log(`Setup is already installed. Run ${command} update or npx @onsager/awb setup to refresh it.`);
     } else if (args.command === "workers") setup.workers(args.cwd);
     else if (args.command === "update") return setup.update(args.skillsCmd);
-    else if (args.command === "status") await setup.status({ json: args.json, verbose: args.verbose });
+    else if (args.command === "status") setup.status({ json: args.json, verbose: args.verbose });
     else if (args.command === "trust") setup.trust();
     else if (args.command === "install") {
       const rulesReference = args.workspace === undefined ? await setup.readRulesReference() : null;
       setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup, rulesReference });
-      if (args.fromSetup) await setup.status({ internalSetup: true });
     }
     else setup[args.command]();
     if (args.workspace !== undefined) antigravityWorkspace(args.workspace, setup);

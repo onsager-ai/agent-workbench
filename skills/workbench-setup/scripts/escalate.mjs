@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
+import { failoverPrefix, validFailoverReason } from "./chief-routing.mjs";
 import { workbenchStateDir } from "./cli.mjs";
 
 export const escalateHelp = `Usage: awb escalate --kind <decision|blocker|alert> --summary <text> [options]
@@ -13,13 +14,18 @@ Options:
   --lane <name>          Lane name (defaults to the current directory name)
   --source-thread <id>   Sender thread (defaults to T3CODE_THREAD_ID, then T3_THREAD_ID)
   --re <id>              Related WB_MSG ID (defaults to "none")
+  --to chief             Select Chief PM explicitly
+  --failover             Mark an intentional audited failover to Chief PM
+  --reason <text>        Required with --failover (one line, up to 300 characters)
   --home <path>          Use a selected home directory for formatting
   --json                 Print the target, payload and message as JSON
   --help, -h             Show command help
 
 The summary must contain 1–300 characters. Summaries and labels must be
 single-line text without control characters. Decisions require options.
-The recipient comes from policy.chief_pm in the installed workers.json.
+Use the configured Coordinator by default for routine and non-routine requests.
+Without a Coordinator the default is the configured Chief PM. Selecting --to chief
+grants no send authority. For audited failover use --to chief --failover --reason <text>.
 Use --json and pass target.environmentId, target.threadId, and message to MCP t3_thread_send.`;
 
 const footerKinds = new Map([
@@ -33,6 +39,11 @@ const utcSeconds = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 const formatTime = (date) => date.toISOString().replace(/\.\d{3}Z$/, "Z");
 const characterCount = (value) => Array.from(value).length;
 
+export function isEscalationAddress(address) {
+  const { environment, thread } = address ?? {};
+  return [environment, thread].every((id) => typeof id === "string" && token.test(id)) && !thread.startsWith("-");
+}
+
 function parseEscalation(args) {
   const options = {
     kind: { type: "string" },
@@ -42,6 +53,9 @@ function parseEscalation(args) {
     lane: { type: "string", default: path.basename(process.cwd()) || "unknown" },
     "source-thread": { type: "string" },
     re: { type: "string", default: "none" },
+    to: { type: "string" },
+    failover: { type: "boolean" },
+    reason: { type: "string" },
     home: { type: "string" },
     json: { type: "boolean" },
     help: { type: "boolean", short: "h" },
@@ -63,6 +77,12 @@ function parseEscalation(args) {
     }
   }
   const { values } = parseArgs({ args: normalizedArgs, options });
+  if (values.to !== undefined && values.to !== "chief") throw new Error("--to must be chief");
+  if (values.failover && (values.to !== "chief" || !validFailoverReason(values.reason?.trim()) ||
+      controlCharacters.test(values.reason))) {
+    throw new Error("--failover requires --to chief and a single-line --reason of 1–300 characters");
+  }
+  if (!values.failover && values.reason !== undefined) throw new Error("--reason requires --failover");
   return values;
 }
 
@@ -100,6 +120,7 @@ function buildEscalation(flags, environment) {
   const payload = { schema: "awb-escalation/v1", requestId, kind, summary, options, deadline, lane, sourceThreadId, sentAt };
 
   const message = [
+    ...(flags.failover ? [failoverPrefix + flags.reason.trim(), ""] : []),
     `Escalation (${kind}) for ${lane.replace(/[\x00-\x1f\x7f]/g, " ")}`,
     "",
     `Summary: ${summary}`,
@@ -115,19 +136,23 @@ function buildEscalation(flags, environment) {
   return { payload, message };
 }
 
-function chiefTarget(home) {
+function escalationTarget(home, to) {
   const file = path.join(workbenchStateDir(home), "workers.json");
   let config;
   try {
     config = JSON.parse(fs.readFileSync(file, "utf8"));
   } catch {
-    throw new Error("cannot read installed workers.json; configure policy.chief_pm and run awb install");
+    throw new Error("cannot read installed workers.json; configure an escalation address and run awb install");
   }
-  const { environment, thread } = config?.base?.policy?.chief_pm ?? {};
-  if (![environment, thread].every((id) => typeof id === "string" && token.test(id)) || thread.startsWith("-")) {
-    throw new Error("policy.chief_pm requires valid environment and thread IDs in installed workers.json; run awb install");
+  const policy = config?.base?.policy;
+  const useCoordinator = to !== "chief" && policy?.inbox_intake != null && policy.inbox_intake !== false;
+  const key = useCoordinator ? "policy.inbox_intake.coordinator" : "policy.chief_pm";
+  const address = useCoordinator ? policy.inbox_intake.coordinator : policy?.chief_pm;
+  if (!isEscalationAddress(address)) {
+    throw new Error(`${key} requires valid environment and thread IDs in installed workers.json; configure it and run awb install`);
   }
-  return { environmentId: environment, threadId: thread };
+  return { target: { environmentId: address.environment, threadId: address.thread },
+    recipient: useCoordinator ? "Coordinator" : "Chief PM" };
 }
 
 function localT3Environment() {
@@ -151,9 +176,9 @@ export function runEscalate(args, { home } = {}) {
     const selectedHome = path.resolve(flags.home ?? home ?? os.homedir());
     const environment = localT3Environment();
     const { payload, message } = buildEscalation(flags, environment);
-    const target = chiefTarget(selectedHome);
+    const { target, recipient } = escalationTarget(selectedHome, flags.to);
     if (flags.json) console.log(JSON.stringify({ target, payload, message }, null, 2));
-    else console.log(`Chief PM target: environmentId=${target.environmentId} threadId=${target.threadId}\n\n${message}`);
+    else console.log(`${recipient} target: environmentId=${target.environmentId} threadId=${target.threadId}\n\n${message}`);
     return 0;
   } catch (error) {
     console.error(`awb escalate: ${error.message}`);

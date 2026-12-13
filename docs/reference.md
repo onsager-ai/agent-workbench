@@ -31,6 +31,8 @@ Model IDs, efforts, timeouts, optional monetary caps, rework policy, and context
 
 Worker configuration is YAML loaded with the vendored `yaml` package without `npm install` or network access. Put partial overrides in `~/.config/agent-workbench/workers.yml` (or the absolute `$XDG_CONFIG_HOME` equivalent). Mappings merge, lists replace, and null tiers are deleted. Run `awb workers --cwd PATH` to inspect the selected profile and resolved configuration, then `awb install` to apply agent and hook changes.
 
+Use `awb rules test --action <name> --repo <root> [--facts <json-object>] [--show-origin]` to dry-run typed policy rules and inspect their sources. See [typed rule dry run](v0.3-policy-contract.md#typed-rule-dry-run).
+
 A tier with `provider` uses T3 `delegate_task` only. Set `target.providerInstanceId` to the tier's `provider`, `target.model` to its exact `model`, and `target.options` to its `options` map. `harness` is optional for these tiers and does not select their route. No native agent or CLI route is generated. Provider tiers are not valid for top-level thread launch or model configuration. The hook checks the provider and exact model, not whether `target.options` matches the tier. Supply the provider instance ID explicitly; `driverKind` alone does not select a tier. Other providers keep the existing lookup.
 
 `access` defaults to `write`. The `isolation` list defaults to `[shared, worktree]` for write tiers and `[shared]` for read-only tiers. A read-only tier cannot list `worktree`. Shared is the default when a dispatch omits `isolation`. `stamp`, if set, must be nonblank and adds text to the Worker brief; read-only tiers get a default no-changes line if `stamp` is unset.
@@ -109,7 +111,7 @@ The `PreToolUse` hook denies the native edit tools listed below and shell calls 
 | Codex | The hook's `agent_type` names a configured native tier in the active profile. Use the tier name as the native subagent profile name. | `apply_patch` (also matched by Codex's `Edit` and `Write` aliases) |
 | Antigravity | For a Worker, the hook uses `T3CODE_THREAD_ID` to read the delegated thread's provider instance and model from T3. It applies the same tier matching as `delegate_task`. A Worker with unresolved access defaults to read-only. | `write_to_file`, `replace_file_content`, `multi_replace_file_content`, `write_file`, `edit_file`, `create_file`, `delete_file`, `file_delete`, `client_edit_file`, `generate_image` |
 
-On Claude and Codex, a T3-delegated thread without native agent fields can also resolve its tier from its own T3 row. The hook keeps the existing behavior when it cannot resolve the tier on either harness. An agent ID alone or a generic subagent profile used with a model override does not identify the configured tier. A standalone Worker launched without native tier identity or a T3 delegation record may have only its brief and native permissions.
+On Claude, a marker-free Worker resolves its tier from the T3 thread identified by `T3CODE_THREAD_ID`. On Codex, a T3-delegated thread without native agent fields can resolve its tier from its own T3 row. A resolved mapped tier takes precedence over native markers; if it does not resolve, Codex keeps its native marker checks, and a mapped child does not borrow its parent or ambient thread's tier. An agent ID alone or a generic subagent profile used with a model override does not identify the configured tier. A standalone Worker launched without native tier identity or a T3 delegation record may have only its brief and native permissions.
 
 The Antigravity workspace matcher uses an explicit list, and write tools omitted from it bypass this hook. Antigravity's native `schedule` tool is denied for both Managers and Workers. Read-only Workers are also blocked from mutating `manage_task` and `manage_subagents` calls; explicit task listing, task status, and subagent listing remain available. T3's ACP `edit`, `delete`, and `move` labels describe file-change events. The hook matches the native `toolCall.name` reported by Antigravity.
 
@@ -125,17 +127,64 @@ The Manager sync reference defines the opt-in gate, enrollment requirements, and
 
 ### Chief PM inbox
 
-Set `policy.chief_pm: {environment: example-env, thread: example-thread}` in the base private `workers.yml` and rerun `awb install`. A Manager's `t3_thread_send` to that exact T3 environment and thread requires a single final `WB_MSG` footer with `kind=decision-request`, `kind=blocked`, `kind=alert`, or a reply that meets the following requirements. A `kind=result` reply requires `re` with the registered Chief PM thread's last eight characters, a colon, and a positive decimal ordinal. When `policy.inbox_intake` is off, a `kind=status` reply with the same `re` format and a valid ETA also qualifies. AWB checks the authored ETA or infers it from one explicit UTC `ETA: YYYY-MM-DDTHH:MMZ` in the prose. The hook checks syntax without opening message history. Scheduled turns use the same rule. Send routine lane status and heartbeats to Ostrom.
+Set `policy.chief_pm: {environment: example-env, thread: example-thread}` in the base private `workers.yml` and rerun `awb install`. A Manager's `t3_thread_send` to that exact T3 environment and thread requires a single final `WB_MSG` footer with `kind=decision-request`, `kind=blocked`, `kind=alert`, `kind=review`, `kind=decision`, `kind=handover`, or an admitted `kind=result`. When `policy.inbox_intake` is off, a `kind=status` reply also qualifies if `re` uses the Chief PM thread's last eight characters followed by a colon and a positive decimal ordinal, and the reply has a valid ETA. AWB checks the authored ETA or infers it from one explicit UTC `ETA: YYYY-MM-DDTHH:MMZ` in the prose. The hook checks syntax without opening message history. Scheduled turns use the same rule. Send routine lane status and heartbeats to Ostrom.
 
 The [WB_MSG footer contract](../skills/orchestrate-harnesses/references/manager-sync.md#wb-msg-footer) supports `kind=task` with an optional `goal=<opaque-id>`. For the first ETA reply and any revision, copy the exact delivered task ID into `re` so reporting can join the reply to its task.
 
 The hook covers the matched T3 send tools, including the Codex direct alias once its new hook is trusted. It does not cover human messages, attachment sends, or changes to already queued messages.
 
+Starting with an Ostrom release containing [#1115](https://github.com/onsager-ai/ostrom/pull/1115), enrolled Managers with registered caller identity and an existing write-enabled operator MCP should prefer `checkpoint_add`, passing the owner text as the JSON string `ownerLine` (camelCase), which a shipped checkpoint requires. Managers whose MCP is read-only can use the caller-scoped `ostrom checkpoint add|list|show` CLI with literal arguments and default runtime settings. Words use letters, marks, numbers, and `_./:+=-`; single quotes also allow spaces, as in `--owner-line 'Workbench preserves review approvals.'`.
+
+Use flags for checkpoint writes. `--kind` and `--summary` are required, and `--lane` can be omitted to use the caller's lane.
+
+```sh
+ostrom checkpoint add --kind status --summary 'Short status update' --owner-line 'Short owner update'
+```
+
+With default POSIX shell and login settings, `--summary` and `--owner-line` also accept separate double-quoted values. Quoted summaries may include commas, parentheses, and semicolons. An owner line containing commas must be single-quoted and immediately follow a separate `--owner-line` flag, which must appear exactly once. Windows shells use the original literal character set and quoting rules.
+
 Base `policy.inbox_intake` is off when absent or `false`. Set `policy.inbox_intake: {coordinator: {environment: example-env, thread: example-coordinator}}` in the base private `workers.yml` to enable it alongside a distinct `policy.chief_pm` address. The setting belongs in the base policy.
 
-When intake is enabled, the hook denies `WB_MSG` kinds `status`, `eta`, `progress`, and `ack` at both configured addresses and directs the sender to their Ostrom lane record. This also applies to correlated `status` replies with a valid ETA. The hook uses the same parsed kind it would stamp. Accepted native MCP sends to either inbox use `mode: queue` through the direct tool and the deferred forms supported by Claude Code, Codex, and Antigravity. Workers must explicitly use `mode: queue` at either inbox and at existing Manager targets. A Worker queue send that already qualified for delivery without a footer keeps its original message. The sender chooses the destination, including the Chief PM for escalations.
+When intake is enabled, the hook denies `WB_MSG` kinds `status`, `eta`, `progress`, and `ack` at both configured addresses and directs the sender to their Ostrom lane record. This also applies to correlated `status` replies with a valid ETA. The hook uses the same parsed kind it would stamp. Accepted native MCP sends to either inbox use `mode: queue` through the direct tool and the deferred forms supported by Claude Code, Codex, and Antigravity. Workers must explicitly use `mode: queue` at either inbox and at existing Manager targets. A Worker queue send that already qualified for delivery without a footer keeps its original message.
 
-Managers never contact the owner directly. From Claude Code, Codex, or Antigravity, use `awb escalate --json` to prepare owner-level decisions, blockers, and alerts and MCP `t3_thread_send` to deliver them to `policy.chief_pm`.
+The inbox result rule requires a native enrolled Manager with a verified T3 sender identity and a valid final `WB_MSG` footer. Use `re=none` for a standalone result or the original message ID for a reply.
+
+Set `policy.manager_result_checkpoint: ostrom` in the base private `workers.yml` and rerun `awb install` to direct results for either inbox to `ostrom checkpoint add` when the executable resolves on the native hook's `PATH`. Omit the setting or set it to `false` to use the inbox. On a host without Ostrom, the hook also uses the inbox, stamps the result, and provides a short hint.
+
+`awb install` and `awb status` report advisory warnings when a configured inbox rule references a tool missing from their own `PATH`. The hook checks the native sender's `PATH` at send time.
+
+Use `awb escalate --json` to prepare routine and non-routine requests, owner matters, blockers, and alerts for the configured Coordinator. Without a Coordinator, the command defaults to the configured Chief PM. The command returns an error if the selected address is missing or invalid. Deliver the message with MCP `t3_thread_send`.
+
+Configure the optional Chief routing rule in the same version 2 base `workers.yml` used to install the provider hooks.
+
+```yaml
+version: 2
+policy:
+  chief_pm:
+    environment: example-env
+    thread: example-chief
+  inbox_intake:
+    coordinator:
+      environment: example-env
+      thread: example-coordinator
+routing:
+  chief:
+    allowed_senders:
+      - environment: example-env
+        thread: example-coordinator
+  failover:
+    audit: true
+```
+
+Copy each sender's canonical environment and thread pair from the reviewed roster. The Coordinator sender should match the registered Coordinator and `policy.inbox_intake.coordinator` exactly. AWB does not read the roster itself. The list allows up to 32 distinct pairs with IDs up to 256 characters. Omit the Chief routing entries to keep the existing inbox behavior. Omit `routing.failover` or set `audit: false` to disable the exception.
+
+For the exact Chief PM recipient, the hook uses the native top-level caller and applies the rule across send modes in supported direct and deferred `t3_thread_send` calls. An enrolled Manager outside the allowlist can use the audited exception only with an explicit first-line `AWB Chief failover: <reason>` marker, an escalation footer kind, and the normal inbox checks. The formatter produces the marker with `--to chief --failover --reason <text>`. Authority still comes from the native caller and installed policy. AWB does not check Coordinator health or trigger failover automatically.
+
+Each accepted exception appends one categorical `exception-used` row with rule `chief-routing-failover` to the local policy event stream before dispatch. The reason stays in the delivered body, and AWB still stamps the final WB_MSG footer. The Coordinator can count distinct delivered messages with the marker from verified non-allowlisted lanes using the delivered message ID. The local event count measures exception uses accepted by the hook, including dispatches that fail later. Direct and deferred forms run through the same pre-dispatch check.
+
+The rule runs only on the provider-hook send paths above. Human UI messages, established native CLI alert jobs, attachment sends, edits to queued messages, and clients without installed and trusted provider hooks fall outside its coverage.
+
+When Chief routing is configured, the hook checks it before applying the inbox result rule. Only allowlisted senders can deliver results directly to the Chief PM. Other Managers can deliver eligible inbox results to the Coordinator.
 
 | Flag | Contract |
 | --- | --- |
@@ -146,6 +195,9 @@ Managers never contact the owner directly. From Claude Code, Codex, or Antigravi
 | `--lane <name>` | Defaults to the current directory's basename or `unknown`. |
 | `--source-thread <id>` | Defaults to `T3CODE_THREAD_ID`, then `T3_THREAD_ID`, then null. |
 | `--re <id>` | Related WB_MSG ID. Defaults to `none`. |
+| `--to chief` | Select `policy.chief_pm`. Recipient selection alone grants no send authority. |
+| `--failover` | Mark an intentional failover. Requires `--to chief` and `--reason`. |
+| `--reason <text>` | Required for failover. Use 1–300 characters on one line. |
 | `--home <path>` | Read `.local/state/agent-workbench/workers.json` under the selected home directory when formatting an escalation. |
 | `--json` | Print `{ target, payload, message }`. Pass the target's `environmentId` and `threadId` and the generated `message` to `t3_thread_send`. |
 
@@ -185,7 +237,7 @@ Each tool denial appends one JSON object to `<state root>/agent-workbench/denial
 
 Managers can use one-shot shell reads for GitHub status and CI logs within the per-turn limit of eight calls for Antigravity Managers and five for Claude and Codex Managers. Use `watch_pull_request` for waits. Claude Managers can redirect shell output to `/dev/null` and to literal absolute or `~/` paths in the Claude project memory directory.
 
-The file contains only these fields. Command text, tool arguments, full paths, and message content are excluded. A write error leaves the decision intact. A denial on an unenrolled top-level Codex session or Antigravity thread logs `unknown` and tells the session which ID to enrol.
+Denial rows exclude command text, tool arguments, full paths, and message content. A denial log write error leaves the decision intact. A denial on an unenrolled top-level Codex session logs role `worker`; an unenrolled top-level Antigravity thread logs `unknown`. When the hook can identify the top-level thread, it tells the session which ID to enrol. Categorical policy observations and exception records share the same files. An audited Chief failover requires a successful exception log write before dispatch.
 
 ### Enrol a native Codex Manager
 
@@ -193,7 +245,7 @@ Set `reasoningEffort: medium` in the T3 thread's Codex model options when settin
 
 After upgrading, run `awb install` and trust the new hook entries with `/hooks` or, for the default Codex home, `awb trust`. If the previous install still had the managed `Read|Grep|Glob` entry, removing it shifts later entries. Use `/hooks` to re-trust all entries, including hooks installed by other tools.
 
-This opt-in was designed for T3's native Codex provider on Codex 0.172. A top-level Codex session enrolled by T3 thread ID or native session ID gets the same per-turn Manager workflow as Claude: each new prompt resets the count and approval, and a `Role: Worker` brief marks the session as a Worker. An enrolled Codex Manager can use one-shot `gh pr view`, `gh pr checks`, `gh run view` (including CI logs), `gh run list`, and GET `gh api` shell calls without approval. Put `Manager work approval: <link>` at the start of the turn to enable other shell work. The edit gate still applies to native `apply_patch`, and the sixth counted work call in an unapproved turn is blocked. Delegation lifecycle calls (`orchestrator_capabilities`, `task_status`, `task_cancel`, `t3_thread_wait`, `SendMessage`, and `TaskStop`) do not count toward the Manager work limit on Claude or enrolled Codex, so Managers can inspect and coordinate delegated work after reaching the limit. Only tools matched by the installed hooks count. T3 thread launch, creation and model changes follow the shared allowlist and quoted `L3 approval:` rules. [Browser rules](#t3-bot-browser-profiles) also apply. Other Codex sessions keep the ordinary Codex policy.
+This opt-in was designed for T3's native Codex provider on Codex 0.172. In a top-level Codex session enrolled by T3 thread ID or native session ID, the first prompt for a new native Codex turn ID resets the work count and sets approval and browser grants for that turn. Additional input with the same turn ID preserves that state. Work approval and browser grants require the tool call to carry the matching native turn ID. A `Role: Worker` brief at the start of a turn marks the session as a Worker. An enrolled Codex Manager can use one-shot `gh pr view`, `gh pr checks`, `gh run view` (including CI logs), `gh run list`, and GET `gh api` shell calls without approval. Put `Manager work approval: <link>` at the start of the turn to enable other shell work. The edit gate still applies to native `apply_patch`, and the sixth counted work call in an unapproved turn is blocked. Delegation lifecycle calls (`orchestrator_capabilities`, `task_status`, `task_cancel`, `t3_thread_wait`, `SendMessage`, and `TaskStop`) do not count toward the Manager work limit on Claude or enrolled Codex, so Managers can inspect and coordinate delegated work after reaching the limit. Only tools matched by the installed hooks count. T3 thread launch, creation and model changes follow the shared allowlist and quoted `L3 approval:` rules. [Browser rules](#t3-bot-browser-profiles) also apply. Other Codex sessions keep the ordinary Codex policy.
 
 1. Install the current Workbench hooks on the host running T3's Codex provider. Review and trust them with `/hooks` in Codex using that provider's Codex home (including the new `UserPromptSubmit` and `PreToolUse` entries). For the default home, `awb trust` is the alternative; `awb status` reports what is trusted.
 2. Copy the **T3 thread ID** from the top-level thread's T3 link. It stays the same when Codex starts a new native session in that thread.
@@ -203,11 +255,11 @@ This opt-in was designed for T3's native Codex provider on Codex 0.172. A top-le
    {"threads": ["<T3 thread ID>"], "sessions": ["<native Codex session ID>"]}
    ```
 
-Both keys are optional. A single invalid `threads` entry disables the entire `threads` list, just as an invalid `sessions` entry disables the entire `sessions` list. `sessions` uses the native Codex rollout ID (the hook's `session_id`), not the T3 thread ID. For `threads`, the hook looks up that native ID in `${T3CODE_HOME:-~/.t3}/userdata/statev2.sqlite` using read-only SQLite. The native ID must map to exactly one T3 thread. That thread must have a `lineage` object with `relationshipToParent` explicitly set to JSON `null`. Missing lineage or a non-null relationship (including a subagent) cannot enrol by thread. If the database is missing, unreadable, or has no mapping, only `sessions` can enrol the session. Spawned Codex agents with native worker markers are excluded from both lists.
+Both keys are optional. A single invalid `threads` entry disables the entire `threads` list, just as an invalid `sessions` entry disables the entire `sessions` list. `sessions` uses the native Codex rollout ID (the hook's `session_id`), not the T3 thread ID. The hook looks up an enrolled native ID in `${T3CODE_HOME:-~/.t3}/userdata/statev2.sqlite` using read-only SQLite. If the ID maps to a T3 thread, it can use either enrollment form only when that unique row has a `lineage` object with `relationshipToParent` explicitly set to JSON `null`. Missing lineage and every non-null relationship (including subagents and forks), as well as ambiguous or unresolved provider mappings, use Worker rules. Legacy `sessions` enrollment applies when there are no provider matches; if the database is missing or unreadable, only `sessions` enrollment is available. Spawned Codex agents with native worker markers are excluded from both lists.
 
 **Upgrade note:** Existing `sessions` entries still work. For T3 Managers, add the stable T3 thread IDs under `threads`, then remove their old native IDs once thread enrolment is confirmed. This avoids re-enrolment after a native session restart. When a denial can identify an unenrolled top-level T3 thread, it tells you which ID to add.
 
-Remove the ID from the file to roll back (from both lists if enrolled both ways). The next hook call uses the ordinary Codex policy, without needing a restart or reinstall.
+Remove the ID from the file to end Manager enrollment (from both lists if enrolled both ways). The next hook call uses Worker rules, without needing a restart or reinstall.
 
 This is a cooperative guardrail, not a permission boundary. It trusts an operator-maintained file and approval text in prompts, and only sees the tools its hooks match. Indirect calls that Codex does not surface as those tools are outside the gate. The Codex adapter does not register a `PostToolUse` Worker-model check. For a question that blocks progress, the Stop hook points Codex at `request_user_input` or the Chief PM rather than Claude's question tool.
 
@@ -292,6 +344,24 @@ When migrating an existing configuration, update the tier keys, ladder entries, 
 Setup reads the base `policy.context` from `workers.yml`. Claude Code uses `max_tokens` for its shared compaction window for Managers too. `manager_window` is null by default; set it to give models in `manager_models`, which defaults to `[claude-opus-5-5]`, their own window. Per-model settings require Claude Code v2.1.288 or later. A Worker using a Manager model shares that window, and install and status warn about the overlap.
 
 When `manager_window` is set, for a Codex Manager pass `-c model_auto_compact_token_limit=<manager_window>` in the harness launch arguments, for example in T3 Code's Codex provider launch arguments. Workers launched with `codex exec` keep the shared limit. At the configured native threshold, the harness compacts in place in the same thread and the Manager takes no action. The Infra `lane-freshness` job is the sole idle `/compact` sender and follows the [Manager sync eligibility rules](../skills/orchestrate-harnesses/references/manager-sync.md#idle-compaction). Explicit manual owner commands remain available. Existing configured thresholds and restart behavior are unchanged.
+
+## Local GitHub Copilot CLI preview
+
+This opt-in preview is off by default and has not been tested with a live Copilot CLI. It reuses AWB's protected-branch check for Copilot CLI's shell tool. It recognizes the documented camelCase event and the PascalCase `PreToolUse` payload with Claude-style field names. It returns a top-level `permissionDecision: "deny"` for commands the check recognizes and leaves other calls to Copilot's normal permission flow. An invalid shell event exits with an error without printing the event. [GitHub hook reference](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/reference/hooks-reference.md#pretooluse--pretooluse)
+
+Copilot CLI discovers installed AWB skills in `~/.agents/skills/`. Local custom agent profiles can live in `~/.copilot/agents/` or a project's `.github/agents/`. Preview setup adds no agent profiles. [Skill locations](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/concepts/customizations/agent-skills.md#finding-and-storing-skills) · [Custom agents for the CLI](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/how-tos/copilot-cli/customize-copilot/create-custom-agents-for-cli.md)
+
+To inspect the registration after distributing the updated `orchestrate-harnesses` skill, run this in a local terminal.
+
+```sh
+node ~/.agents/skills/orchestrate-harnesses/scripts/policy-hook.mjs --host copilot --print-config
+```
+
+This prints a version 1 hook file with absolute local Node and script paths. To opt in, save it as a new file named `agent-workbench.json` under `~/.copilot/hooks/` (or `$COPILOT_HOME/hooks/` when set) and start a new local CLI session. Leave existing files in place. Remove this file and restart the CLI to opt out. GitHub also loads repository `.github/hooks/*.json` in cloud jobs, so keep this machine-specific registration in the local user directory. [Hook configuration locations and executable hooks](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/reference/hooks-reference.md#hooks-locations)
+
+GitHub documents command failures as denials and timeouts as a return to the normal permission flow. The hook is a policy check on recognized commands. Reviewer routing requires live verification of the native sandbox. The default sandbox makes the working directory writable and permits bypass prompts. Built-in edits check the filesystem policy in software, and remote MCP actions run outside the local filesystem sandbox. [Hook failure behavior](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/reference/hooks-reference.md#exit-codes-for-command-hooks) · [Local sandbox filesystem policy](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/concepts/security-governance-and-network-settings/understanding-local-sandboxing.md) · [Sandbox bypass and managed settings](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/reference/copilot-cli-reference/cli-config-dir-reference.md#configuration-file-settings)
+
+No live Copilot CLI testing has been performed. The planned live-test date is Jan 2, 2027. [Copilot CLI v1.0.123 release](https://github.com/github/copilot-cli/releases/tag/v1.0.123) · [Using local sandboxing](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/how-tos/cloud-and-local-sandboxes/using-local-sandboxing.md)
 
 ## Install and update
 

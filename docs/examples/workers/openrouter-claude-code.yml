@@ -1,0 +1,21 @@
+version: 2
+# Configure Claude Code's OpenRouter endpoint and credentials in its environment.
+# AWB stores Worker routing here; it does not configure the provider endpoint.
+tiers:
+  haiku: null
+  haiku-review: null
+  sonnet: null
+  sonnet-review: null
+  opus: null
+  # Match the Claude Code launch setting CLAUDE_CODE_MAX_OUTPUT_TOKENS=4096.
+  fast: {harness: claude, model: deepseek/deepseek-v4.1-flash-1017}
+  standard: {harness: claude, model: deepseek/deepseek-v4.1-flash-1017}
+ladder:
+  - {level: L1, tiers: [fast]}
+  - {level: L2, tiers: [standard], start_for: [spike, research, architecture]}
+profiles:
+  codex:
+    ladder:
+      - {level: L1, tiers: [fast]}
+      - {level: L2, tiers: [standard], start_for: [spike, research, architecture]}
+profile: null
