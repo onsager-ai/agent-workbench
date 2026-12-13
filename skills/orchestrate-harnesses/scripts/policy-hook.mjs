@@ -500,13 +500,15 @@ const WORDCHARS = new Set(
   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" +
   "ßàáâãäåæçèéêëìíîïðñòóôõöøùúûüýþÿÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞ" + "~-./*?=");
 
-function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirects, nativeWindows = false) {
+function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirects, nativeWindows = false, heredocs) {
   const punctuation = redirects ? PUNCTUATION + "<>" : PUNCTUATION;
   const wordChar = (char) => WORDCHARS.has(char) || (nativeWindows && (char === "\\" || char === ":"));
   const chars = Array.from(text);
   const pushback = [];
   let position = 0;
   const tokens = [];
+  const pendingHeredocs = [];
+  let heredocOperator;
   const read = () => (pushback.length ? pushback.pop() : position < chars.length ? chars[position++] : "");
   const skipLine = () => {
     let character;
@@ -564,6 +566,7 @@ function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirect
           token = next;
           state = "c";
           operator = true;
+          if (heredocs && next === "\n") break;
         } else if (next === "'" || next === '"') {
           state = next;
         } else if (whitespaceSplit) {
@@ -605,7 +608,12 @@ function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirect
           state = " ";
           if (token || quoted) break;
         } else if (state === "c") {
-          if (punctuation.includes(next)) token += next;
+          if (heredocs && token === "<<" && next === "-") {
+            token += next;
+            break;
+          }
+          if (punctuation.includes(next) && (!heredocs ||
+              (token[0] === "<" ? next === "<" : !token.includes("\n") && next !== "\n" && next !== "<"))) token += next;
           else {
             pushback.push(next);
             break;
@@ -626,8 +634,52 @@ function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirect
     }
     if (eof && !token && !quoted) return tokens;
     tokens.push(withMetadata ? { token, operator, quoted, leadingTilde, escaped, substitutionRedirect } : token);
+    if (heredocs) {
+      if (heredocOperator && !operator) pendingHeredocs.push({ delimiter: token, stripTabs: heredocOperator === "<<-", quoted: quoted || escaped });
+      heredocOperator = operator && (token === "<<" || token === "<<-") ? token : undefined;
+      if (operator && token === "\n" && pendingHeredocs.length) {
+        const headerEnd = position - pushback.length - 1;
+        position = headerEnd + 1;
+        pushback.length = 0;
+        for (const { delimiter, stripTabs, quoted } of pendingHeredocs.splice(0)) {
+          const start = position;
+          while (position < chars.length) {
+            const lineEnd = chars.indexOf("\n", position);
+            const end = lineEnd === -1 ? chars.length : lineEnd;
+            const line = chars.slice(position, end).join("");
+            const bodyEnd = position;
+            position = lineEnd === -1 ? end : end + 1;
+            if ((stripTabs ? line.replace(/^\t+/, "") : line) !== delimiter) continue;
+            const body = chars.slice(start, bodyEnd).join("").replace(/\n$/, "");
+            heredocs.push({ headerEnd, start, end: position, body, delimiter, literal: quoted || !/[$`]/.test(body) });
+            break;
+          }
+        }
+      }
+    }
     if (eof) return tokens;
   }
+}
+
+function shellSource(command, nativeWindows) {
+  if (nativeWindows || !command.includes("<<")) return { source: command, heredocs: [] };
+  const heredocs = [];
+  try {
+    shlex(command, true, true, true, false, heredocs);
+  } catch {
+    // A later parse error does not make an already delimited literal body executable.
+  }
+  if (!heredocs.length) return { source: command, heredocs };
+  const chars = Array.from(command);
+  const source = [];
+  let start = 0;
+  for (const doc of heredocs) {
+    if (!doc.literal) continue;
+    source.push(chars.slice(start, doc.start).join(""));
+    start = doc.end;
+  }
+  source.push(chars.slice(start).join(""));
+  return { source: source.join(""), heredocs, chars };
 }
 
 const punctuationOnly = (token) => [...token].every((char) => PUNCTUATION.includes(char));
@@ -636,12 +688,23 @@ const shellWords = (pattern) => new RegExp(`(?:^|${SHELL_WORD_SEPARATOR})${patte
 const SLEEP_WORD = shellWords("sleep(?:\\.exe)?");
 const GH_WORD = shellWords("gh(?:\\.exe)?");
 const executableName = (word) => path.win32.basename(word ?? "").toLowerCase().replace(/\.exe$/, "");
+const ENV_UNSET = new Set(["-u", "--unset"]);
+const changesEnvironment = (word) => ["-i", "--ignore-environment", "-"].includes(word) ||
+  ENV_UNSET.has(word) || word?.startsWith("--unset=");
 
 function commandWords(words) {
   let start = 0;
   while (start < words.length) {
     const word = words[start];
-    if (ASSIGNMENT.test(word) || word === "env" || word === "command") start++;
+    if (word === "env") {
+      start++;
+      while (changesEnvironment(words[start])) start += ENV_UNSET.has(words[start]) ? 2 : 1;
+      if (words[start] === "--") start++;
+    } else if (ASSIGNMENT.test(word) || word === "command" || word === "exec") {
+      start++;
+      if (word === "command" && words[start] === "-p") start++;
+      if (words[start] === "--") start++;
+    }
     else if (word === "timeout" && /^\d+(?:\.\d+)?[smhd]?$/.test(words[start + 1])) start += 2;
     else break;
   }
@@ -693,34 +756,38 @@ function pollsGithub(command, nativeWindows) {
   return null;
 }
 
-function shellCommands(command, nativeWindows = false) {
+function shellStatements(command, nativeWindows = false) {
   if (typeof command !== "string") throw new TypeError("command must be a string");
   const tokens = shlex(command, true, false, true, nativeWindows).flatMap((word) => word.operator
-    ? word.token.match(/&&|\|\||./gs).map((token) => ({ token, operator: true }))
+    ? word.token.match(/&&|\|[|&]|./gs).map((token) => ({ token, operator: true }))
     : [word]);
   const controlWords = new Set(["if", "then", "elif", "else", "fi", "while", "until", "do", "done", "!"]);
   const commands = [];
   let current = [];
-  let cdPrefix = null;
+  let controlled = false;
+  let before;
   for (const { token, operator, quoted, escaped } of tokens) {
     // Reserved words only have shell meaning in command position and when unquoted.
-    if (!current.length && !quoted && !escaped && controlWords.has(token)) continue;
+    if (!current.length && !quoted && !escaped && controlWords.has(token)) {
+      if (["if", "while", "until"].includes(token)) controlled = true;
+      else if (["fi", "done"].includes(token)) controlled = false;
+      continue;
+    }
     if (operator) {
-      if ((token === "&&" || token === "||") && current.length === 2 && current[0] === "cd") {
-        if (cdPrefix) commands.push(cdPrefix.slice(0, -1));
-        cdPrefix = [...current, token];
-        current = [];
-        continue;
-      }
       if (current.length) {
-        commands.push([...(cdPrefix || []), ...current]);
-        cdPrefix = null;
+        commands.push({ words: current, before, after: token, controlled });
         current = [];
       }
+      if (token === "(" || token === ")") commands.push({ words: [], after: token });
+      if (token !== "\n" || !["&&", "||", "|", "|&"].includes(before)) before = token;
     } else current.push(token);
   }
-  if (current.length) commands.push([...(cdPrefix || []), ...current]);
+  if (current.length) commands.push({ words: current, before, controlled });
   return commands;
+}
+
+function shellCommands(command, nativeWindows = false) {
+  return shellStatements(command, nativeWindows).filter(({ words }) => words.length).map(({ words }) => words);
 }
 
 // Global Git path options are relative to the directory selected by -C.
@@ -765,8 +832,59 @@ function cdMaySearchPath(directory, cdpath) {
   return Boolean(cdpath && directory && !path.isAbsolute(directory) && !/^\.{1,2}(?:\/|$)/.test(directory));
 }
 
-function gitCwdAfterCd(cwd, directory, cdpath) {
-  return cdMaySearchPath(directory, cdpath) ? null : resolveGitContext(cwd, expandHome(directory));
+function directoryAfterCd(cwd, directory, cdpath, physical) {
+  const expanded = expandHome(directory);
+  if (!expanded || /^[-~]/.test(expanded) || SHELL_EXPANSION.test(expanded) || cdMaySearchPath(directory, cdpath)) return null;
+  const target = resolveGitContext(cwd, expanded);
+  if (!target) return null;
+  try {
+    const resolved = physical ? fs.realpathSync.native(target) : path.resolve(target);
+    return fs.statSync(resolved, { throwIfNoEntry: false })?.isDirectory() ? resolved : null;
+  } catch {
+    return null;
+  }
+}
+
+function* shellLocations(command, nativeWindows, cwd, cdpath = !nativeWindows && Boolean(process.env.CDPATH),
+  resolveDirectory = directoryAfterCd) {
+  const subshells = [];
+  let conditionalCd = false;
+  let previousCdSucceeded = false;
+  for (const { words, before, after, controlled } of shellStatements(command, nativeWindows)) {
+    if (conditionalCd && before !== "&&") {
+      cwd = null;
+      conditionalCd = false;
+    }
+    if (!words.length) {
+      if (after === "(") subshells.push({ cwd, cdpath, conditionalCd });
+      else if (subshells.length) ({ cwd, cdpath, conditionalCd } = subshells.pop());
+      previousCdSucceeded = false;
+      continue;
+    }
+    const statement = commandWords(words);
+    const assignments = words.slice(0, words.length - statement.length);
+    const [program, ...args] = statement;
+    const settings = program === "export" ? args : assignments;
+    const cdOverride = !nativeWindows ? settings.find((word) => word.startsWith("CDPATH=")) : undefined;
+    const effectiveCdpath = cdOverride === undefined ? cdpath : cdOverride !== "CDPATH=";
+    yield { statement, assignments, cwd, cdpath: effectiveCdpath, settings };
+    if (program === "export" || !program) cdpath = effectiveCdpath;
+    const name = nativeWindows ? executableName(program) : program;
+    if (["cd", "chdir", "set-location"].includes(name)) {
+      const option = args[0];
+      const operands = ["--", "-L", "-P", "-LiteralPath", "-Path"].includes(option) ? args.slice(1) : args;
+      // A fallback, conditional body, or pipeline need not leave the shell in its cd target.
+      const target = controlled || ["||", "|", "|&"].includes(before) ||
+        ["||", "|", "|&", "&"].includes(after) || operands.length !== 1
+        ? null : resolveDirectory(cwd, operands[0], effectiveCdpath, option === "-P");
+      conditionalCd ||= before === "&&" && !previousCdSucceeded && cwd !== target;
+      previousCdSucceeded = target !== null;
+      cwd = target;
+    } else {
+      previousCdSucceeded = false;
+      if (["pushd", "popd", "push-location", "pop-location", "eval"].includes(name)) cwd = null;
+    }
+  }
 }
 
 function readGitHead(gitDir) {
@@ -801,6 +919,26 @@ function branchFromHead(directory, gitDir) {
 const GIT_CONTEXT_ENV = /^(?:HOME|USERPROFILE|XDG_CONFIG_HOME|GIT_(?:DIR|WORK_TREE|COMMON_DIR|NAMESPACE|CEILING_DIRECTORIES|DISCOVERY_ACROSS_FILESYSTEM|CONFIG_(?:SYSTEM|GLOBAL|NOSYSTEM|COUNT|PARAMETERS|KEY_\d+|VALUE_\d+)))$/;
 const SHELL_EXPANSION = /[$`*?[{}]/;
 
+function windowsGitExecutable(directory) {
+  // Windows may look in the hook's current directory before PATH for a bare executable.
+  // Resolve only native Git from absolute entries in the hook's inherited PATH.
+  const canonical = (value) => {
+    try { return fs.realpathSync.native(value).toLowerCase(); }
+    catch { return path.resolve(value).toLowerCase(); }
+  };
+  const excluded = [process.cwd(), directory].map(canonical);
+  for (const entry of (process.env.PATH ?? "").split(path.delimiter)) {
+    const parent = entry.replace(/^"(.*)"$/, "$1");
+    if (!path.isAbsolute(parent) || path.parse(parent).root.length === 1 || excluded.includes(canonical(parent))) continue;
+    const candidate = path.join(parent, "git.exe");
+    try {
+      if (fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;
+    } catch {
+      // Continue through PATH if this entry is inaccessible.
+    }
+  }
+}
+
 function localGit(directory, gitDir, options, assignments) {
   const env = { ...process.env, GIT_NO_LAZY_FETCH: "1" };
   // Git push ignores GIT_CONFIG, which overrides the file read by git config.
@@ -819,9 +957,11 @@ function localGit(directory, gitDir, options, assignments) {
   }
   if ([directory, gitDir, ...options].some((item) => item !== undefined && SHELL_EXPANSION.test(item))) return null;
   if (gitDir !== undefined) options = [...options, `--git-dir=${gitDir}`];
+  const executable = windows ? windowsGitExecutable(directory) : "git";
   // Only built-in metadata reads use this context. Git never opens a push transport here.
-  const read = (...args) => spawnSync("git", ["-C", directory, ...options, ...args],
-    { env, encoding: "utf8", timeout: 2000, shell: false });
+  const read = (...args) => executable
+    ? spawnSync(executable, ["-C", directory, ...options, ...args], { env, encoding: "utf8", timeout: 2000, shell: false })
+    : { error: { code: "ENOENT" } };
   return { read, gitDir: gitDir ?? env.GIT_DIR };
 }
 
@@ -921,7 +1061,7 @@ function unmappedPushViolation(name, matched, current) {
 
 function gitPushConfig(git) {
   const result = git.read("config", "--null", "--includes", "--get-regexp",
-    "^(branch\\..*\\.(remote|pushremote|merge)|remote\\..*|push\\.(default|autosetupremote))$");
+    "^(branch\\..*\\.(remote|pushremote|merge)|remote\\..*|push\\.(default|autosetupremote)|includeif\\.onbranch:.*\\.path)$");
   if (result.error || ![0, 1].includes(result.status)) return null;
   const config = new Map();
   for (const entry of result.stdout.split("\0").filter(Boolean)) {
@@ -947,7 +1087,7 @@ function unresolvedLegacyRemote(git, remote) {
   }
 }
 
-function protectedPush(args, git, branch) {
+function protectedPush(args, git, branch, refsChanged) {
   const operands = [];
   let repoOption;
   let options = true;
@@ -1000,7 +1140,11 @@ function protectedPush(args, git, branch) {
   const values = (key) => config.get(key) ?? [];
   const value = (key) => values(key).at(-1);
   const current = branch();
-  if (current === null) return unresolvedPush;
+  // A repository with a changed HEAD can still push to an explicit destination
+  // if selecting the remote and its configuration does not depend on that HEAD.
+  const explicitDestinations = !sourceOnly.length && (refs.length || tags);
+  if (current === null && !(refsChanged && repository && explicitDestinations &&
+      ![...config.keys()].some((key) => key.startsWith("includeif.onbranch:")))) return unresolvedPush;
   const branchKey = (ref) => "branch." + ref.replace(/^refs\/heads\//, "");
   const remotes = new Set([...config.keys()].flatMap((key) => /^remote\.(.+)\.[^.]+$/.exec(key)?.[1] ?? []));
   const remote = repository ?? value(branchKey(current) + ".pushremote") ?? value("remote.pushdefault") ??
@@ -1010,7 +1154,7 @@ function protectedPush(args, git, branch) {
       unresolvedLegacyRemote(git, remote)) return unresolvedPush;
   const mirror = value(remoteKey + ".mirror");
   if (mirror !== undefined && !/^(?:false|no|off|0)$/i.test(mirror)) return forcePush;
-  if (!sourceOnly.length && (refs.length || tags)) return;
+  if (explicitDestinations) return;
 
   const mappings = values(remoteKey + ".push");
   const mode = value("push.default") ?? "simple";
@@ -1061,26 +1205,45 @@ function protectedPush(args, git, branch) {
   }
 }
 
-function protectedBranchGit(command, cwd, nativeWindows, observe, cdpath = !nativeWindows && Boolean(process.env.CDPATH)) {
+function gitMetadataChange(operation, args, resetsBranch) {
+  if (operation === "config") {
+    const reading = args.some((arg) => /^--(?:get(?:-all|-regexp|-urlmatch)?|list)$/.test(arg) || arg === "-l") ||
+      ["get", "list"].includes(args[0]);
+    return reading ? undefined : "config";
+  }
+  if (operation === "remote" && ["add", "remove", "rm", "rename", "set-url", "set-branches"].includes(args[0])) return "config";
+  if (["init", "clone"].includes(operation)) return "config";
+  if (resetsBranch || ["switch", "rebase", "am", "update-ref"].includes(operation) ||
+      (operation === "checkout" && (args.indexOf("--") === -1 || args.at(-1) === "--")) ||
+      (operation === "worktree" && ["add", "move", "remove", "repair"].includes(args[0])) ||
+      (operation === "branch" && args.some((arg) => /^(?:-[mM]|--move)$/.test(arg))) ||
+      (operation === "symbolic-ref" && (args.includes("-d") || args.includes("--delete") || args.includes("HEAD") &&
+        args.some((arg) => arg.startsWith("refs/"))))) return "refs";
+}
+
+function gitRepository(git) {
+  const result = git?.read("rev-parse", "--path-format=absolute", "--git-common-dir");
+  if (result?.status !== 0 || !result.stdout.trim()) return null;
+  try {
+    return fs.realpathSync.native(result.stdout.trimEnd());
+  } catch {
+    return null;
+  }
+}
+
+function protectedBranchGit(command, cwd, nativeWindows, observe, cdpath, changed = new Map(), gitEnvChanged = false) {
   let violation;
   try {
-    for (const words of shellCommands(command, nativeWindows)) {
-      const afterCd = afterCdPrefix(words);
-      const statement = commandWords(afterCd);
-      const [program, dir] = statement;
-      const assignments = afterCd.slice(0, afterCd.length - statement.length);
-      const cdTarget = afterCd === words ? cwd : gitCwdAfterCd(cwd, words[1], cdpath);
-      const here = afterCd !== words && words[2] === "||" ? cwd : cdTarget;
-      // Later commands can run after a cd chosen by CDPATH or after that cd fails.
-      if (cdTarget === null) cwd = null;
-      const shellSettings = program === "export" ? statement.slice(1) : assignments;
-      const setsCdpath = !nativeWindows && shellSettings.some((word) => word.startsWith("CDPATH=") && word !== "CDPATH=");
-      if (program === "export" || !program) cdpath ||= setsCdpath;
-      if (program === "cd" && dir && cwd !== null) cwd = gitCwdAfterCd(here, dir, cdpath || setsCdpath);
+    for (const { statement, assignments, cwd: here, cdpath: effectiveCdpath, settings } of shellLocations(command, nativeWindows, cwd, cdpath)) {
+      const [program, ...operands] = statement;
+      if (!program || program === "export" || program === "unset") {
+        const variables = program === "unset" ? operands : settings;
+        gitEnvChanged ||= variables.some((word) => GIT_CONTEXT_ENV.test(word.split("=", 1)[0]));
+      }
       const body = literalShellBody(statement);
       if (body) {
         try {
-          const nested = protectedBranchGit(body, here, false, observe, cdpath || setsCdpath);
+          const nested = protectedBranchGit(shellSource(body, false).source, here, false, observe, effectiveCdpath, changed, gitEnvChanged);
           violation ??= nested;
         } catch {
           observe(RULE.policyError, "monitored", "Could not evaluate part of the AWB policy.");
@@ -1089,17 +1252,29 @@ function protectedBranchGit(command, cwd, nativeWindows, observe, cdpath = !nati
       const [argv, gitCwd, explicitGitDir, options] = gitCommand(statement);
       if (!argv?.length) continue;
       const [operation, ...args] = argv;
+      const separator = args.indexOf("--");
+      const resetsBranch = operation === "reset" && (separator === -1 || separator === args.length - 1);
+      const writingLocal = ["commit", "merge", "rebase", "cherry-pick", "revert", "am"].includes(operation);
+      const change = gitMetadataChange(operation, args, resetsBranch);
+      const changesSharedConfig = operation === "config" &&
+        args.some((arg) => /^(?:--(?:global|system|file)(?:=|$)|-f)/.test(arg));
       const directory = resolveGitContext(here, gitCwd);
       const gitDir = explicitGitDir === undefined ? undefined : expandHome(explicitGitDir);
-      const git = directory === null ? null : localGit(directory, gitDir, options, assignments);
-      const branch = () => currentBranch(directory, git);
+      const envChanges = assignments.includes("env") && assignments.some(changesEnvironment);
+      const needsMetadata = change || writingLocal || operation === "push";
+      const git = !needsMetadata || directory === null || gitEnvChanged || envChanges
+        ? null : localGit(directory, gitDir, options, assignments);
+      const repository = !changesSharedConfig && (change || (needsMetadata && changed.size)) ? gitRepository(git) : null;
+      const configChanged = repository === null ? changed.size > 0
+        : changed.get(repository) === "config" || changed.has(null);
+      const refsChanged = !configChanged && changed.has(repository);
+      const branch = () => configChanged || refsChanged ? null : currentBranch(directory, git);
+      if (change && changed.get(repository) !== "config") changed.set(repository, change);
       if (operation === "push") {
-        const push = protectedPush(args, git, branch);
+        const push = protectedPush(args, configChanged ? null : git, branch, refsChanged);
         violation ??= push;
         continue;
       }
-      const separator = args.indexOf("--");
-      const resetsBranch = operation === "reset" && (separator === -1 || separator === args.length - 1);
       const resetBranch = resetsBranch && !args.includes("--hard") ? branch() : undefined;
       if ((resetsBranch && (args.includes("--hard") || resetBranch === null || protectedRef(resetBranch))) ||
           (["checkout", "switch"].includes(operation) && args.some((arg, index) =>
@@ -1111,9 +1286,8 @@ function protectedBranchGit(command, cwd, nativeWindows, observe, cdpath = !nati
       }
       const switching = ["checkout", "switch"].includes(operation) && !args.some((arg) => ["-b", "-c", "--create", "--"].includes(arg));
       const worktree = operation === "worktree" && args[0] === "add" && !args.includes("-b");
-      const writingLocal = ["commit", "merge", "rebase", "cherry-pick", "revert", "am"].includes(operation);
-      if (writingLocal && directory === null) {
-        observe(RULE.policyError, "monitored", "Could not determine Git's working directory after cd. Use git -C with an absolute path.");
+      if (writingLocal && (directory === null || gitEnvChanged || envChanges || configChanged || refsChanged)) {
+        observe(RULE.policyError, "monitored", "Could not determine Git's repository or branch after an earlier shell command.");
       }
       if ((switching && protectedRef(args.at(-1))) || (worktree && protectedRef(args.at(-1))) ||
           (writingLocal && protectedRef(branch()))) {
@@ -1487,10 +1661,6 @@ function literalShellBody(words) {
   return flag === -1 ? undefined : args[flag + 1];
 }
 
-function afterCdPrefix(words) {
-  return words[0] === "cd" && ["&&", "||"].includes(words[2]) ? words.slice(3) : words;
-}
-
 const CODEX_EXEC_EXPLICIT_MODEL = "Set an explicit Worker model with standalone codex exec -m <model> before the brief.";
 const CODEX_VALUE_FLAGS = new Set(["-c", "--config", "-s", "--sandbox", "-p", "--profile", "-o",
   "--output-last-message", "--add-dir", "--enable", "--disable", "-a", "--ask-for-approval"]);
@@ -1578,17 +1748,22 @@ function readCodexExec(tokens) {
   const words = tokens.map(({ token }) => token);
   const cdPrefix = words[0] === "cd" && tokens[2]?.operator;
   const offset = cdPrefix ? 3 : 0;
-  const [program, ...args] = withoutTimeout(commandWords(words.slice(offset)));
+  const [program, ...args] = commandWords(withoutTimeout(commandWords(words.slice(offset))));
   const isExec = (word) => word === "exec" || word === "e";
   if (!isCodexProgram(program)) {
-    if (executableName(program) === "timeout" && args.some(isCodexProgram) &&
-        args.some(isExec)) return { uncertain: true };
+    if (executableName(program) === "timeout" && args.some(isCodexProgram)) {
+      return { uncertain: true, dispatch: args.some(isExec) };
+    }
     return undefined;
   }
   const root = codexFlags(args);
+  const operators = tokens.slice(offset).some(({ operator }) => operator);
+  const info = (flags, subcommands) => flags.info || flags.rest[0] === "help" ||
+    (subcommands.has(flags.rest[0]) && codexFlags(flags.rest.slice(1)).info);
   if (!isExec(root.rest[0])) {
-    return (root.uncertain || root.unsafeSandbox) && args.some(isExec)
-      ? { uncertain: true, unsafeSandbox: root.unsafeSandbox } : undefined;
+    const dispatch = (root.uncertain || root.unsafeSandbox) && args.some(isExec);
+    return { dispatch, info: info(root, CODEX_INFO_SUBCOMMANDS), shellCwd: cdPrefix ? words[1] : undefined,
+      uncertain: operators || dispatch, unsafeSandbox: root.unsafeSandbox };
   }
   const child = codexFlags(root.rest.slice(1));
   const prompt = child.rest[0] === "--" ? child.rest.slice(1) : child.rest;
@@ -1601,65 +1776,51 @@ function readCodexExec(tokens) {
   const sandbox = child.sandbox ?? root.sandbox;
   const sandboxConflict = root.sandboxConflict || child.sandboxConflict ||
     (root.sandbox !== undefined && child.sandbox !== undefined && root.sandbox !== child.sandbox);
-  return { model: child.model ?? root.model ?? child.configModel ?? root.configModel, brief: prompt[0], cliCwd: child.cwd ?? root.cwd,
-    shellCwd: cdPrefix ? words[1] : undefined, info: root.info || child.info,
+  return { dispatch: true, model: child.model ?? root.model ?? child.configModel ?? root.configModel, brief: prompt[0], cliCwd: child.cwd ?? root.cwd,
+    shellCwd: cdPrefix ? words[1] : undefined, info: root.info || info(child, CODEX_EXEC_SUBCOMMANDS),
     sandbox, effort: child.effort ?? root.effort,
     unsafeSandbox: root.unsafeSandbox || child.unsafeSandbox || sandboxConflict,
     clean: direct && args[0] === "exec" && mcpFeaturesDisabled && child.clean && (!cdPrefix || !words[1].startsWith("-")),
     uncertain: root.uncertain || child.uncertain || prompt.length > 1 ||
-      (cdPrefix && words[2] !== "&&") || tokens.slice(offset).some(({ operator }) => operator) };
+      (cdPrefix && words[2] !== "&&") || operators };
 }
+
+const CODEX_INFO_SUBCOMMANDS = new Set(["review", "resume", "fork", "mcp", "mcp-server", "app-server", "sandbox", "features", "login", "logout", "completion", "apply"]);
 
 function isCodexProgram(word) {
-  return executableName(word) === "codex";
+  return executableName(word).replace(/\.cmd$/, "") === "codex";
 }
 
-function readCodexExecCommand(command, nativeWindows) {
+function readCodexExecCommand({ source: command, heredocs, chars }, nativeWindows) {
   let source = command.replace(/^[ \t\r\n]+/, "").replace(nativeWindows ? /(?:\r?\n)+$/ : /\n+(?![\s\S])/, "");
   if (nativeWindows) source = source.replace(/^&[ \t]*/, "");
-  const [header, ...body] = source.split(nativeWindows ? /\r?\n/ : "\n");
-  let call;
-  try {
-    const tokens = shlex(header, true, true, true, nativeWindows);
-    const redirect = tokens.findIndex(({ operator, token }) => operator && token === "<<");
-    if (redirect !== -1) {
-      call = readCodexExec(tokens.slice(0, redirect));
-      const delimiterToken = tokens[redirect + 1];
-      const delimiter = delimiterToken?.token;
-      const end = body.indexOf(delimiter);
-      const literalBody = tokens.length === redirect + 2 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(delimiter ?? "") &&
-        end !== -1 && (delimiterToken.quoted || delimiterToken.escaped || body.slice(0, end).every((line) => !/[$`]/.test(line)));
-      const standalone = end === body.length - 1;
-      if (!call) {
-        // A standalone non-Codex heredoc can quote example commands as data.
-        return literalBody && standalone && tokens.slice(0, redirect).every(({ operator }) => !operator) ? null : undefined;
+  const [doc] = heredocs;
+  if (doc) {
+    const header = chars.slice(0, doc.headerEnd).join("").trimStart();
+    try {
+      const tokens = shlex(header, true, true, true, nativeWindows);
+      const redirect = tokens.findIndex(({ operator, token }) => operator && token === "<<");
+      const call = redirect !== -1 && readCodexExec(tokens.slice(0, redirect));
+      if (call && !call.uncertain && tokens.length === redirect + 2) {
+        const compound = chars.slice(doc.end).join("").trim() !== "" || heredocs.length !== 1;
+        const quoted = /<<[ \t]*'([A-Za-z_][A-Za-z0-9_]*)'[ \t]*$/.exec(header);
+        if (doc.literal && call.brief === "-") call.brief = doc.body;
+        return { ...call, compound, uncertain: !doc.literal,
+          clean: call.clean && doc.literal && !compound && quoted?.[1] === doc.delimiter &&
+            CODEX_LITERAL_SHELL.test(header.slice(0, quoted.index)) };
       }
-      if (!literalBody) return { ...call, uncertain: true };
-      const quoted = /<<[ \t]*'([A-Za-z_][A-Za-z0-9_]*)'[ \t]*(?![\s\S])/.exec(header);
-      if (quoted?.[1] === delimiter && call.brief === "-") {
-        call.brief = body.slice(0, end).join("\n");
-        call.clean &&= CODEX_LITERAL_SHELL.test(header.slice(0, quoted.index));
-        if (call.clean && !call.unsafeSandbox && !call.uncertain && call.sandbox === "read-only" && call.brief.trim() &&
-            (!nativeWindows || standalone)) {
-          call.shellHeader = header;
-          call.shellSuffix = body.slice(end + 1).join("\n");
-        }
-      } else call.clean = false;
-      if (!standalone && !call.shellHeader) return { ...call, uncertain: true };
-      call.clean &&= standalone;
-      return call;
+    } catch {
+      // The individual shell statements still get checked below.
     }
-  } catch {
-    // A positional brief can span lines. The standalone lexer below handles it.
   }
   try {
-    call = readCodexExec(shlex(source, true, true, true, nativeWindows));
+    const call = readCodexExec(shlex(source, true, true, true, nativeWindows));
     if (call?.clean) call.clean = CODEX_LITERAL_SHELL.test(source) && call.brief !== "-" && !CODEX_EXEC_SUBCOMMANDS.has(call.brief);
     return call;
   } catch {
     // The executable and subcommand can still be clear before a malformed brief.
     return /^(?:cd [^\n;&|]+ && )?(?:timeout [^\n;&|]+ )?(?:[^\s;&|]+\/)?codex\b[^\n;&|]*\b(?:exec|e)\b/.test(source)
-      ? { uncertain: true } : undefined;
+      ? { uncertain: true, dispatch: true } : undefined;
   }
 }
 
@@ -1667,50 +1828,32 @@ function codexDirectory(cwd, directory) {
   return directory && directory !== "-" && !/[$~*?[`]/.test(directory) ? path.resolve(cwd, directory) : cwd;
 }
 
-function readCodexExecCalls(command, nativeWindows, cwd, gitCwd = cwd) {
-  const leadingCall = readCodexExecCommand(command, nativeWindows);
-  if (leadingCall === null) return { calls: [] };
-  if (leadingCall && !leadingCall.uncertain) {
-    const { shellHeader, shellSuffix, shellCwd: cd, ...call } = leadingCall;
-    call.shellCwd = (shellHeader || call.clean) && cd ? path.resolve(cwd, cd) : codexDirectory(cwd, cd);
-    const cdpath = !nativeWindows && process.env.CDPATH;
-    const searchesCdpath = cdMaySearchPath(cd, cdpath);
-    if (searchesCdpath) call.clean = false;
-    if (shellHeader) {
-      // Keep the text after the actual delimiter in the shell and dispatch checks.
-      const header = { command: shellHeader, cwd, gitCwd };
-      if (!shellSuffix) return { calls: [call], shellChecks: [header] };
-      const tailGitCwd = searchesCdpath || gitCwd === null ? null : resolveGitContext(gitCwd, cd);
-      const tail = readCodexExecCalls(shellSuffix, nativeWindows, call.shellCwd, tailGitCwd);
-      return { calls: [call, ...tail.calls],
-        shellChecks: [header, ...(tail.shellChecks ?? [{ command: shellSuffix, cwd: call.shellCwd, gitCwd: tailGitCwd }])] };
-    }
-    return { calls: [call] };
-  }
-  let commands;
-  try {
-    commands = shellCommands(command, nativeWindows);
-  } catch {
-    return { calls: leadingCall ? [leadingCall] : [] };
+function readCodexExecCalls(shell, nativeWindows, cwd) {
+  const leadingCall = readCodexExecCommand(shell, nativeWindows);
+  if (leadingCall && !leadingCall.uncertain && !leadingCall.compound) {
+    const cd = leadingCall.shellCwd;
+    const here = cd ? directoryAfterCd(cwd, cd, !nativeWindows && Boolean(process.env.CDPATH)) : cwd;
+    return [{ ...leadingCall, standalone: true, shellCwd: here ?? cwd, clean: leadingCall.clean && here !== null }];
   }
   const calls = [];
-  for (const words of commands) {
-    const statement = afterCdPrefix(words);
-    const here = statement === words ? cwd : codexDirectory(cwd, words[1]);
-    if (statement[0] === "cd" && statement.length === 2) cwd = codexDirectory(here, statement[1]);
-    const body = literalShellBody(statement);
-    if (body !== undefined) {
-      calls.push(...readCodexExecCalls(body, false, here).calls.map((call) => ({ ...call, clean: false })));
-      continue;
+  try {
+    for (const { statement, cwd: here } of shellLocations(shell.source, nativeWindows, cwd)) {
+      const body = literalShellBody(statement);
+      if (body !== undefined) {
+        calls.push(...readCodexExecCalls(shellSource(body, false), false, here ?? cwd).map((call) => ({ ...call, clean: false })));
+        continue;
+      }
+      const call = readCodexExec(statement.map((token) => ({ token })));
+      if (call) calls.push({ ...(leadingCall?.compound && !calls.length ? leadingCall : call), shellCwd: here ?? cwd, clean: false });
     }
-    const call = readCodexExec(statement.map((token) => ({ token })));
-    if (call) calls.push({ ...call, shellCwd: here, clean: false });
+  } catch {
+    // Keep a recognizable invocation even when its brief cannot be parsed.
   }
-  return { calls: calls.length ? calls : leadingCall ? [leadingCall] : [] };
+  return calls.length ? calls : leadingCall ? [{ ...leadingCall, shellCwd: cwd }] : [];
 }
 
 function codexExecDispatch(call, workers, event, observe) {
-  if (!call || call.info) return [];
+  if (!call.dispatch || call.info) return [];
   if (call.unsafeSandbox) return ["deny", "Codex exec sandbox policy denies unsafe sandbox or approval flags. " +
     "Use --sandbox read-only or workspace-write.", RULE.workerSandbox];
   if (call.uncertain) observe(RULE.inheritedModel, "monitored", CODEX_EXEC_EXPLICIT_MODEL);
@@ -1725,11 +1868,10 @@ function isAutomationShellCommand(command) {
   if (!command.includes("systemd-run")) return false;
   try {
     return shellCommands(command).some((words) => {
-      const statement = afterCdPrefix(words);
-      const [program] = commandWords(statement);
+      const [program] = commandWords(words);
       if (path.basename(program ?? "") === "systemd-run") return true;
-      const body = literalShellBody(statement);
-      return Boolean(body && isAutomationShellCommand(body));
+      const body = literalShellBody(words);
+      return Boolean(body && isAutomationShellCommand(shellSource(body, false).source));
     });
   } catch {
     return true;
@@ -1744,14 +1886,14 @@ function startsUnregisteredHostJob(command, nativeWindows) {
   }
 }
 
-function mentionsOneShotCall(command) {
+function mentionsOneShotCall(command, nativeWindows = false) {
   if (!ONE_SHOT_MENTION.test(command)) return false;
   try {
-    return shellCommands(command).some((words) => {
+    return shellCommands(command, nativeWindows).some((words) => {
       const launcher = words.findIndex((word) => ONE_SHOT_LAUNCHERS.has(path.basename(word)));
       if (launcher !== -1 && words.indexOf("run-once", launcher + 1) !== -1) return true;
-      const body = literalShellBody(afterCdPrefix(words));
-      return Boolean(body && mentionsOneShotCall(body));
+      const body = literalShellBody(words);
+      return Boolean(body && mentionsOneShotCall(shellSource(body, false).source));
     });
   } catch {
     return true;
@@ -2346,18 +2488,14 @@ function literalFileCopyDestination(args, cwd) {
 function shellWritesProtectedPath(command, cwd, isProtected, nativeWindows = false, exactCopy = false) {
   try {
     const directories = new Set([cwd]);
-    for (const words of shellCommands(command, nativeWindows)) {
-      const statement = afterCdPrefix(words);
-      const here = statement === words ? cwd : registeredPath(words[1], cwd);
+    const lexicalDirectory = (from, target) => registeredPath(target, from ?? cwd);
+    for (const { statement, cwd: current } of shellLocations(command, nativeWindows, cwd, false, lexicalDirectory)) {
+      const here = current ?? cwd;
       directories.add(here);
-      const [program, ...args] = commandWords(statement);
+      const [program, ...args] = statement;
       const name = executableName(program);
-      if (name === "cd" && args.length === 1) {
-        cwd = registeredPath(args[0], here);
-        directories.add(cwd);
-      }
       const body = literalShellBody(statement);
-      if (body && shellWritesProtectedPath(body, here, isProtected, false, exactCopy)) return true;
+      if (body && shellWritesProtectedPath(shellSource(body, false).source, here, isProtected, false, exactCopy)) return true;
       if (["cp", "install", "ln", "copy-item"].includes(name)) {
         const directoryFlag = args.findIndex((arg) => /^(?:-t|--target-directory)(?:=|$)/.test(arg));
         let destination = args.at(-1);
@@ -2521,8 +2659,8 @@ function mentionsShareTransfer(command, nativeWindows) {
         /^(?:(?:awb|agent-workbench)(?:\.cmd|@.+)?|(?:awb|workbench)\.mjs)$/.test(executableName(word)));
       if (launcher !== -1 && words.some((word, index) =>
         index > launcher && word === "share" && ["put", "get"].includes(words[index + 1]))) return true;
-      const body = literalShellBody(afterCdPrefix(words));
-      return Boolean(body && mentionsShareTransfer(body, nativeWindows));
+      const body = literalShellBody(words);
+      return Boolean(body && mentionsShareTransfer(shellSource(body, false).source, false));
     });
   } catch {
     return false;
@@ -2713,9 +2851,9 @@ function mutatingBash(command, allowMemoryRedirect = false, defaultShell = true)
     return true; // A parse failure cannot establish that the command is read-only.
   }
   for (const words of commands) {
-    const statement = commandWords(afterCdPrefix(words));
+    const statement = commandWords(words);
     const body = literalShellBody(statement);
-    if (body && mutatingBash(body, allowMemoryRedirect)) return true;
+    if (body && mutatingBash(shellSource(body, false).source, allowMemoryRedirect)) return true;
     const [argv] = gitCommand(statement);
     if (argv && MUTATING_GIT.has(argv[0])) return true;
     const [executable, operation, ...args] = statement;
@@ -2746,9 +2884,9 @@ function ostromConnectReason(command, nativeWindows = false) {
       : null;
   }
   for (const words of commands) {
-    const statement = commandWords(afterCdPrefix(words));
+    const statement = commandWords(words);
     const body = literalShellBody(statement);
-    const nested = body && ostromConnectReason(body);
+    const nested = body && ostromConnectReason(shellSource(body, false).source);
     if (nested) return nested;
     const program = path.win32.basename(statement[0] ?? "").toLowerCase().replace(/\.(?:cmd|exe)$/, "");
     if (program !== "ostrom") continue;
@@ -2790,10 +2928,15 @@ function someShellCommand(command, nativeWindows, match, onParseError) {
     return false;
   }
   return commands.some((words) => {
-    const statement = commandWords(afterCdPrefix(words));
+    const statement = commandWords(words);
     const body = literalShellBody(statement);
-    return match(statement) || (body && someShellCommand(body, false, match, onParseError));
+    return match(statement) || (body && someShellCommand(shellSource(body, false).source, false, match, onParseError));
   });
+}
+
+function observeGithubPolling(command, nativeWindows, observe) {
+  const polling = pollsGithub(command, nativeWindows);
+  if (polling) observe(RULE.polling, "monitored", polling);
 }
 
 function classifyBash(command, gitCwd, nativeWindows, observe) {
@@ -2806,8 +2949,7 @@ function classifyBash(command, gitCwd, nativeWindows, observe) {
     evaluationFailed = true;
   }
   try {
-    const polling = pollsGithub(command, nativeWindows);
-    if (polling) observe(RULE.polling, "monitored", polling);
+    observeGithubPolling(command, nativeWindows, observe);
     if (GITHUB_API_PREFIX.test(command) && !readOnlyGithubApi(command, nativeWindows)) {
       observe(RULE.githubApiShape, "default");
     }
@@ -3123,15 +3265,15 @@ async function main() {
     const githubDefaultShell = defaultShell && !conflictingCommands;
     const suppliedCwd = shellInput.workdir ?? shellInput.Cwd ?? event.cwd;
     const callCwd = typeof suppliedCwd === "string" ? suppliedCwd : process.cwd();
-    const parsedCommands = rawCommands.map((value) => readCodexExecCalls(value, nativeWindowsShell, callCwd));
-    const codexCalls = parsedCommands.flatMap(({ calls }) => calls);
+    const parsedCommands = rawCommands.map((value) => shellSource(value, nativeWindowsShell));
+    const codexInvocations = parsedCommands.flatMap((parsed) => readCodexExecCalls(parsed, nativeWindowsShell, callCwd));
+    const codexCalls = codexInvocations.filter((call) => call.dispatch && !call.info);
     const codexCall = codexCalls[0];
-    const codexReview = githubDefaultShell && codexCalls.length === 1 && codexCall.clean && !codexCall.unsafeSandbox &&
-      !codexCall.uncertain && !codexCall.info && codexCall.sandbox === "read-only" && codexCall.brief?.trim();
-    const checksByCommand = rawCommands.map((command, index) =>
-      (githubDefaultShell && parsedCommands[index].shellChecks) || [{ command, cwd: callCwd }]);
-    const commands = checksByCommand.map((checks) => checks.map(({ command }) => command).join("\n"));
-    const shellChecks = checksByCommand.flat();
+    const codexReview = githubDefaultShell && codexInvocations.length === 1 && codexCall?.clean && !codexCall.unsafeSandbox &&
+      !codexCall.uncertain && codexCall.sandbox === "read-only" && codexCall.brief?.trim();
+    const codexHelp = githubDefaultShell && codexInvocations.length === 1 && codexInvocations[0].standalone &&
+      codexInvocations[0].info;
+    const commands = parsedCommands.map(({ source }) => source);
     const literalHelp = shellTool && githubDefaultShell &&
       (CHECKPOINT_ADD_HELP.test(shellCommand) || SHARE_TRANSFER_HELP.test(shellCommand));
     const checkpoint = shellTool && (CHECKPOINT_READ.test(shellCommand) || (defaultPosix
@@ -3174,7 +3316,7 @@ async function main() {
       protectedEvaluation = undefined;
     }
     const oneShot = !conflictingCommands && shellTool && ONE_SHOT_CALL.exec(shellCommand);
-    if (oneShot || commands.some(mentionsOneShotCall)) {
+    if (oneShot || commands.some((value) => mentionsOneShotCall(value, nativeWindowsShell))) {
       try {
         if (oneShot && event.agent_id == null && event.agent_type == null &&
             shellInput.run_in_background !== true && shellInput.Blocking !== false) {
@@ -3186,6 +3328,14 @@ async function main() {
         }
       } catch {
         observe(RULE.policyError, "monitored");
+      }
+      // The admission denial is final. Collect independent advice without evaluating dispatches or job claims.
+      for (const value of commands) {
+        try {
+          observeGithubPolling(value, nativeWindowsShell, observe);
+        } catch {
+          observe(RULE.policyError, "monitored");
+        }
       }
       emitPreToolUse("deny", "Use a standalone `agent-workbench ops run-once <job-id>` call in the foreground " +
         "from an eligible T3 Worker for an unexpired job registered to this host and parent thread.", RULE.oneShotJob);
@@ -3207,11 +3357,11 @@ async function main() {
     const agyManagementWrite = agyManagementTool && !agyManagementRead;
     const agyStateWrite = agyManagementWrite;
     const isPatch = codex && tool === "apply_patch";
-    const shellWrite = shellTool && !codexReview && !literalHelp && (nativeWindowsShell
+    const shellWrite = shellTool && !codexReview && !codexHelp && !literalHelp && (nativeWindowsShell
       ? !localRead && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) &&
         !((GITHUB_API_PREFIX.test(shellCommand) || /^[ \t]*gh[ \t]+(?:pr|issue|run)[ \t]/.test(shellCommand)) &&
           isOneShotGithubRead(shellCommand, nativeWindowsShell, githubDefaultShell))
-      : mutatingBash(shellCommand, false, githubDefaultShell));
+      : mutatingBash(commands[0], false, githubDefaultShell));
     const assignedReadOnly = () => readOnlyWorker(workers, event, agy, agyManager, workerThread);
     let protectedPaths;
     const writesProtectedPath = (kind) => {
@@ -3221,9 +3371,10 @@ async function main() {
         ? patchPaths(typeof args === "string" ? args : shellInput.command)?.some((file) => matches(file, callCwd))
         : isEdit ? [shellInput.file_path, shellInput.notebook_path, shellInput.TargetFile, shellInput.Path, shellInput.path]
           .some((file) => matches(file, callCwd, true))
-          : shellChecks.some(({ command, cwd }) => shellWritesProtectedPath(command, cwd, matches, nativeWindowsShell, true));
+          : commands.some((value) => shellWritesProtectedPath(value, callCwd, matches, nativeWindowsShell, true));
     };
-    if ((isEdit || agyStateWrite || isPatch || shellWrite || conflictingCommands || (codexCall && (agy || !codexReview))) &&
+    const launchesCodex = agy ? codexInvocations.some((call) => !call.info) : codexCall && !codexReview;
+    if ((isEdit || agyStateWrite || isPatch || shellWrite || conflictingCommands || launchesCodex) &&
         await assignedReadOnly()) {
       [decision, reason, rule] = ["deny", agy && codexReview
         ? `${READ_ONLY_WRITE_REASON} The hook cannot verify that this Codex launch disables MCP. Ask your Manager to dispatch a read-only reviewer.`
@@ -3234,8 +3385,8 @@ async function main() {
     } else if (writesProtectedPath("config")) {
       [decision, reason, rule] = ["deny", "Agent tools cannot change installed credentials, grants, or trusted harness configuration.", RULE.protectedConfig];
     }
-    for (const { command, cwd, gitCwd = cwd } of shellChecks) {
-      const violation = classifyBash(command, gitCwd, nativeWindowsShell, observe);
+    for (const value of commands) {
+      const violation = classifyBash(value, callCwd, nativeWindowsShell, observe);
       // Continue collecting shell advisories while keeping the first blocking decision.
       if (!decision && violation) [decision, reason, rule] = ["deny", ...violation];
     }
@@ -3407,7 +3558,7 @@ async function main() {
             inputObject(args).file_path ?? inputObject(args).notebook_path, callCwd))) observe(RULE.managerEdit, "default");
       if (isShell && shellWrite && !managerGoalCommand && !managerGithubRead && !managerOstromBookkeepingCommand &&
           !managerCheckpointCommand && !managerEscalationCommand && !shareCommands.length && !SHARE_HELP.test(shellCommand) &&
-          (host !== "claude" || nativeWindowsShell || mutatingBash(shellCommand, true, githubDefaultShell))) {
+          (host !== "claude" || nativeWindowsShell || mutatingBash(commands[0], true, githubDefaultShell))) {
         observe(RULE.managerShellWrite, "default");
       }
     }

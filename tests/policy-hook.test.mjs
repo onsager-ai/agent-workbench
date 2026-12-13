@@ -75,8 +75,8 @@ describe("policy hook", () => {
     }
   });
 
-  function run(payload, { env, args = ["--workers", workers], hook = HOOK } = {}) {
-    const result = spawnSync(process.execPath, [hook, ...args], { input: payload, encoding: "utf8",
+  function run(payload, { env, args = ["--workers", workers], hook = HOOK, cwd } = {}) {
+    const result = spawnSync(process.execPath, [hook, ...args], { input: payload, encoding: "utf8", cwd,
       env: { ...(env ?? process.env), CLAUDE_CONFIG_DIR: env?.CLAUDE_CONFIG_DIR ?? path.join(directory, "claude") } });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stderr, "");
@@ -2114,6 +2114,20 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.equal(denialEntries().at(-1).rule, "protected-branch-push");
   });
 
+  test("literal heredoc data is independent of the command and reviewer eligibility", () => {
+    const repo = makeGitRepo(path.join(directory, "heredoc-repo"), "feature");
+    const push = "git push origin HEAD:main";
+    for (const header of ["cat <<'BRIEF'", "codex exec -m gpt-6-luna -s read-only - <<'BRIEF'",
+      "printf note; cat <<\"BRIEF\"", "cat <<-'BRIEF'"]) {
+      const indent = header.includes("<<-") ? "\t" : "";
+      const command = `${header}\nIt's example data.\n${push}\ngh pr checks -w\n${indent}BRIEF\n`;
+      assertAllowed(command, repo);
+      assertAllowed(`${command}git status`, repo);
+      assertProtected(command + push, repo);
+    }
+    assert.deepEqual(denialEntries().map(({ rule }) => rule), Array(4).fill("protected-branch-push"));
+  });
+
   test("trailing Git checks use the shell's directory after a quoted Codex review", () => {
     const main = makeGitRepo(path.join(directory, "main"), "main");
     const feature = makeGitRepo(path.join(directory, "feature"), "feature");
@@ -2606,6 +2620,48 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assertAllowed("git reset --soft HEAD", feature);
   });
 
+  test("compound Git checks carry shell directories and stop using changed refs from the initial checkout", () => {
+    const main = makeGitRepo(path.join(directory, "main"), "main");
+    const feature = makeGitRepo(path.join(directory, "feature"), "feature");
+    const git = (...args) => execFileSync("git", ["-C", feature, ...args], { stdio: "pipe" });
+    git("branch", "main");
+    git("config", "remote.origin.url", "https://example.invalid/origin");
+    git("config", "push.default", "current");
+    const push = "git push --dry-run origin";
+    const reset = "git reset --mixed HEAD";
+    for (const command of [`git switch main && ${push}`, `git checkout main; git status; ${reset}`,
+      `git symbolic-ref HEAD refs/heads/main && ${push}`, `cd ../main && git status; ${reset}`,
+      `cd ../main && git status\n${reset}`, `cd "$REPO" && git status; ${reset}`]) {
+      assertProtected(command, feature);
+    }
+    assertProtected(`false && cd ../feature; ${reset}`, main);
+    assertProtected(`(cd ../feature); ${reset}`, main);
+    assertAllowed(`git status && ${push}`, feature);
+    assertAllowed(`cd ../feature && git status; ${reset}`, main);
+    assertAllowed(`git -C ../main switch -c topic && ${push}`, feature);
+    assertAllowed("git switch -c topic && git push origin HEAD:refs/heads/topic", feature);
+    assert.equal(bashDecision("git switch main && git status", feature)?.permissionDecision, undefined);
+    git("config", "includeIf.onbranch:main.path", "main-config");
+    git("config", "--file", path.join(feature, ".git", "main-config"), "remote.origin.mirror", "true");
+    assertProtected("git switch main && git push origin HEAD:refs/heads/topic", feature);
+  });
+
+  test("Windows Git metadata reads skip the current directory and command shims", { skip: !windows }, () => {
+    const repo = makeGitRepo(path.join(directory, "feature"), "feature");
+    const shims = path.join(directory, "shims");
+    fs.mkdirSync(shims);
+    fs.copyFileSync(process.execPath, path.join(repo, "git.exe"));
+    const marker = path.join(directory, "shim-ran");
+    writeNodeTool(shims, "git", `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(marker)}, "unexpected");`);
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== "path"));
+    env.PATH = [".", repo, shims, process.env.PATH].join(path.delimiter);
+    env.AGENT_WORKBENCH_STATE_HOME = path.join(directory, "state");
+    const result = run(JSON.stringify({ cwd: repo, tool_name: "PowerShell",
+      tool_input: { command: "git.exe push origin HEAD:refs/heads/task" } }), { cwd: repo, env });
+    assert.equal(result.stdout, "");
+    assert.equal(fs.existsSync(marker), false);
+  });
+
   test("Git push resolves configured destinations using local metadata", () => {
     const feature = makeGitRepo(path.join(directory, "feature"), "feature");
     const git = (...args) => execFileSync("git", ["-C", feature, ...args], { stdio: "pipe" });
@@ -3057,6 +3113,16 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         `${command}\npwd`, `${command} $(pwd)`, `T3CODE_THREAD_ID=other ${command}`, `env -i ${command}`,
         `bash -c '${command}'`, command.replace("agent-workbench", "awb"),
       ]) assert.match(shell(rejected, writer).reason, /standalone/, rejected);
+      for (const compound of [`${command}; gh pr checks -w`, `gh pr checks -w && ${command}`]) {
+        const offset = denialEntries().length;
+        const result = shell(compound, writer);
+        assert.equal(result.decision, "deny");
+        assert.match(result.reason, /standalone/);
+        assert.deepEqual(denialEntries().slice(offset).map(({ rule, outcome }) => [rule, outcome]), [
+          ["github-polling", "warn"], ["one-shot-job", "block"],
+        ]);
+        assert.equal(fs.existsSync(path.join(directory, "state", "agent-workbench", "one-shot-claims")), false);
+      }
       assert.match(shell(command, writer, { Blocking: false }).reason, /foreground/);
       assert.deepEqual(shell(`grep '${command}' notes.md`, writer), { decision: "allow" });
 
@@ -3433,6 +3499,15 @@ process.stdout.write("[]");
       }
       assert.match(run("codex exec -m gpt-6.2-sol -s read-only 'Review.'", child).reason, readOnlyDenial);
       assert.match(run("codex exec 'Review.'", child).reason, readOnlyDenial);
+      for (const command of ["codex review --uncommitted", "codex resume --last", "codex fork --last",
+        "codex 'Review.'", "printf ready; command codex review --uncommitted",
+        "sh -c 'exec codex review --uncommitted'", "env -i codex review --uncommitted", "codex -- --help"]) {
+        assert.match(run(command, child).reason, readOnlyDenial, command);
+      }
+      for (const command of ["codex --version", "codex help review", "codex review --help", "codex exec review -h"]) {
+        assert.deepEqual(run(command, child), { decision: "allow" }, command);
+      }
+      assert.deepEqual(run("codex review --uncommitted", manager), { decision: "allow" });
       assert.equal(fs.existsSync(probe), false);
     });
 
@@ -3440,8 +3515,8 @@ process.stdout.write("[]");
       const run = (CommandLine, T3CODE_THREAD_ID) => antigravity({ name: "run_command", args: { CommandLine, Cwd: directory } },
         { ...env, T3CODE_THREAD_ID });
       const push = "git push origin HEAD:main";
-      const review = `codex exec -m gpt-6-luna -s read-only ${disableCodexMcpFeatures}`;
-      const heredoc = `${review} - <<'BRIEF'\nrm sample > example\n${push}\n$(literal)\nBRIEF\n`;
+      const review = "codex exec -m gpt-6-luna -s read-only";
+      const heredoc = `${review} - <<'BRIEF'\nIt's example data.\nrm sample > example\n${push}\n$(literal)\nBRIEF\n`;
       assert.deepEqual(run(`${review} 'Example: ${push}'`, manager), { decision: "allow" });
       assert.deepEqual(run(heredoc, manager), { decision: "allow" });
       assert.match(run(`${heredoc}${push}`, manager).reason, /task branch/);
