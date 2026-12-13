@@ -60,18 +60,28 @@ export function protectedPolicyPaths(workers, realHome = path.resolve(os.homedir
   const customConfig = xdg && path.isAbsolute(xdg) ? path.join(xdg, "agent-workbench") : null;
   const installed = path.join(home, statePath);
   const skills = path.join(home, ".agents/skills");
+  const personalNames = ["config.yml", "config.d", "workers.yml", "workers.d", "automations.yml", "automations.d"];
   let personalPaths;
   try {
     personalPaths = JSON.parse(fs.readFileSync(workers, "utf8")).personalPolicyPaths;
   } catch {}
-  if (!Array.isArray(personalPaths) || !personalPaths.every((file) => typeof file === "string" && path.isAbsolute(file))) {
+  let personalRoots;
+  if (Array.isArray(personalPaths) && personalPaths.every((file) => typeof file === "string" && path.isAbsolute(file))) {
+    // Installed bundles record the selected layout. Its sibling can become active on reinstall.
+    personalRoots = personalPaths.filter((file) => personalNames.includes(path.basename(file)))
+      .map((file) => path.dirname(file));
+  } else {
     // Older installed bundles do not record the personal skill. Keep protecting
     // the policy files in installed skills until the bundle is regenerated.
     let entries = [];
     try { entries = fs.readdirSync(skills, { withFileTypes: true }); } catch {}
-    personalPaths = entries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
-      .flatMap(({ name }) => ["config.yml", "config.d", "workers.yml", "workers.d", "automations.yml", "automations.d"]
-        .map((file) => path.join(skills, name, file)));
+    personalRoots = entries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+      .map(({ name }) => path.join(skills, name));
+    personalPaths = [];
+  }
+  const personalPolicy = new Set(personalPaths);
+  for (const root of new Set(personalRoots)) {
+    for (const name of personalNames) personalPolicy.add(path.join(root, name));
   }
   const codex = process.env.CODEX_HOME || path.join(home, ".codex");
   const claude = process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude");
@@ -111,7 +121,7 @@ export function protectedPolicyPaths(workers, realHome = path.resolve(os.homedir
     },
     jobs: matchProtectedPaths([workers, path.join(installed, "workers.json"), path.join(installed, "one-shot-claims"),
       path.join(skills, "orchestrate-harnesses", "config.yml"),
-      path.join(skills, "orchestrate-harnesses", "workers.yml"), ...personalPaths,
+      path.join(skills, "orchestrate-harnesses", "workers.yml"), ...personalPolicy,
       path.join(defaultConfig, "operator.json"), path.join(defaultConfig, "workers.yml"),
       path.relative(home, realHome) === "" && customConfig && path.join(customConfig, "workers.yml")]),
     exceptions: matchProtectedPaths([

@@ -208,6 +208,15 @@ async function request(fetch, url, options) {
   return response;
 }
 
+function isTrustedDestination(filename, trusted) {
+  // A missing protected basename cannot be canonicalized by realpath on macOS.
+  if (process.platform === "darwin") {
+    filename = filename.normalize("NFC").toLowerCase();
+    trusted = trusted.normalize("NFC").toLowerCase();
+  }
+  return filename === trusted || filename.startsWith(trusted + path.sep);
+}
+
 async function saveDownload(filename, content, home, explicit) {
   let directory;
   try {
@@ -232,8 +241,7 @@ async function saveDownload(filename, content, home, explicit) {
           const directory = path.dirname(trusted);
           return path.join(await realpath(directory).catch(() => directory), path.basename(trusted));
         });
-        if (filename === trusted || filename.startsWith(trusted + path.sep) ||
-            target === resolved || target.startsWith(resolved + path.sep)) {
+        if (isTrustedDestination(filename, trusted) || isTrustedDestination(target, resolved)) {
           throw new ShareError("download destination is trusted configuration or state");
         }
       }

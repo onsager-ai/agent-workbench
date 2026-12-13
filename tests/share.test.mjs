@@ -91,14 +91,20 @@ test("share refuses a symlinked SSH tree and workspace hook destinations", posix
   process.chdir(workspace);
   try {
     const fetch = () => new Response(payload, { headers: { [metadata]: hash(payload) } });
-    for (const destination of [".agents/hooks.json", path.join(hookDirectory, "hooks.json"),
-      ".claude/settings.json", ".claude/settings.local.json", ".claude/agents/new.md", path.join(credentialRoot, "new")]) {
+    const protectedDestinations = [".agents/hooks.json", path.join(hookDirectory, "hooks.json"),
+      ".claude/settings.json", ".claude/settings.local.json", ".claude/agents/new.md", path.join(credentialRoot, "new")];
+    if (process.platform === "darwin") {
+      protectedDestinations.push(".agents/Hooks.JSON", path.join(hookDirectory, "HOOKS.json"), ".claude/Settings.Local.JSON");
+    }
+    for (const destination of protectedDestinations) {
       assert.equal(await f.run(["get", id, "--out", destination], fetch), 1, destination);
       assert.match(f.error(), /trusted configuration or state/);
       assert.equal(fs.existsSync(destination), false);
     }
-    assert.equal(await f.run(["get", id, "--out", ".agents/notes.md"], fetch), 0, f.error());
-    assert.deepEqual(fs.readFileSync(path.join(hookDirectory, "notes.md")), payload);
+    for (const name of ["notes.md", "hooks.json.notes"]) {
+      assert.equal(await f.run(["get", id, "--out", path.join(".agents", name)], fetch), 0, f.error());
+      assert.deepEqual(fs.readFileSync(path.join(hookDirectory, name)), payload);
+    }
   } finally {
     process.chdir(cwd);
   }
