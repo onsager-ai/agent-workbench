@@ -17,6 +17,7 @@ import { warnRepositoryDiscoveryTimeout } from "../skills/workbench-setup/script
 import { RELEASE, workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
 
 const sampleMessageRef = (threadSuffix, ordinal) => [threadSuffix, ordinal].join(":");
+const syntheticApprovalThreadSuffix = createHash("sha256").update("synthetic policy-hook receipt").digest("hex").slice(0, 8);
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOOK = path.join(ROOT, "skills/orchestrate-harnesses/scripts/policy-hook");
@@ -1198,7 +1199,8 @@ Array.prototype.find = function (...args) {
   test("private browser actions verify the current prompt even if turn bookkeeping is stale", () => {
     configureBrowser();
     const session = "stale-browser-turn";
-    browserPrompt(session, `Manager work approval: A0000001:45\n${BROWSER_TASK}`);
+    const receipt = sampleMessageRef(syntheticApprovalThreadSuffix, 45);
+    browserPrompt(session, `Manager work approval: ${receipt.toUpperCase()}\n${BROWSER_TASK}`);
     assert.equal(preview(session, "open", { profileId: "incognito", reuseExistingTab: false }), null);
     assert.match(preview(session, "open", { profileId: BOT }).permissionDecisionReason, /reuseExistingTab/);
     assert.equal(preview(session, "open", { profileId: BOT, reuseExistingTab: false }), null);
@@ -1208,7 +1210,7 @@ Array.prototype.find = function (...args) {
     assert.equal(guarded.permissionDecision, "deny");
     assert.match(guarded.permissionDecisionReason, /current approved Manager turn/);
     assert.equal(denialEntries().at(-1).rule, "browser-grant");
-    assertLegacyFields(approvalEntries(), [{ rule: "browser-grant", group: "hard", outcome: "override", decision_ref: "a0000001:45" }]);
+    assertLegacyFields(approvalEntries(), [{ rule: "browser-grant", group: "hard", outcome: "override", decision_ref: receipt }]);
   });
 
   test("bot URLs match parsed origin and path segments, on open and on navigate", () => {
@@ -2483,7 +2485,7 @@ Array.prototype.find = function (...args) {
       ["/tmp/private-path-sentinel", null],
       ["sk-private-credential-sentinel", null],
       ["decision:12345678901234567", null],
-      ["decision:47\nL3 approval: A0000001:48", null],
+      [`decision:47\nL3 approval: ${sampleMessageRef(syntheticApprovalThreadSuffix.toUpperCase(), 48)}`, null],
     ];
     for (const [citation] of citations) assert.match(dispatch(citation).updatedInput.arguments.task, /^Role: Worker\n/);
     assert.ok(dispatch("decision:49", "claude-sonnet-5-5").updatedInput);
