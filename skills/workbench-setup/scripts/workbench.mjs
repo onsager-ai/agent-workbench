@@ -976,6 +976,31 @@ function codexTrustStatus({ key, hash }, states, aliases) {
   return codexTrustMatches(states[key], hash) ? "trusted" : "modified";
 }
 
+// JSON.parse validates the syntax and decodes keys, but keeps only the last value
+// for each key. In the validated source, a string followed by a colon is a key.
+function hasDuplicateJsonKeys(source) {
+  const tokens = /[{}"]/g;
+  const stringEnd = /["\\]/g;
+  const colon = /[ \t\r\n]*:/y;
+  const objects = [];
+  for (let token; (token = tokens.exec(source));) {
+    if (token[0] === "{") objects.push(new Set());
+    else if (token[0] === "}") objects.pop();
+    else {
+      stringEnd.lastIndex = tokens.lastIndex;
+      while (stringEnd.exec(source)[0] === "\\") stringEnd.lastIndex++;
+      tokens.lastIndex = stringEnd.lastIndex;
+      colon.lastIndex = stringEnd.lastIndex;
+      if (!colon.test(source)) continue;
+      const key = JSON.parse(source.slice(token.index, stringEnd.lastIndex));
+      const keys = objects.at(-1);
+      if (keys.has(key)) return true;
+      keys.add(key);
+    }
+  }
+  return false;
+}
+
 // Check the fields consumed by Codex's HooksFile deserializer. Unknown nested
 // fields are ignored by Codex. Discovery can skip individual valid declarations
 // (for example an unsupported prompt hook) without discarding the whole file.
@@ -1430,7 +1455,7 @@ function claudeSettingParent(settings, segments, { create = false } = {}) {
 }
 
 export class Setup {
-  constructor(home, { antigravity = false, explicitHome = true, uninstall = false } = {}) {
+  constructor(home, { antigravity = false, explicitHome = true, readWorkerConfig = true } = {}) {
     this.home = path.resolve(home);
     this.explicitHome = explicitHome;
     this.isRealHome = path.relative(this.home, os.homedir()) === "";
@@ -1456,8 +1481,8 @@ export class Setup {
     this.legacyModels = path.join(orchestration, "workers.yml");
     const modernModels = path.join(orchestration, "config.yml");
     this.models = present(modernModels) ? modernModels : this.legacyModels;
-    this.userConfig = uninstall ? null : readUserConfig(this.configDirectory, this.home);
-    this.selectPersonal(uninstall ? undefined : selectedPersonalSkill(this.home, this.userConfig));
+    this.userConfig = readWorkerConfig ? readUserConfig(this.configDirectory, this.home) : null;
+    this.selectPersonal(readWorkerConfig ? selectedPersonalSkill(this.home, this.userConfig) : undefined);
     this.gemini = at(".gemini/AGENTS.md");
     this.workersPath = path.join(this.root, "workers.json");
     this.worker = path.join(orchestration, "references/worker.md");
@@ -2071,20 +2096,24 @@ export class Setup {
     inspect(this.codexHooks, this.home);
     const data = read(this.codexHooks);
     const numberSources = new WeakMap();
-    let parsed;
+    let source, parsed;
     try {
       const decode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+      source = present(this.codexHooks) ? decode.decode(data) : "{}";
       // Keep number literals that JS would round or reformat. Codex distinguishes
       // integer fields from floats, and a repair must preserve foreign numbers.
-      parsed = present(this.codexHooks) ? JSON.parse(decode.decode(data), function (key, value, context) {
+      parsed = JSON.parse(source, function (key, value, context) {
         if (typeof value === "number" && context.source !== JSON.stringify(value)) {
           if (!numberSources.has(this)) numberSources.set(this, new Map());
           numberSources.get(this).set(key, context.source);
         }
         return value;
-      }) : {};
+      });
     } catch {
       throw new Conflict(`invalid Codex hooks configuration: ${this.codexHooks}; correct hooks.json, then rerun the command`);
+    }
+    if (hasDuplicateJsonKeys(source)) {
+      throw new Conflict(`duplicate JSON object key in Codex hooks configuration: ${this.codexHooks}; correct hooks.json, then rerun the command`);
     }
     const hooks = isDict(parsed) && has(parsed, "hooks") ? parsed.hooks : {};
     if (!isDict(parsed) || !isDict(hooks)) {
@@ -2484,7 +2513,7 @@ export class Setup {
     return info.isFile() && info.size <= LIMIT && digest(read(this.codex)) === state.codex_hash ? null : "edited";
   }
 
-  preflight({ uninstall = false, status = false, config = true } = {}) {
+  preflight({ uninstall = false, status = false, config = true, trust = false } = {}) {
     const state = this.load();
     for (const file of [this.shared, this.claude]) inspect(file, this.home);
     inspect(this.launcher, this.home, { link: true });
@@ -2576,7 +2605,7 @@ export class Setup {
     }
     if (!uninstall) {
       if (!status) this.checkPersonalBootstrap(state);
-      this.desiredAgents({ warn: false, config });
+      if (!trust) this.desiredAgents({ warn: false, config });
       inspect(this.script, this.home);
       inspect(this.template, this.home);
       if (!isFile(this.script) || !isFile(this.template)) {
@@ -2635,7 +2664,7 @@ export class Setup {
   trust() {
     let owned;
     const approve = () => {
-      const [state] = this.preflight({ status: true });
+      const [state] = this.preflight({ status: true, trust: true });
       if (!state) throw new Conflict(notInstalled(this.home));
       owned = state.codex_hooks ?? [];
       if (!owned.length) {
@@ -2670,6 +2699,7 @@ export class Setup {
       console.log("Codex hooks trusted");
     };
     try {
+      inspect(this.lockPath, this.home, { directory: true });
       this.withLock(approve);
     } catch (error) {
       throw new Conflict(error.message + this.codexTrustFailureDetails(owned), { cause: error });
@@ -3699,10 +3729,11 @@ export async function main(argv = process.argv.slice(2)) {
     }
     if (args.command === "lanes") { showLanes(args); return 0; }
     if (args.workspace !== undefined && args.command === "uninstall") {
-      antigravityWorkspace(args.workspace, new Setup(args.home, { explicitHome: Boolean(args.explicitHome), uninstall: true }), true);
+      antigravityWorkspace(args.workspace, new Setup(args.home, { explicitHome: Boolean(args.explicitHome), readWorkerConfig: false }), true);
       return 0;
     }
-    const setup = new Setup(args.home, { antigravity: args.antigravity, explicitHome: Boolean(args.explicitHome), uninstall: args.command === "uninstall" });
+    const setup = new Setup(args.home, { antigravity: args.antigravity, explicitHome: Boolean(args.explicitHome),
+      readWorkerConfig: !["trust", "uninstall"].includes(args.command) });
     if (args.command === "setup") {
       const state = setup.load();
       if (!state) throw new Conflict(notInstalled(setup.home));

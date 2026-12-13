@@ -3212,7 +3212,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     const foreignGroups = [
       { matcher: null, foreignField: true },
       { hooks: [
-        { type: "command", command: "foreign", command_windows: "foreign-win", timeout: 12345,
+        { type: "command", command: String.raw`echo "{\\}: \"SessionStart\": false"`, command_windows: "foreign-win", timeout: 12345,
           async: true, statusMessage: null, onFailure: "continue", additionalContextLimit: 0 },
         { type: "mcp_tool", server: "foreign", tool: "test", input: { nested: [false, { value: 1.5 }] },
           additionalContextLimit: 0 },
@@ -3221,6 +3221,7 @@ process.stdout.write(${JSON.stringify(stdout)});
       ] },
     ];
     f.write(f.codexHooksPath, JSON.stringify({ description: "Other hooks", hooks: { SessionStart: foreignGroups } })
+      .replace('"description":', '"description"\t\r:\n')
       .replace('"timeout":12345', '"timeout":18446744073709551615'));
     f.run("install");
     const before = read(f.codexHooksPath);
@@ -3229,6 +3230,63 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(read(f.codexHooksPath), before);
     const { codex_trust: trust } = JSON.parse(f.run("status").stdout);
     assert.deepEqual(trust, codexStatuses("trusted"));
+  });
+
+  test("codex trust rejects duplicate native JSON keys without exposing their contents", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const installed = JSON.stringify(f.json(f.codexHooksPath));
+    for (const prefix of [
+      '"SessionStart":false,"SessionStart":[]',
+      String.raw`"SessionStart":false,"Session\u0053tart":[]`,
+      String.raw`"SessionStart":[{"hooks":[{"type":"command","com\u006dand":"private-command","command":"foreign"}]}]`,
+    ]) {
+      f.write(f.codexHooksPath, installed.replace('"hooks":{', `"hooks":{${prefix},`));
+      const before = f.snapshot();
+      const result = f.run("trust", [], false);
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /duplicate JSON object key in Codex hooks configuration/);
+      assert.ok(result.stderr.split("\n").includes(`AWB Codex hooks with unknown trust status: ${CODEX_LABELS.join(", ")}`));
+      assert.doesNotMatch(result.stderr, /SessionStart|private-command/);
+      assert.deepEqual(f.snapshot(), before);
+    }
+  });
+
+  test("codex trust skips Worker YAML and still checks installed hook ownership", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.write(f.userConfig, "version: 3\npersonal_skill: example-workbench\n");
+    const legacy = path.join(f.home, ".agents/skills/example-workbench/workers.yml");
+    f.write(legacy, "defaults: {timeout_s: 800}\n");
+    f.run("install");
+
+    const invalidWorkers = 'defaults: {token: "private-worker-token", command: "private-worker-command"\n';
+    f.write(legacy, invalidWorkers);
+    const original = read(f.codexHooksPath);
+    const hooks = JSON.parse(original);
+    hooks.hooks.PreToolUse[1].hooks[0].command = "private-foreign-hook";
+    f.write(f.codexHooksPath, JSON.stringify(hooks));
+    const before = f.snapshot();
+    const failed = f.run("trust", [], false);
+    assert.equal(failed.status, 1);
+    assert.equal(failed.stdout, "");
+    assert.match(failed.stderr, /owned Codex hook Bash is missing or changed/);
+    assert.ok(failed.stderr.split("\n").includes(`AWB Codex hooks left untrusted: ${CODEX_LABELS.join(", ")}`));
+    assert.doesNotMatch(failed.stderr, /private-worker-|private-foreign-hook/);
+    assert.deepEqual(f.snapshot(), before);
+
+    f.write(f.codexHooksPath, original);
+    const invalidUser = 'version: 3\ndecide: {secret: "private-user-token"\n';
+    f.write(f.userConfig, invalidUser);
+    const trusted = f.run("trust");
+    assert.equal(trusted.stdout.trim(), "Codex hooks trusted");
+    assert.equal(trusted.stderr, "");
+    assert.deepEqual(read(f.codexHooksPath), original);
+    assert.equal(read(legacy).toString("utf8"), invalidWorkers);
+    assert.equal(read(f.userConfig).toString("utf8"), invalidUser);
+    assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length);
   });
 
   test("explicit noninteractive Codex trust is tracked, idempotent and removed on uninstall", () => {
@@ -3323,6 +3381,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     const foreignTrust = '[hooks.state."other-hooks.json:stop:0:0"]\ntrusted_hash = "sha256:foreign"\n';
     f.write(config, foreignTrust);
     f.run("install");
+    const installedConfig = read(config).toString("utf8");
     f.run("trust");
     const { codex_trust: records } = f.stateJson();
     const key = codexHookKey(f.codexHooksPath, "PreToolUse", 0);
@@ -3336,7 +3395,7 @@ process.stdout.write(${JSON.stringify(stdout)});
 
     f.run("install");
     const configAfterInstall = read(config).toString("utf8");
-    assert.equal(configAfterInstall, foreignTrust + edited +
+    assert.equal(configAfterInstall, installedConfig + edited +
       records.filter(({ key }) => /:(stop|user_prompt_submit):/.test(key)).map(({ text }) => text).join(""));
     const statuses = codexStatuses("untrusted");
     statuses.Stop = statuses.UserPromptSubmit = "trusted";
