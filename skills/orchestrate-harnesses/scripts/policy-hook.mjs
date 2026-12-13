@@ -1536,9 +1536,9 @@ function isCodexProgram(word) {
 }
 
 function readCodexExecCommand(command, nativeWindows) {
-  let source = command.replace(/^[ \t\r\n]+/, "").replace(/(?:\r?\n)+$/, "");
+  let source = command.replace(/^[ \t\r\n]+/, "").replace(nativeWindows ? /(?:\r?\n)+$/ : /\n+(?![\s\S])/, "");
   if (nativeWindows) source = source.replace(/^&[ \t]*/, "");
-  const [header, ...body] = source.split(/\r?\n/);
+  const [header, ...body] = source.split(nativeWindows ? /\r?\n/ : "\n");
   let call;
   try {
     const tokens = shlex(header, true, true, true, nativeWindows);
@@ -1547,20 +1547,27 @@ function readCodexExecCommand(command, nativeWindows) {
       call = readCodexExec(tokens.slice(0, redirect));
       const delimiterToken = tokens[redirect + 1];
       const delimiter = delimiterToken?.token;
+      const end = body.indexOf(delimiter);
       const literalBody = tokens.length === redirect + 2 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(delimiter ?? "") &&
-        body.length > 0 && body.indexOf(delimiter) === body.length - 1 &&
-        (delimiterToken.quoted || delimiterToken.escaped || body.every((line) => !/[$`]/.test(line)));
+        end !== -1 && (delimiterToken.quoted || delimiterToken.escaped || body.slice(0, end).every((line) => !/[$`]/.test(line)));
+      const standalone = end === body.length - 1;
       if (!call) {
         // A standalone non-Codex heredoc can quote example commands as data.
-        return literalBody && tokens.slice(0, redirect).every(({ operator }) => !operator) ? null : undefined;
+        return literalBody && standalone && tokens.slice(0, redirect).every(({ operator }) => !operator) ? null : undefined;
       }
       if (!literalBody) return { ...call, uncertain: true };
-      const quoted = /<<[ \t]*'([A-Za-z_][A-Za-z0-9_]*)'[ \t]*$/.exec(header);
+      const quoted = /<<[ \t]*'([A-Za-z_][A-Za-z0-9_]*)'[ \t]*(?![\s\S])/.exec(header);
       if (quoted?.[1] === delimiter && call.brief === "-") {
-        call.brief = body.slice(0, -1).join("\n");
-        call.shellHeader = header;
+        call.brief = body.slice(0, end).join("\n");
         call.clean &&= CODEX_LITERAL_SHELL.test(header.slice(0, quoted.index));
+        if (call.clean && !call.unsafeSandbox && !call.uncertain && call.sandbox === "read-only" && call.brief.trim() &&
+            (!nativeWindows || standalone)) {
+          call.shellHeader = header;
+          call.shellSuffix = body.slice(end + 1).join("\n");
+        }
       } else call.clean = false;
+      if (!standalone && !call.shellHeader) return { ...call, uncertain: true };
+      call.clean &&= standalone;
       return call;
     }
   } catch {
@@ -1582,16 +1589,24 @@ function codexDirectory(cwd, directory) {
 }
 
 function readCodexExecCalls(command, nativeWindows, cwd) {
-  const standalone = readCodexExecCommand(command, nativeWindows);
-  if (standalone === null) return [];
-  if (standalone && !standalone.uncertain) {
-    return [{ ...standalone, shellCwd: codexDirectory(cwd, standalone.shellCwd) }];
+  const leadingCall = readCodexExecCommand(command, nativeWindows);
+  if (leadingCall === null) return { calls: [] };
+  if (leadingCall && !leadingCall.uncertain) {
+    const { shellHeader, shellSuffix, ...call } = leadingCall;
+    call.shellCwd = codexDirectory(cwd, call.shellCwd);
+    if (shellHeader) {
+      // Keep the text after the actual delimiter in the shell and dispatch checks.
+      if (!shellSuffix) return { calls: [call], shellCommand: shellHeader };
+      const tail = readCodexExecCalls(shellSuffix, nativeWindows, call.shellCwd);
+      return { calls: [call, ...tail.calls], shellCommand: `${shellHeader}\n${tail.shellCommand ?? shellSuffix}` };
+    }
+    return { calls: [call] };
   }
   let commands;
   try {
     commands = shellCommands(command, nativeWindows);
   } catch {
-    return standalone ? [standalone] : [];
+    return { calls: leadingCall ? [leadingCall] : [] };
   }
   const calls = [];
   for (const words of commands) {
@@ -1600,13 +1615,13 @@ function readCodexExecCalls(command, nativeWindows, cwd) {
     if (statement[0] === "cd" && statement.length === 2) cwd = codexDirectory(here, statement[1]);
     const body = literalShellBody(statement);
     if (body !== undefined) {
-      calls.push(...readCodexExecCalls(body, false, here).map((call) => ({ ...call, clean: false })));
+      calls.push(...readCodexExecCalls(body, false, here).calls.map((call) => ({ ...call, clean: false })));
       continue;
     }
     const call = readCodexExec(statement.map((token) => ({ token })));
     if (call) calls.push({ ...call, shellCwd: here, clean: false });
   }
-  return calls.length ? calls : standalone ? [standalone] : [];
+  return { calls: calls.length ? calls : leadingCall ? [leadingCall] : [] };
 }
 
 function codexExecDispatch(call, workers, event, observe) {
@@ -3014,12 +3029,13 @@ async function main() {
     const githubDefaultShell = defaultShell && !conflictingCommands;
     const suppliedCwd = shellInput.workdir ?? shellInput.Cwd ?? event.cwd;
     const callCwd = typeof suppliedCwd === "string" ? suppliedCwd : process.cwd();
-    const codexCalls = rawCommands.flatMap((value) => readCodexExecCalls(value, nativeWindowsShell, callCwd));
+    const parsedCommands = rawCommands.map((value) => readCodexExecCalls(value, nativeWindowsShell, callCwd));
+    const codexCalls = parsedCommands.flatMap(({ calls }) => calls);
     const codexCall = codexCalls[0];
     const cleanCodexReview = codexCalls.length === 1 && codexCall.clean && !codexCall.unsafeSandbox && !codexCall.uncertain &&
       codexCall.sandbox === "read-only" && codexCall.brief?.trim();
-    // The quoted heredoc of a verified review is input data for Codex.
-    const commands = cleanCodexReview && githubDefaultShell && codexCall.shellHeader ? [codexCall.shellHeader] : rawCommands;
+    const commands = githubDefaultShell
+      ? rawCommands.map((value, index) => parsedCommands[index].shellCommand ?? value) : rawCommands;
     const literalHelp = shellTool && githubDefaultShell &&
       (CHECKPOINT_ADD_HELP.test(shellCommand) || SHARE_TRANSFER_HELP.test(shellCommand));
     const checkpoint = shellTool && (CHECKPOINT_READ.test(shellCommand) || (defaultPosix

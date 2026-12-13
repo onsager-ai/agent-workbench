@@ -2107,6 +2107,18 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.equal(shell("cat <<'EXAMPLE'\ncodex exec --yolo -m claude-opus-5-5\nEXAMPLE"), null);
   });
 
+  test("quoted Codex review data leaves trailing Git commands subject to branch protection", () => {
+    const repo = makeGitRepo(path.join(directory, "review-repo"), "feature");
+    const push = "git push origin HEAD:main";
+    const review = `codex exec -m gpt-6-luna -s read-only ${disableCodexMcpFeatures} - <<'BRIEF'\n` +
+      `Review this project's example:\n${push}\nBRIEF\n`;
+
+    assert.equal(bashDecision(review, repo), null);
+    assert.equal(bashDecision(`${review}git status`, repo), null);
+    assert.match(bashDecision(`${review}${push}`, repo)?.permissionDecisionReason, /task branch/);
+    assert.equal(denialEntries().at(-1).rule, "protected-branch-push");
+  });
+
   test("codex exec resolves the Worker ladder from the declared working directory", () => {
     const restricted = path.join(directory, "restricted");
     fs.mkdirSync(restricted);
