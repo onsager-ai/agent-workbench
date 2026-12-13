@@ -35,7 +35,7 @@ Place `--home <path>` before the command to select a home directory. The npm lau
 
 `awb status --json` includes `installed_release`, `available_release`, the legacy `installed_version` and `available_version` fields, `codex_hooks`, and `codex_trust`. Older setup state may report `installed_release: null`.
 
-Run `awb trust` to approve AWB-installed hooks in the default Codex home. The command exits with status `1` and identifies the conflict if it cannot safely trust all of them.
+Run `awb trust` to approve AWB-installed hooks in the default Codex home. On failure, the command exits with status `1` and reports the AWB hooks still untrusted and any whose trust it could not verify.
 
 ## Exit codes and Linux thermal operations {#exit-codes}
 

@@ -3276,10 +3276,13 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("install");
     const config = path.join(f.home, ".codex/config.toml");
     const stateFile = path.join(f.state, "state.json");
-    const originalConfig = read(config);
     const originalHooks = read(f.codexHooksPath);
     const originalState = read(stateFile);
     const key = codexHookKey(f.codexHooksPath, "PreToolUse", 1);
+    const stopKey = codexHookKey(f.codexHooksPath, "Stop", 0);
+    const stopHash = codexHookHash("Stop", null, codexHandler(f));
+    const originalConfig = cat(read(config), `\n[hooks.state.${JSON.stringify(stopKey)}]\ntrusted_hash = "${stopHash}"\n`);
+    const pending = CODEX_LABELS.filter((label) => label !== "Stop");
     function failsWithoutChanges(message, detail) {
       const before = f.snapshot();
       const result = f.run("trust", [], false);
@@ -3288,20 +3291,29 @@ process.stdout.write(${JSON.stringify(stdout)});
       assert.match(result.stderr, message);
       assert.ok(result.stderr.includes(detail));
       assert.deepEqual(f.snapshot(), before);
+      return result.stderr;
     }
     for (const conflictKey of [key, ` ${key} `]) {
-      f.write(config, Buffer.concat([originalConfig, Buffer.from(`\n[hooks.state.${JSON.stringify(conflictKey)}]\ntrusted_hash = "sha256:foreign"\n`)]));
-      failsWithoutChanges(/foreign or changed Codex trust/, key);
+      f.write(config, cat(originalConfig, `\n[hooks.state.${JSON.stringify(conflictKey)}]\ntrusted_hash = "sha256:foreign"\n`));
+      const stderr = failsWithoutChanges(/foreign or changed Codex trust/, key);
+      const expected = conflictKey === key ? pending : pending.filter((label) => label !== "Bash");
+      assert.ok(stderr.split("\n").includes(`AWB Codex hooks left untrusted: ${expected.join(", ")}`));
+      if (conflictKey !== key) assert.match(stderr, /^AWB Codex hooks with unknown trust status: Bash$/m);
+      assert.doesNotMatch(stderr, /sha256:foreign/);
     }
     f.write(config, Buffer.concat([originalConfig, Buffer.from(`\n[hooks.state.${JSON.stringify(key)}]\nenabled = false\n`)]));
     failsWithoutChanges(/foreign or changed Codex trust/, key);
-    f.write(config, Buffer.concat([originalConfig, Buffer.from("\n[hooks]\nstate = {}\n")]));
+    f.write(config, "\n[hooks]\nstate = {}\n");
     failsWithoutChanges(/cannot append Codex trust/, config);
+    f.write(config, cat(originalConfig, "\nprivate_option = [\"foreign-config-value\"\n"));
+    const malformed = failsWithoutChanges(/invalid codex configuration/, config);
+    assert.ok(malformed.split("\n").includes(`AWB Codex hooks with unknown trust status: ${CODEX_LABELS.join(", ")}`));
+    assert.doesNotMatch(malformed, /foreign-config-value/);
     fs.unlinkSync(config);
     failsWithoutChanges(/Codex config is missing/, config);
     f.write(config, originalConfig);
-    f.write(f.codexHooksPath, JSON.stringify({ ...JSON.parse(originalHooks), note: "invalid in Codex" }));
-    failsWithoutChanges(/invalid Codex hook field/, '"note"');
+    f.write(f.codexHooksPath, JSON.stringify({ ...JSON.parse(originalHooks), "private-config-key": "private-config-value" }));
+    assert.doesNotMatch(failsWithoutChanges(/invalid Codex hook field/, f.codexHooksPath), /private-config-/);
     for (const [edit, message] of [
       [(list) => list.splice(1, 1), /missing or changed/],
       [(list) => { list[1].hooks[0].timeout += 1; }, /missing or changed/],
@@ -3318,7 +3330,38 @@ process.stdout.write(${JSON.stringify(stdout)});
     state.codex_hooks[1] = hooks.hooks.PreToolUse[1];
     f.write(f.codexHooksPath, JSON.stringify(hooks));
     f.write(stateFile, JSON.stringify(state));
-    failsWithoutChanges(/unexpected handler/, key);
+    assert.doesNotMatch(failsWithoutChanges(/unexpected handler/, key), /foreign-hook/);
+    f.write(stateFile, "{ malformed-ownership");
+    assert.doesNotMatch(failsWithoutChanges(/invalid setup state/, "trust status unknown"), /malformed-ownership/);
+  });
+
+  test("codex trust reports pending hooks after a write failure rolls back config", (t) => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const config = path.join(f.home, ".codex/config.toml");
+    const stateFile = path.join(f.state, "state.json");
+    const stopKey = codexHookKey(f.codexHooksPath, "Stop", 0);
+    const stopHash = codexHookHash("Stop", null, codexHandler(f));
+    const originalConfig = cat(read(config), `\n[hooks.state.${JSON.stringify(stopKey)}]\ntrusted_hash = "${stopHash}"\n`);
+    f.write(config, originalConfig);
+    const originalState = read(stateFile);
+    const rename = fs.renameSync;
+    t.mock.method(fs, "renameSync", (source, target) => {
+      if (target === stateFile) {
+        assert.ok(read(config).includes("user_prompt_submit:0:0"));
+        return rename(source, path.join(f.temporary, "missing-directory", "state.json"));
+      }
+      return rename(source, target);
+    });
+    const pending = CODEX_LABELS.filter((label) => label !== "Stop");
+    assert.throws(() => new Setup(f.home).trust(), (error) => {
+      assert.equal(error.cause?.code, "ENOENT");
+      assert.ok(error.message.split("\n").includes(`AWB Codex hooks left untrusted: ${pending.join(", ")}`));
+      return true;
+    });
+    assert.deepEqual(read(config), originalConfig);
+    assert.deepEqual(read(stateFile), originalState);
   });
 
   test("null settings sections are reported as invalid configuration", () => {

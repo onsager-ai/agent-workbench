@@ -35,7 +35,7 @@ import {Step, Steps} from '@site/src/components/DocsBlocks';
 
 `awb status --json` 包含 `installed_release`、`available_release`、旧版字段 `installed_version` 和 `available_version`，以及 `codex_hooks` 和 `codex_trust`。旧配置可能返回 `installed_release: null`。
 
-运行 `awb trust`，信任 Codex 默认主目录下由 AWB 安装的钩子。如果有冲突，命令会指出具体条目并以状态码 `1` 退出。
+运行 `awb trust`，信任 Codex 默认主目录下由 AWB 安装的钩子。命令失败时会以状态码 `1` 退出，并列出仍未受信任的 AWB 钩子和无法确认信任状态的钩子。
 
 ## 退出码与 Linux 温度管理 {#exit-codes}
 
