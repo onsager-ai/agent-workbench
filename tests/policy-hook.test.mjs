@@ -407,6 +407,19 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     hook_event_name: "PreToolUse", session_id, tool_name, tool_input, transcript_path: browserTranscript(session_id), ...extras,
   }));
   const preview = (session, tool, input, extras) => browserCall(session, `mcp__t3-code__preview_${tool}`, input, extras);
+  const browserResult = (tabId, profileId = BOT, ownedByCaller = true) => ({
+    available: true, visible: true, tabId, url: null, title: null, loading: false,
+    tabs: [{ tabId, profileId, ownedByCaller, url: null }],
+  });
+  const finishBrowserOpen = (session, input, status, extras) => preview(session, "open", input, {
+    hook_event_name: "PostToolUse", tool_response: [{ type: "text", text: JSON.stringify(status) }], ...extras,
+  });
+  const openBot = (session, tabId = "tab-1", extras = {}) => {
+    const input = { profileId: BOT, reuseExistingTab: false, url: BOT_URL };
+    const call = { tool_use_id: `open-${tabId}`, ...extras };
+    assert.equal(preview(session, "open", input, call), null);
+    assert.equal(finishBrowserOpen(session, input, browserResult(tabId), call), null);
+  };
 
   const checkpointOwnerLine = "Tolmap: smoother zoom on phones, speed not yet verified.";
   const checkpointWithComma = `ostrom checkpoint add --owner-line '${checkpointOwnerLine}'`;
@@ -721,8 +734,13 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(preview("approved", "open", { profileId: BOT, ...input }).permissionDecisionReason, /reuseExistingTab/);
     }
     assert.equal(preview("approved", "open", { profileId: BOT, reuseExistingTab: false }), null);
+    assert.match(preview("approved", "snapshot", { tabId: "tab-1" }).permissionDecisionReason, /confirmed tabId/);
+    openBot("approved");
     assert.equal(preview("approved", "snapshot", { tabId: "tab-1" }), null);
-    assert.equal(browserCall("approved", "mcp__t3-code__t3_preview_list"), null);
+    assert.equal(preview("approved", "status", { tabId: "tab-1" }), null);
+    assert.equal(preview("approved", "snapshot").permissionDecision, "deny");
+    assert.equal(preview("approved", "snapshot", { tabId: "owner-tab" }).permissionDecision, "deny");
+    assert.equal(browserCall("approved", "mcp__t3-code__t3_preview_list").permissionDecision, "deny");
     assert.match(preview("approved", "evaluate", { expression: "1 + 1" }).permissionDecisionReason, /evaluation/);
     browserPrompt("approved", APPROVED);
     assert.equal(preview("approved", "open", { profileId: BOT, reuseExistingTab: false }).permissionDecision, "deny");
@@ -730,12 +748,13 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.equal(preview("approved", "open", { profileId: "default", tabId: "tab-1" }).permissionDecision, "deny");
     assert.equal(preview("approved", "navigate", { tabId: "tab-1", url: BOT_URL }).permissionDecision, "deny");
     assert.equal(browserCall("approved", "mcp__t3-code__t3_preview_close", { tabId: "tab-1" }).permissionDecision, "deny");
-    assert.equal(preview("approved", "status"), null);
+    assert.equal(preview("approved", "status", { tabId: "tab-1" }).permissionDecision, "deny");
     browserPrompt("approved", `${APPROVED}\n${BROWSER_TASK}`);
-    assert.match(preview("approved", "open", { tabId: "tab-1" }).permissionDecisionReason, /reuseExistingTab/);
-    assert.match(preview("approved", "open", { profileId: "default", reuseExistingTab: false, url: "https://other.test/" }).permissionDecisionReason, /outside/);
+    for (const profileId of [undefined, "default", "incognito"]) {
+      const input = { ...(profileId ? { profileId } : {}), reuseExistingTab: false, url: BOT_URL };
+      assert.match(preview("approved", "open", input).permissionDecisionReason, /fresh session/);
+    }
     assert.equal(browserCall("approved", "mcp__t3_code__t3_preview_close", { tabId: "tab-1" }), null);
-    assert.equal(preview("approved", "snapshot", { tabId: "tab-1" }), null);
   });
 
   test("a session stays pinned to one bot profile", () => {
@@ -773,8 +792,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.match(preview(session, "navigate", { tabId: "tab-1", url }).permissionDecisionReason, /outside/);
     }
     browserPrompt("browser-valid", `${APPROVED}\n${BROWSER_TASK}`);
-    assert.equal(preview("browser-valid", "open", { profileId: BOT, reuseExistingTab: false, url: BOT_URL }), null);
-    assert.equal(preview("browser-valid", "navigate", { url: `${BOT_URL}/access?tab=members#users` }), null);
+    openBot("browser-valid");
+    assert.equal(preview("browser-valid", "navigate", { tabId: "tab-1", url: `${BOT_URL}/access?tab=members#users` }), null);
     assert.equal(preview("browser-valid", "navigate").permissionDecision, "deny");
   });
 
@@ -795,11 +814,11 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       for (const [tool, input] of calls) {
         assert.match(browserCall(session, tool, input, extras).permissionDecisionReason, /incognito|approved Manager turn/, tool);
       }
-      assert.equal(browserCall(session, "MCP__T3-CODE-DIRECT__PREVIEW_STATUS", {}, extras), null);
+      assert.equal(browserCall(session, "MCP__T3-CODE-DIRECT__PREVIEW_STATUS", {}, extras).permissionDecision, "deny");
     }
   });
 
-  test("missing, damaged and pre-turn browser state denies access but not status", () => {
+  test("missing, damaged and pre-turn browser state denies access and status", () => {
     const stateDir = path.join(directory, "state", "agent-workbench", "manager-turns");
     fs.mkdirSync(stateDir, { recursive: true });
     for (const [id, raw] of [
@@ -810,7 +829,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       if (raw !== null) fs.writeFileSync(path.join(stateDir, `${id}.json`), raw);
       assert.match(preview(id, "open").permissionDecisionReason, /incognito|browser session assignment/);
       assert.match(preview(id, "navigate", { tabId: "owner-tab" }).permissionDecisionReason, /incognito|browser session assignment/);
-      assert.equal(preview(id, "status"), null);
+      assert.equal(preview(id, "status").permissionDecision, "deny");
     }
   });
 
@@ -826,15 +845,32 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.equal(preview(session, "status"), null);
   });
 
-  test("Codex denies browser calls other than status", () => {
+  test("a Manager with bot profiles configured can only use verified personal tabs before binding a bot profile", () => {
+    configureBrowser();
+    const session = "browser-manager-configured";
+    browserPrompt(session, `${APPROVED}\n${BROWSER_TASK}`);
+    const personal = { profileId: "default", reuseExistingTab: false };
+    const scope = { tool_use_id: "personal-open" };
+    assert.equal(preview(session, "open", { reuseExistingTab: false }).permissionDecision, "deny");
+    assert.equal(preview(session, "open", { profileId: ` ${BOT} `, reuseExistingTab: false }).permissionDecision, "deny");
+    assert.equal(preview(session, "open", { profileId: "default", tabId: "tab-1" }).permissionDecision, "deny");
+    assert.equal(preview(session, "snapshot", { tabId: "tab-1" }).permissionDecision, "deny");
+    assert.equal(preview(session, "open", personal, scope), null);
+    assert.equal(finishBrowserOpen(session, personal, browserResult("personal-tab", "default"), scope), null);
+    assert.equal(preview(session, "snapshot", { tabId: "personal-tab" }), null);
+    openBot(session);
+    assert.equal(preview(session, "snapshot", { tabId: "personal-tab" }).permissionDecision, "deny");
+    assert.equal(preview(session, "snapshot", { tabId: "tab-1" }), null);
+  });
+
+  test("Codex denies browser access without an enrolled turn or a confirmed incognito tab", () => {
     const session_id = "browser-other-hosts";
     browserPrompt(session_id, `${APPROVED}\n${BROWSER_TASK}`);
     const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
-    for (const [tool_name, allow] of [["mcp__t3_code__preview_navigate", false],
-      ["mcp__t3_code_direct__t3_preview_close", false], ["mcp__t3-code__preview_status", true]]) {
+    for (const tool_name of ["mcp__t3_code__preview_navigate", "mcp__t3_code_direct__t3_preview_close", "mcp__t3-code__preview_status"]) {
       const input = { tabId: "owner-tab", url: BOT_URL };
       const codex = run(JSON.stringify({ session_id, tool_name, tool_input: input }), { args: ["--host", "codex"], env });
-      assert.equal(codex.stdout ? JSON.parse(codex.stdout).hookSpecificOutput.permissionDecision : null, allow ? null : "deny");
+      assert.equal(JSON.parse(codex.stdout).hookSpecificOutput.permissionDecision, "deny");
     }
   });
 
@@ -843,19 +879,19 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const session = "browser-audit";
     const audit = path.join(directory, "state", "agent-workbench", "browser-audit.jsonl");
     const cwd = directory;
-    assert.equal(preview("not-a-bot-session", "status"), null);
+    assert.equal(preview("not-a-bot-session", "status").permissionDecision, "deny");
     assert.equal(preview("not-a-bot-session", "open", { profileId: BOT, reuseExistingTab: false }).permissionDecision, "deny");
     assert.equal(fs.existsSync(audit), false);
     browserPrompt(session, `${APPROVED}\n${BROWSER_TASK}`);
     const worker = { cwd, agent_id: "bot-worker" };
-    assert.equal(preview(session, "open", { profileId: BOT, reuseExistingTab: false, url: BOT_URL }, { cwd }), null);
+    openBot(session, "tab-1", { cwd });
     assert.equal(preview(session, "act", {
       action: "type", locator: "aria-ref=e1", tabId: "tab-1", text: "typed-secret",
       values: ["selected-secret"], paths: ["path-secret"],
     }, { cwd }), null);
     assert.equal(preview(session, "evaluate", { tabId: "tab-1", expression: "script-secret" }, { cwd }).permissionDecision, "deny");
     assert.equal(browserCall(session, "mcp__t3-code__t3_preview_close", { tabId: "tab-1" }, worker).permissionDecision, "deny");
-    assert.equal(preview(session, "status", {}, { cwd }), null);
+    assert.equal(preview(session, "status", { tabId: "tab-1" }, { cwd }), null);
     browserPrompt(session, "Next turn.");
     assert.equal(preview(session, "navigate", { tabId: "tab-1", url: "https://user:secret@example.test/" }, { cwd }).permissionDecision, "deny");
 
@@ -877,7 +913,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       { ...manager, tool: "act", decision: "allow", tabId: "tab-1", locator: "aria-ref=e1", action: "type" },
       { ...manager, tool: "evaluate", decision: "deny", tabId: "tab-1" },
       { ...agent, tool: "t3_preview_close", decision: "deny", tabId: "tab-1" },
-      { ...manager, tool: "status", decision: "allow" },
+      { ...manager, tool: "status", decision: "allow", tabId: "tab-1" },
       { ...manager, tool: "navigate", decision: "deny", tabId: "tab-1", url: "https://[redacted]@example.test/" },
     ]);
   });
@@ -890,7 +926,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     fs.mkdirSync(audit);
     assert.equal(preview(session, "open", { profileId: BOT, reuseExistingTab: false }), null);
     assert.equal(preview(session, "evaluate").permissionDecision, "deny");
-    assert.equal(preview(session, "status"), null);
+    assert.equal(preview(session, "status").permissionDecision, "deny");
   });
 
   test("thread send footer is stamped from T3 identity", () => {
@@ -2201,15 +2237,50 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.match(result.additionalContext, /6 counted calls; limit 5/);
   });
 
-  test("a Worker can open a fresh public browser without access to other sessions' tabs", () => {
+  test("a Worker can use only the incognito tab confirmed by its matching native open", () => {
     const scope = { agent_id: "worker" };
     const session = "public-browser";
     const url = "https://example.test/";
-    assert.equal(preview(session, "open", { profileId: "incognito", reuseExistingTab: false, url }, scope), null);
+    const input = { profileId: "incognito", reuseExistingTab: false, url };
+    const call = { ...scope, tool_use_id: "public-open" };
+    const publicTab = browserResult("public-tab", "incognito");
+    const tab = { tabId: publicTab.tabId };
+    const snapshot = (actor = scope) => preview(session, "snapshot", tab, actor);
+    assert.equal(finishBrowserOpen(session, input, publicTab, call), null);
+    assert.equal(snapshot().permissionDecision, "deny");
+    assert.equal(preview(session, "open", input, call), null);
+    assert.equal(finishBrowserOpen(session, input, publicTab, { ...call, tool_use_id: "another-call" }), null);
+    assert.equal(finishBrowserOpen(session, input, publicTab, { ...call, agent_id: "another-worker" }), null);
+    assert.equal(snapshot().permissionDecision, "deny");
+    assert.equal(finishBrowserOpen(session, input, publicTab, call), null);
+    assert.equal(snapshot(), null);
+    assert.equal(preview(session, "navigate", { ...tab, url }, scope), null);
+    assert.equal(browserCall(session, "mcp__t3_code__t3_preview_close", tab, scope), null);
+    assert.equal(snapshot({ agent_id: "another-worker" }).permissionDecision, "deny");
+    assert.equal(preview("another-session", "snapshot", tab, scope).permissionDecision, "deny");
+    assert.equal(preview(session, "status", tab, scope).permissionDecision, "deny");
     assert.equal(preview(session, "navigate", { url }, scope).permissionDecision, "deny");
-    assert.equal(preview(session, "navigate", { tabId: "another-tab", url: "https://example.test/" }, scope)
-      .permissionDecision, "deny");
-    assert.equal(denialEntries().at(-1).rule, "browser-state");
+    assert.equal(preview(session, "navigate", { tabId: "another-tab", url }, scope).permissionDecision, "deny");
+    assert.equal(denialEntries().at(-1).rule, "browser-tab");
+  });
+
+  test("a reported browser tab must match the successful open's profile and caller ownership", () => {
+    configureBrowser();
+    const session = "unconfirmed-bot";
+    browserPrompt(session, `${APPROVED}\n${BROWSER_TASK}`);
+    const input = { profileId: BOT, reuseExistingTab: false, url: BOT_URL };
+    const status = browserResult("other-tab");
+    for (const [index, tool_response] of [
+      { isError: true, structuredContent: status },
+      { structuredContent: browserResult("other-tab", "incognito") },
+      { structuredContent: browserResult("other-tab", BOT, false) },
+      { structuredContent: { ...status, tabs: [] } },
+    ].entries()) {
+      const call = { tool_use_id: `open-unconfirmed-${index}` };
+      assert.equal(preview(session, "open", input, call), null);
+      assert.equal(finishBrowserOpen(session, input, status, { ...call, tool_response }), null);
+      assert.equal(preview(session, "snapshot", { tabId: "other-tab" }).permissionDecision, "deny");
+    }
   });
 
   test("GitHub's API shape is a default and local jq credential access stays protected", () => {
@@ -3072,7 +3143,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         { name: "run_command", args: { CommandLine: "crontab -e" } }, call("preview_open"), call("t3_preview_close")]) {
         assert.equal(antigravity(tool, worker).decision, "deny", tool.name);
       }
-      assert.deepEqual(antigravity(call("preview_status"), worker), { decision: "allow" });
+      assert.equal(antigravity(call("preview_status"), worker).decision, "deny");
       assert.deepEqual(antigravity(call("preview_open"), env), { decision: "allow" });
     });
 
@@ -3124,6 +3195,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const granted = { lastUserInput: `${APPROVED}\n${BROWSER_TASK}` };
       assert.match(antigravity(open, env).reason, /needs a Browser task grant/);
       assert.deepEqual(antigravity(open, env, granted), { decision: "allow" });
+      assert.match(antigravity(call("preview_snapshot", { tabId: "unverified" }), env, granted).reason, /confirmed tabId/);
       assert.match(antigravity(call("preview_evaluate"), env, granted).reason, /Script evaluation is blocked/);
       assert.match(antigravity(call("preview_open"), env, { lastUserInput: "Next task." }).reason, /needs a Browser task grant/);
     });
@@ -4029,10 +4101,21 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const bot = { profileId: BOT, reuseExistingTab: false, url: BOT_URL };
       assert.equal(tool("personal", open).permissionDecision, "deny");
       prompt("personal");
-      assert.equal(tool("personal", open), null);
+      assert.equal(tool("personal", open, { profileId: "default", reuseExistingTab: false }), null);
       assert.match(tool("personal", open, bot).permissionDecisionReason, /current approved Manager turn/);
       prompt("bot", `${APPROVED}\n${BROWSER_TASK}`);
-      assert.equal(tool("bot", open, bot), null);
+      const tool_name = "mcp__t3_code_direct__tool_call";
+      const tool_input = { name: "preview_open", arguments: bot };
+      const call = { tool_use_id: "native-open" };
+      const tab = { tabId: "native-bot-tab" };
+      const snapshot = "mcp__t3_code__preview_snapshot";
+      assert.equal(tool("bot", tool_name, tool_input, call), null);
+      assert.equal(tool("bot", snapshot, tab).permissionDecision, "deny");
+      const post = { ...call, tool_name, tool_input, tool_response: { structuredContent: browserResult(tab.tabId) } };
+      assert.equal(event("PostToolUse", "bot", { ...post, turn_id: "turn-2" }), null);
+      assert.equal(tool("bot", snapshot, tab).permissionDecision, "deny");
+      assert.equal(event("PostToolUse", "bot", post), null);
+      assert.equal(tool("bot", snapshot, tab), null);
       assert.match(tool("bot", "mcp__t3_code__preview_evaluate", {}).permissionDecisionReason, /Script evaluation/);
       assert.match(tool("bot", "mcp__t3_code__preview_navigate", { url: "https://outside.test/" }).permissionDecisionReason, /outside/);
       assert.equal(tool("bot", open, bot, { turn_id: "turn-2" }).permissionDecision, "deny");
@@ -4042,7 +4125,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       prompt("outside", `${APPROVED}\n${BROWSER_TASK}`);
       for (const session of ["outside", "browser-worker"]) {
         assert.equal(tool(session, open, bot).permissionDecision, "deny");
-        assert.equal(tool(session, status), null);
+        assert.equal(tool(session, status).permissionDecision, "deny");
       }
       assert.equal(tool("personal", open, {}, { agent_id: "spawned" }).permissionDecision, "deny");
     });

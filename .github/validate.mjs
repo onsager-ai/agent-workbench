@@ -263,6 +263,7 @@ async function hookUpgrade(tmp, env, release64, release65) {
     const addedHooks = addedMatchers.filter((matcher) =>
       !list.some((entry) => entry.matcher === matcher) && (matcher !== directObservation || scenario !== "stock"))
       .map((matcher) => ({ matcher, hooks: list[1].hooks }));
+    const browserPost = { matcher: "^mcp__t3[-_]code(?:_direct)?__(?:(?:t3_)?preview_open|tool_call)$", hooks: list[1].hooks };
     let toAppend;
     if (scenario === "append-only") {
       // A locally absent registration must be appended after both existing and foreign entries.
@@ -304,6 +305,7 @@ async function hookUpgrade(tmp, env, release64, release65) {
       const configBefore = fs.readFileSync(codexSettings);
       assert.doesNotMatch(awb(".", "install"), /Open \/hooks in Codex to review awb's hook registrations/);
       list.push(toAppend, ...addedHooks);
+      installed.hooks.PostToolUse = [browserPost];
       assert.deepEqual(readJson(codexHooks), installed);
       assert.deepEqual(fs.readFileSync(codexSettings), configBefore);
 
@@ -344,6 +346,7 @@ async function hookUpgrade(tmp, env, release64, release65) {
         assertNativeReview(awb(".", "setup", "--skills-cmd", skillsCmd));
         const firstAddedIndex = list.length;
         list.push(...addedHooks);
+        installed.hooks.PostToolUse = [browserPost];
         assert.deepEqual(readJson(codexHooks), installed);
         assert.deepEqual(fs.readFileSync(codexSettings), priorTrust,
           "Appending new matchers must not write or change any native trust tables");
@@ -361,7 +364,10 @@ async function hookUpgrade(tmp, env, release64, release65) {
           return `\n[hooks.state.${JSON.stringify(key)}]\ntrusted_hash = ${JSON.stringify(hash)}\n`;
         }).join("");
         // Simulate native /hooks approval of the pending registrations.
-        const approved = tables[combinedIndex] + addedTrust;
+        const browserKey = codexHookKey(codexHooks, "PostToolUse", 0);
+        const browserHash = codexHookHash("PostToolUse", browserPost.matcher, browserPost.hooks[0]);
+        const browserTrust = `\n[hooks.state.${JSON.stringify(browserKey)}]\ntrusted_hash = ${JSON.stringify(browserHash)}\n`;
+        const approved = tables[combinedIndex] + addedTrust + browserTrust;
         fs.writeFileSync(codexSettings, Buffer.concat([priorTrust, Buffer.from(approved)]));
         retainedTrust += approved;
         const trusted = files();
@@ -377,6 +383,7 @@ async function hookUpgrade(tmp, env, release64, release65) {
         const output = awb(".", "install");
         const updated = readJson(codexHooks);
         assert.deepEqual(updated.hooks.PreToolUse, [...list, appended, ...addedHooks]);
+        assert.deepEqual(updated.hooks.PostToolUse, [browserPost]);
         assert.deepEqual(fs.readFileSync(codexSettings), configBeforeAppend,
           "Appending replacement and new matchers must not write native trust tables");
         assert.doesNotMatch(output, /Open \/hooks in Codex to review awb's hook registrations/);
@@ -388,7 +395,7 @@ async function hookUpgrade(tmp, env, release64, release65) {
     }
 
     awb(".", "uninstall");
-    assert.deepEqual(readJson(codexHooks).hooks, { PreToolUse: edited ? [foreign, edited] : [foreign], Stop: [], UserPromptSubmit: [] });
+    assert.deepEqual(readJson(codexHooks).hooks, { PreToolUse: edited ? [foreign, edited] : [foreign], Stop: [], UserPromptSubmit: [], PostToolUse: [] });
     const remainingConfig = fs.readFileSync(codexSettings, "utf8");
     assert.ok(remainingConfig.includes(retainedTrust));
     assert.equal(fs.existsSync(statePath), false);

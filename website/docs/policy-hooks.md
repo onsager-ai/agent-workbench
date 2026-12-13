@@ -17,7 +17,9 @@ The policy hook checks supported tool calls before execution. Protected actions 
 
 The shell checks recognize common command forms. Use native sandboxing, reviewed tool permissions, and forge protections for commands and tools outside the hook's coverage. [Troubleshoot a denial](./troubleshooting.md#denials)
 
-An eligible Worker can request a fresh incognito tab for a public URL. Later preview calls require a verified browser assignment because implicit tab selection can fall back to another session's tab. An enrolled Manager can browse within the session's native permissions, subject to the private-profile checks.
+An eligible Worker can open a fresh incognito tab for public browsing. Follow-up calls need the explicit `tabId` confirmed by the native open result for that caller. Worker status and tab-list calls are blocked because T3 can include information about other tabs in the thread.
+
+When bot profiles are configured, Managers open an explicit profile in a fresh tab. A bot profile requires a current grant at open and on every follow-up. After opening a bot profile, use a fresh session to switch profiles. Claude Code and Codex can record the native open result. The Antigravity adapter runs a pre-tool hook, so it allows eligible fresh opens and blocks follow-ups that need a confirmed tab ID.
 
 ## Policy event records {#event-records}
 

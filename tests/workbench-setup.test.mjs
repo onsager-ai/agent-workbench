@@ -27,6 +27,7 @@ const NL = Buffer.from("\n");
 const temporaries = [];
 const migrationToken = () => crypto.randomBytes(24).toString("hex");
 const decisionSettings = { endpoint: "https://api.example.invalid/v1/decision", model: "example-model" };
+const postBrowserOpenMatcher = "^mcp__t3[-_]code(?:_direct)?__(?:(?:t3_)?preview_open|tool_call)$";
 
 after(() => temporaries.forEach((directory) => {
   fs.chmodSync(directory, 0o700);
@@ -2833,6 +2834,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(settings.hooks.PostToolUse, [
       { matcher: "Agent|Task", hooks: [f.claudeHandler] },
       { matcher: "^mcp__t3[-_]code(?:_direct)?__t3_thread_send$", hooks: [f.claudeHandler] },
+      { matcher: postBrowserOpenMatcher, hooks: [f.claudeHandler] },
     ]);
     const stopEntry = settings.hooks.Stop.at(-1);
     assert.deepEqual(stopEntry, { hooks: [f.claudeHandler] });
@@ -2849,7 +2851,8 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(JSON.parse(f.run("status").stdout).hooks, {
       ".*": "applied", UserPromptSubmit: "applied",
       "PostToolUse:Agent|Task": "applied",
-      "PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$": "applied", Stop: "applied",
+      "PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$": "applied",
+      [`PostToolUse:${postBrowserOpenMatcher}`]: "applied", Stop: "applied",
     });
     const postEntries = settings.hooks.PostToolUse;
     settings.hooks.PostToolUse = [];
@@ -2857,6 +2860,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     const missing = JSON.parse(f.run("status").stdout).hooks;
     assert.equal(missing["PostToolUse:Agent|Task"], "missing");
     assert.equal(missing["PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$"], "missing");
+    assert.equal(missing[`PostToolUse:${postBrowserOpenMatcher}`], "missing");
     f.run("install");
     assert.deepEqual(f.json(settingsPath).hooks.PostToolUse, postEntries);
     const before = f.snapshot();
@@ -2924,7 +2928,8 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(JSON.parse(f.run("status").stdout).hooks, {
       ".*": "missing", UserPromptSubmit: "applied",
       "PostToolUse:Agent|Task": "applied",
-      "PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$": "applied", Stop: "applied",
+      "PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$": "applied",
+      [`PostToolUse:${postBrowserOpenMatcher}`]: "applied", Stop: "applied",
     });
     f.run("install");
     const reapplied = f.json(settingsPath).hooks.PreToolUse;
@@ -2960,7 +2965,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     const saved = f.stateJson().hooks;
     assert.deepEqual(saved.map((entry) => entry.key), [
       "PreToolUse:.*", "UserPromptSubmit", "PostToolUse:Agent|Task",
-      "PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$", "Stop",
+      "PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$", `PostToolUse:${postBrowserOpenMatcher}`, "Stop",
     ]);
     f.run("uninstall");
     const hooks = f.json(settingsPath).hooks;
@@ -2999,7 +3004,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     "^(?:mcp__t3_code(?:_direct)?__)?request_secret$"];
   if (windows) CODEX_MATCHERS.push("^(PowerShell|powershell)$");
   CODEX_MATCHERS.push(codexEnvironmentMatcher);
-  const CODEX_LABELS = [...CODEX_MATCHERS, "Stop", "UserPromptSubmit"];
+  const CODEX_LABELS = [...CODEX_MATCHERS, "Stop", "UserPromptSubmit", postBrowserOpenMatcher];
   const codexStatuses = (status) => Object.fromEntries(CODEX_LABELS.map((label) => [label, status]));
 
   test("codex hooks install, status and uninstall preserve foreign entries", () => {
@@ -3011,23 +3016,25 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("install");
     let file = f.json(f.codexHooksPath);
     assert.deepEqual(Object.keys(file), ["note", "hooks"]);
-    assert.deepEqual(Object.keys(file.hooks), ["PreToolUse", "SessionStart", "UserPromptSubmit", "Stop"]);
+    assert.deepEqual(Object.keys(file.hooks), ["PreToolUse", "SessionStart", "UserPromptSubmit", "Stop", "PostToolUse"]);
     assert.deepEqual(file.hooks.PreToolUse[0], foreign);
     assert.deepEqual(file.hooks.PreToolUse.slice(1).map((entry) => entry.matcher), CODEX_MATCHERS);
     for (const entry of file.hooks.PreToolUse.slice(1)) assert.deepEqual(entry.hooks, [codexHandler(f)]);
     assert.deepEqual(file.hooks.Stop, [{ hooks: [codexHandler(f)] }]);
     const prompt = { hooks: [codexHandler(f)] };
+    const browserOpen = { matcher: postBrowserOpenMatcher, hooks: [codexHandler(f)] };
     assert.deepEqual(file.hooks.UserPromptSubmit, [foreignPrompt, prompt]);
+    assert.deepEqual(file.hooks.PostToolUse, [browserOpen]);
     assert.deepEqual(f.stateJson().codex_hooks, [...file.hooks.PreToolUse.slice(1), file.hooks.Stop[0],
-      { ...prompt, event: "UserPromptSubmit" }]);
-    assert.deepEqual(f.stateJson().hooks.length, 5);
+      { ...prompt, event: "UserPromptSubmit" }, { ...browserOpen, event: "PostToolUse" }]);
+    assert.deepEqual(f.stateJson().hooks.length, 6);
     assert.deepEqual(JSON.parse(f.run("status").stdout).codex_hooks, codexStatuses("applied"));
     const before = f.snapshot();
     assert.match(f.run("install").stdout, /no-op/);
     assert.deepEqual(f.snapshot(), before);
     f.run("uninstall");
     file = f.json(f.codexHooksPath);
-    assert.deepEqual(file.hooks, { PreToolUse: [foreign], SessionStart: [], UserPromptSubmit: [foreignPrompt], Stop: [] });
+    assert.deepEqual(file.hooks, { PreToolUse: [foreign], SessionStart: [], UserPromptSubmit: [foreignPrompt], Stop: [], PostToolUse: [] });
     assert.equal(file.note, "keep");
   });
 
@@ -3143,7 +3150,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     const same = { matcher: "Bash", hooks: [codexHandler(h)] };
     h.write(h.codexHooksPath, JSON.stringify({ hooks: { PreToolUse: [same] } }));
     h.run("install");
-    assert.deepEqual(h.stateJson().codex_hooks.filter((entry) => "matcher" in entry).map((entry) => entry.matcher),
+    assert.deepEqual(h.stateJson().codex_hooks.filter((entry) => "matcher" in entry && !entry.event).map((entry) => entry.matcher),
       CODEX_MATCHERS.filter((matcher) => matcher !== "Bash"));
     h.run("uninstall");
     assert.deepEqual(h.json(h.codexHooksPath).hooks.PreToolUse, [same]);
@@ -3216,6 +3223,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.ok(toml.includes(`[hooks.state.${JSON.stringify(key)}]\ntrusted_hash = "${codexHookHash("PreToolUse", "Bash", handler)}"\n`));
     assert.ok(toml.includes(JSON.stringify(`${f.codexHooksPath}:stop:0:0`)));
     assert.ok(toml.includes(JSON.stringify(`${f.codexHooksPath}:user_prompt_submit:0:0`)));
+    assert.ok(toml.includes(JSON.stringify(`${f.codexHooksPath}:post_tool_use:0:0`)));
     assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length);
     assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("trusted"));
     const readable = spawnSync(process.execPath, [f.script, "--home", f.home, "status"], { encoding: "utf8" });

@@ -66,10 +66,11 @@ const AGY_IMPORT = Buffer.from("@[Work instructions](~/.agents/AGENTS.md)");
 const ROLE = /^[a-z][a-z0-9-]*$/;
 const THREAD_LIMIT_KEYS = ["list_limit", "read_limit", "run_limit"];
 const LEGACY_PRETOOLUSE_MATCHERS = new Set(["Agent|Task", "Bash", "mcp__t3-code__delegate_task", "mcp__t3-code__t3_thread_send"]);
+const POST_BROWSER_OPEN_MATCHER = "^mcp__t3[-_]code(?:_direct)?__(?:(?:t3_)?preview_open|tool_call)$";
 const CLAUDE_HOOK_MATCHERS = {
   PreToolUse: [".*"],
   UserPromptSubmit: [undefined],
-  PostToolUse: ["Agent|Task", CLAUDE_T3_SEND_MATCHER.source],
+  PostToolUse: ["Agent|Task", CLAUDE_T3_SEND_MATCHER.source, POST_BROWSER_OPEN_MATCHER],
   Stop: [undefined],
 };
 const claudeHookKey = (event, matcher) => matcher === undefined ? event : `${event}:${matcher}`;
@@ -123,7 +124,7 @@ function latestPublishedRelease() {
   }
 }
 
-const CODEX_POLICY_EVENTS = ["PreToolUse", "Stop", "UserPromptSubmit"];
+const CODEX_POLICY_EVENTS = ["PreToolUse", "Stop", "UserPromptSubmit", "PostToolUse"];
 // Existing ownership records have no event field: a matcher identifies PreToolUse, otherwise Stop.
 const codexPolicyEvent = (entry) => entry.event ?? (has(entry, "matcher") ? "PreToolUse" : "Stop");
 const CODEX_HOOK_TIMEOUT = 30;
@@ -2001,7 +2002,7 @@ export class Setup {
     }
     const hooks = isDict(parsed) && has(parsed, "hooks") ? parsed.hooks : {};
     if (!isDict(parsed) || !isDict(hooks) || CODEX_POLICY_EVENTS.some((event) => has(hooks, event) && !Array.isArray(hooks[event]))) {
-      throw new Conflict("invalid Codex hooks.PreToolUse, hooks.Stop or hooks.UserPromptSubmit configuration; correct hooks.json, then rerun awb install");
+      throw new Conflict("invalid Codex hooks.PreToolUse, hooks.PostToolUse, hooks.Stop or hooks.UserPromptSubmit configuration; correct hooks.json, then rerun awb install");
     }
     let handler = null;
     if (!uninstall && available && present(this.models) && present(this.worker)) {
@@ -2033,7 +2034,8 @@ export class Setup {
     for (const event of CODEX_POLICY_EVENTS) {
       const current = hooks[event] ?? [];
       const previous = owned.filter((entry) => codexPolicyEvent(entry) === event);
-      const desired = handler === null ? [] : (event === "PreToolUse" ? CODEX_HOOK_MATCHERS : [undefined]).map(entryFor);
+      const matchers = event === "PreToolUse" ? CODEX_HOOK_MATCHERS : event === "PostToolUse" ? [POST_BROWSER_OPEN_MATCHER] : [undefined];
+      const desired = handler === null ? [] : matchers.map(entryFor);
       const updated = [...current];
       const installedMatchers = new Set();
       for (const ownership of previous) {
@@ -2057,7 +2059,7 @@ export class Setup {
           if (installedMatchers.has(CODEX_265_COMBINED_MATCHER) &&
               [CODEX_DIRECT_DELEGATION_MATCHER, CODEX_DIRECT_OBSERVATION_MATCHER].includes(entry.matcher)) continue;
           if (installedMatchers.has(entry.matcher) || contains(updated, entry)) continue;
-          const ownership = event === "UserPromptSubmit" ? { ...entry, event } : entry;
+          const ownership = event === "UserPromptSubmit" || event === "PostToolUse" ? { ...entry, event } : entry;
           if (!contains(previous, ownership)) record.push(ownership);
           updated.push(entry);
         }
@@ -2296,8 +2298,11 @@ export class Setup {
       for (const entry of state.codex_hooks ?? []) {
         const names = isDict(entry) ? Object.keys(entry).sort().join(",") : "";
         const inner = isDict(entry) ? entry.hooks : null;
-        if (!(names === "hooks,matcher" || names === "hooks" || (names === "event,hooks" && entry.event === "UserPromptSubmit"))
-            || (has(entry, "matcher") && !CODEX_HOOK_MATCHERS.includes(entry.matcher) && !CODEX_HOOK_LEGACY_MATCHERS.has(entry.matcher))
+        const oldEntry = (names === "hooks,matcher" &&
+            (CODEX_HOOK_MATCHERS.includes(entry.matcher) || CODEX_HOOK_LEGACY_MATCHERS.has(entry.matcher))) || names === "hooks";
+        const eventEntry = (names === "event,hooks" && entry.event === "UserPromptSubmit") ||
+          (names === "event,hooks,matcher" && entry.event === "PostToolUse" && entry.matcher === POST_BROWSER_OPEN_MATCHER);
+        if (!(oldEntry || eventEntry)
             || !Array.isArray(inner) || inner.length !== 1 || !isDict(inner[0])
             || Object.keys(inner[0]).sort().join(",") !== "command,timeout,type"
             || inner[0].type !== "command" || typeof inner[0].command !== "string"
