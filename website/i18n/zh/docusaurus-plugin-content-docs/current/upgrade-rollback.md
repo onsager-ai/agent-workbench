@@ -7,6 +7,10 @@ description: 更新启动器和技能，恢复 Worker 配置，或移除安装�
 
 ## 更新启动器和技能 {#upgrade}
 
+:::note[更新或回滚前]
+本页的 AWB v0.3.4 `setup`、`install`、`update`、`status`、`trust` 和 `uninstall` 命令仅适用于默认 Codex 主目录（`~/.codex`）。如果 `CODEX_HOME` 指向其他位置，请跳过这些 AWB 命令并保留当前设置。在使用自定义主目录的 Codex 会话中，`/hooks` 只能查看已在该目录注册的钩子。
+:::
+
 如果启动器是通过 npm 全局安装的，先更新 npm 包。再运行 `awb update`，由 Skills CLI 更新 AWB 已安装的技能并重新应用配置。
 
 ```sh
@@ -18,7 +22,7 @@ awb status
 
 如果当初使用 npx 安装，也可以再次运行 `npx @onsager/awb@0.3.4 setup`，拉取公开技能并应用配置。npm 版本号固定的是启动器版本。Setup 从仓库的默认引用拉取公开技能，`awb update` 则沿用 Skills 锁文件中记录的来源和引用。
 
-如果已经自行更新了技能，或刚修改本机的 Worker 配置，运行 `awb install` 应用磁盘上的文件。安装或更新后，如果还有 Codex 钩子待批准，请另行批准。使用默认 Codex 主目录时，可以亲自运行 `awb trust`，也可以在 `/hooks` 中查看并批准钩子。使用自定义 Codex 主目录时，请用 `/hooks`。之后新开会话。[检查钩子的信任状态](./troubleshooting.md#codex-trust)。
+如果已经自行更新了技能，或刚修改本机的 Worker 配置，运行 `awb install` 应用磁盘上的文件。安装或更新后，如果还有 Codex 钩子待批准，请另行批准。使用默认 Codex 主目录时，可以亲自运行 `awb trust`，也可以在 `/hooks` 中查看并批准钩子。之后新开会话。[检查钩子的信任状态](./troubleshooting.md#codex-trust)。
 
 ## 迁移旧版配置 {#config-migration}
 
@@ -42,19 +46,21 @@ AWB 先写入新密钥，再发布 YAML。如果写完密钥后中断，重跑�
 
 ## 恢复之前的配置 {#recover}
 
+以下 AWB 命令仅适用于默认 Codex 主目录。
+
 改坏了 Worker 配置时，在用户 `config.yml` 中恢复之前的 Worker 设置，再运行 `awb install`。技能更新失败时，先读报错并运行 `awb status --json`，根据[输出中的状态和路径](./troubleshooting.md#status)找到缺失文件、无效设置或冲突，再重试。
 
 `awb uninstall` 会回滚 AWB 托管的配置，保留个人修改和备份。备份是历史快照，查看内容后只恢复所需的设置。
 
 ## 降级到使用旧配置的版本 {#downgrade}
 
-1. 趁新版技能还在，用新版运行 `awb uninstall`。保留 `config.yml`、`decide.key`（或你指定的密钥文件）和迁移记录。
+1. 使用默认 Codex 主目录时，趁新版技能还在，用新版运行 `awb uninstall`。保留 `config.yml`、`decide.key`（或你指定的密钥文件）和迁移记录。
 2. 如果移走过旧文件，先放回原处。`workers.yml` 使用[上面列出的默认路径或绝对 XDG 路径](#config-migration)，`operator.json` 和 `decide.json` 放回所选主目录下的 `~/.config/agent-workbench`。在 POSIX 系统上，将 `decide.json` 的权限设为 `0600`。在 Windows 上，参照[密钥配置中的 Windows 步骤](./decide-config.md#config)，只给文件所有者访问权限。
 3. 重新安装旧版 CLI 和配套技能。npm 版本号只固定启动器，安装技能时也要选对应的版本或提交。迁移后如果改过仍需保留的设置，把这些改动同步回旧文件。旧版本如果依赖团队或仓库的旧文件名，由相应维护者恢复。
 
 ## 卸载 AWB {#uninstall}
 
-只有启用过 Linux 温度日志服务，才需要执行第一条命令，已有温度日志会保留。随后在技能仍然可用时移除托管配置，最后删除五项公开技能。如果通过 npm 全局安装了启动器，再卸载 npm 包。
+只有启用过 Linux 温度日志服务，才需要执行第一条命令，已有温度日志会保留。仅在使用默认 Codex 主目录且技能仍然可用时运行 `awb uninstall`。最后删除五项公开技能。如果通过 npm 全局安装了启动器，再卸载 npm 包。
 
 ```sh
 awb ops thermal uninstall

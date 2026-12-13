@@ -15,13 +15,15 @@ import {AgentPrompt, Step, Steps} from '@site/src/components/DocsBlocks';
 
 检查是否已安装 Node.js 22.20+、Git，以及 Claude Code 或 Codex CLI 是否已安装并登录。Codex 钩子要求 0.141+。在 Windows 上，Codex 使用 Windows PowerShell，Claude 需要支持 exec 形式的钩子。
 
+运行任何 AWB 安装、状态检查、信任或回滚命令前，先检查 CODEX_HOME 是否指向默认 Codex 主目录（~/.codex）以外的位置。如果是，先停下来告诉我，保留当前的 CODEX_HOME 设置。在使用自定义主目录的 Codex 会话中，/hooks 只能查看已在该目录注册的钩子。
+
 先告诉我安装会改动主目录里的哪些内容，以及哪些工具会注册钩子。等我确认后运行：
 
 ```sh
 npx @onsager/awb@0.3.4 setup
 ```
 
-用 npx @onsager/awb@0.3.4 --version 确认 npm 启动器版本，再用 awb status --verbose 检查安装配置和相关钩子。如果我使用 Codex，安装时先注册钩子，再请我另行批准。使用默认 Codex 主目录时，我可以亲自执行 awb trust，也可以在 /hooks 中查看并批准钩子。使用自定义 Codex 主目录时，请用 /hooks。不要绕过信任检查或自动批准。写入信任记录后，再新开会话。
+用 npx @onsager/awb@0.3.4 --version 确认 npm 启动器版本，再用 awb status --verbose 检查安装配置和相关钩子。如果我使用 Codex，安装时先注册钩子，再请我另行批准。使用默认 Codex 主目录时，我可以亲自执行 awb trust，也可以在 /hooks 中查看并批准钩子。不要绕过信任检查或自动批准。写入信任记录后，再新开会话。
 
 如果我要求回滚，按指南中的顺序执行。只移除明确列出的五个 AWB 公开技能。
 
@@ -33,11 +35,13 @@ npx @onsager/awb@0.3.4 setup
 - Codex 钩子要求 **Codex CLI 0.141+**。
 - 在 Windows 上，Codex 钩子使用 Windows PowerShell，Claude Code 需要支持 exec 形式的钩子。
 
+## 安装 v0.3.4 {#install}
+
 :::note[运行安装前]
+AWB v0.3.4 的 `awb setup`、`awb install`、`awb status`、`awb trust` 和 `awb uninstall` 仅适用于默认 Codex 主目录（`~/.codex`）。如果 `CODEX_HOME` 指向其他位置，请跳过这些命令并保留当前设置。在使用自定义主目录的 Codex 会话中，`/hooks` 只能查看已在该目录注册的钩子。
+
 安装会下载技能，在你的主目录里加上共享工作规则，并为已安装的工具注册钩子。你原有的指令会保留。安装完成后，请[另行批准 Codex 钩子](#verify)。
 :::
-
-## 安装 v0.3.4 {#install}
 
 <Tabs>
 <TabItem value="npx" label="单次运行（npx）">
@@ -63,7 +67,7 @@ awb setup
 npx skills add onsager-ai/agent-workbench -g -a codex -a claude-code --skill '*' -y
 ```
 
-这个命令只复制技能。如果已经有启动器，之后可运行 `awb install` 来应用共享指令并注册钩子。
+这个命令只复制技能。如果已经有启动器，且使用默认 Codex 主目录，之后可运行 `awb install` 来应用共享指令并注册钩子。
 
 </TabItem>
 </Tabs>
@@ -76,16 +80,18 @@ npx skills add onsager-ai/agent-workbench -g -a codex -a claude-code --skill '*'
 
 ## 验证安装与钩子信任 {#verify}
 
+仅在使用默认 Codex 主目录时运行下面的状态检查命令。
+
 ```sh
 awb --version
 awb status --verbose
 awb status --json
 ```
 
-确认启动器版本，查看 Setup 一行和相关钩子的状态。钩子已应用时显示 `applied`。npm 全局安装的命令会显示固定的版本，从技能安装的启动器则可能显示技能版本。使用默认 Codex 主目录时，批准后检查 `codex_trust` 是否显示 `trusted`。使用自定义 Codex 主目录时，在 `/hooks` 中检查信任状态。请新开一个会话加载更改。[查看安装状态](./troubleshooting.md#status)
+确认启动器版本，查看 Setup 一行和相关钩子的状态。钩子已应用时显示 `applied`。npm 全局安装的命令会显示固定的版本，从技能安装的启动器则可能显示技能版本。使用默认 Codex 主目录时，批准后检查 `codex_trust` 是否显示 `trusted`。请新开一个会话加载更改。[查看安装状态](./troubleshooting.md#status)
 
 :::caution[请亲自批准 Codex 钩子]
-使用默认 Codex 主目录时，可以亲自运行 `awb trust`，也可以在 `/hooks` 中查看并批准钩子。运行 `awb trust` 即表示同意，即使标准输入、标准输出和标准错误都被重定向也是如此。使用自定义 Codex 主目录时，请在 `/hooks` 中查看并批准钩子。
+使用默认 Codex 主目录时，可以亲自运行 `awb trust`，也可以在 `/hooks` 中查看并批准钩子。运行 `awb trust` 即表示同意，即使标准输入、标准输出和标准错误都被重定向也是如此。
 :::
 
 ## 回滚与卸载 {#rollback}
@@ -102,7 +108,7 @@ awb ops thermal uninstall
 </Step>
 <Step number={2} title="回滚 AWB 管理的配置">
 
-卸载会保留个人指令、手动修改、用户配置和决策密钥。
+仅在使用默认 Codex 主目录时运行 `awb uninstall`。卸载会保留个人指令、手动修改、用户配置和决策密钥。
 
 ```sh
 awb uninstall
