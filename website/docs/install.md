@@ -1,6 +1,6 @@
 ---
 title: Install and verify
-description: Install Agent Workbench 0.3.3, verify hook status, and roll back the managed setup.
+description: Install Agent Workbench 0.3.4, verify hook status, and roll back the managed setup.
 ---
 
 import Tabs from '@theme/Tabs';
@@ -15,13 +15,15 @@ Set up Agent Workbench in Claude Code or Codex. Follow this guide in your browse
 
 Check Node.js 22.20+, Git, and that Claude Code or Codex CLI is installed and signed in. Codex hooks need 0.141+. On Windows, Codex uses Windows PowerShell and Claude requires exec-form hooks.
 
+Before running any AWB setup, status, trust, or rollback command, check whether CODEX_HOME points outside the default Codex home (~/.codex). If it does, stop and tell me. Keep CODEX_HOME as configured. In a Codex session using that custom home, /hooks can only show hooks already registered there for review.
+
 Before setup, tell me what changes in my home directory and which tools get hooks. Wait for my approval, then run:
 
 ```sh
-npx @onsager/awb@0.3.3 setup
+npx @onsager/awb@0.3.4 setup
 ```
 
-Verify the npm launcher with npx @onsager/awb@0.3.3 --version. Use awb status --verbose to check setup and the relevant hooks. Setup approval covers hook registration only. If I use Codex, ask me to approve the hooks separately. With the default Codex home, I can run awb trust myself or review and approve the hooks in /hooks. Use /hooks with a custom Codex home. Never auto-approve or bypass trust. Open a new session after hook trust is recorded.
+Verify the npm launcher with npx @onsager/awb@0.3.4 --version. Use awb status --verbose to check setup and the relevant hooks. If I use Codex, ask me to approve the hooks separately after setup registers them. With the default Codex home, I can run awb trust myself or review and approve the hooks in /hooks. Never auto-approve or bypass trust. Open a new session after hook trust is recorded.
 
 If I request rollback, follow the guide’s rollback steps in order. Remove only the five named public AWB skills.
 
@@ -33,24 +35,26 @@ If I request rollback, follow the guide’s rollback steps in order. Remove only
 - Codex hooks require **Codex CLI 0.141+**.
 - On Windows, Codex hooks use Windows PowerShell. Claude Code needs exec-form hook support.
 
-:::note[Before running setup]
-Setup downloads skills, adds shared work rules in your home directory, and registers hooks for installed tools. Your existing instructions stay in place. Approve Codex hooks separately by running `awb trust` yourself for the default Codex home or by reviewing and approving them in `/hooks`.
-:::
+## Install v0.3.4 {#install}
 
-## Install v0.3.3 {#install}
+:::note[Before running setup]
+AWB v0.3.4 requires the default Codex home (`~/.codex`) for `awb setup`, `awb install`, `awb status`, `awb trust`, and `awb uninstall`. If `CODEX_HOME` points elsewhere, skip those commands and keep your current setting. In a Codex session using the custom home, you can use `/hooks` to review only hooks already registered there.
+
+Setup downloads skills, adds shared work rules in your home directory, and registers hooks for installed tools. Your existing instructions stay in place. [Approve Codex hooks separately after setup](#verify).
+:::
 
 <Tabs>
 <TabItem value="npx" label="One-shot (npx)">
 
 ```sh
-npx @onsager/awb@0.3.3 setup
+npx @onsager/awb@0.3.4 setup
 ```
 
 </TabItem>
 <TabItem value="npm" label="Global (npm)">
 
 ```sh
-npm install -g @onsager/awb@0.3.3
+npm install -g @onsager/awb@0.3.4
 awb setup
 ```
 
@@ -63,12 +67,12 @@ Follow any PATH hint. Use the `agent-workbench` alias if another command already
 npx skills add onsager-ai/agent-workbench -g -a codex -a claude-code --skill '*' -y
 ```
 
-This copies the skills. Run `awb install` later if you already have the launcher and want to apply shared instructions and hooks.
+This copies the skills. With the default Codex home, run `awb install` later if you already have the launcher and want to apply shared instructions and hooks.
 
 </TabItem>
 </Tabs>
 
-`@0.3.3` pins the npm launcher. Both `setup` and skills-only installation fetch skills from the GitHub repository’s default ref.
+`@0.3.4` pins the npm launcher. Both `setup` and skills-only installation fetch skills from the GitHub repository’s default ref.
 
 ## User configuration {#user-config}
 
@@ -76,16 +80,18 @@ You can use the shipped defaults on a fresh install. For overrides, use [`~/.awb
 
 ## Verify and review hook trust {#verify}
 
+Run the status commands only with the default Codex home.
+
 ```sh
 awb --version
 awb status --verbose
 awb status --json
 ```
 
-Check the launcher version and look for the Setup row and the relevant hooks marked `applied`. The global npm command reports its pinned version, and the launcher installed from skills can report the version of those skills. Codex should show `trusted` after `awb trust`. Open a new session to pick up changes. [Read setup status](./troubleshooting.md#status)
+Check the launcher version and look for the Setup row and the relevant hooks marked `applied`. The global npm command reports its pinned version, and the launcher installed from skills can report the version of those skills. For the default Codex home, check that `codex_trust` shows `trusted` after you approve the hooks. Open a new session to pick up changes. [Read setup status](./troubleshooting.md#status)
 
 :::caution[Codex hook approval stays with you]
-Run `awb trust` to approve the hooks AWB installed in the default Codex home. Running the command is the approval, including when stdin, stdout, and stderr are redirected. If you use a custom Codex home, review and approve the hooks in `/hooks`.
+For the default Codex home, run `awb trust` yourself or review and approve the hooks in `/hooks`. Running `awb trust` is the approval, including when stdin, stdout, and stderr are redirected.
 :::
 
 ## Rollback and uninstall {#rollback}
@@ -102,11 +108,13 @@ awb ops thermal uninstall
 </Step>
 <Step number={2} title="Roll back managed setup">
 
-This preserves your personal instructions, edits, user config and decision key.
+If you applied managed setup, run `awb uninstall` with the default Codex home (`~/.codex`) while the current launcher and its matching skills are still installed. If `CODEX_HOME` points elsewhere, keep that setting and stop with the skills and launcher still installed. Uninstall preserves your personal instructions, edits, user config and decision key.
 
 ```sh
 awb uninstall
 ```
+
+Continue only after managed uninstall succeeds, or if you installed only skills and never applied managed setup. If you applied managed setup and uninstall is skipped, reports a no-op, or fails, stop and keep the skills and launcher.
 
 </Step>
 <Step number={3} title="Remove the five AWB skills">

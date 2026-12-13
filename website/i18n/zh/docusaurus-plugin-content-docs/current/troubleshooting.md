@@ -3,9 +3,11 @@ title: 故障排查
 description: 查看安装状态、检查 Codex 钩子信任，并排查策略事件。
 ---
 
-先用 `awb status` 查看安装配置和钩子信任状态。如果某项操作被拦截，再按钩子的拒绝原因处理。
+如果某项操作被拦截，请按钩子的拒绝原因处理。
 
 ## 查看状态 {#status}
+
+仅在使用默认 Codex 主目录（`~/.codex`）时，用 `awb status` 查看安装配置和钩子信任状态。如果 `CODEX_HOME` 指向其他位置，请跳过托管配置的状态检查和安装命令，并保留当前设置。在使用自定义主目录的 Codex 会话中，`/hooks` 只会显示已在该目录注册的钩子。
 
 ```sh
 awb --version
@@ -15,7 +17,7 @@ awb status --json
 
 | 状态 | 排查方式 |
 | --- | --- |
-| 尚未完成安装 | 针对编码客户端实际使用的主目录运行[安装命令](./install.md)。 |
+| 尚未完成安装 | 使用默认 Codex 主目录运行[安装命令](./install.md)。 |
 | `installed_release`、`available_release` | 分别是上次应用配置时的发布版本和当前执行安装逻辑的发布版本。旧记录的 `installed_release` 可能是 `null`。`installed_version` 和 `available_version` 指的是安装状态格式的版本。 |
 | `resolved_workers` 显示配置无效、缺失、被修改或过期 | 按报错修正 YAML 或补齐缺失的分发文件，用 `awb workers --cwd PATH` 检查实际配置，再运行 `awb install` 重新生成托管文件。 |
 | 客户端设置或钩子存在冲突 | 查看报出的文件和字段。处理冲突的覆盖项或托管条目中的改动后，再运行 `awb install`。 |
@@ -35,7 +37,9 @@ awb status --json
 
 Codex CLI 0.141 及以上版本可以运行 AWB 钩子。默认 Codex 配置目录存在时，安装过程会登记钩子。`codex_hooks` 中显示 `applied` 的钩子，仍可能需要在 `codex_trust` 中确认。
 
-运行 `awb trust`，信任 AWB 安装的钩子，无需再次确认。钩子注册或信任记录有冲突时，命令不会写入任何信任记录。命令失败时会列出仍未受信任的 AWB 钩子和无法确认信任状态的钩子。解决报错后再运行。应用安装或配置更改后，新开一个 Codex 会话。
+安装完成后，请另行批准钩子。使用默认 Codex 主目录时，可以亲自运行 `awb trust`，也可以在 `/hooks` 中查看并批准钩子。运行 `awb trust` 即表示同意。批准后检查 `codex_trust` 是否显示 `trusted`。如果 `CODEX_HOME` 指向其他位置，请保留当前设置并跳过 `awb trust`。在使用自定义主目录的 Codex 会话中，`/hooks` 只能查看已在该目录注册的钩子。
+
+钩子注册或信任记录有冲突时，`awb trust` 不会写入任何信任记录。命令失败时会列出仍未受信任的 AWB 钩子和无法确认信任状态的钩子。解决报错后再运行。批准钩子或更改配置后，新开一个 Codex 会话。
 
 ## 仓库配置警告
 
@@ -55,7 +59,7 @@ Codex CLI 0.141 及以上版本可以运行 AWB 钩子。默认 Codex 配置目�
 | --- | --- |
 | `protected-branch-push`、`protected-branch-reset` 或 `force-push` | 基于 `origin/main` 或仓库的远端默认分支创建任务分支。按仓库授权的流程集成改动或重写历史。 |
 | `l3-approval` | 选择适合任务的已配置档位。如果所选档位需要审批，先取得本次任务的批准，再在任务说明中写入 `L3 approval: <link to the approval>`。 |
-| `worker-config` | 用 `awb workers --cwd PATH` 核对当前配置。如果编译后的配置或生成的代理文件缺失或过期，运行 `awb install`。 |
+| `worker-config` | 用 `awb workers --cwd PATH` 核对当前配置。如果编译后的配置或生成的代理文件缺失或过期，仅在使用默认 Codex 主目录时运行 `awb install`。 |
 | `read-only-worker` 或 `reviewer-isolation` | 用共享工作区模式委派给只读 Worker，让它在回复中报告发现。需要修改文件时，另行委派给可写 Worker。 |
 | `one-shot-job` 或 `host-job-admission` | 核对任务登记、执行主机、有效期和父线程。由符合条件的 T3 Worker 单独在前台调用运行器。见[已登记任务的准入规则](./policy-hooks.md#job-admission)。 |
 

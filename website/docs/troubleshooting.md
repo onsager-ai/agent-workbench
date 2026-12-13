@@ -3,9 +3,11 @@ title: Troubleshooting
 description: Read setup status, review Codex hook trust, and diagnose policy events.
 ---
 
-Use `awb status` to find setup or trust problems. When a hook blocks an action, follow its denial message.
+When a hook blocks an action, follow its denial message.
 
 ## Read status {#status}
+
+Run `awb status` only with the default Codex home (`~/.codex`) to check setup and hook trust. If `CODEX_HOME` points elsewhere, skip the managed status and setup commands and keep your current setting. In a Codex session using the custom home, `/hooks` shows only hooks already registered there.
 
 ```sh
 awb --version
@@ -15,7 +17,7 @@ awb status --json
 
 | Signal | What to check |
 | --- | --- |
-| Setup is missing | Run [setup](./install.md) for the home your harness uses. |
+| Setup is missing | Run [setup](./install.md) with the default Codex home. |
 | `installed_release`, `available_release` | These are the release that last applied setup and the release of the running setup code. Older records can have a null `installed_release`. The `installed_version` and `available_version` fields describe the setup state version. |
 | `resolved_workers` is invalid, missing, edited, or outdated | Fix any reported YAML error or missing distributed source, check the effective values with `awb workers --cwd PATH`, then run `awb install` to regenerate the managed configuration. |
 | Native settings or hooks show a conflict | Review the affected file and the reported setting. Resolve conflicting overrides or edits to the managed entry and rerun `awb install`. |
@@ -35,7 +37,9 @@ If `awb` resolves to another tool, use the `agent-workbench` launcher. Follow th
 
 Codex CLI 0.141 or newer can run the AWB hooks. Setup registers them when the default Codex directory exists. A hook can be `applied` in `codex_hooks` and still need your review in `codex_trust`.
 
-Run `awb trust` to approve the AWB-installed hooks without a prompt. A conflicting registration or trust record prevents any trust writes. If the command fails, it reports the AWB hooks still untrusted and any whose trust it could not verify. Fix the reported error and retry. Start a new Codex session after setup or configuration changes.
+Approve the hooks separately from setup. For the default Codex home, run `awb trust` yourself or review and approve the hooks in `/hooks`. Running `awb trust` is the approval. Check `codex_trust` for `trusted` afterward. If `CODEX_HOME` points elsewhere, keep that setting and skip `awb trust`. In a Codex session using the custom home, use `/hooks` to review only hooks already registered there.
+
+A conflicting registration or trust record prevents `awb trust` from writing approvals. If the command fails, it reports the AWB hooks still untrusted and any whose trust it could not verify. Fix the reported error and retry. Start a new Codex session after approval or configuration changes.
 
 ## Repository configuration warnings
 
@@ -55,7 +59,7 @@ Read the exact hook message first. AWB records policy rule events by UTC date un
 | --- | --- |
 | `protected-branch-push`, `protected-branch-reset`, or `force-push` | Work on a task branch based on `origin/main` or your repository's remote default branch. Use the repository's authorized workflow for integration or history rewrites. |
 | `l3-approval` | Use a configured tier that fits the task. If the selected tier requires approval, get task-specific approval and cite it as `L3 approval: <link to the approval>` in the brief. |
-| `worker-config` | Check the effective profile with `awb workers --cwd PATH`. Run `awb install` if the compiled config or generated agent is missing or stale. |
+| `worker-config` | Check the effective profile with `awb workers --cwd PATH`. If the compiled config or generated agent is missing or stale, run `awb install` only with the default Codex home. |
 | `read-only-worker` or `reviewer-isolation` | Ask a read-only Worker to report findings in its reply using shared isolation. Assign any edits to a write-enabled Worker. |
 | `one-shot-job` or `host-job-admission` | Check the job registration, host, expiry, and parent thread. Have an eligible T3 Worker use the standalone foreground runner for that job. See [registered job admission](./policy-hooks.md#job-admission). |
 
