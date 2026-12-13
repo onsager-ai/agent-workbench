@@ -1,6 +1,8 @@
 # Post-v0.3 harness adapter plan
 
-Owner decision 3097 approved the revised adapter order on December 8, 2026. It kept the one-plan setup milestone from decision 3073. The work starts after [v0.3.0](https://github.com/onsager-ai/agent-workbench/releases/tag/v0.3.0) and follows the order below. Decision 3097 assigns no release version to the adapters.
+Owner decision 3097 approved the revised adapter order on December 8, 2026, with GitHub Copilot CLI first. It kept the one-plan setup milestone from decision 3073. The work starts after [v0.3.0](https://github.com/onsager-ai/agent-workbench/releases/tag/v0.3.0). Decision 3097 assigns no release version to the adapters.
+
+On December 13, 2026, the owner amended decision 3097 with “Let others go first,” recorded in decision 3949. The amendment sets the live verification order below. The full v0.5 release target remains December 16, 2026, independent of this adapter sequence.
 
 ## One-plan setups
 
@@ -16,17 +18,17 @@ Decision 3138 added an OpenRouter preset for Claude Code's Anthropic-compatible 
 
 Give each adapter its own pull request, an Opus review, and an independent Duhem acceptance pass. Record each result and its forecast in the weekly plan after v0.3.0 ships.
 
-1. **GitHub Copilot CLI.** Limit v1 to the local CLI. Verify skills under `~/.agents/skills/`, `.github/hooks` with Claude-compatible `preToolUse` and `permissionDecision`, and the local sandbox. Account explicitly for hook timeouts falling through to native permissions. The opt-in preview merged with live CLI verification pending. [Preview and approval receipt](https://github.com/onsager-ai/agent-workbench/pull/367#pullrequestreview-6255216881)
-2. **OpenCode v2.** Use a TypeScript plugin bridge for `execute.before` and `execute.after` that invokes `policy-hook.mjs`. Verify that reviewers cannot write before claiming read-only review. Scope the adapter to v2. [Issue #220](https://github.com/onsager-ai/agent-workbench/issues/220)
-3. **Grok Build 2.0 Worker.** Verify one hook path and use it for the adapter. The approved choices are the CLI with `failClosed: true` or the T3 SDK with user or managed hooks. Restricted SDK runs drop project hooks.
-4. **Qwen Code.** Verify JSON shell hooks, the Linux read-only sandbox, and headless Workers using API keys. Document the API-key requirement for automated Workers.
-5. **DeepSeek Harness Worker.** Verify whether enabled hook bridges fail closed. Strict policy support depends on a fail-closed result. Any adapter release also requires an Opus review and Duhem acceptance pass.
+1. **OpenCode v2.** Use a TypeScript plugin bridge for `execute.before` and `execute.after` that invokes `policy-hook.mjs`. Verify that reviewers cannot write before claiming read-only review. Scope the adapter to v2. [Issue #220](https://github.com/onsager-ai/agent-workbench/issues/220)
+2. **Grok Build 2.0 Worker.** Verify one hook path and use it for the adapter. The approved choices are the CLI with `failClosed: true` or the T3 SDK with user or managed hooks. Restricted SDK runs drop project hooks.
+3. **Qwen Code.** Verify JSON shell hooks, the Linux read-only sandbox, and headless Workers using API keys. Document the API-key requirement for automated Workers.
+4. **DeepSeek Harness Worker.** Verify whether enabled hook bridges fail closed. Strict policy support depends on a fail-closed result. Any adapter release also requires an Opus review and Duhem acceptance pass.
+5. **GitHub Copilot CLI.** Run live verification only after the owner logs in on January 2, 2027. Limit v1 to the local CLI. Verify skills under `~/.agents/skills/`, `.github/hooks` with Claude-compatible `preToolUse` and `permissionDecision`, and the local sandbox. Account explicitly for hook timeouts falling through to native permissions. The opt-in preview merged with live CLI verification pending. [Preview and approval receipt](https://github.com/onsager-ai/agent-workbench/pull/367#pullrequestreview-6255216881)
 
 Kimi Code CLI and Pi are reserves. Kiro stays on watch. Standalone Antigravity CLI role resolution waits for demand outside T3.
 
 ## December 14 weekly forecasts
 
-The December 14 Ostrom weekly plan recorded these uncalibrated estimates on December 8. Its Copilot live verification and OpenCode forecast steps are undated in that weekly plan. Each time below is UTC and is a conditional forecast, not authorization to skip or reorder the sequence approved by decision 3097. Acceptance depends on the evidence above.
+The December 14 Ostrom weekly plan recorded these uncalibrated estimates on December 8, under the original sequence in decision 3097. Copilot live verification and the OpenCode forecast steps remain undated. The January 2 login is a prerequisite for Copilot live verification. Follow the amended sequence above and score each dated deliverable against its own original date and time below. Each time is UTC and remains a conditional forecast. Acceptance depends on the evidence above.
 
 | Forecast | Deliverable |
 | --- | --- |
