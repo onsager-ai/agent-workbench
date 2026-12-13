@@ -3409,10 +3409,11 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.equal(read(codex).toString(), configuration(375000));
     assert.equal(f.stateJson().native.codex[key], max_tokens);
 
-    f.write(codex, configuration(codex_compact_tokens));
+    const matching = configuration("+370_000");
+    f.write(codex, matching);
     assert.equal(JSON.parse(f.run("status").stdout).native_settings.codex[key], "applied");
     assert.match(f.run("install").stdout, /^Adopted managed codex setting "model_auto_compact_token_limit"$/m);
-    assert.equal(read(codex).toString(), configuration(codex_compact_tokens));
+    assert.equal(read(codex).toString(), matching);
     assert.equal(f.stateJson().native.codex[key], codex_compact_tokens);
     assert.equal(f.json(claude).autoCompactWindow, max_tokens);
     assert.match(f.run("install").stdout, /no-op/);
@@ -3422,6 +3423,51 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.equal(read(codex).toString(), configuration(max_tokens));
     assert.equal(f.stateJson().native.codex[key], max_tokens);
     assert.equal(f.json(claude).autoCompactWindow, max_tokens);
+  });
+
+  test("Codex native context requires TOML integers even when floats have the same value", () => {
+    const f = new Fixture();
+    const codex = path.join(f.home, ".codex/config.toml");
+    const limit = "model_auto_compact_token_limit";
+    const window = "model_context_window";
+    const config = (compact, size) => `${limit} = ${compact}\n"${window}" = ${size} # context\n`;
+    const setContext = (codex_compact_tokens, codex_window) => f.write(f.userConfig,
+      JSON.stringify({ policy: { context: { codex_compact_tokens, codex_window } } }));
+    const status = () => JSON.parse(f.run("status").stdout).native_settings.codex;
+    f.installOrchestration();
+    setContext(400000, 800000);
+    const integers = config("+400_000", "0xc_3500");
+    f.write(codex, integers);
+    f.run("install");
+    assert.deepEqual(status(), { [limit]: "applied", [window]: "applied" });
+    assert.match(f.run("install").stdout, /no-op/);
+    assert.equal(read(codex).toString(), integers);
+    const owned = f.stateJson().native.codex;
+
+    const assertConflict = (contents, key) => {
+      f.write(codex, contents);
+      assert.equal(status()[key], "conflict");
+      const failed = f.run("install", [], false);
+      assert.match(failed.stderr, new RegExp(`edited codex setting: ${key}`));
+      assert.doesNotMatch(failed.stdout, /Adopted managed/);
+      assert.equal(read(codex).toString(), contents);
+      assert.deepEqual(f.stateJson().native.codex, owned);
+    };
+    assertConflict(config("400000.0", "0xc_3500"), limit);
+    assertConflict(config("+400_000", "8e5"), window);
+    setContext(410000, 820000);
+    assertConflict(config("4.1e5", "0xc_3500"), limit);
+    assertConflict(config("+400_000", "820000.0"), window);
+
+    setContext(Number.MAX_SAFE_INTEGER + 1, 800000);
+    f.write(codex, integers);
+    assert.match(f.run("install", [], false).stderr, /must be a safe integer/);
+    assert.equal(read(codex).toString(), integers);
+
+    const floats = config("400000.0", "8e5");
+    f.write(codex, floats);
+    f.run("uninstall");
+    assert.equal(read(codex).toString(), floats);
   });
 
   test("install reports each adopted context setting once after publishing ownership", () => {
@@ -3485,6 +3531,70 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.equal(uninstalled.autoCompactWindow, undefined);
     assert.equal(uninstalled.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, undefined);
     assert.equal(uninstalled.modelSettings["claude-opus-5-5"].autoCompactWindow, undefined);
+  });
+
+  test("explicit workspace install adopts native settings only after workspace registration succeeds", (t) => {
+    const f = new Fixture();
+    const workspace = path.join(f.temporary, "workspace");
+    const hooksFile = path.join(workspace, ".agents/hooks.json");
+    const ownershipDir = path.join(f.state, "antigravity-workspaces");
+    const stateFile = path.join(f.state, "state.json");
+    const claude = path.join(f.home, ".claude/settings.json");
+    const codex = path.join(f.home, ".codex/config.toml");
+    const key = "model_auto_compact_token_limit";
+    const live = `${key} = 400000 # manual edit\n`;
+    const args = ["--antigravity", "--workspace", workspace];
+    f.installOrchestration();
+    f.run("install");
+    const priorState = read(stateFile);
+    const priorClaude = read(claude);
+    f.write(f.userConfig, JSON.stringify({ policy: { context: { max_tokens: 310000, codex_compact_tokens: 400000 } } }));
+    f.write(codex, live);
+    f.write(hooksFile, "{broken");
+
+    const status = f.run("status");
+    assert.equal(JSON.parse(status.stdout).native_settings.codex[key], "applied");
+    assert.doesNotMatch(status.stdout, /Adopted managed/);
+    const failed = f.run("install", args, false);
+    assert.match(failed.stderr, /invalid Antigravity hooks configuration/);
+    assert.doesNotMatch(failed.stdout, /Adopted managed/);
+    assert.deepEqual(read(stateFile), priorState);
+    assert.equal(read(codex).toString(), live);
+    assert.equal(read(hooksFile).toString(), "{broken");
+
+    const foreign = { other: { enabled: true } };
+    const hooks = JSON.stringify(foreign);
+    f.write(hooksFile, hooks);
+    const rename = fs.renameSync;
+    const failPublish = t.mock.method(fs, "renameSync", (source, target) => {
+      if (path.dirname(target) === ownershipDir) throw new Error("fixture: cannot publish workspace ownership");
+      return rename(source, target);
+    });
+    try {
+      assert.throws(() => new Setup(f.home, { antigravity: true, explicitHome: true }).install({ workspace }),
+        /cannot publish workspace ownership/);
+    } finally {
+      failPublish.mock.restore();
+    }
+    assert.deepEqual(read(stateFile), priorState);
+    assert.deepEqual(read(claude), priorClaude);
+    assert.equal(read(codex).toString(), live);
+    assert.equal(read(hooksFile).toString(), hooks);
+    assert.deepEqual(fs.readdirSync(ownershipDir), []);
+
+    const retried = f.run("install", args);
+    assert.equal(count(retried.stdout, `Adopted managed codex setting "${key}"`), 1);
+    assert.equal(f.stateJson().native.codex[key], 400000);
+    assert.equal(read(codex).toString(), live);
+    assert.deepEqual(f.json(hooksFile), { ...foreign, "agent-workbench": antigravityGroup(f) });
+    const repeated = f.run("install", args);
+    assert.match(repeated.stdout, /no-op/);
+    assert.doesNotMatch(repeated.stdout, /Adopted managed/);
+
+    f.run("uninstall", args);
+    assert.deepEqual(f.json(hooksFile), foreign);
+    f.run("uninstall");
+    assert.equal(read(codex).toString(), "# manual edit\n");
   });
 
   test("native preexisting values and invalid files", () => {

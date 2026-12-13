@@ -37,6 +37,7 @@ if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
 }
 const { isAlias, isMap, isScalar, isSeq, LineCounter, parseDocument, visit } = await import("../vendor/yaml/index.js");
 const { parse: parseToml } = await import("../vendor/smol-toml/index.js");
+const parseCodexToml = (text) => parseToml(text, { integersAsBigInt: true });
 
 export const VERSION = "1";
 // Agent Workbench release; tests keep it equal to package.json.
@@ -1809,7 +1810,7 @@ export class Setup {
         }
         return [data, current];
       }
-      return [data, parseToml(utf8(data))];
+      return [data, parseCodexToml(utf8(data))];
     } catch {
       throw new Conflict(`invalid ${kind} configuration: ${file}; correct the configuration, then rerun the command`);
     }
@@ -1833,6 +1834,9 @@ export class Setup {
     if (firstTable === -1) firstTable = lines.length;
     const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     for (const [key, value] of Object.entries(changes)) {
+      if (value !== null && !Number.isSafeInteger(value)) {
+        throw new Conflict(`invalid Codex setting: ${key} must be a safe integer; correct the configured value, then rerun awb install`);
+      }
       const pattern = new RegExp("^([ \\t]*(?:" + escape(key) + "|\"" + escape(key) + "\"|'" + escape(key) +
         "')[ \\t]*=[ \\t]*)([^#\\r\\n]*?)([ \\t]*(?:#[^\\r\\n]*)?)(\\r?\\n)?$");
       let found = -1;
@@ -1858,7 +1862,7 @@ export class Setup {
     }
     const result = Buffer.from(lines.join(""), "utf8");
     try {
-      parseToml(result.toString("utf8"));
+      parseCodexToml(result.toString("utf8"));
     } catch {
       throw new Conflict("invalid Codex configuration after edit; restore config.toml and retry the command");
     }
@@ -1898,9 +1902,12 @@ export class Setup {
       for (const key of settingKeys) {
         const exists = has(current, key);
         const value = current[key];
+        const matches = (expected) => kind === "codex"
+          ? Number.isSafeInteger(expected) && value === BigInt(expected)
+          : value === expected;
         const expected = has(old, key) ? old[key] : wanted[key];
-        const edited = exists && value !== expected;
-        const adopt = edited && has(old, key) && has(wanted, key) && value === wanted[key];
+        const edited = exists && !matches(expected);
+        const adopt = edited && has(old, key) && has(wanted, key) && matches(wanted[key]);
         const conflict = edited && !adopt;
         report[kind][key] = conflict ? "conflict" : exists ? "applied" : "missing";
         if (status) continue;
@@ -1913,7 +1920,7 @@ export class Setup {
           if (kind === "claude" && claudeWindow(key) && exists && !has(old, key)) continue;
           entries[key] = wanted[key];
           if (adopt) adoptionNotes.push(`Adopted managed ${kind} setting ${JSON.stringify(key)}`);
-          if (!exists || value !== wanted[key]) changes[key] = wanted[key];
+          if (!exists || !matches(wanted[key])) changes[key] = wanted[key];
         } else if (exists && has(old, key)) {
           changes[key] = null;
         }
@@ -2091,7 +2098,7 @@ export class Setup {
   }
 
   codexHookStates(text) {
-    const state = parseToml(text).hooks?.state;
+    const state = parseCodexToml(text).hooks?.state;
     return isDict(state) ? state : {};
   }
 
@@ -2622,6 +2629,7 @@ export class Setup {
         const timestamp = new Date().toISOString();
         workersAside = `${this.workersPath}.edited-${windows ? timestamp.replaceAll(":", "-") : timestamp}`;
       }
+      const workspacePlan = workspace === undefined ? undefined : planAntigravityWorkspace(workspace, this);
       migration.publish?.();
       for (const name of ["shared", "codex", "claude", "launcher"]) this.backup(name, this[name]);
       if (installAwb) this.backup("awb_launcher", this.awbLauncher);
@@ -2701,6 +2709,7 @@ export class Setup {
       else if (state && state.workers_hash) agents.set(this.workersPath, ["absent", null, null]);
       for (const [file, plan] of agents) plans.set(file, plan);
       for (const [file, plan] of nativePlans) plans.set(file, plan);
+      if (workspacePlan) for (const [file, plan] of workspacePlan.plans) plans.set(file, plan);
       let publishedAside;
       if (workersAside) plans.set(workersAside, ["file", currentWorkers, 0o600, () => {
         if (!publishedAside) return false;
@@ -2775,6 +2784,10 @@ export class Setup {
           throw new Conflict("personal skill or native commit changed during install; rerun awb install to record a consistent baseline");
         }
         statePlan[1] = Buffer.from(dumps(record, { indent: 2, sortKeys: true }) + "\n");
+        if (workspacePlan) {
+          workspacePlan.apply();
+          changed = true;
+        }
         changed = atomic(this.statePath, statePlan[1]) || changed;
       });
       return notes;
@@ -2797,7 +2810,6 @@ export class Setup {
     if (preserveCodex || (fromSetup && needsTrust)) {
       console.log("Open /hooks in Codex to review awb's hook registrations.");
     }
-    if (workspace !== undefined) antigravityWorkspace(workspace, this);
     for (const note of adoptionNotes) console.log(note);
     return command;
   }
@@ -3262,6 +3274,13 @@ function validAntigravityGroup(group) {
 }
 
 function antigravityWorkspace(workspace, setup, remove = false, { requireOwned = false } = {}) {
+  return setup.withLock(() => {
+    const plan = planAntigravityWorkspace(workspace, setup, remove, { requireOwned });
+    if (plan) return transaction(plan.plans, plan.apply);
+  });
+}
+
+function planAntigravityWorkspace(workspace, setup, remove = false, { requireOwned = false } = {}) {
   const root = path.resolve(workspace);
   const hooksFile = path.join(root, ".agents/hooks.json");
   const ownershipDir = path.join(setup.root, "antigravity-workspaces");
@@ -3269,83 +3288,81 @@ function antigravityWorkspace(workspace, setup, remove = false, { requireOwned =
   inspect(hooksFile, root);
   inspect(ownershipFile, setup.home);
 
-  return setup.withLock(() => {
-    const hooksBefore = snapshot(hooksFile);
-    const ownershipBefore = snapshot(ownershipFile);
-    if (!["absent", "file"].includes(hooksBefore[0]) || !["absent", "file"].includes(ownershipBefore[0])) {
-      throw new Conflict("Antigravity hook or ownership path changed to an unsafe file type; resolve it manually before retrying");
+  const hooksBefore = snapshot(hooksFile);
+  const ownershipBefore = snapshot(ownershipFile);
+  if (!["absent", "file"].includes(hooksBefore[0]) || !["absent", "file"].includes(ownershipBefore[0])) {
+    throw new Conflict("Antigravity hook or ownership path changed to an unsafe file type; resolve it manually before retrying");
+  }
+  if (!remove && requireOwned && ownershipBefore[0] !== "file") return;
+  let owned;
+  if (ownershipBefore[0] === "file") {
+    let record;
+    try { record = JSON.parse(utf8(ownershipBefore[1])); }
+    catch { throw new Conflict(`invalid Antigravity workspace ownership record: ${ownershipFile}; preserve it and resolve it manually`); }
+    if (!isDict(record) || Object.keys(record).sort().join(",") !== "group,schema,workspace" ||
+        record.schema !== 1 || record.workspace !== root || !validAntigravityGroup(record.group)) {
+      throw new Conflict(`invalid Antigravity workspace ownership record: ${ownershipFile}; preserve it and resolve it manually`);
     }
-    if (!remove && requireOwned && ownershipBefore[0] !== "file") return;
-    let owned;
-    if (ownershipBefore[0] === "file") {
-      let record;
-      try { record = JSON.parse(utf8(ownershipBefore[1])); }
-      catch { throw new Conflict(`invalid Antigravity workspace ownership record: ${ownershipFile}; preserve it and resolve it manually`); }
-      if (!isDict(record) || Object.keys(record).sort().join(",") !== "group,schema,workspace" ||
-          record.schema !== 1 || record.workspace !== root || !validAntigravityGroup(record.group)) {
-        throw new Conflict(`invalid Antigravity workspace ownership record: ${ownershipFile}; preserve it and resolve it manually`);
-      }
-      owned = record.group;
-    }
+    owned = record.group;
+  }
 
-    let config = {};
-    if (hooksBefore[0] === "file") {
-      try { config = JSON.parse(utf8(hooksBefore[1])); }
-      catch { throw new Conflict(`invalid Antigravity hooks configuration: ${hooksFile}; correct hooks.json, then retry`); }
-      if (!isDict(config)) throw new Conflict(`invalid Antigravity hooks configuration: ${hooksFile}; correct hooks.json, then retry`);
-    }
-    const hasGroup = has(config, "agent-workbench");
-    const current = config["agent-workbench"];
+  let config = {};
+  if (hooksBefore[0] === "file") {
+    try { config = JSON.parse(utf8(hooksBefore[1])); }
+    catch { throw new Conflict(`invalid Antigravity hooks configuration: ${hooksFile}; correct hooks.json, then retry`); }
+    if (!isDict(config)) throw new Conflict(`invalid Antigravity hooks configuration: ${hooksFile}; correct hooks.json, then retry`);
+  }
+  const hasGroup = has(config, "agent-workbench");
+  const current = config["agent-workbench"];
 
-    if (remove) {
-      if (!owned) return;
-      if (hasGroup && !isDeepStrictEqual(current, owned)) {
-        throw new Conflict(`Agent Workbench Antigravity hook was changed: ${hooksFile}; restore the recorded group or resolve it manually before uninstalling`);
-      }
-      const { ["agent-workbench"]: ignored, ...remaining } = config;
-      const plans = new Map([[ownershipFile, ["absent", null, null]]]);
-      if (hasGroup) plans.set(hooksFile, ["file", Buffer.from(JSON.stringify(remaining, null, 2) + "\n"), 0o600]);
-      return transaction(plans, () => {
-        if (!unchangedSnapshot(hooksFile, hooksBefore) || !unchangedSnapshot(ownershipFile, ownershipBefore)) {
-          throw new Conflict("Antigravity hooks or ownership changed during removal; no further changes were made");
-        }
-        if (hasGroup) atomic(hooksFile, plans.get(hooksFile)[1], 0o600);
-        fs.unlinkSync(ownershipFile);
-        syncDir(path.dirname(ownershipFile));
-      });
-    }
-
-    if (hasGroup && !owned) {
-      throw new Conflict(`hooks.json already contains an unowned agent-workbench group: ${hooksFile}; resolve it manually; the existing hook was not adopted`);
-    }
+  if (remove) {
+    if (!owned) return;
     if (hasGroup && !isDeepStrictEqual(current, owned)) {
-      throw new Conflict(`Agent Workbench Antigravity hook conflicts with its ownership record: ${hooksFile}; changed configuration was left untouched`);
+      throw new Conflict(`Agent Workbench Antigravity hook was changed: ${hooksFile}; restore the recorded group or resolve it manually before uninstalling`);
     }
-
-    let group = owned;
-    if (owned?.PreToolUse[0].matcher !== ANTIGRAVITY_MATCHER) {
-      const adapter = path.resolve(setup.policyHook);
-      let info;
-      try { info = fs.statSync(adapter); } catch {}
-      if (!info?.isFile() || (!windows && !(info.mode & 0o111))) {
-        throw new Conflict(`Antigravity policy adapter is not installed or executable: ${adapter}; install orchestrate-harnesses, then retry`);
-      }
-      const command = [path.resolve(process.execPath), adapter, "--host", "antigravity", "--workers", setup.workersPath].map(shellQuote).join(" ");
-      group = { enabled: true, PreToolUse: [{ matcher: ANTIGRAVITY_MATCHER, hooks: [{ type: "command", command }] }] };
-    } else if (hasGroup) return;
-
-    mkdirLeaf(ownershipDir, 0o700);
-    const record = Buffer.from(JSON.stringify({ schema: 1, workspace: root, group }, null, 2) + "\n");
-    const hookBytes = Buffer.from(JSON.stringify({ ...config, "agent-workbench": group }, null, 2) + "\n");
-    const plans = new Map([[hooksFile, ["file", hookBytes, 0o600]], [ownershipFile, ["file", record, 0o600]]]);
-    return transaction(plans, () => {
+    const { ["agent-workbench"]: ignored, ...remaining } = config;
+    const plans = new Map([[ownershipFile, ["absent", null, null]]]);
+    if (hasGroup) plans.set(hooksFile, ["file", Buffer.from(JSON.stringify(remaining, null, 2) + "\n"), 0o600]);
+    return { plans, apply() {
       if (!unchangedSnapshot(hooksFile, hooksBefore) || !unchangedSnapshot(ownershipFile, ownershipBefore)) {
-        throw new Conflict("Antigravity hooks or ownership changed during installation; no further changes were made");
+        throw new Conflict("Antigravity hooks or ownership changed during removal; no further changes were made");
       }
-      atomic(hooksFile, hookBytes, 0o600);
-      atomic(ownershipFile, record, 0o600);
-    });
-  });
+      if (hasGroup) atomic(hooksFile, plans.get(hooksFile)[1], 0o600);
+      fs.unlinkSync(ownershipFile);
+      syncDir(path.dirname(ownershipFile));
+    } };
+  }
+
+  if (hasGroup && !owned) {
+    throw new Conflict(`hooks.json already contains an unowned agent-workbench group: ${hooksFile}; resolve it manually; the existing hook was not adopted`);
+  }
+  if (hasGroup && !isDeepStrictEqual(current, owned)) {
+    throw new Conflict(`Agent Workbench Antigravity hook conflicts with its ownership record: ${hooksFile}; changed configuration was left untouched`);
+  }
+
+  let group = owned;
+  if (owned?.PreToolUse[0].matcher !== ANTIGRAVITY_MATCHER) {
+    const adapter = path.resolve(setup.policyHook);
+    let info;
+    try { info = fs.statSync(adapter); } catch {}
+    if (!info?.isFile() || (!windows && !(info.mode & 0o111))) {
+      throw new Conflict(`Antigravity policy adapter is not installed or executable: ${adapter}; install orchestrate-harnesses, then retry`);
+    }
+    const command = [path.resolve(process.execPath), adapter, "--host", "antigravity", "--workers", setup.workersPath].map(shellQuote).join(" ");
+    group = { enabled: true, PreToolUse: [{ matcher: ANTIGRAVITY_MATCHER, hooks: [{ type: "command", command }] }] };
+  } else if (hasGroup) return;
+
+  const record = Buffer.from(JSON.stringify({ schema: 1, workspace: root, group }, null, 2) + "\n");
+  const hookBytes = Buffer.from(JSON.stringify({ ...config, "agent-workbench": group }, null, 2) + "\n");
+  const plans = new Map([[hooksFile, ["file", hookBytes, 0o600]], [ownershipFile, ["file", record, 0o600]]]);
+  return { plans, apply() {
+    if (!unchangedSnapshot(hooksFile, hooksBefore) || !unchangedSnapshot(ownershipFile, ownershipBefore)) {
+      throw new Conflict("Antigravity hooks or ownership changed during installation; no further changes were made");
+    }
+    mkdirLeaf(ownershipDir, 0o700);
+    atomic(hooksFile, hookBytes, 0o600);
+    atomic(ownershipFile, record, 0o600);
+  } };
 }
 
 function refreshAntigravityWorkspaces(setup, { skipWorkspace } = {}) {
