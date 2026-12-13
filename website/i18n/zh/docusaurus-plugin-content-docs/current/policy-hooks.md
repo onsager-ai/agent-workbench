@@ -17,6 +17,12 @@ description: 查看受保护的操作、策略提醒、默认做法和各客户�
 
 钩子识别受支持的工具和常见 shell 命令。其他路径由原生沙箱、工具权限和仓库分支保护处理。[排查钩子拒绝](./troubleshooting.md#denials)
 
+## 已登记任务的准入规则 {#job-admission}
+
+如果当前主机在 `policy.one_shot_jobs` 中有已登记的任务，钩子可以拦截它识别到的直接 `systemd-run` 调用。符合条件的 T3 Worker 可以单独在前台调用 `agent-workbench ops run-once <job-id>`，运行登记给当前主机和父线程、且仍在有效期内的任务。运行器执行登记的命令，应用 CPU 配额和超时限制，并在配置了温度门槛的主机上检查温度。
+
+任务仍须遵守团队的主机选用和资源规则。在运行线上服务的主机上做重活，或在主机之间大量传输数据前，先核对网络路径（包括共享中继）以及哪些服务可能受影响。通用的 shell 和传输限制由主机及网络控制承担。钩子只检查它能识别的任务和工具调用。
+
 ## 策略事件记录 {#event-records}
 
 每条触发的规则各写一行 JSON，文件在状态目录的 `agent-workbench/denials/YYYY-MM-DD.jsonl`。日期使用 UTC。状态目录依次取 `AGENT_WORKBENCH_STATE_HOME`、`XDG_STATE_HOME` 或 `~/.local/state`。

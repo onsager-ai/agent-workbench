@@ -19,6 +19,12 @@ The shell checks recognize common command forms. Use native sandboxing, reviewed
 
 An eligible Worker can request a fresh incognito tab for a public URL. Later preview calls require a verified browser assignment because implicit tab selection can fall back to another session's tab. An enrolled Manager can browse within the session's native permissions, subject to the private-profile checks.
 
+## Registered job admission {#job-admission}
+
+On a host with jobs registered in `policy.one_shot_jobs`, the hook can block a recognized direct `systemd-run` call. An eligible T3 Worker can run an unexpired job registered for that host and parent thread using a standalone foreground `agent-workbench ops run-once <job-id>` call. The runner uses the registered command, applies its CPU quota and timeout, and applies thermal checks on hosts configured for them.
+
+Follow your team's host placement and resource rules independently. Before heavy work near a live service or a bulk transfer between hosts, check the network path, including any shared relays, and which services could be affected. Use host and network controls for general shell and transfer limits. The hook checks only the job and tool calls it recognizes.
+
 ## Policy event records {#event-records}
 
 The hook appends JSON Lines to `$AGENT_WORKBENCH_STATE_HOME/agent-workbench/denials/YYYY-MM-DD.jsonl`. The state root falls back to `XDG_STATE_HOME` and then `~/.local/state`. The filename uses the UTC date in `time`. Each matched rule outcome is a separate record, so a warning and a later block can appear for one call.

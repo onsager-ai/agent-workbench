@@ -262,7 +262,7 @@ The hook reads the trimmed `T3CODE_THREAD_ID` and checks its lineage in `${T3COD
 
 Antigravity uses the native active run and current user input to track Manager turns, retaining a digest of the input. The ninth counted call warns. Tool scope and actual host limits still apply.
 
-The workspace hook enforces shared T3 thread, watch, scheduling, and [browser rules](#t3-bot-browser-profiles) on the tools it matches under `mcp_t3-code_`. Workers cannot launch, configure, or create T3 threads. The hook does not map Claude's native wakeup tools, `PostToolUse` Worker-model observation, or `Stop` question check. Native Antigravity browser calls, other MCP server names, and any tools outside the workspace matcher are not covered.
+The workspace hook checks matched `mcp_t3-code_` calls, including thread, watch, scheduling, and [browser calls](#t3-bot-browser-profiles). Routine thread, watch, and scheduling choices follow native permissions and tool validation. Protected checks still apply to read-only Workers and approval-required model selections. The matcher covers Antigravity's supported T3 and native tool calls. Native Antigravity browser calls and tools outside the workspace matcher fall under native permissions.
 
 This is a cooperative guardrail, not a sandbox. It trusts the provider's thread ID and approval text, not the sender's identity. A process running as the same OS user can change the enrolment, database, turn state or hook, or use an unguarded path. Keep account rights narrow; do not rely on this hook for isolation.
 
@@ -282,7 +282,7 @@ policy:
 
 Run bot chores in the Claude Manager main loop or an enrolled Codex or Antigravity Manager. Put `Manager work approval: <link>` and `Browser task: bot-github <https-link>` on separate lines in the first user prompt of the turn. The next user prompt clears the grant but keeps the session tied to the bot profile. Use a separate session for a different bot profile.
 
-A Manager may use the owner's default profile only for browser work the owner asks for directly in that thread. The hook can't tell an owner message from a peer message, so this is a rule Managers follow, not something the gate enforces. Workers, subagents, and unenrolled Codex or Antigravity sessions have no browser access, including incognito; only `preview_status` is allowed where the hook sees browser calls.
+A Manager may use the owner's default profile only for browser work the owner asks for directly in that thread. Managers follow this instruction because the hook cannot verify the sender's identity. An eligible Worker can request a fresh incognito tab for a public URL. Later preview calls require a verified browser assignment. [Browser coverage](../website/docs/policy-hooks.md#tool-checks)
 
 Bot opens require `reuseExistingTab: false`, no `tabId`, and no `target`. Open and navigate URLs must match the configured HTTPS origin and path. A bot session stays pinned to its profile and requires a current grant for each protected browser call. Script evaluation remains blocked. Native permissions and the bot account's own rights govern redirects, clicks and other browser routes.
 
@@ -425,7 +425,7 @@ The installed launcher requires Linux with a systemd user manager that supports 
 
 Expiry applies before the job is accepted and before the registered executable starts, including after a thermal admission wait. The host claims an eligible job once. Jobs on configured thermal hosts claim inside the systemd unit after thermal admission, so a refusal leaves the ID available. Other jobs claim before systemd starts. If the job already has a claim, check the command output and systemd journal and register a new approved ID for any retry. Keep the original claim under `~/.local/state/agent-workbench/one-shot-claims/`.
 
-The hook blocks ordinary Worker edits to the operator configuration, installed policy sources, bundle, and one-shot claims. This is a Workbench workflow control for normal hooked calls. A process with the same OS account can modify the user's installed files, state, or environment.
+The hook blocks covered Worker edits to the operator configuration, installed policy sources, bundle, and one-shot claims. A process with the same OS account can modify the user's installed files, state, or environment. Follow the team's host placement and transfer rules independently of [registered job admission](../website/docs/policy-hooks.md#job-admission).
 
 ## Personal configuration across machines
 
@@ -501,7 +501,7 @@ Generated agents let a Claude Manager dispatch a tier by `subagent_type`. A tier
 
 Setup applies the configured Claude context settings and applies Codex context settings when the Codex config directory exists. The first upgrade from v0.2.65 with owned Codex hooks preserves the existing Codex config. Setup never writes Codex hook trust. Provider routing and personal text outside the managed block stay as configured. Restart running sessions to pick up changes. The compaction target is advisory.
 
-The optional `policy.stop_classifier` workers setting enables model classification for the Stop hook's prose-question check. Set `{url, model}` to use it; while enabled, every turn's final assistant message is sent to that URL, so use the local Magpie gateway. A confident yes blocks for AskUserQuestion; a confident no passes, and uncertain or failed requests use the existing question-mark check. It is off by default.
+The installer accepts `policy.stop_classifier` for compatibility with older Worker configurations. The current Stop hook can remind a Manager about the message footer and no longer classifies final assistant prose.
 
 ### `awb decide`
 

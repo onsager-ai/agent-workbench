@@ -1,9 +1,9 @@
 ---
 title: Troubleshooting
-description: Read setup status, review Codex hook trust, and resolve common policy denials.
+description: Read setup status, review Codex hook trust, and diagnose policy events.
 ---
 
-Use `awb status` to find setup or trust problems, and use the hook's denial message to decide how to continue a task.
+Use `awb status` to find setup or trust problems. When a hook blocks an action, follow its denial message.
 
 ## Read status {#status}
 
@@ -41,19 +41,22 @@ Open `/hooks` in Codex and approve the intended entries yourself, or run `awb tr
 
 The rule dry run and dispatch observation hook read `.awb/config.yml` at the Git worktree root. During the one-release transition, AWB warns when using `.awb.yml` by itself or when both files contain equivalent settings. Different settings are a conflict and AWB rejects the repository layer. Reconcile the settings in `.awb/config.yml` and remove the legacy file in a repository commit. See the [repository migration steps](./repository-config.md#runtime).
 
-The dry run prints detailed diagnostics in the terminal. The hook records `repository-warning` events in the local denial log with a code and the configuration file's basename when available. The codes are `legacy-only`, `equivalent`, `conflict`, `invalid`, and `timeout`. If Git takes more than ten seconds to locate the worktree root, `awb rules test` reports that it skipped the repository layer. Hook warnings do not affect tool decisions or count as denials.
+The dry run prints detailed diagnostics in the terminal. The hook records `repository-warning` events in the local policy log with a code and the configuration file's basename when available. The codes are `legacy-only`, `equivalent`, `conflict`, `invalid`, and `timeout`. If Git takes more than ten seconds to locate the worktree root, `awb rules test` reports that it skipped the repository layer. Hook warnings do not affect tool decisions or count as denials.
+
+## Read warnings and defaults
+
+`github-polling` and `manager-work-limit` are monitored advisories. For CI, check status once, then use your harness's PR watch tool or wait for CI's notification. Routine Manager edits and shell writes follow the harness's native permissions. The hook can record when a call departs from the default practice.
 
 ## Resolve a denial {#denials}
 
-Read the exact hook message first. AWB also records denials by UTC date under `agent-workbench/denials/YYYY-MM-DD.jsonl` in its state root. It uses `AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`. Use the `rule` field to identify the check.
+Read the exact hook message first. AWB records policy events by UTC date under `agent-workbench/denials/YYYY-MM-DD.jsonl` in its state root. It uses `AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`. In new records, `group: hard` and `outcome: block` identify a denial. Use `rule` to identify the check. One call can record an advisory and a denial. For older records, `awb status` still excludes the legacy `decision` values `would-deny`, `repository-warning`, and `exception-used` from denial counts. [Policy event records](./policy-hooks.md#event-records)
 
 | Denial | Next step |
 | --- | --- |
-| `protected-branch` | Work on a task branch based on `origin/main` or your repository's remote default branch. Use an approved merge workflow for integration. |
-| `github-polling` or `sleep-loop` | Get status once. Use your harness's PR watch tool when available, or wait for CI's normal notification. |
-| `manager-work-limit`, `manager-edit`, `manager-shell-write`, or `codex-shell-approval` | Delegate the work to a write-enabled Worker. If direct Manager work is needed, obtain approval before retrying. |
-| `dispatch-approval` | Choose a configured tier that fits the task or get approval and cite it in the Worker brief as the hook requests. |
-| `inherited-model`, `model-override`, or `worker-config` | Check the effective profile with `awb workers --cwd PATH`. For named Claude agents, use the installed tier definition. For Codex and T3 delegation, provide the configured model explicitly. Run `awb install` if the compiled config or generated agent is missing or stale. |
-| `read-only-worker` or `delegation-isolation` | Ask a read-only Worker to report findings in its reply using shared isolation. Assign any edits to a write-enabled Worker. |
+| `protected-branch-push`, `protected-branch-reset`, or `force-push` | Work on a task branch based on `origin/main` or your repository's remote default branch. Use the repository's authorized workflow for integration or history rewrites. |
+| `l3-approval` | Use a configured tier that fits the task. If the selected tier requires approval, get task-specific approval and cite it as `L3 approval: <link to the approval>` in the brief. |
+| `worker-config` | Check the effective profile with `awb workers --cwd PATH`. Run `awb install` if the compiled config or generated agent is missing or stale. |
+| `read-only-worker` or `reviewer-isolation` | Ask a read-only Worker to report findings in its reply using shared isolation. Assign any edits to a write-enabled Worker. |
+| `one-shot-job` or `host-job-admission` | Check the job registration, host, expiry, and parent thread. Have an eligible T3 Worker use the standalone foreground runner for that job. See [registered job admission](./policy-hooks.md#job-admission). |
 
 See the [policy hook reference](./policy-hooks.md) for tool coverage and differences between harnesses.
