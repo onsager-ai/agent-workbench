@@ -1,6 +1,6 @@
 ---
 title: 安装与验证
-description: 安装 Agent Workbench 0.3.2，验证钩子状态，并按需回滚配置。
+description: 安装 Agent Workbench 0.3.3，验证钩子状态，并按需回滚配置。
 ---
 
 import Tabs from '@theme/Tabs';
@@ -18,10 +18,10 @@ import {AgentPrompt, Step, Steps} from '@site/src/components/DocsBlocks';
 先告诉我安装会改动主目录里的哪些内容，以及哪些工具会注册钩子。等我确认后运行：
 
 ```sh
-npx @onsager/awb@0.3.2 setup
+npx @onsager/awb@0.3.3 setup
 ```
 
-用 npx @onsager/awb@0.3.2 --version 确认 npm 启动器版本，再用 awb status --verbose 检查安装配置和相关钩子。如果我使用 Codex，请提醒我运行 awb trust，信任 AWB 安装的钩子。安装授权只涵盖钩子注册。写入信任记录后，再新开会话。
+用 npx @onsager/awb@0.3.3 --version 确认 npm 启动器版本，再用 awb status --verbose 检查安装配置和相关钩子。安装授权只涵盖钩子注册。如果我使用 Codex，请让我另行批准钩子。使用默认 Codex 主目录时，我可以亲自执行 awb trust，也可以在 /hooks 中查看并批准钩子。使用自定义 Codex 主目录时，请用 /hooks。不要绕过信任检查或自动批准。写入信任记录后，再新开会话。
 
 如果我要求回滚，按指南中的顺序执行。只移除明确列出的五个 AWB 公开技能。
 
@@ -34,23 +34,23 @@ npx @onsager/awb@0.3.2 setup
 - 在 Windows 上，Codex 钩子使用 Windows PowerShell，Claude Code 需要支持 exec 形式的钩子。
 
 :::note[运行安装前]
-安装会下载技能，在你的主目录里加上共享工作规则，并为已安装的工具注册钩子。你原有的指令会保留。信任 Codex 钩子需要单独执行 `awb trust`。
+安装会下载技能，在你的主目录里加上共享工作规则，并为已安装的工具注册钩子。你原有的指令会保留。请另行批准 Codex 钩子。使用默认 Codex 主目录时，可以亲自执行 `awb trust`，也可以在 `/hooks` 中查看并批准钩子。
 :::
 
-## 安装 v0.3.2 {#install}
+## 安装 v0.3.3 {#install}
 
 <Tabs>
 <TabItem value="npx" label="单次运行（npx）">
 
 ```sh
-npx @onsager/awb@0.3.2 setup
+npx @onsager/awb@0.3.3 setup
 ```
 
 </TabItem>
 <TabItem value="npm" label="全局安装（npm）">
 
 ```sh
-npm install -g @onsager/awb@0.3.2
+npm install -g @onsager/awb@0.3.3
 awb setup
 ```
 
@@ -68,7 +68,7 @@ npx skills add onsager-ai/agent-workbench -g -a codex -a claude-code --skill '*'
 </TabItem>
 </Tabs>
 
-`@0.3.2` 固定的是 npm 启动器版本。`setup` 和仅安装技能都会从 GitHub 仓库的默认引用获取技能。
+`@0.3.3` 固定的是 npm 启动器版本。`setup` 和仅安装技能都会从 GitHub 仓库的默认引用获取技能。
 
 ## 用户配置 {#user-config}
 
@@ -85,7 +85,7 @@ awb status --json
 确认启动器版本，查看 Setup 一行和相关钩子的状态。钩子已应用时显示 `applied`。npm 全局安装的命令会显示固定的版本，从技能安装的启动器则可能显示技能版本。运行 `awb trust` 后，Codex 钩子应显示 `trusted`。请新开一个会话加载更改。[查看安装状态](./troubleshooting.md#status)
 
 :::caution[请亲自批准 Codex 钩子]
-运行 `awb trust`，信任 Codex 默认主目录下由 AWB 安装的钩子。执行该命令即表示同意，即使标准输入、标准输出和标准错误都被重定向也是如此。
+运行 `awb trust`，信任 Codex 默认主目录下由 AWB 安装的钩子。执行该命令即表示同意，即使标准输入、标准输出和标准错误都被重定向也是如此。使用自定义 Codex 主目录时，请在 `/hooks` 中查看并批准钩子。
 :::
 
 ## 回滚与卸载 {#rollback}
