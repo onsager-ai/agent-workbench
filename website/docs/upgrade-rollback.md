@@ -8,7 +8,7 @@ Update AWB's skills and managed setup, or remove the installation while keeping 
 ## Update the launcher and skills {#upgrade}
 
 :::note[Before updating or rolling back]
-AWB v0.3.4 requires the default Codex home (`~/.codex`) for the `setup`, `install`, `update`, `status`, `trust`, and `uninstall` commands on this page. If `CODEX_HOME` points elsewhere, skip those AWB commands and keep your current setting. In a Codex session using the custom home, you can use `/hooks` to review only hooks already registered there.
+AWB v0.3.4 requires the default Codex home (`~/.codex`) for the `setup`, `install`, `update`, `status`, `trust`, and `uninstall` commands on this page. If `CODEX_HOME` points elsewhere, keep your current setting and stop before updating or rolling back managed setup. In a Codex session using the custom home, you can use `/hooks` to review only hooks already registered there.
 :::
 
 If you installed the launcher globally with npm, update the package first. Then use `awb update` to refresh AWB's installed skills through the native Skills CLI and reapply setup.
@@ -26,7 +26,7 @@ If you already refreshed the skills yourself or changed a local Worker override,
 
 ## Migrate older configuration {#config-migration}
 
-`awb install` and `awb update` migrate user-owned settings to [the user config directory](./workers-config.md#files), normally `~/.awb`. For the selected home, they look for these files.
+With the default Codex home, `awb install` and `awb update` migrate user-owned settings to [the user config directory](./workers-config.md#files), normally `~/.awb`. For the selected home, they look for these files.
 
 | Legacy source | What is imported |
 | --- | --- |
@@ -54,18 +54,35 @@ For a bad Worker configuration change, restore the previous Worker settings in y
 
 ## Downgrade to the legacy configuration format {#downgrade}
 
-1. With the default Codex home, run `awb uninstall` with the new release while its skills are still installed. Keep `config.yml`, `decide.key` (or your configured key file), and the migration record.
+1. If you applied managed setup, run `awb uninstall` with the current launcher and its matching skills still installed, using the default Codex home (`~/.codex`). If `CODEX_HOME` points elsewhere, keep that setting and stop with the skills and launcher still installed.
+
+   Continue only after managed uninstall succeeds, or if you installed only skills and never applied managed setup. If you applied managed setup and uninstall is skipped, reports a no-op, or fails, stop and keep the skills and launcher. Keep `config.yml`, `decide.key` (or your configured key file), and the migration record.
 2. Restore any legacy files you moved. Use the default or absolute XDG legacy location listed [above](#config-migration) for `workers.yml` and the selected home's `~/.config/agent-workbench` for `operator.json` and `decide.json`. On POSIX set `decide.json` to mode `0600`. On Windows, give only the owning account access, using the [Windows key steps](./decide-config.md#config) for that file.
 3. Reinstall the older CLI and its matching skills. An npm version pin selects the launcher, so use the matching release or revision when installing the skills. Carry back any changes you made after migration that you still need. Team and repository maintainers can revert their file renames where the older release requires them.
 
 ## Remove AWB {#uninstall}
 
-Run the first command only if you enabled the optional Linux temperature logger. It keeps existing temperature logs. Run `awb uninstall` only with the default Codex home, while the installed skills are still available. The last two commands remove the five public AWB skills and, if installed globally, the npm package.
+Run this command only if you enabled the optional Linux temperature logger. It keeps existing temperature logs.
 
 ```sh
 awb ops thermal uninstall
+```
+
+If you applied managed setup, run `awb uninstall` with the default Codex home (`~/.codex`) while the current launcher and its matching skills are still installed. If `CODEX_HOME` points elsewhere, keep that setting and stop with the skills and launcher still installed.
+
+```sh
 awb uninstall
+```
+
+Continue only after managed uninstall succeeds, or if you installed only skills and never applied managed setup. If you applied managed setup and uninstall is skipped, reports a no-op, or fails, stop and keep the skills and launcher. Then remove the five public AWB skills.
+
+```sh
 npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup
+```
+
+If you installed the npm package globally, remove it as well.
+
+```sh
 npm uninstall -g @onsager/awb
 ```
 

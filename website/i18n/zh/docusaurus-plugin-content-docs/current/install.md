@@ -108,11 +108,13 @@ awb ops thermal uninstall
 </Step>
 <Step number={2} title="回滚 AWB 管理的配置">
 
-仅在使用默认 Codex 主目录时运行 `awb uninstall`。卸载会保留个人指令、手动修改、用户配置和决策密钥。
+如果已应用托管配置，请在当前启动器及其配套技能仍在时，使用默认 Codex 主目录（`~/.codex`）运行 `awb uninstall`。如果 `CODEX_HOME` 指向其他位置，请保留当前设置、技能和启动器，并停止操作。卸载会保留个人指令、手动修改、用户配置和决策密钥。
 
 ```sh
 awb uninstall
 ```
+
+只有成功卸载托管配置，或只安装过技能且从未应用托管配置，才可继续。如果已应用托管配置，但跳过了卸载、命令提示未执行任何操作，或卸载失败，请停止并保留技能和启动器。
 
 </Step>
 <Step number={3} title="移除 AWB 的五个公开技能">

@@ -108,11 +108,13 @@ awb ops thermal uninstall
 </Step>
 <Step number={2} title="Roll back managed setup">
 
-Run `awb uninstall` only with the default Codex home. This preserves your personal instructions, edits, user config and decision key.
+If you applied managed setup, run `awb uninstall` with the default Codex home (`~/.codex`) while the current launcher and its matching skills are still installed. If `CODEX_HOME` points elsewhere, keep that setting and stop with the skills and launcher still installed. Uninstall preserves your personal instructions, edits, user config and decision key.
 
 ```sh
 awb uninstall
 ```
+
+Continue only after managed uninstall succeeds, or if you installed only skills and never applied managed setup. If you applied managed setup and uninstall is skipped, reports a no-op, or fails, stop and keep the skills and launcher.
 
 </Step>
 <Step number={3} title="Remove the five AWB skills">
