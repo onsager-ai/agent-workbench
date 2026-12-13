@@ -760,14 +760,15 @@ describe("workbench setup", () => {
   test("personal provenance records the selected canonical skill tree and detects offline drift", () => {
     const f = new Fixture();
     const commit = "0123456789abcdef0123456789abcdef01234567";
+    const teamFragment = "policy: {}\n";
     f.write(f.personalFile(), "rules\n");
-    f.write(f.personalFile("workers.d/team.yml"), "team\n");
+    f.write(f.personalFile("workers.d/team.yml"), teamFragment);
     f.personalCommit(commit);
     f.run("install");
     const record = f.stateJson().personal;
     const files = {
       "AGENTS.md": hex(Buffer.from("rules\n")),
-      "workers.d/team.yml": hex(Buffer.from("team\n")),
+      "workers.d/team.yml": hex(Buffer.from(teamFragment)),
     };
     const manifest = `AGENTS.md\t${files["AGENTS.md"]}\nworkers.d/team.yml\t${files["workers.d/team.yml"]}\n`;
     assert.deepEqual(record.files, files);
@@ -784,7 +785,7 @@ describe("workbench setup", () => {
 
     fs.unlinkSync(f.personalFile("workers.d/team.yml"));
     assert.equal(status().personal.local_match, false);
-    f.write(f.personalFile("workers.d/team.yml"), "team\n");
+    f.write(f.personalFile("workers.d/team.yml"), teamFragment);
     f.write(f.personalFile("extra.txt"), "extra\n");
     assert.equal(status().personal.local_match, false);
     fs.unlinkSync(f.personalFile("extra.txt"));
@@ -1494,8 +1495,19 @@ describe("workbench setup", () => {
     assert.equal(status().installed_release, release);
   });
 
+  test("ordinary setup and status work without the optional roster skill", () => {
+    const f = new Fixture();
+    f.run("install");
+    assert.equal(exists(path.join(f.home, ".agents/skills/orchestrate-harnesses")), false);
+    assert.deepEqual(JSON.parse(f.run("status").stdout).roster, { state: "unavailable", diagnostic: "orchestration not installed" });
+    for (const [command, args] of [["sync", []], ["mode", ["legacy"]]]) {
+      assert.match(f.run(command, args, false).stderr, /orchestrate-harnesses is not installed/);
+    }
+  });
+
   test("human status reads a cached release and keeps working without it", () => {
     const f = new Fixture();
+    f.installOrchestration();
     f.run("install");
     const release = f.run("version").stdout.trim();
     const [major, minor, patch] = release.split(/[+-]/, 1)[0].split(".").map(Number);
@@ -1512,6 +1524,7 @@ describe("workbench setup", () => {
     const human = runStatus();
     assert.equal(human.status, 0, human.stderr);
     assert.match(human.stdout, new RegExp(`AWB update available: v${newerRelease.replaceAll(".", "\\.")}; run awb update`));
+    assert.match(human.stdout, /^unverified  Roster shadow observation: .*log byte coverage missing$/m);
     assert.deepEqual(f.json(marker), ["view", "@onsager/awb", "version", "--json", "--offline"]);
     fs.unlinkSync(marker);
 
@@ -1520,8 +1533,10 @@ describe("workbench setup", () => {
     assert.deepEqual(Object.keys(JSON.parse(machine.stdout)).sort(), [
       "agents", "available_release", "available_template_hash", "available_version", "claude", "codex",
       "codex_hooks", "codex_trust", "hooks", "installed_release", "installed_template_hash", "installed_version",
-      "launcher", "native_settings", "personal", "personal_package", "policy_rule_dependency_warnings",
-      "policy_rules_commit", "policy_rules_drift", "private_bytes", "resolved_workers", "shared",
+      "identity_mode", "identity_mode_state", "launcher", "native_settings", "personal", "personal_package",
+      "policy_rule_dependency_warnings", "policy_rules_commit", "policy_rules_drift", "private_bytes", "resolved_workers",
+      "roster", "roster_enrolment_warning", "roster_last_attempt_at", "roster_last_failure", "roster_last_success_at",
+      "roster_root", "roster_shadow", "roster_stale", "roster_sync_status_state", "shared",
       ...(windows ? ["codex_instructions"] : []),
     ].sort());
     assert.ok(!fs.existsSync(marker), "JSON status does not make a network lookup");
@@ -1537,6 +1552,37 @@ describe("workbench setup", () => {
     });
     assert.equal(internalSetup.status, 0, internalSetup.stderr);
     assert.ok(!fs.existsSync(marker), "internal setup status skips the npm lookup");
+  });
+
+  test("status reports roster shadow observation separately from log byte coverage", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const stateHome = path.join(f.temporary, "roster-state");
+    const log = path.join(stateHome, "agent-workbench", "roster-shadow.jsonl");
+    const env = { AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const row = JSON.stringify({ field: "caller_role", lane: "example", generation: 1, unavailable: false, agreement: true }) + "\n";
+    const human = () => {
+      const result = spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status"], {
+        encoding: "utf8", env: { ...process.env, XDG_CONFIG_HOME: "", ...env },
+      });
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      return result.stdout;
+    };
+    const machine = () => JSON.parse(f.run("status", [], true, env).stdout).roster_shadow;
+
+    f.write(log, row);
+    assert.match(human(), /^unverified  Roster shadow observation: .*recorded 1 agreements.*log byte coverage complete/m);
+    const complete = machine();
+    assert.equal(complete.observation.state, "unverified");
+    assert.equal(complete.log_byte_coverage.state, "complete");
+
+    f.write(log, row + "bad row\n");
+    assert.match(human(), /^unverified  Roster shadow observation: .*log byte coverage partial.*1 invalid rows skipped/m);
+    const partial = machine();
+    assert.equal(partial.observation.state, "unverified");
+    assert.equal(partial.log_byte_coverage.state, "partial");
+    assert.equal(partial.log_byte_coverage.invalid_rows, 1);
   });
 
   test("template update preserves private positions and bytes", () => {
