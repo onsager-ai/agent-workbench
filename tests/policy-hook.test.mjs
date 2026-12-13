@@ -388,13 +388,6 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     `cd . && timeout 60 /usr/local/bin/codex exec -C . --model=gpt-6.2-sol --sandbox=read-only ${disableCodexMcpFeatures} -c model_reasoning_effort=medium --config=mcp_servers.sample-two.enabled=false 'Review.'`,
     `codex exec -m gpt-6-luna -s=read-only ${disableCodexMcpFeatures} - <<'BRIEF'\nrm sample; git push > example\n$(literal)\nBRIEF\n`,
   ];
-  const ordinaryCodexCommands = [
-    "codex --disable apps exec -m gpt-6-luna -s read-only --disable plugins --disable skill_mcp_dependency_install 'Review.'",
-    `codex -s read-only exec -m gpt-6-luna ${disableCodexMcpFeatures} 'Review.'`,
-    "codex exec -m gpt-6-luna -s workspace-write 'Review.'",
-    "codex exec -m gpt-6-luna -s workspace-write -c sandbox_workspace_write.network_access=true 'Review.'",
-    "codex -c sandbox_workspace_write.network_access=true exec -m gpt-6-luna --sandbox=workspace-write 'Review.'",
-  ];
 
   function configureBrowser(extra = "") {
     const overlay = path.join(directory, "browser-workers.yml");
@@ -415,11 +408,6 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   }));
   const preview = (session, tool, input, extras) => browserCall(session, `mcp__t3-code__preview_${tool}`, input, extras);
 
-  const checkpointCommands = [
-    " ostrom checkpoint add --kind status --summary 'Weekly status is ready' ",
-    "ostrom checkpoint list --lane awb",
-    `ostrom checkpoint show ${["chk", "a0000007"].join("_")} --json`,
-  ];
   const checkpointOwnerLine = "Tolmap: smoother zoom on phones, speed not yet verified.";
   const checkpointWithComma = `ostrom checkpoint add --owner-line '${checkpointOwnerLine}'`;
   const posixCheckpointAdds = [
@@ -430,79 +418,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     'ostrom checkpoint add --lane example-ops --kind status --summary "Short status update" --owner-line "Short owner update"',
   ];
   const doubleQuotedCheckpointAdd = posixCheckpointAdds.at(-1);
-  const rejectedCheckpointCommands = [
-    "ostrom checkpoint list && pwd",
-    "ostrom checkpoint list | cat",
-    "ostrom checkpoint show 7 >out",
-    "ostrom <in checkpoint list",
-    "3<input ostrom checkpoint list",
-    "ostrom 3<input checkpoint list",
-    "ostrom checkpoint list 3<input",
-    "2>/dev/null ostrom checkpoint list",
-    "ostrom 2>/dev/null checkpoint list",
-    "ostrom &>/dev/null checkpoint list",
-    "ostrom checkpoint list 2>&1",
-    'ostrom checkpoint add example-ops status "Review complete (two items), next review pending."',
-    "ostrom checkpoint add example-ops status 'Weekly status'",
-    `${doubleQuotedCheckpointAdd} --limit 10`,
-    `${doubleQuotedCheckpointAdd} --config-file settings.json`,
-    `${doubleQuotedCheckpointAdd} >out`,
-    `${doubleQuotedCheckpointAdd}; pwd`,
-    `${doubleQuotedCheckpointAdd} && pwd`,
-    'ostrom checkpoint add --kind status --summary "$(date)"',
-    'ostrom checkpoint add --kind status --summary "Weekly status" --owner-line "$OWNER"',
-    "ostrom checkpoint add --kind status --summary 'Use ; and | as text'",
-    "ostrom checkpoint add --kind status --summary '%USERPROFILE%'",
-    "ostrom checkpoint list @args",
-    "ostrom checkpoint add --kind status --summary 'unfinished",
-    'echo "$(ostrom checkpoint list)"',
-    'echo "$(echo "$(ostrom checkpoint list)")"',
-    "echo `ostrom checkpoint list`",
-    "cat <(ostrom checkpoint list)",
-    "bash -c 'ostrom checkpoint list'",
-    "env T3CODE_THREAD_ID=another ostrom checkpoint list",
-    "T3CODE_THREAD_ID=another ostrom checkpoint list",
-    "./ostrom checkpoint list",
-    "ostrom.exe checkpoint list",
-    "'ostrom' checkpoint list",
-    "ostrom checkpoint other",
-    "ostrom --json checkpoint list",
-    "ostrom --db other.db checkpoint list",
-    "ostrom --socket=other.sock checkpoint list",
-    "ostrom checkpoint list --db=other.db",
-    "ostrom checkpoint list --config other.toml",
-    "ostrom checkpoint list --token-file token",
-    "ostrom checkpoint add --file example.txt",
-    "ostrom checkpoint add '--stdin-json'",
-  ];
-  const escalationJson = "awb escalate --json --to chief --kind alert --summary 'Summary includes --json literally'";
-  const nonExemptEscalations = [
-    "awb escalate --kind alert --summary '--json'",
-    "awb escalate --kind alert --summary=--json",
-    "awb escalate --kind alert --summary Status -- --json",
-    "awb escalate --kind alert --summary Status --json=true",
-    "awb escalate --kind alert --summary Status --json",
-    "agent-workbench escalate --json --kind alert --summary Status",
-    "./awb escalate --json --kind alert --summary Status",
-    "awb.exe escalate --json --kind alert --summary Status",
-    'awb escalate --json --kind alert --summary "Weekly status"',
-    "awb escalate --json --kind alert --summary 'One and two; three'",
-    "awb escalate --json --help",
-    "awb escalate --json -h",
-    "awb escalate --json --send",
-    "awb escalate --json --send=true",
-    "awb escalate --json '--send'",
-  ];
 
-  const githubReads = [
-    "gh pr view 1 --json headRefOid,statusCheckRollup",
-    "gh pr checks 1",
-    "gh run view 123",
-    "gh run view 123 --log-failed",
-    "gh run list --commit abc",
-    "gh api repos/o/r/actions/runs/123/logs",
-    "gh api --method GET repos/o/r",
-  ];
   const githubApiReads = [
     "repos/owner/repo",
     "repos/o/r/issues --paginate",
@@ -677,30 +593,6 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     goalCommand,
     "ostrom-goal complete lane --week 2026-12-07 --current 1",
   ];
-  const windowsOstromBookkeepingCommands = [
-    "ostrom checkpoint add --kind status --summary 'Weekly status'",
-    "ostrom lane checkin --include-parked --limit 20",
-    "ostrom goal set awb --statement 'Weekly goal' --metric count --target 1 --current 0",
-    "ostrom goal complete awb --current 1",
-    "ostrom wait list --limit 10 --json",
-    'ostrom decision create --title "Review needed" --authority owner --category policy --urgency normal ' +
-      '--recommendation "Review --socket usage in the CLI" --requested-by awb',
-  ];
-  const adjacentOstromCommands = [
-    "ostrom checkpoint list",
-    "ostrom decision answer 1 --status approved --answer yes",
-    "ostrom goal get lane",
-    "ostrom decision list",
-    "ostrom wait list --lane awb --limit 10",
-    "ostrom wait list '--db' other.sqlite",
-    'ostrom wait list "--socket=other.sock"',
-    "ostrom wait list -x",
-    "ostrom checkpoint add --kind status -x",
-  ];
-  const compoundGoalCommands = ["ostrom-goal complete lane; pwd", "ostrom-goal complete lane && pwd",
-    "ostrom-goal complete lane | cat", "pwd; ostrom-goal complete lane", "ostrom-goal complete lane >out",
-    "ostrom-goal complete lane\npwd",
-    'ostrom-goal set lane --statement "$(pwd)"', "ostrom-goal set lane --statement `pwd`"];
 
   test("Claude uses the active profile's native agent type for Worker edit and shell policy", () => {
     bundle = workerBundle(WORKERS, [NEUTRAL_OVERRIDE]);
@@ -2154,10 +2046,13 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       '{"tool_name":"Read","tool_input":{"file_path":"anything"}}',
       "{invalid", "[]", "null", '{"tool_name":"Bash","tool_input":null}',
       '{"tool_name":"Bash","tool_input":{"command":42}}',
-      JSON.stringify({ tool_name: "Bash", tool_input: { command: 'gh "' } }),
     ]) {
       assert.equal(invoke(payload), null, payload);
     }
+    const malformed = invoke(JSON.stringify({ tool_name: "Bash", tool_input: { command: 'gh "' } }));
+    assert.equal(malformed.permissionDecision, undefined);
+    assert.match(malformed.additionalContext, /Could not evaluate/);
+    assert.equal(denialEntries().at(-1).rule, "policy-error");
   });
 
   const reportedDecisions = "Sent the PR review to the coordinator. It asks you to decide four things:\n" +
@@ -2291,6 +2186,27 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       ["protected-config-write", "hard", "block"],
     ]);
     assert.doesNotMatch(JSON.stringify(events), /private-argument-fixture|notes\.md|hooks\.json/);
+  });
+
+  test("routine bookkeeping accounting still exempts recognized Manager commands", () => {
+    const session = "manager-bookkeeping";
+    browserPrompt(session, "Record the work.");
+    for (let index = 0; index < 5; index++) assert.equal(browserCall(session, "Read"), null);
+    for (const command of ostromBookkeepingCommands) {
+      assert.equal(browserCall(session, "Bash", { command }, { cwd: directory }), null, command);
+    }
+    const result = browserCall(session, "Bash", { command: "ostrom decision list" }, { cwd: directory });
+    assert.match(result.additionalContext, /6 counted calls; limit 5/);
+  });
+
+  test("a Worker can open a fresh public browser without access to other sessions' tabs", () => {
+    const scope = { agent_id: "worker" };
+    const session = "public-browser";
+    assert.equal(preview(session, "open", { profileId: "incognito", reuseExistingTab: false }, scope), null);
+    assert.equal(preview(session, "navigate", { url: "https://example.test/" }, scope), null);
+    assert.equal(preview(session, "navigate", { tabId: "another-tab", url: "https://example.test/" }, scope)
+      .permissionDecision, "deny");
+    assert.equal(denialEntries().at(-1).rule, "browser-tab");
   });
 
   test("GitHub's API shape is a default and local jq credential access stays protected", () => {
@@ -2606,12 +2522,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         db.close();
       }
       fs.writeFileSync(database, "not a database");
-      assert.deepEqual(antigravity(ask, env), { decision: "allow" });
+      assert.match(antigravity(ask, env).reason, /Could not verify/);
       fs.unlinkSync(database);
-      assert.deepEqual(antigravity(ask, env), { decision: "allow" });
+      assert.match(antigravity(ask, env).reason, /Could not verify/);
     });
 
-    test("an Antigravity question can proceed when the SQLite read times out", () => {
+    test("a T3 Antigravity question needs verified background status even when SQLite times out", () => {
       const db = openBackgroundWorkDatabase();
       try {
         db.prepare("INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?, ?, ?, ?, ?)")
@@ -2619,7 +2535,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         const ask = { name: "ask_question" };
         assert.equal(antigravity(ask, env).decision, "deny");
         db.exec("BEGIN EXCLUSIVE");
-        assert.deepEqual(antigravity(ask, env), { decision: "allow" });
+        const blocked = antigravity(ask, env);
+        assert.equal(blocked.decision, "deny");
+        assert.match(blocked.reason, /Could not verify/);
+        assert.deepEqual(denialEntries().slice(-2).map(({ group, rule }) => [group, rule]), [
+          ["monitored", "policy-error"], ["hard", "antigravity-ask-question"],
+        ]);
       } finally {
         db.close();
       }
@@ -4145,7 +4066,6 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const spawn = (tool_input, model) => codex({ tool_name: "spawn_agent", tool_input, model });
       assert.equal(spawn(input).permissionDecision, "allow");
       assert.deepEqual(spawn(input).updatedInput, { ...input, reasoning_effort: "medium" });
-      const inherited = { message: "Inspect.", fork_turns: "all" };
       assert.equal(spawn({ ...input, reasoning_effort: "xhigh" }), null);
       assert.equal(spawn({ ...input, model: "gpt-6-luna", reasoning_effort: "low" }, sol.model), null);
       sol.effort = "high";

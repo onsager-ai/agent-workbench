@@ -401,12 +401,13 @@ function explicitSendEnvironment(input) {
 function deferredCall(tool, args, agy) {
   const name = (call) => typeof call?.name === "string" ? call.name.trim() : undefined;
   if (agy && tool === "call_mcp_tool" && args.ServerName === "t3-code") {
-    if (args.ToolName === "tool_call") {
+    const target = typeof args.ToolName === "string" ? args.ToolName.trim() : undefined;
+    if (target === "tool_call") {
       return { name: name(args.Arguments), input: args.Arguments?.arguments, wrap: (input) => ({
         Arguments: { ...args.Arguments, arguments: input },
       }) };
     }
-    return { name: args.ToolName, input: args.Arguments, wrap: (input) => ({ Arguments: input }) };
+    return { name: target, input: args.Arguments, wrap: (input) => ({ Arguments: input }) };
   }
   if (DEFERRED_T3_CALL.test(tool)) {
     return { name: name(args), input: args.arguments, wrap: (input) => ({ arguments: input }) };
@@ -1047,7 +1048,7 @@ function workerDispatch(file, event, { model, named, providerTier, brief, role, 
   }
   if (isolation && tier?.isolation && !tier.isolation.includes(isolation)) observe(RULE.delegationIsolation, "default");
   if (config && (!selected || (named && !installed))) observe(RULE.delegationTier, "default");
-  if (codexExec && solEffort({ name: selected, tier }, codexExec.effort, false).override) {
+  if (codexExec && preferredCodexEffort(tier, codexExec.effort, false).override) {
     observe(RULE.workerEffort, "default");
   }
   return [];
@@ -1055,12 +1056,10 @@ function workerDispatch(file, event, { model, named, providerTier, brief, role, 
 
 const CODEX_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
-function solEffort({ name, tier }, requested, canRewrite) {
-  if (name !== "sol" || tier?.harness !== "codex") return {};
-  const minimum = CODEX_EFFORTS.indexOf(tier.effort);
-  if (minimum < 0) return {};
+function preferredCodexEffort(tier, requested, canRewrite) {
+  if (tier?.harness !== "codex" || !CODEX_EFFORTS.includes(tier.effort)) return {};
   if (requested == null && canRewrite) return { effort: tier.effort };
-  return { override: CODEX_EFFORTS.indexOf(requested) < minimum };
+  return { override: requested != null && requested !== tier.effort };
 }
 
 function checkDelegation(workers, event, input, { stampRole, codex, agy, assignedReadOnly, observe }) {
@@ -1099,7 +1098,7 @@ function checkDelegation(workers, event, input, { stampRole, codex, agy, assigne
     const optionList = Array.isArray(options);
     const requested = optionList ? options.find((option) => option?.id === "reasoningEffort")?.value
       : options.reasoningEffort;
-    const effort = solEffort({ name, tier }, requested, true);
+    const effort = preferredCodexEffort(tier, requested, true);
     if (effort.override) observe(RULE.workerEffort, "default");
     if (effort.effort) {
       target = { ...target, options: optionList
@@ -1375,11 +1374,7 @@ function isAutomationShellCommand(command) {
 
 function startsUnregisteredHostJob(command, nativeWindows) {
   try {
-    return shellCommands(command, nativeWindows).some((words) => {
-      const statement = commandWords(afterCdPrefix(words));
-      const body = literalShellBody(statement);
-      return executableName(statement[0]) === "systemd-run" || (body && startsUnregisteredHostJob(body, false));
-    });
+    return someShellCommand(command, nativeWindows, (words) => executableName(words[0]) === "systemd-run");
   } catch {
     return false;
   }
@@ -2387,6 +2382,9 @@ function ostromConnectReason(command, nativeWindows = false) {
   }
   for (const words of commands) {
     const statement = commandWords(afterCdPrefix(words));
+    const body = literalShellBody(statement);
+    const nested = body && ostromConnectReason(body);
+    if (nested) return nested;
     const program = path.win32.basename(statement[0] ?? "").toLowerCase().replace(/\.(?:cmd|exe)$/, "");
     if (program !== "ostrom") continue;
     let index = 1;
@@ -2408,12 +2406,20 @@ function ostromConnectReason(command, nativeWindows = false) {
 }
 
 function githubJqAccess(words) {
-  const [program, operation, ...args] = commandWords(afterCdPrefix(words));
+  const [program, operation, ...args] = words;
   if (executableName(program) !== "gh" || operation !== "api") return false;
   return args.some((arg, index) => {
     const filter = /^(?:--jq|-q)(?:=(.*))?$/.exec(arg);
     return filter && GITHUB_API_SENSITIVE_JQ.test((filter[1] ?? args[index + 1] ?? "")
       .replace(/"[^"]*"|\{[ \t]*[A-Za-z_]\w*[ \t]*\}/g, '""'));
+  });
+}
+
+function someShellCommand(command, nativeWindows, match) {
+  return shellCommands(command, nativeWindows).some((words) => {
+    const statement = commandWords(afterCdPrefix(words));
+    const body = literalShellBody(statement);
+    return match(statement) || (body && someShellCommand(body, false, match));
   });
 }
 
@@ -2428,7 +2434,7 @@ function classifyBash(command, event, nativeWindows, observe) {
     }
     const branch = protectedBranchGit(command, event, nativeWindows, observe);
     if (branch) return branch;
-    if (shellCommands(command, nativeWindows).some(githubJqAccess)) {
+    if (someShellCommand(command, nativeWindows, githubJqAccess)) {
       return ["GitHub API filters cannot read the shell environment or local jq inputs.", RULE.githubJqSecret];
     }
   } catch {
@@ -2519,8 +2525,8 @@ async function main() {
       },
     });
   };
-  const emitUpdate = (input, overwrite, advisory) => {
-    const context = [advisory, ...warnings].filter(Boolean).join(" ");
+  const emitUpdate = (input, overwrite) => {
+    const context = warnings.join(" ");
     return emit(agy ? { decision: "allow", overwrite, ...(context ? { reason: context } : {}) } : {
     hookSpecificOutput: { hookEventName: "PreToolUse", ...(codex ? { permissionDecision: "allow" } : {}), updatedInput: input,
       ...(context ? { additionalContext: context } : {}) },
@@ -2688,13 +2694,17 @@ async function main() {
     // Only enrolled top-level sessions receive Manager rules. Unknown Codex identity therefore
     // takes the Worker path; prompt text and partial native role markers cannot grant Manager status.
     const workerContext = (agy && !agyManager) || codexWorker || managerState.worker ||
-      Boolean(event.agent_id) || (codex && (event.agent_type != null || !codexManager));
+      event.agent_id != null || event.agent_type != null || (codex && !codexManager);
     if (!agy) role = workerContext ? "worker" : mainLoop ? "manager" : "unknown";
     const observationTool = typeof tool === "string" ? tool.replaceAll("-", "_") : "";
     const observationDenial = threadObservationDenial(observationTool, args, workers, event);
     if (observationDenial) observe(RULE.threadObservation, "default", observationDenial);
     if (agy && tool === "ask_question") {
-      if (await t3HasActiveBackgroundWork(thread)) {
+      const active = await t3HasActiveBackgroundWork(thread);
+      if (active === undefined) {
+        observe(RULE.policyError, "monitored");
+        emitPreToolUse("deny", "Could not verify whether background work can interrupt this question.", RULE.antigravityAskQuestion);
+      } else if (active) {
         emitPreToolUse("deny", "Cannot call ask_question in native Antigravity while an async delegated task or watched PR is active (T3 #44729: completion notices steer and break the session). End your turn and ask after it finishes.",
           RULE.antigravityAskQuestion);
       } else {
@@ -2769,7 +2779,7 @@ async function main() {
           }
         }
       } catch {
-        // An unavailable runner or missing caller evidence cannot authorize execution.
+        observe(RULE.policyError, "monitored");
       }
       emitPreToolUse("deny", "Use a standalone `agent-workbench ops run-once <job-id>` call in the foreground " +
         "from an eligible T3 Worker for an unexpired job registered to this host and parent thread.", RULE.oneShotJob);
@@ -3140,8 +3150,8 @@ async function main() {
       if (await assignedReadOnly()) [decision, reason, rule] = ["deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker];
       else [decision, reason, rule] = workerDispatch(workers, event, { model, brief: message, role: agentType }, observe);
       if (!decision && codex) {
-        const match = delegateTier(workers, event, { model }, false);
-        const result = solEffort(match, reasoning_effort, true);
+        const { tier } = delegateTier(workers, event, { model }, false);
+        const result = preferredCodexEffort(tier, reasoning_effort, true);
         if (result.override) observe(RULE.workerEffort, "default");
         if (result.effort) {
           emitUpdate({ ...input, reasoning_effort: result.effort });

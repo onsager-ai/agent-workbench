@@ -138,7 +138,7 @@ export async function t3HasActiveBackgroundWork(threadId) {
   if (!threadId) return false;
   try {
     const db = await openT3State();
-    if (!db) return false;
+    if (!db) return undefined;
     try {
       // thread_id is the parent on app-owned delegate rows. T3 calls queued delegates "pending".
       // The thread-read summary can omit pending work during an active run.
@@ -186,7 +186,7 @@ export async function t3HasActiveBackgroundWork(threadId) {
       db.close();
     }
   } catch {
-    return false;
+    return undefined;
   }
 }
 
