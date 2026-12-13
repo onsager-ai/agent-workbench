@@ -60,7 +60,7 @@ Every hook execution writes one `invocation` row, including a clean pre-tool all
 
 | Optional legacy fields | When present |
 | --- | --- |
-| `role`, `model` | Hard rules include `role` (`manager`, `worker`, or `unknown`) and a recognized model string or `null`. |
+| `role`, `model` | Hard blocks include `role` (`manager`, `worker`, or `unknown`) and a recognized model string or `null`. |
 | `decision` | `would-deny` on advisories, `repository-warning` on repository diagnostics, `exception-used` on the required failover audit, and `approval-used` on approval uses. |
 | `decision_ref` | Normalized citation on an `approval-used` row. `null` means the reference is unavailable. |
 | `origin`, `scope` | Categorical policy layer and scope. Repository observations can use `origin: "repository"` or `"user"` and `scope: "repository"`. Failover uses `origin: "user"`, `scope: "host"`. |
