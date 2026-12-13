@@ -37,7 +37,7 @@ if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
 }
 const { isAlias, isMap, isScalar, isSeq, LineCounter, parseDocument, visit } = await import("../vendor/yaml/index.js");
 const { parse: parseToml } = await import("../vendor/smol-toml/index.js");
-const parseCodexToml = (text) => parseToml(text, { integersAsBigInt: true });
+const parseCodexToml = (text, onStatement) => parseToml(text, { integersAsBigInt: true, onStatement });
 
 export const VERSION = "1";
 // Agent Workbench release; tests keep it equal to package.json.
@@ -1326,10 +1326,6 @@ function utf8(data) {
   return new TextDecoder("utf-8", { fatal: true }).decode(data);
 }
 
-function splitTextLines(text) {
-  return text.match(/[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]*(?:\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029])|[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]+/g) ?? [];
-}
-
 function strictBase64(text) {
   const decoded = Buffer.from(text, "base64");
   if (decoded.toString("base64") !== text) throw new TypeError("invalid base64");
@@ -1829,44 +1825,56 @@ export class Setup {
       }
       return Buffer.from(dumps(parsed, { indent: 2, ascii: false }) + "\n");
     }
-    const lines = splitTextLines(data.toString("utf8"));
-    let firstTable = lines.findIndex((line) => /^\s*\[/.test(line));
-    if (firstTable === -1) firstTable = lines.length;
-    const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const text = data.toString("utf8");
+    const contentStart = text.startsWith("\uFEFF") ? 1 : 0;
+    const lineStart = (offset) => Math.max(contentStart, text.lastIndexOf("\n", offset - 1) + 1);
+    const assignments = new Map();
+    let firstTable;
+    const expected = parseCodexToml(text, ({ key, start, valueStart, valueEnd }) => {
+      if (firstTable !== undefined) return;
+      if (valueStart === undefined) firstTable = lineStart(start);
+      else if (key.length === 1 && has(changes, key[0])) assignments.set(key[0], { start, valueStart, valueEnd });
+    });
+    const conflict = () => new Conflict(`cannot safely edit Codex context settings: ${this.codexSettings}; check the root settings, then rerun the command`);
+    const edits = [];
+    const insertions = [];
     for (const [key, value] of Object.entries(changes)) {
       if (value !== null && !Number.isSafeInteger(value)) {
         throw new Conflict(`invalid Codex setting: ${key} must be a safe integer; correct the configured value, then rerun awb install`);
       }
-      const pattern = new RegExp("^([ \\t]*(?:" + escape(key) + "|\"" + escape(key) + "\"|'" + escape(key) +
-        "')[ \\t]*=[ \\t]*)([^#\\r\\n]*?)([ \\t]*(?:#[^\\r\\n]*)?)(\\r?\\n)?$");
-      let found = -1;
-      let match = null;
-      for (let i = 0; i < firstTable && found === -1; i++) {
-        match = pattern.exec(lines[i]);
-        if (match) found = i;
-      }
-      if (found !== -1) {
-        if (value === null) {
-          const comment = match[3].trimStart();
-          lines[found] = comment ? comment + (match[4] ?? "") : "";
-        } else {
-          lines[found] = match[1] + String(value) + match[3] + (match[4] ?? "");
-        }
-      } else if (value !== null) {
-        const prefix = firstTable === 0 || lines[firstTable - 1].endsWith("\n") ? "" : "\n";
-        lines.splice(firstTable, 0, prefix + key + " = " + String(value) + "\n");
-        firstTable += 1;
+      const assignment = assignments.get(key);
+      if (!assignment) {
+        if (value === null || has(expected, key)) throw conflict();
+        insertions.push(`${key} = ${value}`);
+      } else if (value === null) {
+        const { start, valueEnd } = assignment;
+        const newline = text.indexOf("\n", valueEnd);
+        const end = newline === -1 ? text.length : newline + 1;
+        const comment = text.slice(valueEnd, end).indexOf("#");
+        // Keep a trailing comment on its own line, with the original indentation.
+        edits.push(comment === -1 ? { start: lineStart(start), end, replacement: "" }
+          : { start, end: valueEnd + comment, replacement: "" });
       } else {
-        throw new Conflict(`cannot safely edit ${kind} key: ${key}; edit the key manually, then rerun the command`);
+        edits.push({ start: assignment.valueStart, end: assignment.valueEnd, replacement: String(value) });
       }
+      if (value === null) delete expected[key];
+      else expected[key] = BigInt(value);
     }
-    const result = Buffer.from(lines.join(""), "utf8");
+    if (insertions.length) {
+      const insertAt = firstTable ?? text.length;
+      const newline = /\r?\n/.exec(text)?.[0] ?? "\n";
+      const prefix = insertAt > contentStart && text[insertAt - 1] !== "\n" ? newline : "";
+      edits.push({ start: insertAt, end: insertAt, replacement: prefix + insertions.join(newline) + newline });
+    }
+    let result = text;
+    for (const { start, end, replacement } of edits.sort((a, b) => b.start - a.start)) {
+      result = result.slice(0, start) + replacement + result.slice(end);
+    }
+    // Check the full parsed document before publishing the write plan.
     try {
-      parseCodexToml(result.toString("utf8"));
-    } catch {
-      throw new Conflict("invalid Codex configuration after edit; restore config.toml and retry the command");
-    }
-    return result;
+      if (isDeepStrictEqual(parseCodexToml(result), expected)) return Buffer.from(result, "utf8");
+    } catch {}
+    throw conflict();
   }
 
   nativePlans(state, desired, { uninstall = false, status = false, preserveCodex = false } = {}) {

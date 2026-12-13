@@ -14,6 +14,7 @@ import { Setup, cliErrorMessage, codexHookHash, codexHookKey, effectiveWorkers, 
 import { readOperatorConfig } from "../skills/workbench-setup/scripts/cli.mjs";
 import { readDecisionConfig, readLegacyDecisionConfig } from "../skills/workbench-setup/scripts/decide.mjs";
 import { readConfig } from "../skills/workbench-setup/scripts/config-source.mjs";
+import { parse as parseToml } from "../skills/workbench-setup/vendor/smol-toml/index.js";
 
 import { launcherName, runLauncher, windows, writeNodeTool } from "./fixtures/executables.mjs";
 
@@ -3425,6 +3426,48 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.equal(f.json(claude).autoCompactWindow, max_tokens);
   });
 
+  test("Codex native edits preserve assignments and table headers inside multiline values", () => {
+    const f = new Fixture();
+    const codex = path.join(f.home, ".codex/config.toml");
+    const limit = "model_auto_compact_token_limit";
+    const window = "model_context_window";
+    const instructions = `Use these settings as examples.\r\n${limit} = 123\r\n[example.table]\r\n`;
+    const before = `\uFEFFdeveloper_instructions = """\r\n${instructions}"""\r\n` +
+      'values = [\r\n  ["one", "two"],\r\n]\r\n';
+    const after = `\t[[profiles.example]]\r\n${limit} = 456\r\n`;
+    const rootLimit = (value) => `  "model\\u005fauto_compact_token_limit" = ${value}  # compaction\r\n`;
+    const setContext = (context) => f.write(f.userConfig, JSON.stringify({ policy: { context } }));
+    const assertConfig = (rootLines, compact, size) => {
+      const text = read(codex).toString("utf8");
+      assert.equal(text, before + rootLines + after);
+      const parsed = parseToml(text);
+      assert.equal(parsed[limit], compact);
+      assert.equal(parsed[window], size);
+      assert.equal(parsed.developer_instructions, instructions);
+      assert.equal(parsed.profiles.example[0][limit], 456);
+    };
+
+    f.installOrchestration();
+    f.write(codex, before + after);
+    f.run("install");
+    assertConfig(`${limit} = 300000\r\n`, 300000, undefined);
+
+    setContext({ codex_compact_tokens: 400000, codex_window: 800000 });
+    const rootWindow = `'${window}' = 0xc_3500\r\n`;
+    f.write(codex, before + rootLimit("+400_000") + rootWindow + after);
+    assert.match(f.run("install").stdout, /^Adopted managed codex setting "model_auto_compact_token_limit"$/m);
+    assertConfig(rootLimit("+400_000") + rootWindow, 400000, 800000);
+    assert.deepEqual(f.stateJson().native.codex, { [limit]: 400000, [window]: 800000 });
+
+    setContext({ codex_compact_tokens: null, codex_window: null });
+    f.run("install");
+    assertConfig(rootLimit("300000"), 300000, undefined);
+    assert.deepEqual(f.stateJson().native.codex, { [limit]: 300000 });
+
+    f.run("uninstall");
+    assertConfig("  # compaction\r\n", undefined, undefined);
+  });
+
   test("Codex native context requires TOML integers even when floats have the same value", () => {
     const f = new Fixture();
     const codex = path.join(f.home, ".codex/config.toml");
@@ -3459,10 +3502,11 @@ process.stdout.write(${JSON.stringify(stdout)});
     assertConflict(config("4.1e5", "0xc_3500"), limit);
     assertConflict(config("+400_000", "820000.0"), window);
 
-    setContext(Number.MAX_SAFE_INTEGER + 1, 800000);
+    setContext(410000, Number.MAX_SAFE_INTEGER + 1);
     f.write(codex, integers);
     assert.match(f.run("install", [], false).stderr, /must be a safe integer/);
     assert.equal(read(codex).toString(), integers);
+    assert.deepEqual(f.stateJson().native.codex, owned);
 
     const floats = config("400000.0", "8e5");
     f.write(codex, floats);

@@ -122,6 +122,8 @@ export function parse(toml, options = {}) {
         ctx.p++;
     skipVoid(ctx);
     while (ctx.p < toml.length) {
+        // AWB extension: expose statement and value offsets for source-preserving edits.
+        const start = ctx.p;
         if (toml.charCodeAt(ctx.p) === 0x5b /* [ */) {
             let isTableArray = toml.charCodeAt(++ctx.p) === 0x5b; /* [ */
             tmp = ctx.p += +isTableArray;
@@ -142,6 +144,7 @@ export function parse(toml, options = {}) {
                 m = p[2];
                 tbl = p[1];
             }
+            options.onStatement?.({ key: k, start });
         }
         else {
             tmp = ctx.p;
@@ -150,9 +153,11 @@ export function parse(toml, options = {}) {
             if (!p && !skipping)
                 validateTablePeek(ctx, p, tmp);
             skipVoid(ctx, true, true);
+            const valueStart = ctx.p;
             let v = extractValue(ctx, void 0);
             if (p && !skipping)
                 p[1][p[0]] = v;
+            options.onStatement?.({ key: k, start, valueStart, valueEnd: ctx.p });
         }
         skipVoid(ctx, true);
         if (ctx.p < toml.length && (tmp = toml.charCodeAt(ctx.p)) !== 0xa /* \n */ && (tmp !== 0xd /* \r */ || toml.charCodeAt(ctx.p + 1) !== 0xa /* \n */)) {
