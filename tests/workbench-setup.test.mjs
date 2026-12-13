@@ -3403,7 +3403,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("install");
     assert.equal(f.stateJson().native.codex[key], max_tokens);
 
-    f.write(f.overridePath, JSON.stringify({ policy: { context: { max_tokens, codex_compact_tokens, codex_window } } }));
+    f.write(f.userConfig, JSON.stringify({ policy: { context: { max_tokens, codex_compact_tokens, codex_window } } }));
     f.write(codex, configuration(375000));
     assert.match(f.run("install", [], false).stderr, /edited codex setting: model_auto_compact_token_limit/);
     assert.equal(read(codex).toString(), configuration(375000));
@@ -3418,7 +3418,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.equal(f.json(claude).autoCompactWindow, max_tokens);
     assert.match(f.run("install").stdout, /no-op/);
 
-    f.write(f.overridePath, JSON.stringify({ policy: { context: { max_tokens, codex_compact_tokens: null, codex_window } } }));
+    f.write(f.userConfig, JSON.stringify({ policy: { context: { max_tokens, codex_compact_tokens: null, codex_window } } }));
     assert.doesNotMatch(f.run("install").stdout, /Adopted managed/);
     assert.equal(read(codex).toString(), configuration(max_tokens));
     assert.equal(f.stateJson().native.codex[key], max_tokens);
