@@ -12,7 +12,7 @@ const cli = path.join(root, "bin", "awb.mjs");
 const quote = (word) => "'" + word.replaceAll("'", "'\"'\"'") + "'";
 const scriptCommand = (script) => [process.execPath, script].map(quote).join(" ");
 
-function fixture() {
+function fixture({ orchestration = false } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "awb-test-")));
   const home = path.join(dir, "home");
   fs.mkdirSync(home);
@@ -32,9 +32,14 @@ if (args[0] === 'update') {
   fs.writeFileSync(path.join(skills, 'example-workbench', 'workers.yml'), 'defaults: {timeout_s: 800}\\n');
 } else {
   fs.cpSync(process.env.AWB_TEST_SOURCE, path.join(skills, 'workbench-setup'), { recursive: true });
+  if (process.env.AWB_TEST_ORCHESTRATION === '1') {
+    fs.cpSync(process.env.AWB_TEST_ORCHESTRATION_SOURCE, path.join(skills, 'orchestrate-harnesses'), { recursive: true });
+  }
 }
 `, { mode: 0o755 });
-  return { dir, home, skillsCmd: scriptCommand(skillsCmd), env: { ...process.env, AWB_TEST_HOME: home, AWB_TEST_SOURCE: path.join(root, "skills", "workbench-setup") } };
+  return { dir, home, skillsCmd: scriptCommand(skillsCmd), env: { ...process.env, AWB_TEST_HOME: home,
+    AWB_TEST_SOURCE: path.join(root, "skills", "workbench-setup"),
+    ...(orchestration ? { AWB_TEST_ORCHESTRATION: "1", AWB_TEST_ORCHESTRATION_SOURCE: path.join(root, "skills", "orchestrate-harnesses") } : {}) } };
 }
 
 function writePersonalWorkers(home) {
@@ -56,10 +61,11 @@ function run(home, args, env = process.env) {
   return spawnSync(process.execPath, [cli, "--home", home, ...args], { encoding: "utf8", env });
 }
 
-function assertCodexReviewHint(output) {
-  assert.deepEqual(output.split(/\r?\n/).filter((line) => line.includes("/hooks")), [
-    "Open /hooks in Codex to review awb's hook registrations.",
-  ]);
+function assertCodexTrustHint(output, command = "awb") {
+  const hints = output.split(/\r?\n/).filter((line) => line.startsWith("Run ") && line.endsWith("trust awb's Codex hooks."));
+  assert.equal(hints.length, 1);
+  assert.ok(hints[0].includes(command));
+  assert.doesNotMatch(output, /\/hooks/);
 }
 
 function localBin(home, command) {
@@ -328,6 +334,7 @@ test("setup skips personal refresh when the skill is absent, then applies and re
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(skillsCalls(f.home).map(([command]) => command), ["add"]);
   assert.match(result.stdout, /^\d+ ok$/m);
+  assert.equal(fs.existsSync(path.join(f.home, ".agents", "skills", "orchestrate-harnesses")), false);
   assert.equal(fs.readFileSync(path.join(f.home, ".agents", "skills", "skills-home"), "utf8"), f.home);
   for (const command of ["awb", "agent-workbench"]) fs.accessSync(localBin(f.home, command), fs.constants.X_OK);
   const localSetup = runLauncher(localBin(f.home, "awb"), ["setup"], { encoding: "utf8", env: f.env });
@@ -401,10 +408,10 @@ test("setup finds a later foreign awb and points to the compatibility launcher",
   assert.equal(fs.existsSync(localBin(f.home, "awb")), false);
   fs.accessSync(localBin(f.home, "agent-workbench"), fs.constants.X_OK);
   assert.match(setup.stdout, /Add agent-workbench to PATH/);
-  assertCodexReviewHint(setup.stdout);
+  assertCodexTrustHint(setup.stdout, "agent-workbench");
   const status = run(f.home, ["status"], env);
   assert.equal(status.status, 0, status.stderr);
-  assert.match(status.stdout, /untrusted; run .*agent-workbench.* trust or review with \/hooks in Codex/);
+  assert.match(status.stdout, /untrusted; run .*agent-workbench.* trust/);
 });
 
 test("setup rejects a foreign compatibility command after the npm alias on PATH", (t) => {
@@ -560,10 +567,21 @@ test("setup prints one PATH hint when needed and gives non-terminal Codex trust 
     } else {
       assert.doesNotMatch(setup.stdout, /Add awb to PATH/);
     }
-    assertCodexReviewHint(setup.stdout);
+    assertCodexTrustHint(setup.stdout);
     const config = fs.readFileSync(path.join(f.home, ".codex", "config.toml"), "utf8");
     assert.match(config, /^model_auto_compact_token_limit = 300000$/m);
     assert.doesNotMatch(config, /^\[hooks\.state\./m);
+    if (!hint) {
+      const first = run(f.home, ["trust"], env);
+      assert.equal(first.status, 0, first.stderr);
+      assert.equal(first.stdout.trim(), "Codex hooks trusted");
+      const trusted = fs.readFileSync(path.join(f.home, ".codex", "config.toml"), "utf8");
+      assert.match(trusted, /^\[hooks\.state\./m);
+      const second = run(f.home, ["trust"], env);
+      assert.equal(second.status, 0, second.stderr);
+      assert.equal(second.stdout.trim(), "Codex hooks already trusted");
+      assert.equal(fs.readFileSync(path.join(f.home, ".codex", "config.toml"), "utf8"), trusted);
+    }
   }
 });
 
@@ -602,7 +620,7 @@ test("setup applies Codex context settings and preserves hook trust bytes even w
   const result = spawnSync("python3", ["-c", runner, ...command], { encoding: "utf8", timeout: 15_000, env: f.env });
   const stdout = result.stdout ?? "";
   assert.equal(result.status, 0, stdout + (result.stderr ?? ""));
-  assertCodexReviewHint(stdout);
+  assertCodexTrustHint(stdout);
   assert.doesNotMatch(stdout, /Trust awb's Codex hooks now|Codex hooks trusted/);
   const after = fs.readFileSync(config, "latin1");
   assert.match(after, /^model_auto_compact_token_limit = 300000$/m);
@@ -653,7 +671,7 @@ test("skills failure stops setup and preserves its exit code", (t) => {
 });
 
 test("status forwards to the installed workbench command", (t) => {
-  const f = fixture();
+  const f = fixture({ orchestration: true });
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
   const result = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], f.env);
   assert.equal(result.status, 0, result.stderr);
@@ -661,6 +679,11 @@ test("status forwards to the installed workbench command", (t) => {
   assert.equal(status.status, 0, status.stderr);
   assert.match(status.stdout, /^AWB version: /m);
   assert.match(status.stdout, /^\d+ ok$/m);
+  const json = run(f.home, ["status", "--json"], {
+    ...f.env, AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: "",
+  });
+  assert.equal(json.status, 0, json.stderr);
+  assert.equal(JSON.parse(json.stdout).identity_mode, "legacy");
 });
 
 test("setup rejects a linked operator config parent before invoking the skills CLI", (t) => {

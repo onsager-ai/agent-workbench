@@ -10,6 +10,8 @@ import { denialLane, denialModel } from "./denial-metadata.mjs";
 import { expandHome, protectedPolicyPaths } from "./protected-paths.mjs";
 import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
+import { decodeRosterSnapshot, readBoundedRosterState, readIdentityMode,
+  ROSTER_SHADOW_MAX_ROW_BYTES, ROSTER_SHADOW_STOP_BYTES } from "./roster-identity.mjs";
 
 const windows = process.platform === "win32";
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
@@ -467,12 +469,19 @@ async function routineIntakeDenial(rules, intakeEnabled, kind) {
   }
 }
 
-function chiefInboxAdmits(chief, parsed, eta, allowCorrelatedStatus) {
+function chiefInboxAdmits(chief, parsed, eta, allowCorrelatedStatus, previousOwners = []) {
   const footer = parsed?.final ? parsed.fields : undefined;
   const admission = WB_MSG_KINDS.get(footer?.kind)?.chief;
   if (admission === "direct") return true;
-  const prefix = footerIdPrefix(chief.thread);
-  const correlated = footer?.re?.startsWith(prefix) && /^[1-9]\d*$/.test(footer.re.slice(prefix.length));
+  const refersTo = (thread) => {
+    const prefix = footerIdPrefix(thread);
+    return footer?.re?.startsWith(prefix) && /^[1-9]\d*$/.test(footer.re.slice(prefix.length));
+  };
+  const now = Date.now();
+  const correlated = refersTo(chief.thread) || previousOwners.some(({ thread, moved_at }) => {
+    const age = now - Date.parse(moved_at);
+    return age >= 0 && age <= 30 * 24 * 60 * 60 * 1000 && refersTo(thread);
+  });
   return correlated && (admission === "correlated" || (admission === "correlated-eta" && allowCorrelatedStatus && eta));
 }
 
@@ -822,13 +831,20 @@ function shellStatements(shell, nativeWindows = false) {
   finish();
   for (const [index, command] of commands.entries()) {
     if (!command.documents?.length) continue;
-    const [program] = commandWords(command.words);
+    const [program, group, operation, ...options] = commandWords(command.words);
     if (CAT_PROGRAMS.has(program)) {
       let end = index;
       while (SHELL_PIPE.has(commands[end].after) && commands[end + 1]?.words.length) end++;
       command.dataInput = !commands.slice(index + 1, end + 1).some(({ words }) =>
         SHELL_INTERPRETERS.has(executableName(commandWords(words)[0])));
-    } else command.dataInput = CODEX_PROGRAMS.has(program);
+    } else {
+      const endOfOptions = options.indexOf("--");
+      const flags = endOfOptions === -1 ? options : options.slice(0, endOfOptions);
+      command.dataInput = CODEX_PROGRAMS.has(program) ||
+        (executableName(program) === "gh" && group === "pr" && operation === "create" &&
+          flags.some((flag, index) => flag === "--body-file=-" ||
+            (flag === "--body-file" && flags[index + 1] === "-")));
+    }
   }
   return commands;
 }
@@ -1105,7 +1121,7 @@ function unmappedPushViolation(name, matched, current) {
 
 function gitPushConfig(git) {
   const result = git.read("config", "--null", "--includes", "--get-regexp",
-    "^(branch\\..*\\.(remote|pushremote|merge)|remote\\..*|push\\.(default|autosetupremote)|includeif\\.onbranch:.*\\.path)$");
+    "^(branch\\..*\\.(remote|pushremote|merge)|remotes?\\..*|push\\.(default|autosetupremote)|includeif\\.onbranch:.*\\.path)$");
   if (result.error || ![0, 1].includes(result.status)) return null;
   const config = new Map();
   for (const entry of result.stdout.split("\0").filter(Boolean)) {
@@ -1253,7 +1269,19 @@ function protectedPush(args, git, branch, metadata, readConfig) {
 const GIT_CONFIG = 1;
 const GIT_REFS = 2;
 const GIT_UPSTREAM = 4;
+const GIT_TRACKING_REFS = 8;
 const GIT_TRUE = /^(?:true|yes|on|1)$/i;
+
+function fetchUpdatesTrackingRefs(git, args) {
+  const [remote] = args;
+  if (!git || args.length !== 1 || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(remote)) return false;
+  const config = gitPushConfig(git);
+  if (!config || config.has("remotes." + remote.toLowerCase()) ||
+      !config.get(`remote.${remote}.url`)?.some(Boolean)) return false;
+  const mapping = config.get(`remote.${remote}.fetch`);
+  const tracking = `refs/heads/*:refs/remotes/${remote}/*`;
+  return mapping?.length === 1 && (mapping[0] === tracking || mapping[0] === "+" + tracking);
+}
 
 function gitMetadataChange(operation, args, resetsBranch) {
   if (operation === "config") {
@@ -1324,12 +1352,17 @@ function protectedBranchGit(shell, cwd, nativeWindows, observe, cdpath, changed 
         ? [...changed.values()].reduce((combined, entry) => combined | entry, 0)
         : (changed.get(repository) ?? 0) | (changed.get(null) ?? 0);
       const configChanged = metadata & GIT_CONFIG;
-      const refsChanged = metadata & GIT_REFS;
-      const branch = () => configChanged || refsChanged ? null : currentBranch(directory, git);
+      const refsChanged = metadata & (GIT_REFS | GIT_TRACKING_REFS);
+      const branch = (ignoreTrackingRefs = false) => configChanged ||
+        (ignoreTrackingRefs ? metadata & GIT_REFS : refsChanged) ? null : currentBranch(directory, git);
+      if (operation === "fetch" && !configChanged && !(metadata & GIT_REFS) && fetchUpdatesTrackingRefs(git, args)) {
+        change = GIT_TRACKING_REFS;
+      }
       if (operation === "push") {
         let config;
         const readConfig = () => config ??= gitPushConfig(git);
-        const push = protectedPush(args, configChanged ? null : git, branch, metadata, readConfig);
+        const push = protectedPush(args, configChanged ? null : git, branch,
+          metadata | (refsChanged ? GIT_REFS : 0), readConfig);
         violation ??= push;
         if (!push && (args.slice(0, separator === -1 ? undefined : separator).some((arg) =>
           arg === "--set-upstream" || /^-[nquvd46]*u/.test(arg)) ||
@@ -1342,7 +1375,10 @@ function protectedBranchGit(shell, cwd, nativeWindows, observe, cdpath, changed 
       if (operation === "push") {
         continue;
       }
-      const resetBranch = resetsBranch && !args.includes("--hard") ? branch() : undefined;
+      // A conventional fetch can add refs and tags. A mixed reset to HEAD only needs
+      // the checked-out branch, which that refspec leaves in place.
+      const mixedResetToHead = resetsBranch && args.length === 2 && args[0] === "--mixed" && args[1] === "HEAD";
+      const resetBranch = resetsBranch && !args.includes("--hard") ? branch(mixedResetToHead) : undefined;
       if ((resetsBranch && (args.includes("--hard") || resetBranch === null || protectedRef(resetBranch))) ||
           (["checkout", "switch"].includes(operation) && args.some((arg, index) =>
             ["-B", "-C", "--force-create"].includes(arg) && protectedRef(args[index + 1]))) ||
@@ -2194,12 +2230,12 @@ function auditBrowserCall(stateFile, event, input, profile, tool, decision, work
   }
 }
 
-function openAuditFile(file) {
+function openAuditFile(file, flags = 0) {
   const { O_WRONLY, O_APPEND, O_CREAT, O_NOFOLLOW } = fs.constants;
   if (windows && fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
     throw new Error("Refusing a symlinked audit file");
   }
-  return fs.openSync(file, O_WRONLY | O_APPEND | O_CREAT | (windows ? 0 : O_NOFOLLOW), 0o600);
+  return fs.openSync(file, O_WRONLY | O_APPEND | O_CREAT | (windows ? 0 : O_NOFOLLOW) | flags, 0o600);
 }
 
 function policyStateDirectory() {
@@ -2366,6 +2402,54 @@ function antigravityManager(thread, row) {
   } catch {
     return false;
   }
+}
+
+function shadowRoster(stateDirectory) {
+  if (readIdentityMode(path.join(stateDirectory, "identity-mode.json")).mode !== "shadow") return null;
+  try {
+    return decodeRosterSnapshot(readBoundedRosterState(path.join(stateDirectory, "roster.json"), 40 * 1024));
+  } catch {
+    // A missing or unusable roster is counted separately from a disagreement.
+  }
+  return {};
+}
+
+function rosterOwner(snapshot, environment, thread) {
+  if (!snapshot || !environment || !topLevelT3Thread(thread)) return undefined;
+  return snapshot.lanes.find((lane) => lane.state === "active" && lane.role !== "observer" &&
+    lane.env === environment && lane.thread === thread.threadId);
+}
+
+function recordShadowIdentity(stateDirectory, field, snapshot, lane, legacy, roster, live) {
+  const row = { at: new Date().toISOString(), field, lane: lane?.id ?? "unmatched",
+    generation: snapshot?.generation ?? null, unavailable: !snapshot,
+    agreement: Boolean(snapshot) && legacy === roster, legacy, roster: snapshot ? roster : null, live };
+  const bytes = Buffer.from(JSON.stringify(row) + "\n");
+  if (bytes.length > ROSTER_SHADOW_MAX_ROW_BYTES) throw new Error("shadow record exceeds the row limit");
+  fs.mkdirSync(stateDirectory, { recursive: true, mode: 0o700 });
+  if (!fs.lstatSync(stateDirectory).isDirectory()) throw new Error("shadow state must be a directory");
+  const file = path.join(stateDirectory, "roster-shadow.jsonl");
+  // Serialize the size check and append across hook processes. A short wait keeps this
+  // best-effort; status exposes a leftover lock if a writer was interrupted.
+  const lock = `${file}.lock`;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      fs.mkdirSync(lock, { mode: 0o700 });
+      break;
+    } catch (error) {
+      if (error.code !== "EEXIST" || attempt === 10) throw error;
+      sleep(5);
+    }
+  }
+  try {
+    const fd = openAuditFile(file, fs.constants.O_NONBLOCK ?? 0);
+    try {
+      const info = fs.fstatSync(fd);
+      if (!info.isFile()) return;
+      if (!windows) fs.fchmodSync(fd, 0o600);
+      if (info.size < ROSTER_SHADOW_STOP_BYTES) fs.writeSync(fd, bytes);
+    } finally { fs.closeSync(fd); }
+  } finally { fs.rmdirSync(lock); }
 }
 
 async function readOnlyWorker(workers, event, agy, agyManager, workerThread) {
@@ -3341,6 +3425,26 @@ async function main() {
     // takes the Worker path; prompt text and partial native role markers cannot grant Manager status.
     const workerContext = (agy && !agyManager) || codexWorker || managerState.worker ||
       event.agent_id != null || event.agent_type != null || (codex && !codexManager);
+    let shadow;
+    try {
+      const stateDirectory = policyStateDirectory();
+      const roster = shadowRoster(stateDirectory);
+      if (roster) {
+        const nativeWorker = event.agent_id != null || event.agent_type != null;
+        let rosterThread;
+        if (roster.snapshot && !nativeWorker) {
+          rosterThread = agy ? agyThread : codex ? codexThread :
+            (await t3Thread(event.session_id, { sessionDriver: "claudeAgent" })) ?? await t3Thread(thread);
+        }
+        const owner = rosterOwner(roster.snapshot, t3Identity()?.[0], rosterThread);
+        const rosterManager = Boolean(owner) && !managerState.worker;
+        shadow = { stateDirectory, snapshot: roster.snapshot, rosterManager };
+        const legacyManager = mainLoop && !workerContext;
+        recordShadowIdentity(stateDirectory, "caller_role", roster.snapshot, owner, legacyManager, rosterManager, legacyManager);
+      }
+    } catch {
+      // Shadow comparison and recording are best-effort; continue through the live rules.
+    }
     if (!agy) role = workerContext ? "worker" : mainLoop ? "manager" : "unknown";
     const observationTool = typeof tool === "string" ? tool.replaceAll("-", "_") : "";
     const observationDenial = threadObservationDenial(observationTool, args, workers, event);
@@ -3728,9 +3832,25 @@ async function main() {
       if (advisory) observe(RULE.wbMsgFooter, "default", advisory);
       const routine = await routineIntakeDenial(policy.rules, queueInbox, parsed?.fields.kind);
       const managerInboxResult = !sendingWorker && (toChief || toInbox) && parsed?.fields.kind === "result";
-      if (routine || ((!sendingWorker && toChief) && !managerInboxResult && !chiefInboxAdmits(chief, parsed, eta, !queueInbox)) ||
+      const legacyAdmission = !toChief || sendingWorker || Boolean(chiefInboxAdmits(chief, parsed, eta, !queueInbox));
+      if (routine || (!legacyAdmission && !managerInboxResult) ||
           (managerInboxResult && policy.manager_result_checkpoint === "ostrom" && !await resultCheckpointFallbackReason())) {
         observe(RULE.chiefInbox, "default", routine?.reason ?? CHECKPOINT_INBOX_REASON);
+      }
+      if (shadow) {
+        try {
+          const rosterChief = shadow.snapshot?.lanes.find((lane) => lane.state === "active" && lane.role === "chief_pm");
+          const rosterTargetsChief = rosterChief?.thread === target && rosterChief.env === environment;
+          if (toChief || rosterTargetsChief) {
+            const rosterAdmission = !rosterTargetsChief || !shadow.rosterManager ||
+              Boolean(chiefInboxAdmits(rosterChief, parsed, eta, !policy.inbox_intake?.coordinator, rosterChief.previous_threads));
+            // Footer admission is advisory. Any later denial is a separate check.
+            recordShadowIdentity(shadow.stateDirectory, "chief_footer", shadow.snapshot, rosterChief,
+              legacyAdmission, rosterAdmission, true);
+          }
+        } catch {
+          // Shadow evidence must not affect the live send.
+        }
       }
       // The deferred adapter and native service validate inputs. Preserve invalid fields for native rejection.
       const shouldQueue = queueInbox && validSendMode(input.mode) && input.mode !== "queue";

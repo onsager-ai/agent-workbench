@@ -21,7 +21,7 @@ Before setup, tell me what changes in my home directory and which tools get hook
 npx @onsager/awb@0.3.3 setup
 ```
 
-Verify the npm launcher with npx @onsager/awb@0.3.3 --version. Use awb status --verbose to check setup and the relevant hooks. Ask me to review and approve Codex hooks with /hooks or explicitly run awb trust myself. Use /hooks with a custom Codex home. Never auto-approve or bypass trust. Open a new session.
+Verify the npm launcher with npx @onsager/awb@0.3.3 --version. Use awb status --verbose to check setup and the relevant hooks. Setup approval covers hook registration only. If I use Codex, ask me to approve the hooks separately. With the default Codex home, I can run awb trust myself or review and approve the hooks in /hooks. Use /hooks with a custom Codex home. Never auto-approve or bypass trust. Open a new session after hook trust is recorded.
 
 If I request rollback, follow the guide’s rollback steps in order. Remove only the five named public AWB skills.
 
@@ -34,7 +34,7 @@ If I request rollback, follow the guide’s rollback steps in order. Remove only
 - On Windows, Codex hooks use Windows PowerShell. Claude Code needs exec-form hook support.
 
 :::note[Before running setup]
-Setup downloads skills, adds shared work rules in your home directory, and registers hooks for installed tools. Your existing instructions stay in place. If you use Codex, open `/hooks` yourself to review and approve the hooks.
+Setup downloads skills, adds shared work rules in your home directory, and registers hooks for installed tools. Your existing instructions stay in place. Approve Codex hooks separately by running `awb trust` yourself for the default Codex home or by reviewing and approving them in `/hooks`.
 :::
 
 ## Install v0.3.3 {#install}
@@ -82,10 +82,10 @@ awb status --verbose
 awb status --json
 ```
 
-Check the launcher version and look for the Setup row and the relevant hooks marked `applied`. The global npm command reports its pinned version, and the launcher installed from skills can report the version of those skills. Codex should show `trusted` after human approval. Open a new session to pick up changes. [Read setup status](./troubleshooting.md#status)
+Check the launcher version and look for the Setup row and the relevant hooks marked `applied`. The global npm command reports its pinned version, and the launcher installed from skills can report the version of those skills. Codex should show `trusted` after `awb trust`. Open a new session to pick up changes. [Read setup status](./troubleshooting.md#status)
 
 :::caution[Codex hook approval stays with you]
-Review and approve hooks yourself in Codex with `/hooks` or explicitly run `awb trust`. Use `/hooks` with a custom Codex home. Never bypass or auto-approve hook trust.
+Run `awb trust` to approve the hooks AWB installed in the default Codex home. Running the command is the approval, including when stdin, stdout, and stderr are redirected. If you use a custom Codex home, review and approve the hooks in `/hooks`.
 :::
 
 ## Rollback and uninstall {#rollback}

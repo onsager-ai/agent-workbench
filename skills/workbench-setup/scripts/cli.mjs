@@ -103,6 +103,25 @@ export function npmInvocation(command, args) {
   return [process.execPath, [entry, ...args]];
 }
 
+// Recognize npm's cmd-shim template without executing the batch file.
+export function npmBatchShimTarget(shim, file) {
+  shim = shim.replace(/\r\n/g, "\n");
+  const target = / "%dp0%\\([^"%!^]+)" %\*\n?$/.exec(shim)?.[1];
+  if (target === undefined || path.isAbsolute(target)) return undefined;
+  const prefix = [
+    "@ECHO off", "GOTO start", ":find_dp0", "SET dp0=%~dp0", "EXIT /b", ":start", "SETLOCAL", "CALL :find_dp0", "",
+    'IF EXIST "%dp0%\\node.exe" (', '  SET "_prog=%dp0%\\node.exe"', ") ELSE (", '  SET "_prog=node"',
+  ].join("\n");
+  const dispatch = 'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & ';
+  const args = '"%_prog%"  "%dp0%\\' + target + '" %*';
+  const ext = "PATHEXT=%PATHEXT:;.JS;=;%";
+  const expected = [
+    prefix + "\n)\n\n" + dispatch + "set " + ext + " & " + args,
+    prefix + "\n  SET " + ext + "\n)\n\n" + dispatch + args,
+  ];
+  return expected.includes(shim.trimEnd()) ? path.resolve(path.dirname(file), target) : undefined;
+}
+
 export const homeEnvironment = (home) => ({ ...process.env, HOME: home, USERPROFILE: home });
 
 export function isExecutable(candidate) {

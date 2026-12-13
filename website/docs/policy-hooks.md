@@ -17,7 +17,7 @@ The policy hook checks supported tool calls before execution. Protected actions 
 
 The shell checks recognize common command forms. Use native sandboxing, reviewed tool permissions, and forge protections for commands and tools outside the hook's coverage. [Troubleshoot a denial](./troubleshooting.md#denials)
 
-For POSIX heredocs, the hook treats recognized `cat` and Codex input as data and checks scripts fed to shell interpreters. It also checks substitutions in unquoted heredocs and commands after the closing delimiter. Git checks use local metadata. An earlier command that can change the working directory, refs, or tracking configuration can leave a later push or reset unresolved. For a push, an explicit remote and destination can resolve the ambiguity when the hook can still verify the remote configuration.
+For POSIX heredocs, the hook treats recognized `cat`, Codex, and `gh pr create --body-file -` input as data and checks scripts fed to shell interpreters. It also checks substitutions in unquoted heredocs and commands after the closing delimiter. Git checks use local metadata. An earlier command that can change the working directory, refs, or tracking configuration can leave a later push or reset unresolved. A named fetch with the conventional remote-tracking refspec preserves the checked-out branch check for `git reset --mixed HEAD`. For a push, an explicit remote and destination can resolve the ambiguity when the hook can still verify the remote configuration.
 
 The hook checks each recognized Codex invocation in a shell call and each thread in a T3 batch. Approval for a protected model belongs in that invocation's brief or that thread's prompt. When a T3 launch inherits its model, the hook checks the caller's recorded model.
 

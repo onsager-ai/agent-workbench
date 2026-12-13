@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, verify } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -7,10 +7,12 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, beforeEach, describe, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 
 import { windows, writeNodeTool } from "./fixtures/executables.mjs";
+import { ROSTER_SHADOW_MAX_BYTES, ROSTER_SHADOW_STOP_BYTES } from "../skills/orchestrate-harnesses/scripts/roster-identity.mjs";
+import { rosterStatus } from "../skills/workbench-setup/scripts/roster-sync.mjs";
 import { warnRepositoryDiscoveryTimeout } from "../skills/workbench-setup/scripts/shared-config.mjs";
 import { RELEASE, workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
 
@@ -151,6 +153,20 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.equal(shell("awb share put staged.txt", staging, "share-worker"), null);
   });
 
+  const invokeHookAsync = (event, { env, args = ["--workers", workers] } = {}) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [HOOK, ...args], { env });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+    child.on("error", reject);
+    child.on("close", (status) => {
+      if (status !== 0) reject(new Error(stderr || `hook exited ${status}`));
+      else resolve(stdout ? JSON.parse(stdout) : null);
+    });
+    child.stdin.end(JSON.stringify(event));
+  });
+
   function t3Env(thread = "mcp:launch:5f9a6b10-be25-429c-abb6-1ebda0000004") {
     const home = path.join(directory, "t3");
     fs.mkdirSync(path.join(home, "userdata"), { recursive: true });
@@ -199,6 +215,283 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       db.close();
     }
   }
+
+  const rosterLane = (id, thread, harness, fields = {}) => ({ id, name: id, thread, harness, state: "active",
+    role: "lane", host: "example-host", env: "env-1", previous_threads: [], paths: [], repos: [], ...fields });
+  const rosterBytes = (lanes, generation = 1) => JSON.stringify({ schema: "ostrom-roster/v1", generation,
+    as_of: "2026-12-08T00:00:00Z", generated_at: "2026-12-08T00:00:00Z", lanes });
+
+  function writeRosterMode(root, mode) {
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(path.join(root, "identity-mode.json"), JSON.stringify({ mode }));
+  }
+
+  function shadowRows(root) {
+    return fs.readFileSync(path.join(root, "roster-shadow.jsonl"), "utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
+  }
+
+  for (const host of ["claude", "codex", "antigravity"]) {
+    test(`${host} keeps live send outcomes and rule order through shadow and rollback`, () => {
+      const manager = "example-manager";
+      const worker = "example-worker";
+      const chief = "example-chief";
+      const env = { ...t3Env(manager), AGENT_WORKBENCH_STATE_HOME: path.join(directory, ".local", "state"),
+        NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+      const root = path.join(env.AGENT_WORKBENCH_STATE_HOME, "agent-workbench");
+      fs.mkdirSync(root, { recursive: true });
+      configureChief({ environment: "env-1", thread: chief }, [manager], { coordinator: { environment: "env-1", thread: "coord-thread" } });
+      const driver = host === "claude" ? "claudeAgent" : host;
+      mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, ["manager-session"], driver);
+      mapT3Sessions(env.T3CODE_HOME, worker, { relationshipToParent: "subagent", parentThreadId: manager }, ["worker-session"], driver);
+      fs.writeFileSync(path.join(root, "codex-managers.json"), JSON.stringify({ sessions: ["manager-session", "worker-session"] }));
+      fs.writeFileSync(path.join(root, "antigravity-managers.json"), JSON.stringify({ threads: [manager, worker] }));
+      const roster = path.join(root, "roster.json");
+      fs.writeFileSync(roster, rosterBytes([
+        rosterLane("chief", chief, host, { role: "chief_pm" }),
+        rosterLane("manager", manager, host, { env: "other-env" }),
+        rosterLane("worker", worker, host),
+      ]));
+      const log = path.join(root, "roster-shadow.jsonl");
+      const call = (actor, deferred, kind, nativeWorker = false, extraEnv = {}) => {
+        // Compare the same stamped send across modes using a fresh sequence and a masked timestamp.
+        fs.rmSync(counterPath(actor), { force: true });
+        const offset = denialEntries(env.AGENT_WORKBENCH_STATE_HOME).length;
+        const args = { threadId: chief, environmentId: "env-1", mode: "auto", message: `Example.\n\n-- WB_MSG kind=${kind} re=none` };
+        const operation = deferred ? "tool_call" : "t3_thread_send";
+        const input = deferred ? { name: "t3_thread_send", arguments: args } : args;
+        const event = host === "antigravity" ? { toolCall: { name: `mcp_t3-code_${operation}`, args: input } } : {
+          hook_event_name: "PreToolUse", tool_name: `mcp__t3_code__${operation}`, tool_input: input,
+          session_id: actor === manager ? "manager-session" : "worker-session", ...(nativeWorker && { agent_id: "worker" }),
+        };
+        const result = run(JSON.stringify(event), { env: { ...env, T3CODE_THREAD_ID: actor, ...extraEnv },
+          args: ["--workers", workers, "--host", host] });
+        const { decision, reason, overwrite, hookSpecificOutput } = JSON.parse(result.stdout);
+        const updated = deferred
+          ? (overwrite ?? hookSpecificOutput?.updatedInput)?.arguments
+          : overwrite ?? hookSpecificOutput?.updatedInput;
+        const send = updated && { ...args, ...updated, message: updated.message.replace(/\bsent=\S+/, "sent=<time>") };
+        return {
+          decision: decision ?? hookSpecificOutput?.permissionDecision ?? "allow",
+          reason: reason ?? hookSpecificOutput?.permissionDecisionReason ?? hookSpecificOutput?.additionalContext,
+          send,
+          rules: denialEntries(env.AGENT_WORKBENCH_STATE_HOME).slice(offset).map(({ rule, outcome }) => [rule, outcome]),
+        };
+      };
+
+      const legacy = call(manager, false, "plan");
+      assert.equal(legacy.decision, "allow");
+      assert.equal(legacy.send.mode, "queue");
+      assert.match(legacy.send.message, /-- WB_MSG from=env-1\/example-manager kind=plan/);
+      assert.match(legacy.reason, /WB_MSG kind=plan needs one valid footer eta/);
+      assert.match(legacy.reason, /Record routine results and acknowledgments/);
+      assert.deepEqual(legacy.rules, [["wb-msg-footer", "override"], ["chief-inbox", "override"]]);
+      const legacyWorker = call(worker, true, "status");
+      assert.equal(legacyWorker.decision, "deny");
+      assert.match(legacyWorker.reason, /Retry with mode: "queue"/);
+      assert.equal(legacyWorker.send, undefined);
+      assert.deepEqual(legacyWorker.rules, [["worker-send-mode", "block"]]);
+      assert.equal(fs.existsSync(log), false);
+
+      writeRosterMode(root, "roster");
+      assert.deepEqual(call(manager, true, "plan"), legacy, "a mode file from the earlier draft cannot promote authority");
+      assert.equal(fs.existsSync(log), false);
+
+      writeRosterMode(root, "shadow");
+      fs.mkdirSync(log);
+      assert.deepEqual(call(manager, true, "plan"), legacy, "a log open failure preserves the live send and rule order");
+      assert.deepEqual(call(worker, true, "status"), legacyWorker);
+      const blocked = rosterStatus(directory).roster_shadow;
+      assert.equal(blocked.log_byte_coverage.state, "error");
+      assert.equal(blocked.observation.state, "unverified");
+      fs.rmdirSync(log);
+
+      if (host === "claude" && !windows) {
+        const target = path.join(directory, "shadow-link-target.jsonl");
+        fs.writeFileSync(target, "preserve this file\n");
+        fs.symlinkSync(target, log);
+        assert.deepEqual(call(manager, true, "plan"), legacy);
+        assert.equal(fs.readFileSync(target, "utf8"), "preserve this file\n");
+        fs.unlinkSync(log);
+      }
+
+      if (host === "antigravity") {
+        const fault = path.join(directory, "shadow-fault.mjs");
+        fs.writeFileSync(fault, `const find = Array.prototype.find;
+let rosterFinds = 0;
+Array.prototype.find = function (...args) {
+  if (this[0]?.id === "chief" && this[0]?.role === "chief_pm" &&
+      ++rosterFinds === Number(process.env.AWB_TEST_SHADOW_THROW_ON)) throw new Error("injected roster lookup error");
+  return find.apply(this, args);
+};\n`);
+        const failOnLookup = (lookup) => call(manager, true, "plan", false, {
+          NODE_OPTIONS: `${env.NODE_OPTIONS} --import=${pathToFileURL(fault).href}`,
+          AWB_TEST_SHADOW_THROW_ON: String(lookup),
+        });
+        assert.deepEqual(failOnLookup(1), legacy, "an exception in caller shadow evaluation preserves the live send");
+        assert.equal(fs.existsSync(log), false);
+        assert.deepEqual(failOnLookup(2), legacy, "an exception in Chief shadow evaluation preserves the live send");
+        assert.deepEqual(shadowRows(root).map(({ field }) => field), ["caller_role"]);
+        const partial = rosterStatus(directory).roster_shadow;
+        assert.equal(partial.log_byte_coverage.state, "complete");
+        assert.equal(partial.observation.state, "unverified");
+        fs.unlinkSync(log);
+      }
+
+      assert.deepEqual(call(manager, true, "plan"), legacy);
+      const [caller, admission] = shadowRows(root);
+      assert.deepEqual([caller.field, caller.lane, caller.agreement, caller.legacy, caller.roster, caller.live],
+        ["caller_role", "unmatched", false, true, false, true]);
+      assert.deepEqual([admission.field, admission.lane, admission.agreement, admission.legacy, admission.roster, admission.live],
+        ["chief_footer", "chief", false, false, true, true]);
+      for (const marked of host === "antigravity" ? [false] : [false, true]) {
+        assert.deepEqual(call(worker, true, "status", marked), legacyWorker);
+        assert.equal(shadowRows(root).at(-1).roster, false, "a roster match cannot promote a T3 child");
+      }
+      assert.doesNotMatch(fs.readFileSync(log, "utf8"), /Example\.|WB_MSG/);
+
+      const validRoster = fs.readFileSync(roster);
+      fs.writeFileSync(roster, '{"schema":"ostrom-roster/v1","lanes":null}');
+      const observations = shadowRows(root).length;
+      assert.deepEqual(call(manager, true, "plan"), legacy, "an unusable roster preserves the live send");
+      assert.deepEqual(call(worker, true, "status"), legacyWorker);
+      assert.deepEqual(shadowRows(root).slice(observations).map(({ field, unavailable }) => [field, unavailable]),
+        [["caller_role", true], ["chief_footer", true], ["caller_role", true]]);
+      fs.writeFileSync(roster, validRoster);
+
+      const bytes = fs.readFileSync(log);
+      if (host === "claude") {
+        const lock = `${log}.lock`;
+        fs.mkdirSync(lock);
+        try {
+          const before = rosterStatus(directory).roster_shadow;
+          assert.equal(before.log_byte_coverage.state, "partial");
+          assert.equal(before.log_byte_coverage.writer_locked, true);
+          assert.equal(before.log_byte_coverage.capped, false);
+          // The synchronous hook finishes while the lock is held, exhausting its retry.
+          assert.deepEqual(call(manager, true, "plan"), legacy);
+          assert.deepEqual(fs.readFileSync(log), bytes);
+        } finally { fs.rmdirSync(lock); }
+        const after = rosterStatus(directory).roster_shadow;
+        assert.equal(after.log_byte_coverage.state, "complete");
+        assert.equal(after.log_byte_coverage.writer_locked, false);
+        assert.equal(after.observation.state, "unverified");
+      }
+      writeRosterMode(root, "legacy");
+      assert.deepEqual(call(manager, false, "plan"), legacy);
+      assert.deepEqual(fs.readFileSync(log), bytes);
+      assert.ok(fs.existsSync(roster));
+    });
+  }
+
+  test("concurrent shadow appends preserve earlier rows and stop at the cap", async () => {
+    const home = path.join(directory, "cap-home");
+    const stateHome = path.join(home, ".local", "state");
+    const root = path.join(stateHome, "agent-workbench");
+    writeRosterMode(root, "shadow");
+    const log = path.join(root, "roster-shadow.jsonl");
+    const prior = Buffer.alloc(ROSTER_SHADOW_STOP_BYTES - 1, " ");
+    prior.write(JSON.stringify({ field: "caller_role", lane: "earlier", generation: 1, unavailable: false, agreement: true }));
+    prior[prior.length - 1] = 10;
+    fs.writeFileSync(log, prior);
+    const env = { ...t3Env(), AGENT_WORKBENCH_STATE_HOME: stateHome, CLAUDE_CONFIG_DIR: path.join(directory, "claude") };
+    const event = { hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: log }, session_id: "example-session" };
+    const options = { env, args: ["--workers", workers, "--host", "claude"] };
+    const outcomes = await Promise.all([1, 2, 3].map(() => invokeHookAsync(event, options)));
+    assert.deepEqual(outcomes, [null, null, null]);
+
+    const shadow = rosterStatus(home).roster_shadow;
+    const { log_byte_coverage: coverage } = shadow;
+    assert.equal(shadow.observation.state, "unverified");
+    assert.equal(coverage.state, "partial");
+    assert.equal(coverage.capped, true);
+    assert.equal(coverage.writer_locked, false);
+    assert.ok(coverage.file_bytes <= ROSTER_SHADOW_MAX_BYTES);
+    assert.equal(coverage.to_byte, coverage.file_bytes);
+    assert.equal(coverage.invalid_rows, 0);
+    assert.equal(shadow.by_field.caller_role.agreements, 1);
+    assert.equal(shadow.by_field.caller_role.unavailable, 1);
+    assert.deepEqual(fs.readFileSync(log).subarray(0, prior.length), prior);
+    if (!windows) assert.equal(fs.statSync(log).mode & 0o777, 0o600);
+  });
+
+  test("Claude shadow resolves native child lineage ahead of the ambient Manager thread", () => {
+    const manager = "example-manager";
+    const worker = "example-worker";
+    const env = { ...t3Env(manager), AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state"),
+      NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    const root = path.join(env.AGENT_WORKBENCH_STATE_HOME, "agent-workbench");
+    writeRosterMode(root, "legacy");
+    mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, ["manager-session"], "claudeAgent");
+    mapT3Sessions(env.T3CODE_HOME, worker, { relationshipToParent: "subagent", parentThreadId: manager }, ["worker-session"], "claudeAgent");
+    fs.writeFileSync(path.join(root, "roster.json"), rosterBytes([rosterLane("manager", manager, "claude")]));
+    const call = (session) => run(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Read",
+      tool_input: { file_path: path.join(directory, "example.txt") }, session_id: session }),
+    { env, args: ["--workers", workers, "--host", "claude"] }).stdout;
+
+    const legacy = call("worker-session");
+    writeRosterMode(root, "shadow");
+    assert.equal(call("worker-session"), legacy);
+    call("manager-session");
+    const [child, parent] = shadowRows(root);
+    assert.deepEqual([child.field, child.lane, child.legacy, child.roster, child.live],
+      ["caller_role", "unmatched", true, false, true]);
+    assert.deepEqual([parent.field, parent.lane, parent.legacy, parent.roster, parent.live],
+      ["caller_role", "manager", true, true, true]);
+  });
+
+  test("installed hook observes previous Chief correlation and unavailable snapshots without Setup", () => {
+    const home = path.join(directory, "hook-only-home");
+    const skill = path.join(home, ".agents/skills/orchestrate-harnesses");
+    fs.mkdirSync(path.dirname(skill), { recursive: true });
+    fs.cpSync(path.join(ROOT, "skills/orchestrate-harnesses"), skill, { recursive: true });
+    const root = path.join(home, ".local/state/agent-workbench");
+    writeRosterMode(root, "shadow");
+    const chief = "current-chief";
+    const previous = "previous-chief";
+    const manager = "example-manager";
+    configureChief({ environment: "env-1", thread: chief }, [manager]);
+    const env = { ...t3Env(manager), HOME: home, USERPROFILE: home, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, ["manager-session"], "claudeAgent");
+    const call = (ref) => {
+      const event = { hook_event_name: "PreToolUse", session_id: "manager-session", tool_name: "mcp__t3_code__t3_thread_send",
+        tool_input: { threadId: chief, environmentId: "env-1", mode: "auto",
+          message: `Forecast.\n\n-- WB_MSG kind=status re=${sampleMessageRef(ref.slice(-8), 42)} eta=2026-12-09T14:30Z` } };
+      const result = run(JSON.stringify(event), { env, hook: path.join(skill, "scripts/policy-hook"), args: ["--workers", workers, "--host", "claude"] });
+      return JSON.parse(result.stdout).hookSpecificOutput;
+    };
+    const roster = path.join(root, "roster.json");
+    const publish = (days, generation) => fs.writeFileSync(roster, rosterBytes([
+      rosterLane("chief", chief, "claude", { role: "chief_pm", previous_threads: [
+        { env: "previous-env", thread: previous, moved_at: new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString() },
+      ] }), rosterLane("manager", manager, "claude"),
+    ], generation));
+
+    publish(5, 1);
+    const previousResult = call(previous);
+    assert.notEqual(previousResult.permissionDecision, "deny");
+    assert.match(previousResult.additionalContext, /Record routine results and acknowledgments/);
+    const comparison = () => {
+      const { generation, agreement, unavailable, legacy, roster, live } = shadowRows(root).at(-1);
+      return { generation, agreement, unavailable, legacy, roster, live };
+    };
+    assert.deepEqual(comparison(), { generation: 1, agreement: false, unavailable: false, legacy: false, roster: true, live: true });
+    const currentResult = call(chief);
+    assert.notEqual(currentResult.permissionDecision, "deny");
+    assert.equal(currentResult.additionalContext, undefined);
+    assert.deepEqual(comparison(), { generation: 1, agreement: true, unavailable: false, legacy: true, roster: true, live: true });
+    publish(31, 2);
+    assert.match(call(previous).additionalContext, /Record routine results and acknowledgments/);
+    assert.deepEqual(comparison(), { generation: 2, agreement: true, unavailable: false, legacy: false, roster: false, live: true });
+    fs.writeFileSync(roster, "invalid snapshot");
+    assert.match(call(previous).additionalContext, /Record routine results and acknowledgments/);
+    assert.deepEqual(comparison(), { generation: null, agreement: false, unavailable: true, legacy: false, roster: null, live: true });
+    const { roster_shadow: totals } = rosterStatus(home);
+    assert.equal(totals.by_lane_generation["chief@1"].disagreements, 1);
+    assert.equal(totals.unavailable, 2);
+    assert.equal(totals.by_field.chief_footer.by_lane_generation["chief@1"].disagreements, 1);
+    assert.equal(totals.by_field.chief_footer.unavailable, 1);
+    assert.equal(totals.by_field.caller_role.unavailable, 1);
+  });
 
   const sendChief = { environment: "env-1", thread: "chief-thread" };
   const sendPeer = "manager-peer";
@@ -2117,15 +2410,17 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   test("literal heredoc data is independent of the command and reviewer eligibility", () => {
     const repo = makeGitRepo(path.join(directory, "heredoc-repo"), "feature");
     const push = "git push origin HEAD:main";
-    for (const header of ["cat <<'BRIEF'", "codex exec -m gpt-6-luna -s read-only - <<'BRIEF'",
-      "printf note; cat <<\"BRIEF\"", "cat <<-'BRIEF'"]) {
+    const headers = ["cat <<'BRIEF'", "codex exec -m gpt-6-luna -s read-only - <<'BRIEF'",
+      "printf note; cat <<\"BRIEF\"", "cat <<-'BRIEF'", "gh pr create --body-file - <<'BRIEF'",
+      "gh pr create --body-file=- <<-'BRIEF'"];
+    for (const header of headers) {
       const indent = header.includes("<<-") ? "\t" : "";
       const command = `${header}\nIt's example data.\n${push}\ngh pr checks -w\n${indent}BRIEF\n`;
       assertAllowed(command, repo);
       assertAllowed(`${command}git status`, repo);
       assertProtected(command + push, repo);
     }
-    assert.deepEqual(denialEntries().map(({ rule }) => rule), Array(4).fill("protected-branch-push"));
+    assert.deepEqual(denialEntries().map(({ rule }) => rule), Array(headers.length).fill("protected-branch-push"));
   });
 
   test("shell input and unquoted heredoc substitutions get Git checks", () => {
@@ -2136,6 +2431,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       `env bash -s <<-'SCRIPT'\n\t${push}\n\tSCRIPT`,
       `cat <<'SCRIPT' | sh\n${push}\nSCRIPT`,
       `cat <<TEXT\nIt's data around $(${push}).\nTEXT`,
+      `gh pr create --body-file - <<TEXT\nIt's data around $(${push}).\nTEXT`,
       `cat <<'TEXT'; bash <<'SCRIPT'\nIt's data.\nTEXT\n${push}\nSCRIPT`,
       `sh <<'SCRIPT'\ngit status\nSCRIPT\n${push}`,
     ]) assertProtected(command, repo);
@@ -2338,6 +2634,25 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     for (const command of ["git checkout main -- path", "git switch -c topic origin/main", "git push -u origin HEAD"]) {
       assertAllowed(command, feature);
     }
+  });
+
+  test("a conventional fetch preserves branch checks for a mixed reset to HEAD", () => {
+    const feature = makeGitRepo(path.join(directory, "feature"), "feature");
+    const main = makeGitRepo(path.join(directory, "main"), "main");
+    const git = (repo, ...args) => execFileSync("git", ["-C", repo, ...args], { stdio: "pipe" });
+    git(feature, "remote", "add", "origin", main);
+    git(main, "remote", "add", "origin", feature);
+    const command = "git fetch origin && git reset --mixed HEAD";
+    assertAllowed(command, feature);
+    assertProtected(command, main);
+    assertProtected("git fetch origin && git reset --hard HEAD", feature);
+    assertProtected("git fetch origin && git push origin HEAD:main", feature);
+    assertProtected("git fetch origin && git push origin main", feature);
+    assertProtected("git fetch missing && git reset --mixed HEAD", feature);
+    assertProtected("git fetch origin main:refs/heads/main && git reset --mixed HEAD", feature);
+    assertProtected("git switch another && " + command, feature);
+    git(feature, "config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/heads/main");
+    assertProtected(command, feature);
   });
 
   test("compound shell calls record independent advice in either order and keep one hard denial", () => {

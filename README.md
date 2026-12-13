@@ -62,13 +62,13 @@ You’ll need Linux, macOS, or Windows, Node.js 22.20 or newer, Git, and Claude 
 
    For a global npm install, run `npm install -g @onsager/awb` and then `awb setup`. Follow the PATH hint if shown. `agent-workbench` remains available as a compatibility alias.
 
-2. If you use Codex, approve the hooks with `/hooks` in Codex or run the explicit trust command.
+2. If you use Codex, explicitly trust the hooks that AWB installed.
 
    ```sh
    awb trust
    ```
 
-   If you use a custom Codex home, review and trust the hooks with `/hooks` in that Codex session.
+   Running `awb trust` is the approval. It works without a terminal and applies to AWB-managed hooks in the default Codex home.
 
 3. Check the setup.
 
