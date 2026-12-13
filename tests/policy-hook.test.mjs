@@ -278,8 +278,10 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       writeRosterMode(root, "shadow");
       assert.equal(call(manager, true, "plan"), legacyReason);
       const [caller, admission] = shadowRows(root);
-      assert.deepEqual([caller.lane, caller.agreement, caller.legacy, caller.roster, caller.live], ["unmatched", false, true, false, true]);
-      assert.deepEqual([admission.lane, admission.agreement, admission.legacy, admission.roster, admission.live], ["chief", false, false, true, false]);
+      assert.deepEqual([caller.field, caller.lane, caller.agreement, caller.legacy, caller.roster, caller.live],
+        ["caller_role", "unmatched", false, true, false, true]);
+      assert.deepEqual([admission.field, admission.lane, admission.agreement, admission.legacy, admission.roster, admission.live],
+        ["chief_footer", "chief", false, false, true, false]);
       for (const marked of host === "antigravity" ? [false] : [false, true]) {
         assert.match(call(worker, true, "status", marked), /Retry with mode: "queue"/);
         assert.equal(shadowRows(root).at(-1).roster, false, "a roster match cannot promote a T3 child");
@@ -293,6 +295,31 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.ok(fs.existsSync(roster));
     });
   }
+
+  test("Claude shadow resolves native child lineage ahead of the ambient Manager thread", () => {
+    const manager = "example-manager";
+    const worker = "example-worker";
+    const env = { ...t3Env(manager), AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state"),
+      NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    const root = path.join(env.AGENT_WORKBENCH_STATE_HOME, "agent-workbench");
+    writeRosterMode(root, "legacy");
+    mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, ["manager-session"], "claudeAgent");
+    mapT3Sessions(env.T3CODE_HOME, worker, { relationshipToParent: "subagent", parentThreadId: manager }, ["worker-session"], "claudeAgent");
+    fs.writeFileSync(path.join(root, "roster.json"), rosterBytes([rosterLane("manager", manager, "claude")]));
+    const call = (session) => run(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Read",
+      tool_input: { file_path: path.join(directory, "example.txt") }, session_id: session }),
+    { env, args: ["--workers", workers, "--host", "claude"] }).stdout;
+
+    const legacy = call("worker-session");
+    writeRosterMode(root, "shadow");
+    assert.equal(call("worker-session"), legacy);
+    call("manager-session");
+    const [child, parent] = shadowRows(root);
+    assert.deepEqual([child.field, child.lane, child.legacy, child.roster, child.live],
+      ["caller_role", "unmatched", true, false, true]);
+    assert.deepEqual([parent.field, parent.lane, parent.legacy, parent.roster, parent.live],
+      ["caller_role", "manager", true, true, true]);
+  });
 
   test("installed hook observes previous Chief correlation and unavailable snapshots without Setup", () => {
     const home = path.join(directory, "hook-only-home");
@@ -329,7 +356,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     };
     assert.deepEqual(comparison(), { generation: 1, agreement: false, unavailable: false, legacy: false, roster: true, live: false });
     assert.notEqual(call(chief).permissionDecision, "deny");
-    assert.equal(comparison().agreement, true);
+    assert.deepEqual(comparison(), { generation: 1, agreement: true, unavailable: false, legacy: true, roster: true, live: true });
     publish(31, 2);
     assert.equal(call(previous).permissionDecision, "deny");
     assert.deepEqual(comparison(), { generation: 2, agreement: true, unavailable: false, legacy: false, roster: false, live: false });
@@ -339,6 +366,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const { roster_shadow: totals } = rosterStatus(home);
     assert.equal(totals.by_lane_generation["chief@1"].disagreements, 1);
     assert.equal(totals.unavailable, 2);
+    assert.equal(totals.by_field.chief_footer.by_lane_generation["chief@1"].disagreements, 1);
+    assert.equal(totals.by_field.chief_footer.unavailable, 1);
+    assert.equal(totals.by_field.caller_role.unavailable, 1);
   });
 
   const sendChief = { environment: "env-1", thread: "chief-thread" };

@@ -38,6 +38,10 @@ Use the existing `/v1` read authentication through the Unix socket, loopback HTT
 
 Successful sync, including a confirmed `304`, records a local `synced_at`. `awb status` warns when the last success was more than 24 hours ago or the last attempt failed, and reports a missing or invalid local roster. An unchanged `as_of` can describe the current generation for days. The hook skips roster freshness checks.
 
+On Windows, `awb sync` uses the Ostrom executable on `PATH`. For an npm-generated `ostrom.cmd`, AWB recognizes the Node shim and starts its Node entry point directly so the ETag keeps its literal quotes.
+
+If `roster.json` is invalid, `awb sync` stops before invoking Ostrom and records the failure when it can update `roster-status.json` safely. Restore a verified copy of the last accepted `roster.json` and retry. If a newer generation is available and `roster-status.json` still records the last accepted generation, move only `roster.json` aside for inspection and rerun `awb sync`. AWB requires a newer generation when it has a recorded generation and no valid snapshot bytes. Keep `roster-status.json` during recovery. If both the local roster and the recorded generation are unavailable during recovery, restore a verified copy of either file before retrying.
+
 Derive roster enrolments from active lanes whose `env` exactly matches the local T3 `userdata/environment-id`, then split by `harness`. The roster `host` label is informational for AWB enrolment; do not infer it from the machine hostname or require it to be unique. Parked lanes and lanes without a matching harness are excluded. If matching lanes have multiple `host` labels, sync still succeeds and `awb status` reports a warning. Use T3 threads for Codex enrolment; resolve native Codex session IDs from local harness or orchestrator state only if a consumer requires them. Write generated projections separately from live legacy enrolment files so `legacy` and `shadow` keep their existing inputs. Switching the authoritative identity decision is part of promotion to `roster`.
 
 `awb sync` reports failures and preserves the last good copy. Install and update work without a roster. After Ostrom completes an authorized lane move, run `awb sync` on each affected AWB host as the final AWB step. Check `awb status` on each host and report its accepted generation and any environment host-label warning.
@@ -55,7 +59,7 @@ Resolve caller role from lineage before considering lane ownership:
 
 Apply the same order to Claude, Codex, and Antigravity paths, including Claude's native and deferred send envelopes. Preserve the current first denial when more than one rule could reject a send. In particular, a deferred wrapper must not bypass Worker send-mode checks, inbox routine-message checks, or Chief admission checks.
 
-For shadow comparisons, find the current owner in the snapshot by exact environment and thread. Live routing continues to resolve the configured thread literals.
+For shadow comparisons, find the current owner in the snapshot by exact environment and thread. When Claude's native session maps to a T3 thread, use its lineage before consulting the ambient T3 thread ID. An ambiguous native mapping cannot supply a roster owner. Live routing continues to resolve the configured thread literals.
 
 For Chief-directed messages, match the explicit top-level target environment and thread against the current active Chief owner. Correlate `WB_MSG re=` with the current owner's message-reference prefix or an eligible previous owner's prefix. The server supplies the five most recent records at most. At evaluation time, the hook compares each `moved_at` with the local clock and accepts previous records from the past 30 days for reference correlation only. Keep the existing allowed message kinds, footer requirements, ETA rules, and denial ordering. Routine messages continue to follow existing routing rules.
 
@@ -69,7 +73,9 @@ Keep one setting in AWB state and report it in `awb status`:
 | `shadow` | Evaluate both inputs and record the comparison. The legacy decision applies. |
 | `roster` | Reserved for a separate promotion. The CLI rejects it and the hook treats a stored value as invalid, using legacy policy. |
 
-Once the endpoint is live and the observation has been authorized, enable `shadow` for at least 48 hours. Count each comparison as an agreement or disagreement, grouped by lane and roster generation. Record each disagreement with its timestamp and the legacy, roster, and live outcomes. Leave message bodies out of the records. Report unavailable comparisons separately. Chief footer comparisons cover the correlation check. The live column accounts for the result checkpoint path skipping that check, and subsequent routing and delivery checks still apply.
+Once the endpoint is live and the observation has been authorized, enable `shadow` for at least 48 hours. Each comparison records its field (`caller_role` or `chief_footer`), timestamp, and legacy, roster, and live outcomes. Records contain neither message bodies nor footer contents. `awb status --json` reports agreements, disagreements, and unavailable comparisons by field, lane, and roster generation. Historical rows without a field are included under `unclassified`. Chief footer comparisons cover the correlation check. The live column accounts for the result checkpoint path skipping that check, and subsequent routing and delivery checks still apply.
+
+Status reads up to the last 10 MiB of the local evidence log. Its `coverage` reports the file size, the byte interval examined for complete records, and how many malformed rows it skipped. A truncated window, incomplete line, or malformed record marks coverage as partial. Earlier evidence stays on disk for review.
 
 The evidence for promotion includes the observation window, number of decisions compared, agreements and disagreements per lane and generation, and the disposition of each disagreement. During the window, rehearse an authorized move of a low-risk lane using `ostrom lane move`, with no repository file edits. Check that each host accepts the new generation after sync and that shadow captures the expected change in owner resolution while legacy still decides. The rehearsal is proposed here and needs its own move authorization.
 
@@ -78,13 +84,13 @@ Promotion to `roster` requires a separate implementation review, a valid local r
 ## Acceptance cases for the implementation PR
 
 - Validate and publish a complete snapshot as mode `0600` by atomic rename. Generate enrolments from active lanes matching the local host and harness. Reject duplicate active ownership for the same `(env, thread)`. Any native Codex session ID needed for enrolment comes from local state.
-- Preserve the last-good generated files on fetch, validation, or publication failure, including a response over 40 KB. On a `304` with a valid local copy, record successful sync without replacing the roster. Show stale sync time and failed attempts in `awb status`.
+- Preserve the last-good generated files on fetch, validation, or publication failure, including a response over 40 KB. On a `304` with a valid local copy, record successful sync without replacing the roster. Show stale sync time and failed attempts in `awb status`. Verify that corrupt local files cannot lower the accepted generation during recovery.
 - Verify explicit sync and the lane-move rehearsal's generation report for each host. Install and update can finish without a roster.
 - Verify the hook makes no roster network request and performs no freshness check. A valid local roster still cannot enable roster authority during this phase.
 - A child T3 thread is classified as Worker even when native worker metadata is absent. A top-level exact owner match is Manager; a title, display-name, old-owner, or wrong-environment match is not.
 - Cover Claude native and deferred send envelopes, Codex and Antigravity, and cases with both native and T3 Worker signals. Assert the first denial reason when multiple rules match so parity is preserved.
 - Current-owner `re=` references pass correlation. Previous-owner references pass only within 30 days of `moved_at` according to the hook's clock. Check expired records that are still present in the snapshot, along with unrelated, malformed, and not-final references.
-- In `legacy`, skip roster evaluation. In `shadow`, count agreements and disagreements per lane and generation while legacy decides. Return to `legacy` with the roster and comparison records intact.
+- In `legacy`, skip roster evaluation. In `shadow`, show field totals and coverage for recent evidence while legacy decides. Return to `legacy` with the roster and comparison records intact.
 
 ## Not included
 

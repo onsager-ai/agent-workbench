@@ -1789,8 +1789,8 @@ function rosterOwner(snapshot, environment, thread) {
     lane.env === environment && lane.thread === thread.threadId);
 }
 
-function recordShadowIdentity(stateDirectory, snapshot, lane, legacy, roster, live) {
-  const row = { at: new Date().toISOString(), lane: lane?.id ?? "unmatched",
+function recordShadowIdentity(stateDirectory, field, snapshot, lane, legacy, roster, live) {
+  const row = { at: new Date().toISOString(), field, lane: lane?.id ?? "unmatched",
     generation: snapshot?.generation ?? null, unavailable: !snapshot,
     agreement: Boolean(snapshot) && legacy === roster, legacy, roster: snapshot ? roster : null, live };
   try {
@@ -2837,11 +2837,15 @@ async function main() {
     let rosterManager = false;
     if (shadow) {
       const nativeWorker = event.agent_id != null || event.agent_type != null;
-      const rosterThread = nativeWorker ? undefined : agy ? agyThread : codex ? codexThread : await t3Thread(thread);
+      let rosterThread;
+      if (shadow.snapshot && !nativeWorker) {
+        rosterThread = agy ? agyThread : codex ? codexThread :
+          (await t3Thread(event.session_id, { sessionDriver: "claudeAgent" })) ?? await t3Thread(thread);
+      }
       const owner = rosterOwner(shadow.snapshot, t3Identity()?.[0], rosterThread);
       rosterManager = Boolean(owner) && !managerState.worker;
       const legacyManager = mainLoop && !workerContext;
-      recordShadowIdentity(stateDirectory, shadow.snapshot, owner, legacyManager, rosterManager, legacyManager);
+      recordShadowIdentity(stateDirectory, "caller_role", shadow.snapshot, owner, legacyManager, rosterManager, legacyManager);
     }
     if (!agy) role = workerContext ? "worker" : mainLoop ? "manager" : "unknown";
     const observationTool = typeof tool === "string" ? tool.replaceAll("-", "_") : "";
@@ -3320,11 +3324,11 @@ async function main() {
         return;
       }
       if (shadow && (toChief || rosterTargetsChief)) {
-        const legacyAdmission = !toChief || !mainLoop || workerContext || chiefInboxAdmits(chief, parsed, eta, !queueInbox);
+        const legacyAdmission = !toChief || !mainLoop || workerContext || Boolean(chiefInboxAdmits(chief, parsed, eta, !queueInbox));
         const rosterAdmission = !rosterTargetsChief || !rosterManager ||
-          chiefInboxAdmits(rosterChief, parsed, eta, !rosterChiefQueue, rosterChief.previous_threads);
+          Boolean(chiefInboxAdmits(rosterChief, parsed, eta, !rosterChiefQueue, rosterChief.previous_threads));
         // Main's result checkpoint route can skip the live Chief footer correlation check.
-        recordShadowIdentity(stateDirectory, shadow.snapshot, rosterChief, legacyAdmission, rosterAdmission,
+        recordShadowIdentity(stateDirectory, "chief_footer", shadow.snapshot, rosterChief, legacyAdmission, rosterAdmission,
           legacyAdmission || managerInboxResult);
       }
       if (mainLoop && !workerContext && toChief && !managerInboxResult && !chiefInboxAdmits(chief, parsed, eta, !queueInbox)) {

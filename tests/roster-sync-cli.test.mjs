@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { npmInvocation } from "../skills/workbench-setup/scripts/cli.mjs";
 import { windows, writeNodeTool } from "./fixtures/executables.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -19,39 +20,68 @@ function installRosterDependencies(home) {
   fs.cpSync(ORCHESTRATION, path.join(home, ".agents/skills/orchestrate-harnesses"), { recursive: true });
 }
 
-test("public awb sync command passes exact ETag, preserves bytes, and reports failures", { skip: windows }, () => {
+test("public awb sync command passes exact ETag, preserves bytes, and reports failures", (t) => {
   const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "awb-sync-cli-"));
-  const bin = path.join(home, "bin");
-  fs.mkdirSync(bin);
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const bin = path.join(home, "fixture & bin");
   const log = path.join(home, "ostrom-args.json");
-  writeNodeTool(bin, "ostrom", `
+  const body = `
 import fs from "node:fs";
 fs.writeFileSync(process.env.AWB_TEST_ARGS, JSON.stringify(process.argv.slice(2)));
 const code = Number(process.env.AWB_TEST_EXIT || 0);
 if (code === 0) process.stdout.write(Buffer.from(process.env.AWB_TEST_BYTES, "base64"));
 process.exit(code);
-`);
+`;
+  if (windows) {
+    const pkg = path.join(home, "ostrom-fixture");
+    fs.mkdirSync(pkg);
+    fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "ostrom-fixture", version: "1.0.0",
+      type: "module", bin: { ostrom: "ostrom.mjs" } }));
+    fs.writeFileSync(path.join(pkg, "ostrom.mjs"), "#!/usr/bin/env node\n" + body);
+    const [executable, args] = npmInvocation("npm", ["install", "--global", "--prefix", bin, "--offline", "--ignore-scripts", "--no-audit", "--no-fund", pkg]);
+    const installed = spawnSync(executable, args, { encoding: "utf8", env: { ...process.env, npm_config_cache: path.join(home, "npm-cache") } });
+    assert.equal(installed.status, 0, installed.stderr);
+    assert.ok(fs.existsSync(path.join(bin, "ostrom.cmd")));
+  } else {
+    fs.mkdirSync(bin);
+    writeNodeTool(bin, "ostrom", body);
+  }
   const baseEnv = { ...process.env, PATH: [bin, path.dirname(process.execPath)].join(path.delimiter), AWB_TEST_ARGS: log,
     T3CODE_HOME: path.join(home, ".t3") };
   installRosterDependencies(home);
   fs.mkdirSync(path.join(baseEnv.T3CODE_HOME, "userdata"), { recursive: true });
   fs.writeFileSync(path.join(baseEnv.T3CODE_HOME, "userdata/environment-id"), "env-local\n");
   const run = (extra = {}) => spawnSync(process.execPath, [CLI, "--home", home, "sync"], { encoding: "utf8", env: { ...baseEnv, HOME: home, AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: "", ...extra } });
-  try {
-    const bytes = makeSnapshot();
-    const first = run({ AWB_TEST_BYTES: bytes.toString("base64") });
-    assert.equal(first.status, 0, first.stderr);
-    assert.deepEqual(fs.readFileSync(path.join(home, ".local/state/agent-workbench/roster.json")), bytes);
-    assert.deepEqual(JSON.parse(fs.readFileSync(log, "utf8")), ["roster", "snapshot"]);
-    const unchanged = run({ AWB_TEST_EXIT: "3" });
-    assert.equal(unchanged.status, 0, unchanged.stderr);
-    assert.deepEqual(JSON.parse(fs.readFileSync(log, "utf8")), ["roster", "snapshot", "--if-none-match", '"ostrom-roster-v1-1"']);
-    const failure = run({ AWB_TEST_EXIT: "1" });
-    assert.equal(failure.status, 1);
-    assert.match(failure.stderr, /transport, timeout, HTTP, or size limit/);
-    assert.deepEqual(fs.readFileSync(path.join(home, ".local/state/agent-workbench/roster.json")), bytes);
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
+  const bytes = makeSnapshot();
+  const first = run({ AWB_TEST_BYTES: bytes.toString("base64") });
+  assert.equal(first.status, 0, first.stderr);
+  const state = path.join(home, ".local/state/agent-workbench");
+  const roster = path.join(state, "roster.json");
+  assert.deepEqual(fs.readFileSync(roster), bytes);
+  assert.deepEqual(JSON.parse(fs.readFileSync(log, "utf8")), ["roster", "snapshot"]);
+  const unchanged = run({ AWB_TEST_EXIT: "3" });
+  assert.equal(unchanged.status, 0, unchanged.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(log, "utf8")), ["roster", "snapshot", "--if-none-match", '"ostrom-roster-v1-1"']);
+  const failure = run({ AWB_TEST_EXIT: "1" });
+  assert.equal(failure.status, 1);
+  assert.match(failure.stderr, /transport, timeout, HTTP, or size limit/);
+  assert.deepEqual(fs.readFileSync(roster), bytes);
+
+  fs.unlinkSync(log);
+  fs.unlinkSync(roster);
+  fs.mkdirSync(roster);
+  const invalidRoster = run();
+  assert.equal(invalidRoster.status, 1);
+  assert.match(invalidRoster.stderr, /snapshot is present but invalid/);
+  assert.match(JSON.parse(fs.readFileSync(path.join(state, "roster-status.json"), "utf8")).last_failure, /snapshot is present but invalid/);
+  assert.ok(!fs.existsSync(log));
+  fs.rmdirSync(roster);
+  fs.writeFileSync(roster, bytes);
+  if (windows) {
+    fs.writeFileSync(path.join(bin, "ostrom.cmd"), "@echo off\r\nexit /b 3\r\n");
+    const foreign = run();
+    assert.equal(foreign.status, 1);
+    assert.match(foreign.stderr, /not a usable npm Node shim/);
   }
 });
 
@@ -137,9 +167,14 @@ test("public sync and mode use one roster directory with environment precedence"
     assert.equal(status.status, 0, status.stderr);
     assert.equal(JSON.parse(status.stdout).roster_root, path.resolve("relative-state/agent-workbench"));
 
-    const humanStatus = run(["status", "--verbose"], { AGENT_WORKBENCH_STATE_HOME: agentRoot, XDG_STATE_HOME: xdgRoot });
+    fs.writeFileSync(path.join(path.dirname(selectedRoster), "roster-status.json"), "null");
+    const invalidStatus = run(["status", "--json"]);
+    assert.equal(invalidStatus.status, 0, invalidStatus.stderr);
+    assert.equal(JSON.parse(invalidStatus.stdout).roster_sync_status_state, "invalid");
+    const humanStatus = run(["status", "--verbose"]);
     assert.equal(humanStatus.status, 0, humanStatus.stderr);
     assert.ok(humanStatus.stdout.includes(`ok  Roster root: ${path.join(agentRoot, "agent-workbench")}`));
+    assert.match(humanStatus.stdout, /invalid local sync status/);
 
     const selectedHome = path.join(home, "selected-home");
     fs.mkdirSync(selectedHome);

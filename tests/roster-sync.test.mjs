@@ -9,7 +9,7 @@ const snapshot = (generation = 1) => Buffer.from(JSON.stringify({
   schema: "ostrom-roster/v1", generation, as_of: "2026-12-08T00:00:00Z", generated_at: "2026-12-08T00:00:00Z", lanes: [],
 }));
 function fixture(fn) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "awb-roster-sync-"));
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "awb-roster-sync-"));
   try { fn(home); } finally { fs.rmSync(home, { recursive: true, force: true }); }
 }
 const response = (status, stdout = Buffer.alloc(0), extra = {}) => ({ status, stdout, stderr: Buffer.alloc(0), ...extra });
@@ -63,15 +63,96 @@ test("a slower lower-generation candidate cannot replace a newer accepted snapsh
 
 test("a present corrupt roster is preserved and absent snapshots cannot rebase accepted generation", () => fixture((home) => {
   syncRoster(home, { run: () => response(0, snapshot(5)) });
-  fs.rmSync(path.join(home, ".local/state/agent-workbench/roster.json"));
+  const file = path.join(home, ".local/state/agent-workbench/roster.json");
+  const corrupt = Buffer.from("{ corrupt roster");
+  fs.writeFileSync(file, corrupt);
+  const attempt = "2026-12-12T00:00:00Z";
+  let invoked = false;
+  assert.throws(() => syncRoster(home, { now: () => attempt, run: () => { invoked = true; } }), /present but invalid.*move only roster\.json aside/);
+  assert.equal(invoked, false);
+  assert.deepEqual(fs.readFileSync(file), corrupt);
+  let status = rosterStatus(home);
+  assert.deepEqual(status.roster, { state: "invalid" });
+  assert.equal(status.roster_last_attempt_at, attempt);
+  assert.match(status.roster_last_failure, /present but invalid/);
+
+  fs.renameSync(file, `${file}.corrupt`);
   assert.deepEqual(rosterStatus(home).roster, { state: "missing" });
   assert.throws(() => syncRoster(home, { run: () => response(0, snapshot(4)) }), /rollback.*last accepted generation 5/);
-  assert.equal(rosterStatus(home).roster_last_failure?.includes("rollback"), true);
-  const corrupt = Buffer.from("{ corrupt roster");
-  fs.writeFileSync(path.join(home, ".local/state/agent-workbench/roster.json"), corrupt);
-  assert.deepEqual(rosterStatus(home).roster, { state: "invalid" });
-  assert.throws(() => syncRoster(home, { run: () => response(0, snapshot(6)) }), /present but invalid/);
-  assert.deepEqual(fs.readFileSync(path.join(home, ".local/state/agent-workbench/roster.json")), corrupt);
+  assert.throws(() => syncRoster(home, { run: () => response(0, snapshot(5)) }), /cannot verify the snapshot bytes at last accepted generation 5/);
+  assert.equal(syncRoster(home, { run: () => response(0, snapshot(6)) }).generation, 6);
+  status = rosterStatus(home);
+  assert.equal(status.roster_last_failure, null);
+  assert.deepEqual(status.roster, { state: "valid", generation: 6 });
+  assert.deepEqual(fs.readFileSync(`${file}.corrupt`), corrupt);
+}));
+
+test("an older local copy cannot use an unchanged response to lower the recorded generation", () => fixture((home) => {
+  syncRoster(home, { run: () => response(0, snapshot(5)) });
+  const file = path.join(home, ".local/state/agent-workbench/roster.json");
+  fs.writeFileSync(file, snapshot(4));
+  let invoked = false;
+  assert.throws(() => syncRoster(home, { run: () => { invoked = true; } }), /local roster is older than last accepted generation 5/);
+  assert.equal(invoked, false);
+  fs.writeFileSync(file, snapshot(5));
+  assert.equal(syncRoster(home, { run: () => response(3) }).generation, 5);
+}));
+
+test("moving aside a corrupt roster with no recorded generation requires a verified copy", () => fixture((home) => {
+  const root = path.join(home, ".local/state/agent-workbench");
+  fs.mkdirSync(root, { recursive: true });
+  const file = path.join(root, "roster.json");
+  fs.writeFileSync(file, "corrupt roster");
+  assert.throws(() => syncRoster(home, { run: () => response(0, snapshot(1)) }), /present but invalid/);
+  assert.match(rosterStatus(home).roster_last_failure, /present but invalid/);
+  fs.renameSync(file, `${file}.corrupt`);
+  assert.throws(() => syncRoster(home, { run: () => response(0, snapshot(1)) }), /accepted generation is unknown/);
+  assert.equal(fs.existsSync(file), false);
+}));
+
+test("malformed sync status remains diagnosable and a verified roster can recover it", () => fixture((home) => {
+  syncRoster(home, { run: () => response(0, snapshot(5)) });
+  const root = path.join(home, ".local/state/agent-workbench");
+  const statusFile = path.join(root, "roster-status.json");
+  const rosterFile = path.join(root, "roster.json");
+  for (const invalid of ["null", "{ malformed status", '{"synced_at":{"toString":null}}']) {
+    fs.writeFileSync(statusFile, invalid);
+    const status = rosterStatus(home);
+    assert.equal(status.roster_sync_status_state, "invalid");
+    assert.equal(status.roster_last_success_at, null);
+    assert.deepEqual(status.roster, { state: "valid", generation: 5 });
+    fs.unlinkSync(rosterFile);
+    assert.throws(() => syncRoster(home, { run: () => response(0, snapshot(4)) }), /accepted generation is unknown; restore a verified copy/);
+    assert.equal(fs.readFileSync(statusFile, "utf8"), invalid);
+    fs.writeFileSync(rosterFile, snapshot(5));
+    assert.equal(syncRoster(home, { run: () => response(3) }).generation, 5);
+    assert.equal(rosterStatus(home).roster_sync_status_state, "valid");
+  }
+}));
+
+test("shadow status counts complete recent rows by field and reports skipped evidence", () => fixture((home) => {
+  const root = path.join(home, ".local/state/agent-workbench");
+  fs.mkdirSync(root, { recursive: true });
+  const file = path.join(root, "roster-shadow.jsonl");
+  const row = (fields) => JSON.stringify({ lane: "example", generation: 1, unavailable: false, agreement: true, ...fields }) + "\n";
+  const recent = [row({ field: "caller_role" }), "bad row\n", row({ field: "chief_footer", agreement: false }),
+    row({}), row({ field: "chief_footer", lane: "unmatched", generation: null, unavailable: true, agreement: false })].join("");
+  const limit = 10 * 1024 * 1024;
+  const fd = fs.openSync(file, "w");
+  try {
+    fs.writeSync(fd, row({ field: "caller_role" }));
+    fs.writeSync(fd, "\n" + recent + '{"incomplete":', limit);
+  } finally { fs.closeSync(fd); }
+
+  const shadow = rosterStatus(home).roster_shadow;
+  assert.deepEqual(shadow.coverage, { state: "partial", file_bytes: fs.statSync(file).size,
+    from_byte: limit + 1, to_byte: limit + 1 + Buffer.byteLength(recent), invalid_rows: 1 });
+  assert.deepEqual(shadow.by_lane_generation["example@1"], { agreements: 2, disagreements: 1, unavailable: 0 });
+  assert.equal(shadow.by_field.caller_role.agreements, 1);
+  assert.equal(shadow.by_field.chief_footer.disagreements, 1);
+  assert.equal(shadow.by_field.chief_footer.by_lane_generation["unmatched@null"].unavailable, 1);
+  assert.equal(shadow.by_field.unclassified.agreements, 1);
+  assert.equal(shadow.unavailable, 1);
 }));
 
 test("failed projection publication restores the last good roster and enrolment", () => fixture((home) => {

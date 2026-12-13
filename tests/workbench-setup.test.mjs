@@ -1535,7 +1535,7 @@ describe("workbench setup", () => {
       "identity_mode", "identity_mode_state", "launcher", "native_settings", "personal", "personal_package",
       "policy_rule_dependency_warnings", "policy_rules_commit", "policy_rules_drift", "private_bytes", "resolved_workers",
       "roster", "roster_enrolment_warning", "roster_last_attempt_at", "roster_last_failure", "roster_last_success_at",
-      "roster_root", "roster_shadow", "roster_stale", "shared",
+      "roster_root", "roster_shadow", "roster_stale", "roster_sync_status_state", "shared",
       ...(windows ? ["codex_instructions"] : []),
     ].sort());
     assert.ok(!fs.existsSync(marker), "JSON status does not make a network lookup");

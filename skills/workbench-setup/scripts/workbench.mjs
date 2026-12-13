@@ -12,7 +12,7 @@ import { isDeepStrictEqual } from "node:util";
 import { runOps, opsHelp } from "./ops.mjs";
 import { runOnceCommand, validOneShotJob, validOneShotThermalHosts } from "./run-once.mjs";
 import { showLanes } from "./lanes.mjs";
-import { Conflict, homeEnvironment, inspect, isRelativeTo, isSymlink, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, present, runFixedCommand, shellSplit, warnLegacyConfig, whichAll, workbenchStateDir } from "./cli.mjs";
+import { Conflict, homeEnvironment, inspect, isRelativeTo, isSymlink, LIMIT, NATIVE_SKILLS, notInstalled, npmBatchShimTarget, npmInvocation, present, runFixedCommand, shellSplit, warnLegacyConfig, whichAll, workbenchStateDir } from "./cli.mjs";
 import { runPrune } from "./prune.mjs";
 import { isChiefRoutingEntry, validateChiefRouting } from "./chief-routing.mjs";
 import { escalateHelp, isEscalationAddress, runEscalate } from "./escalate.mjs";
@@ -1029,24 +1029,6 @@ const shimBoilerplate = new Set([
   ';;', 'esac', 'else', 'fi', 'ret=$?',
 ]);
 
-// Check npm's cmd-shim template in full before treating an existing command as npm-owned.
-function isNpmBatchShim(shim, file) {
-  const target = / "%dp0%\\([^"%!^]+)" %\*\n?$/.exec(shim)?.[1];
-  if (target === undefined || path.isAbsolute(target)) return false;
-  const prefix = [
-    "@ECHO off", "GOTO start", ":find_dp0", "SET dp0=%~dp0", "EXIT /b", ":start", "SETLOCAL", "CALL :find_dp0", "",
-    'IF EXIST "%dp0%\\node.exe" (', '  SET "_prog=%dp0%\\node.exe"', ") ELSE (", '  SET "_prog=node"',
-  ].join("\n");
-  const dispatch = 'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & ';
-  const args = '"%_prog%"  "%dp0%\\' + target + '" %*';
-  const ext = "PATHEXT=%PATHEXT:;.JS;=;%";
-  const expected = [
-    prefix + "\n)\n\n" + dispatch + "set " + ext + " & " + args,
-    prefix + "\n  SET " + ext + "\n)\n\n" + dispatch + args,
-  ];
-  return expected.includes(shim.trimEnd()) && isAwbScript(fs.realpathSync(path.resolve(path.dirname(file), target)));
-}
-
 function isOwnAwbBin(commandPath) {
   try {
     const file = fs.realpathSync(commandPath);
@@ -1054,7 +1036,10 @@ function isOwnAwbBin(commandPath) {
     const info = fs.statSync(file);
     if (!info.isFile() || info.size > 4096) return false;
     const shim = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
-    if (windows && path.extname(file).toLowerCase() === ".cmd") return isNpmBatchShim(shim, file);
+    if (windows && path.extname(file).toLowerCase() === ".cmd") {
+      const target = npmBatchShimTarget(shim, file);
+      return target !== undefined && isAwbScript(fs.realpathSync(target));
+    }
     if (!shim.startsWith("#!/bin/sh\n")) return false;
     const followsLinks = shim.includes('\nbasedir=$(echo "$link" | command -p sed -e \'s,\\\\,/,g\')\nbasedir="${basedir%/*}"\n');
     const legacy = shim.includes('\nbasedir=$(dirname "$(echo "$0" | sed -e \'s,\\\\,/,g\')")\n');
@@ -2517,7 +2502,7 @@ export class Setup {
     const roster = this.rosterModule;
     if (!roster) throw new Conflict("orchestrate-harnesses is not installed; install it before syncing the lane roster");
     this.prepareRosterRoot();
-    for (const name of ["roster.json", "roster-status.json", "identity-mode.json", "roster-codex-managers.json", "roster-antigravity-managers.json"]) {
+    for (const name of ["roster-status.json", "identity-mode.json", "roster-codex-managers.json", "roster-antigravity-managers.json"]) {
       inspect(path.join(this.rosterRoot, name), this.rosterRoot);
     }
     return roster.syncRoster(this.home, { recordFailure });
@@ -2968,18 +2953,29 @@ export class Setup {
       if (roster) {
         const identity = report.roster;
         const modeError = report.identity_mode_error;
-        const attention = identity.state !== "valid" || modeError || report.roster_last_failure || report.roster_stale || report.roster_enrolment_warning;
+        const invalidSyncStatus = report.roster_sync_status_state === "invalid";
+        const attention = identity.state !== "valid" || modeError || invalidSyncStatus ||
+          report.roster_last_failure || report.roster_stale || report.roster_enrolment_warning;
         const detail = [
           `${report.identity_mode} (${report.identity_mode_state})`,
           `${identity.state}${identity.generation ? `, generation ${identity.generation}` : ""}`,
           modeError,
+          invalidSyncStatus && "invalid local sync status",
           report.roster_last_failure && `last sync failed: ${report.roster_last_failure}`,
           report.roster_stale && "last successful sync is missing or older than 24 hours",
           report.roster_enrolment_warning,
         ].filter(Boolean).join("; ");
         add(attention ? "action needed" : "ok", "Lane roster", detail,
-          modeError ? "run awb mode legacy or awb mode shadow" : attention ? "run awb sync" : "");
+          report.roster_recovery ?? (modeError ? "run awb mode legacy or awb mode shadow" : attention ? "run awb sync" : ""));
         add("ok", "Roster root", this.rosterRoot);
+        const { coverage, agreements, disagreements, unavailable, error } = report.roster_shadow;
+        if (error) add("action needed", "Roster shadow evidence", error);
+        else if (coverage.state !== "missing") {
+          const bytes = coverage.state === "partial" ?
+            `; examined bytes [${coverage.from_byte}, ${coverage.to_byte}) of ${coverage.file_bytes}, ${coverage.invalid_rows} invalid rows skipped` : "";
+          add(coverage.state === "partial" ? "partial" : "ok", "Roster shadow evidence",
+            `${agreements} agreements, ${disagreements} disagreements, ${unavailable} unavailable${bytes}`);
+        }
       } else if (!internalSetup) add("optional", "roster", "orchestration not installed");
       if (windows) add(report.codex_instructions === "applied" ? "ok" : "action needed", "Codex instructions",
         report.codex_instructions, report.codex_instructions === "applied" ? "" : "run awb install");
