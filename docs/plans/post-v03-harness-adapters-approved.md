@@ -2,7 +2,9 @@
 
 Owner decision 3097 approved the revised adapter order on December 8, 2026, with GitHub Copilot CLI first. It kept the one-plan setup milestone from decision 3073. The work starts after [v0.3.0](https://github.com/onsager-ai/agent-workbench/releases/tag/v0.3.0). Decision 3097 assigns no release version to the adapters.
 
-On December 13, 2026, the owner amended decision 3097 with “Let others go first,” recorded in decision 3949. The amendment sets the live verification order below. The full v0.5 release target remains December 16, 2026, independent of this adapter sequence.
+## Contract Delta
+
+On December 13, 2026, decision 3949 (“Let others go first”) replaced Copilot-first live verification with the sequence below. OpenCode v2, Grok Build 2.0 Worker, Qwen Code, and DeepSeek Harness Worker now go before GitHub Copilot CLI, which requires the owner's January 2, 2027 login before live verification. The full v0.5 release target remains December 16, 2026, independent of this adapter sequence.
 
 ## One-plan setups
 
@@ -28,10 +30,17 @@ Kimi Code CLI and Pi are reserves. Kiro stays on watch. Standalone Antigravity C
 
 ## December 14 weekly forecasts
 
-The December 14 Ostrom weekly plan recorded these uncalibrated estimates on December 8, under the original sequence in decision 3097. Copilot live verification and the OpenCode forecast steps remain undated. The January 2 login is a prerequisite for Copilot live verification. Follow the amended sequence above and score each dated deliverable against its own original date and time below. Each time is UTC and remains a conditional forecast. Acceptance depends on the evidence above.
+The December 14 Ostrom weekly plan recorded these uncalibrated estimates on December 8, under the original sequence in decision 3097. It gave no dates for OpenCode v2 or Copilot CLI live verification. Follow the amended sequence above and score each originally dated deliverable against its own original date and time below. Each time is UTC and remains a conditional forecast. Acceptance depends on the evidence above.
 
 | Forecast | Deliverable |
 | --- | --- |
 | December 15, 2026, 16:00 | Merge the Grok Build Worker adapter after one hook path is verified and both reviews pass. |
 | December 17, 2026, 16:00 | Merge the Qwen Code adapter after sandbox, hooks, headless authentication, and both reviews pass. |
 | December 18, 2026, 16:00 | Verify whether DeepSeek Harness hook enforcement fails closed. |
+
+### New uncalibrated live verification forecasts
+
+| Forecast (UTC) | Deliverable |
+| --- | --- |
+| December 14, 2026, 16:00 | Run OpenCode v2 live verification. |
+| January 3, 2027, 16:00 | Run GitHub Copilot CLI live verification, conditional on the owner's January 2, 2027 login. |
