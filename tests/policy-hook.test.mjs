@@ -1304,6 +1304,9 @@ Array.prototype.find = function (...args) {
     }, worker);
     assert.equal(unknownPreview.permissionDecision, "deny");
     assert.match(unknownPreview.permissionDecisionReason, /current approved Manager turn/);
+    assert.equal(browserCall(session, "mcp__t3_code__tool_call", {
+      name: "t3_preview_status", arguments: { locator: "unrecognized-status-secret" },
+    }, { cwd }), null);
     assert.equal(preview(session, "status", {}, { cwd }), null);
     browserPrompt(session, "Next turn.");
     assert.equal(preview(session, "navigate", { tabId: "tab-1", url: "https://user:secret@example.test/" }, { cwd }).permissionDecision, "deny");

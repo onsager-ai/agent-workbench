@@ -3660,9 +3660,12 @@ async function main() {
     const isDelegateTask = /^mcp__t3_code(?:_direct)?__delegate_task$/.test(normalizedTool);
     const rawPreviewTool = browserToolName(tool);
     const previewTool = rawPreviewTool?.replace(/^t3_/, "");
+    const auditPreview = !routed || auditedRoute;
     const browserWorker = () => workerContext || !mainLoop || !managerState.turn || !codexTurnMatches();
     if (previewTool === "preview_status") {
-      auditBrowserCall(stateFile, event, isDict(args) ? args : {}, managerState.botProfile, "status", null, browserWorker());
+      if (auditPreview) {
+        auditBrowserCall(stateFile, event, inputObject(args), managerState.botProfile, "status", null, browserWorker());
+      }
       if (agy) emitPreToolUse("allow");
       return;
     }
@@ -3788,7 +3791,7 @@ async function main() {
       }
       const profile = previewTool === "preview_open" && !decision && isProfileId(input.profileId)
         ? input.profileId : managerState.botProfile;
-      if (!routed || auditedRoute) {
+      if (auditPreview) {
         auditBrowserCall(stateFile, event, input, profile, rawPreviewTool.replace(/^preview_/, ""), decision, browserWorker());
       }
     }
