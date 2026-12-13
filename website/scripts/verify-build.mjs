@@ -46,9 +46,9 @@ for (const locale of locales) {
   }
 
   const install = nonempty(prefix + '/docs/install.md');
-  assert.ok(install.includes('npx @onsager/awb@0.3.3 setup'));
-  assert.ok(install.includes('npm install -g @onsager/awb@0.3.3'));
-  assert.ok(!/\b0\.3\.[0-2]\b/.test(install), 'Old AWB version in ' + locale + ' install guide');
+  assert.ok(install.includes('npx @onsager/awb@0.3.4 setup'));
+  assert.ok(install.includes('npm install -g @onsager/awb@0.3.4'));
+  assert.ok(!/\b0\.3\.[0-3]\b/.test(install), 'Old AWB version in ' + locale + ' install guide');
   assert.ok(install.includes('npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup'));
 }
 

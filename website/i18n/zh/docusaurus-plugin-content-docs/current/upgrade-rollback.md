@@ -10,15 +10,15 @@ description: 更新启动器和技能，恢复 Worker 配置，或移除安装�
 如果启动器是通过 npm 全局安装的，先更新 npm 包。再运行 `awb update`，由 Skills CLI 更新 AWB 已安装的技能并重新应用配置。
 
 ```sh
-npm install -g @onsager/awb@0.3.3
+npm install -g @onsager/awb@0.3.4
 awb update
 awb --version
 awb status
 ```
 
-如果当初使用 npx 安装，也可以再次运行 `npx @onsager/awb@0.3.3 setup`，拉取公开技能并应用配置。npm 版本号固定的是启动器版本。Setup 从仓库的默认引用拉取公开技能，`awb update` 则沿用 Skills 锁文件中记录的来源和引用。
+如果当初使用 npx 安装，也可以再次运行 `npx @onsager/awb@0.3.4 setup`，拉取公开技能并应用配置。npm 版本号固定的是启动器版本。Setup 从仓库的默认引用拉取公开技能，`awb update` 则沿用 Skills 锁文件中记录的来源和引用。
 
-如果已经自行更新了技能，或刚修改本机的 Worker 配置，运行 `awb install` 应用磁盘上的文件。之后新开编码会话，必要时[检查 Codex 钩子的信任状态](./troubleshooting.md#codex-trust)。
+如果已经自行更新了技能，或刚修改本机的 Worker 配置，运行 `awb install` 应用磁盘上的文件。安装或更新后，如果还有 Codex 钩子待批准，请另行批准。使用默认 Codex 主目录时，可以亲自运行 `awb trust`，也可以在 `/hooks` 中查看并批准钩子。使用自定义 Codex 主目录时，请用 `/hooks`。之后新开会话。[检查钩子的信任状态](./troubleshooting.md#codex-trust)。
 
 ## 迁移旧版配置 {#config-migration}
 
