@@ -1936,7 +1936,7 @@ export class Setup {
     }
   }
 
-  nativeEdit(kind, data, changes) {
+  nativeEdit(kind, data, changes, codexTrust) {
     if (!Object.keys(changes).length) return data;
     if (kind === "claude") {
       const parsed = data.length ? JSON.parse(data.toString("utf8")) : {};
@@ -1959,6 +1959,18 @@ export class Setup {
       if (valueStart === undefined) firstTable = lineStart(start);
       else if (key.length === 1 && has(changes, key[0])) assignments.set(key[0], { start, valueStart, valueEnd });
     });
+    // Trust can own the separator before the first table, including the newline
+    // that terminates a previously unterminated root setting.
+    let tableBoundary = firstTable ?? text.length;
+    if (firstTable !== undefined) {
+      for (const { text: chunk } of codexTrust) {
+        const start = firstTable - (chunk.length - chunk.trimStart().length);
+        if (start >= contentStart && text.startsWith(chunk, start)) {
+          tableBoundary = start;
+          break;
+        }
+      }
+    }
     const conflict = () => new Conflict(`cannot safely edit Codex context settings: ${this.codexSettings}; check the root settings, then rerun the command`);
     const edits = [];
     const insertions = [];
@@ -1973,7 +1985,7 @@ export class Setup {
       } else if (value === null) {
         const { start, valueEnd } = assignment;
         const newline = text.indexOf("\n", valueEnd);
-        const end = newline === -1 ? text.length : newline + 1;
+        const end = newline === -1 ? text.length : Math.min(newline + 1, tableBoundary);
         const comment = text.slice(valueEnd, end).indexOf("#");
         // Keep a trailing comment on its own line, with the original indentation.
         edits.push(comment === -1 ? { start: lineStart(start), end, replacement: "" }
@@ -1985,7 +1997,7 @@ export class Setup {
       else expected[key] = BigInt(value);
     }
     if (insertions.length) {
-      const insertAt = firstTable ?? text.length;
+      const insertAt = tableBoundary;
       const newline = /\r?\n/.exec(text)?.[0] ?? "\n";
       const prefix = insertAt > contentStart && text[insertAt - 1] !== "\n" ? newline : "";
       edits.push({ start: insertAt, end: insertAt, replacement: prefix + insertions.join(newline) + newline });
@@ -2060,7 +2072,7 @@ export class Setup {
       if (Object.keys(entries).length) record[kind] = entries;
       if (Object.keys(changes).length) {
         plans.set(kind === "claude" ? this.claudeSettings : this.codexSettings,
-          ["file", this.nativeEdit(kind, data, changes), 0o600]);
+          ["file", this.nativeEdit(kind, data, changes, state?.codex_trust ?? []), 0o600]);
       }
     }
     return [plans, record, report, adoptionNotes];

@@ -3403,6 +3403,27 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(read(config), original);
   });
 
+  test("uninstall removes Codex trust after adopting a setting without a final newline", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const config = path.join(f.home, ".codex/config.toml");
+    const original = 'model = "x"\n';
+    const key = "model_auto_compact_token_limit";
+    f.write(config, original);
+    f.run("install");
+
+    const adopted = `${original}${key} = 370000`;
+    f.write(config, adopted);
+    f.write(f.userConfig, JSON.stringify({ policy: { context: { codex_compact_tokens: 370000 } } }));
+    assert.match(f.run("install").stdout, /^Adopted managed codex setting "model_auto_compact_token_limit"$/m);
+    assert.equal(read(config).toString(), adopted);
+    f.run("trust");
+    assert.ok(f.stateJson().codex_trust[0].text.startsWith("\n\n[hooks.state."));
+
+    f.run("uninstall");
+    assert.equal(read(config).toString(), original);
+  });
+
   test("install leaves Codex hooks untrusted until trust is run", () => {
     const f = new Fixture();
     f.installOrchestration();
@@ -3488,6 +3509,38 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("uninstall");
     assert.equal(read(config).toString("utf8"), foreignTrust + edited);
     assert.deepEqual(f.json(f.codexHooksPath).hooks.PreToolUse, [foreign]);
+  });
+
+  test("install clears stale Codex trust while removing an unterminated root setting", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const config = path.join(f.home, ".codex/config.toml");
+    const original = 'model = "x"\n';
+    const setWindow = (codex_window) => f.write(f.userConfig, JSON.stringify({ policy: { context: { codex_window } } }));
+    f.write(config, original);
+    setWindow(700000);
+    f.run("install");
+    f.write(config, read(config).toString().replace(/\n$/, ""));
+    f.run("trust");
+    const { codex_trust: records } = f.stateJson();
+    assert.ok(records[0].text.startsWith("\n\n[hooks.state."));
+    const retained = records.filter(({ key }) => /:(stop|user_prompt_submit):/.test(key));
+    const installed = f.json(f.codexHooksPath);
+    installed.hooks.PreToolUse.unshift({ matcher: "Bash", hooks: [{ type: "command", command: "foreign" }] });
+    f.write(f.codexHooksPath, JSON.stringify(installed));
+
+    setWindow(null);
+    f.run("install");
+    const root = original + "model_auto_compact_token_limit = 300000\n";
+    const trust = retained.map(({ text }) => text).join("");
+    assert.equal(read(config).toString(), root + trust);
+    assert.deepEqual(f.stateJson().codex_trust, retained);
+
+    setWindow(700000);
+    f.run("install");
+    assert.equal(read(config).toString(), root + "model_context_window = 700000\n" + trust);
+    f.run("uninstall");
+    assert.equal(read(config).toString(), original);
   });
 
   test("Windows reinstall refreshes owned Codex commands after Node moves", { skip: !windows }, () => {
