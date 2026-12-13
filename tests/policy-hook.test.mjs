@@ -735,6 +735,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }
     assert.equal(preview("approved", "open", { profileId: BOT, reuseExistingTab: false }), null);
     assert.match(preview("approved", "snapshot", { tabId: "tab-1" }).permissionDecisionReason, /confirmed tabId/);
+    browserPrompt("approved", `${APPROVED}\n${BROWSER_TASK}`);
     openBot("approved");
     assert.equal(preview("approved", "snapshot", { tabId: "tab-1" }), null);
     assert.equal(preview("approved", "status", { tabId: "tab-1" }), null);
@@ -818,6 +819,20 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }
   });
 
+  test("Claude T3 lineage blocks credentialed browser calls from a child without agent markers", () => {
+    const session = "claude-browser-child";
+    const env = { ...t3Env("delegated-browser-child"), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    mapT3Sessions(env.T3CODE_HOME, env.T3CODE_THREAD_ID,
+      { relationshipToParent: "subagent", parentThreadId: "parent-browser-thread" }, [session], "claudeAgent");
+    browserPrompt(session, "Open a browser.");
+    const open = (profileId) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: session, tool_name: "mcp__t3-code__preview_open",
+      tool_input: { profileId, reuseExistingTab: false },
+    }), env);
+    assert.match(open("default").permissionDecisionReason, /fresh incognito/);
+    assert.equal(open("incognito"), null);
+  });
+
   test("missing, damaged and pre-turn browser state denies access and status", () => {
     const stateDir = path.join(directory, "state", "agent-workbench", "manager-turns");
     fs.mkdirSync(stateDir, { recursive: true });
@@ -855,6 +870,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.equal(preview(session, "open", { profileId: ` ${BOT} `, reuseExistingTab: false }).permissionDecision, "deny");
     assert.equal(preview(session, "open", { profileId: "default", tabId: "tab-1" }).permissionDecision, "deny");
     assert.equal(preview(session, "snapshot", { tabId: "tab-1" }).permissionDecision, "deny");
+    browserPrompt(session, `${APPROVED}\n${BROWSER_TASK}`);
     assert.equal(preview(session, "open", personal, scope), null);
     assert.equal(finishBrowserOpen(session, personal, browserResult("personal-tab", "default"), scope), null);
     assert.equal(preview(session, "snapshot", { tabId: "personal-tab" }), null);
@@ -2266,8 +2282,6 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
 
   test("a reported browser tab must match the successful open's profile and caller ownership", () => {
     configureBrowser();
-    const session = "unconfirmed-bot";
-    browserPrompt(session, `${APPROVED}\n${BROWSER_TASK}`);
     const input = { profileId: BOT, reuseExistingTab: false, url: BOT_URL };
     const status = browserResult("other-tab");
     for (const [index, tool_response] of [
@@ -2276,6 +2290,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       { structuredContent: browserResult("other-tab", BOT, false) },
       { structuredContent: { ...status, tabs: [] } },
     ].entries()) {
+      const session = `unconfirmed-bot-${index}`;
+      browserPrompt(session, `${APPROVED}\n${BROWSER_TASK}`);
       const call = { tool_use_id: `open-unconfirmed-${index}` };
       assert.equal(preview(session, "open", input, call), null);
       assert.equal(finishBrowserOpen(session, input, status, { ...call, tool_response }), null);

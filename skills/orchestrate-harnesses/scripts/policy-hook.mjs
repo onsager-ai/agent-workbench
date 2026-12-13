@@ -78,7 +78,7 @@ const AGY_EDITS = new Set([
 const AGY_SUBAGENTS = new Set(["invoke_subagent", "define_subagent", "swarm", "run_workflow"]);
 const OBSERVATION_COUNT_EXEMPT = /^mcp__t3[-_]code__(?:t3_thread_list|t3_thread_read|t3_thread_search|t3_environment_links)$/;
 const OBSERVED_DISPATCH_TOOLS = new Set(["mcp__t3_code__delegate_task"]);
-const COUNT_EXEMPT = /^(?:mcp__t3[-_]code__)?(?:t3_thread_send|t3_thread_configure|schedule_task|list_scheduled_tasks|delete_scheduled_task|CronDelete|(?:t3_)?preview_list|(?:t3_)?preview_close|watch_pull_request|t3_queue|send_to_user|t3_pending_request|t3_background_wait|orchestrator_capabilities|task_status|task_cancel|t3_thread_wait|SendMessage|TaskStop|Agent|Task|spawn_agent|delegate_task|AskUserQuestion|ToolSearch|pull_request_merge|pull_request_review|pull_request_respond|link_pull_requests?|unwatch_pull_request|pull_request_create)$/;
+const COUNT_EXEMPT = /^(?:mcp__t3[-_]code__)?(?:t3_thread_send|t3_thread_configure|schedule_task|list_scheduled_tasks|delete_scheduled_task|CronDelete|(?:t3_)?preview_(?:list|close|status)|watch_pull_request|t3_queue|send_to_user|t3_pending_request|t3_background_wait|orchestrator_capabilities|task_status|task_cancel|t3_thread_wait|SendMessage|TaskStop|Agent|Task|spawn_agent|delegate_task|AskUserQuestion|ToolSearch|pull_request_merge|pull_request_review|pull_request_respond|link_pull_requests?|unwatch_pull_request|pull_request_create)$/;
 const MUTATING_GIT = new Set(["commit", "push", "tag", "merge", "rebase", "reset", "checkout", "switch", "stash", "add"]);
 const APPROVAL_LINE = "Get it first (through the Chief PM when one is registered), then add a line " +
   "`L3 approval: <link to the approval>` to the brief and retry.";
@@ -2948,13 +2948,8 @@ async function main() {
     const isDelegateTask = /^mcp__t3_code(?:_direct)?__delegate_task$/.test(normalizedTool);
     const rawPreviewTool = browserToolName(tool);
     const previewTool = rawPreviewTool?.replace(/^t3_/, "");
-    const browserWorker = () => workerContext || !mainLoop || !managerState.turn || !codexTurnMatches();
-    const scopedManagerBrowser = previewTool && !browserWorker() && Object.keys(browserProfiles(workers, event)).length > 0;
-    if (previewTool === "preview_status" && !managerState.botProfile && !managerState.invalidBrowser &&
-        !browserWorker() && !scopedManagerBrowser) {
-      if (agy) emitPreToolUse("allow");
-      return;
-    }
+    const browserWorker = previewTool && (workerContext || !managerState.turn || !codexTurnMatches() || !await nativeAuthority());
+    const scopedManagerBrowser = previewTool && !browserWorker && Object.keys(browserProfiles(workers, event)).length > 0;
     const isScheduleTask = /^mcp__t3_code(?:_direct)?__schedule_task$/.test(canonicalTool);
     const isThreadLaunch = canonicalTool === "mcp__t3_code__t3_thread_launch";
     const isThreadConfigure = canonicalTool === "mcp__t3_code__t3_thread_configure";
@@ -3059,11 +3054,11 @@ async function main() {
         } else if (privateBrowser) {
           protectedEvaluation = RULE.managerTurnGrant;
           [reason, rule] = previewDecision(previewTool, input,
-            { ...managerState, approved: !browserWorker() && workApproved() && await nativeAuthority() &&
+            { ...managerState, approved: !browserWorker && workApproved() &&
               (host !== "claude" || claudeGrantMatchesTranscript(event, managerState)) },
             stateFile, workers, event) ?? [];
           protectedEvaluation = undefined;
-        } else if (browserWorker()) {
+        } else if (browserWorker) {
           observe(RULE.browserManager, "default");
           protectedEvaluation = "browser-state";
           if (await assignedReadOnly()) {
@@ -3091,7 +3086,7 @@ async function main() {
       }
       const profile = previewTool === "preview_open" && !decision && isProfileId(input.profileId)
         ? input.profileId : managerState.botProfile;
-      auditBrowserCall(stateFile, event, input, profile, rawPreviewTool.replace(/^preview_/, ""), decision, browserWorker());
+      auditBrowserCall(stateFile, event, input, profile, rawPreviewTool.replace(/^preview_/, ""), decision, browserWorker);
     }
     if (mainLoop && !workerContext && !workApproved()) {
       if ((isPatch && !isMemoryPatch(inputObject(args).command, callCwd)) ||
