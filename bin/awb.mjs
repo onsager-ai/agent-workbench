@@ -12,7 +12,7 @@ import { readUserConfig, selectedPersonalSkill, userConfigDirectory } from "../s
 import { runDecide } from "../skills/workbench-setup/scripts/decide.mjs";
 import { runTriageReport } from "../skills/workbench-setup/scripts/prompt-triage.mjs";
 
-const commands = ["install", "update", "status", "lanes", "trust", "uninstall", "workers", "ops", "rules", "decide"];
+const commands = ["install", "update", "status", "lanes", "trust", "uninstall", "workers", "ops", "rules", "decide", "sync", "mode"];
 const usage = `Usage: awb <command> [options]
 
 Commands:
@@ -21,7 +21,7 @@ Commands:
   update     Update installed skills and setup
   status     Show setup status
   lanes      Show open PRs and local worktrees
-  trust      Review and trust Codex hooks
+  trust      Trust installed Codex policy hooks
   uninstall  Remove managed setup
   workers    Show effective Worker configuration
   prune      Remove local worktrees and branches with merged PRs
@@ -30,6 +30,8 @@ Commands:
   share      Transfer files through a private R2 bucket
   rules      Evaluate repository policy rules (dry run)
   decide     Evaluate an advisory decision from JSON on stdin
+  sync       Fetch and validate the Ostrom lane roster snapshot
+  mode       Set lane identity mode (legacy or shadow)
   triage     Report local Claude prompt triage
   version    Show the awb version
   help       Show this help`;

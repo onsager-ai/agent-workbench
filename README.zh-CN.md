@@ -65,11 +65,13 @@ Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话�
 
    <img src="docs/media/demo.svg" alt="终端演示：setup 安装 skill、Worker subagent 和策略 hook。在智能体会话中，hook 会阻止在 main 上提交和轮询 CI，在启动 Opus Worker 前询问，并让它改用提问工具，而不是在正文里提问。" width="720">
 
-2. 如果你使用 Codex，请在 Codex 里用 `/hooks` 检查并批准这些 hook，也可以手动运行以下命令。
+2. 如果你使用 Codex，请运行以下命令，信任 AWB 安装的 hook。
 
    ```sh
    awb trust
    ```
+
+   运行命令即表示同意，无需终端确认。它只处理 Codex 默认主目录下由 AWB 管理的 hook。
 
 3. 运行 `awb status` 检查设置，再启动新的 Manager 会话。使用 harness 自带的 subagent 工具分配工作。设置和配置说明见[参考文档](docs/reference.md)。
 

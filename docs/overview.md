@@ -9,7 +9,7 @@ npm install -g @onsager/awb
 awb setup
 ```
 
-Run `awb trust` to review Codex hooks and `awb status` to check setup. For setup without a global npm install, run `npx @onsager/awb setup`. `agent-workbench` remains available as a compatibility alias.
+Run `awb trust` to approve AWB-installed Codex hooks and `awb status` to check setup. For setup without a global npm install, run `npx @onsager/awb setup`. `agent-workbench` remains available as a compatibility alias.
 
 ## What you get
 

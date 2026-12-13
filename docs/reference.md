@@ -80,7 +80,7 @@ Check the route's model metadata and effective context window: an unknown ID can
 
 Workbench has no custom orchestration runtime, task database, or process supervisor. Native runs use their tool IDs, briefs, and existing task/PR evidence; they do not create another task record.
 
-Codex CLI 0.141 or newer (hooks are on by default) gets the same policy hook through `~/.codex/hooks.json` when `~/.codex` exists. Codex hooks cannot ask, so the interactive L3 and approval-required tier approvals become denials that tell the model to get your approval and retry, and the built-in-agent model inheritance rule is not applied. Codex runs hooks only after you trust them. Install leaves them untrusted and says so; run `awb trust` (it asks before recording trust hashes in `~/.codex/config.toml`) or run `/hooks` in Codex once. `awb status` shows `codex_hooks` and `codex_trust`.
+Codex CLI 0.141 or newer (hooks are on by default) gets the same policy hook through `~/.codex/hooks.json` when `~/.codex` exists. Codex hooks cannot ask, so the interactive L3 and approval-required tier approvals become denials that tell the model to get your approval and retry, and the built-in-agent model inheritance rule is not applied. Setup registers the hooks. Run `awb trust` to approve them without a prompt, including from a noninteractive shell. It records the exact declaration hashes in `~/.codex/config.toml`. A missing or edited AWB hook or a conflicting trust record prevents any trust writes. On failure, the command exits with status `1` and reports the AWB hooks still untrusted and any whose trust it could not verify. `awb status` shows `codex_hooks` and `codex_trust`.
 
 Antigravity CLI can use a workspace `PreToolUse` hook with the installed `policy-hook --host antigravity` adapter. Its [documented hook payload](https://antigravity.google/docs/hooks) uses `toolCall.name` and `toolCall.args`. For every role, the hook checks shell calls for protected branches and GitHub polling, checks T3 delegation against the Worker ladder (including exact provider and model matching for provider tiers), and stamps Worker briefs and WB_MSG footers. It returns changed arguments in `overwrite`. Antigravity's native `invoke_subagent`, `define_subagent`, `swarm`, and `run_workflow` tools are denied because they bypass the Worker ladder.
 
@@ -243,11 +243,11 @@ Denial rows exclude command text, tool arguments, full paths, and message conten
 
 Set `reasoningEffort: medium` in the T3 thread's Codex model options when setting up a Manager, unless the user picks a different effort. Enrolment grants the Manager role and leaves the thread's model options as configured.
 
-After upgrading, run `awb install` and trust the new hook entries with `/hooks` or, for the default Codex home, `awb trust`. If the previous install still had the managed `Read|Grep|Glob` entry, removing it shifts later entries. Use `/hooks` to re-trust all entries, including hooks installed by other tools.
+After upgrading, run `awb install` and then explicitly run `awb trust` for the AWB-installed hooks. Keep their registration order because Codex keys trust by position. If trust reports a conflict, resolve the named registration or trust record before retrying.
 
 This opt-in was designed for T3's native Codex provider on Codex 0.172. In a top-level Codex session enrolled by T3 thread ID or native session ID, the first prompt for a new native Codex turn ID resets the work count and sets approval and browser grants for that turn. Additional input with the same turn ID preserves that state. Work approval and browser grants require the tool call to carry the matching native turn ID. A `Role: Worker` brief at the start of a turn marks the session as a Worker. An enrolled Codex Manager can use one-shot `gh pr view`, `gh pr checks`, `gh run view` (including CI logs), `gh run list`, and GET `gh api` shell calls without approval. Put `Manager work approval: <link>` at the start of the turn to enable other shell work. The edit gate still applies to native `apply_patch`, and the sixth counted work call in an unapproved turn is blocked. Delegation lifecycle calls (`orchestrator_capabilities`, `task_status`, `task_cancel`, `t3_thread_wait`, `SendMessage`, and `TaskStop`) do not count toward the Manager work limit on Claude or enrolled Codex, so Managers can inspect and coordinate delegated work after reaching the limit. Only tools matched by the installed hooks count. T3 thread launch, creation and model changes follow the shared allowlist and quoted `L3 approval:` rules. [Browser rules](#t3-bot-browser-profiles) also apply. Other Codex sessions keep the ordinary Codex policy.
 
-1. Install the current Workbench hooks on the host running T3's Codex provider. Review and trust them with `/hooks` in Codex using that provider's Codex home (including the new `UserPromptSubmit` and `PreToolUse` entries). For the default home, `awb trust` is the alternative; `awb status` reports what is trusted.
+1. Install the current Workbench hooks on the host running T3's Codex provider. Run `awb trust` for the AWB-installed `UserPromptSubmit`, `PreToolUse`, and `Stop` entries in the default Codex home. Check `awb status` before starting a new Codex session.
 2. Copy the **T3 thread ID** from the top-level thread's T3 link. It stays the same when Codex starts a new native session in that thread.
 3. Add it under `threads` in `agent-workbench/codex-managers.json` under the hook's state root (`AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`). The operator maintains this file; install does not create it. Start a new turn to record that turn's state.
 
@@ -508,7 +508,7 @@ On Windows, use `& "$env:USERPROFILE\.local\bin\awb.cmd" status` from PowerShell
 | `~/.codex/config.toml` → `model_auto_compact_token_limit` and optional `model_context_window` | Shared Codex compaction limit and optional context size |
 | `~/.claude/settings.json` → `hooks.PreToolUse` | Owned hooks for L3 approval (Opus by default), GitHub polling and sleep-loop policy, Manager work limits, and protection of local `main`/`master` branches when `orchestrate-harnesses` is installed |
 | `~/.codex/hooks.json` | Owned Codex policy hooks when `orchestrate-harnesses` is installed and `~/.codex` exists |
-| `[hooks.state]` in `~/.codex/config.toml` | Hook trust entries recorded after approval through `awb trust` or `/hooks` in Codex |
+| `[hooks.state]` in `~/.codex/config.toml` | Per-hook trust records added by an explicit `awb trust` |
 | `~/.local/state/agent-workbench/` | Ownership, hashes, exclusive lock, private backups |
 
 ## Managed files and ownership
@@ -603,7 +603,7 @@ awb status [--json]
 awb lanes [--cwd PATH] [--json]
 # Print effective Worker configuration.
 awb workers [--cwd PATH]
-# Trust Codex policy hooks after reviewing the prompt.
+# Approve trust for the installed Codex policy hooks.
 awb trust
 # Roll back setup while preserving current personal edits.
 awb uninstall
