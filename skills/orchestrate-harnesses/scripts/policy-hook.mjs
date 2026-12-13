@@ -2201,48 +2201,121 @@ function matchesBrowserUrl(value, prefixes) {
 }
 
 function browserProfiles(workers, event) {
+  if (!workers.file) return {};
   try {
     const bundle = workers.read();
     return selectWorkerProfile(bundle, event).config.policy.browser?.profiles ?? {};
-  } catch {
-    return {};
-  }
+  } catch { return undefined; }
 }
 
-function previewDecision(tool, input, state, stateFile, workers, event) {
-  const open = tool === "preview_open";
-  const { profileId = "default", url } = input;
-  const personal = profileId === "default" || profileId === "incognito";
-  const profile = state.botProfile ?? (open && !personal ? profileId : undefined);
-  if (profile === undefined) return null;
+const SCOPED_TAB_TOOLS = new Set(["preview_act", "preview_close", "preview_navigate", "preview_snapshot", "preview_wait_for"]);
+const BROWSER_STATE_ERROR = ["Could not verify the browser session assignment.", "browser-state"];
+const BROWSER_PROFILE_SWITCH = ["Use a fresh session to open a different browser profile.", "browser-profile-switch"];
+const isBrowserId = (value) => typeof value === "string" && /^\S+$/.test(value);
+const isPersonalProfile = (profile) => profile === "default" || profile === "incognito";
+const freshBrowserTab = (input) => input.reuseExistingTab === false &&
+  !Object.hasOwn(input, "tabId") && !Object.hasOwn(input, "target");
+const browserActor = (event) => isBrowserId(event.agent_id) ? event.agent_id :
+  event.agent_id == null && event.agent_type == null ? null : undefined;
 
-  const profiles = browserProfiles(workers, event);
+function expectBrowserTab(stateFile, state, event, profile) {
+  const personal = isPersonalProfile(profile);
+  if (!stateFile) return personal ? null : BROWSER_STATE_ERROR;
+  const id = event.tool_use_id;
+  const actor = browserActor(event);
+  const pending = isBrowserId(id) && actor !== undefined;
+  let denial;
+  try {
+    updateManagerState(stateFile, (current) => {
+      if (current.invalidBrowser || current.turn !== state.turn) {
+        denial = BROWSER_STATE_ERROR;
+        return current;
+      }
+      const pinned = current.botProfile ?? current.personalBrowserProfile;
+      if (pinned && pinned !== profile) {
+        denial = BROWSER_PROFILE_SWITCH;
+        return current;
+      }
+      return {
+        ...current,
+        [personal ? "personalBrowserProfile" : "botProfile"]: profile,
+        ...(pending ? { browserOpens: { ...current.browserOpens, [id]: { actor, turnId: event.turn_id ?? null } } } : {}),
+      };
+    });
+  } catch { return BROWSER_STATE_ERROR; }
+  return denial;
+}
+
+function confirmedBrowserTab(response, profile) {
+  if (response?.isError) return;
+  let status = response?.structuredContent ?? response;
+  // Claude can pass the MCP result as a text content block.
+  const content = status?.content ?? status;
+  if (response?.structuredContent === undefined && Array.isArray(content) &&
+      content.length === 1 && content[0]?.type === "text") {
+    try { status = JSON.parse(content[0].text); } catch { return; }
+  }
+  if (status?.available !== true || !isBrowserId(status.tabId) || !Array.isArray(status.tabs)) return;
+  const selected = status.tabs.filter((tab) => tab?.tabId === status.tabId);
+  if (selected.length === 1 && selected[0].profileId === profile && selected[0].ownedByCaller === true) return status.tabId;
+}
+
+function recordBrowserTab(stateFile, event, input) {
+  const id = event.tool_use_id;
+  const actor = browserActor(event);
+  if (!stateFile || !isBrowserId(id) || actor === undefined || !freshBrowserTab(input)) return;
+  updateManagerState(stateFile, (current) => {
+    if (current.invalidBrowser || !Object.hasOwn(current.browserOpens ?? {}, id)) return current;
+    const { actor: expectedActor, turnId } = current.browserOpens[id];
+    const profile = current.botProfile ?? current.personalBrowserProfile;
+    if (!profile || input.profileId !== profile || actor !== expectedActor || turnId !== (event.turn_id ?? null)) return current;
+    const browserOpens = { ...current.browserOpens };
+    delete browserOpens[id];
+    const tabId = confirmedBrowserTab(event.tool_response, profile);
+    return { ...current, browserOpens, ...(tabId ? { browserTabs: { ...current.browserTabs, [tabId]: { actor } } } : {}) };
+  });
+}
+
+function scopedBrowserTab(tool, input, state, stateFile, event, profile) {
+  const { tabId } = input;
+  const actor = browserActor(event);
+  const owned = (current) => !current.invalidBrowser && (current.botProfile ?? current.personalBrowserProfile) === profile &&
+    Object.hasOwn(current.browserTabs ?? {}, tabId) && current.browserTabs[tabId].actor === actor;
+  if (!SCOPED_TAB_TOOLS.has(tool) || Object.hasOwn(input, "target") || Object.hasOwn(input, "profileId") ||
+      !profile || !isBrowserId(tabId) || actor === undefined || !owned(state)) {
+    return ["Use a supported tab action with the confirmed tabId from your own browser open.", "browser-tab"];
+  }
+  if (tool === "preview_close") {
+    let removed = false;
+    updateManagerState(stateFile, (current) => {
+      if (!owned(current) || current.turn !== state.turn) return current;
+      const browserTabs = { ...current.browserTabs };
+      delete browserTabs[tabId];
+      removed = true;
+      return { ...current, browserTabs };
+    });
+    if (!removed) return BROWSER_STATE_ERROR;
+  }
+  return null;
+}
+
+function privateBrowserDecision(tool, input, state, stateFile, profiles, event, approved) {
+  const open = tool === "preview_open";
+  const { profileId, url } = input;
+  const profile = state.botProfile ?? profileId;
   const urls = isProfileId(profile) && Object.hasOwn(profiles, profile) ? profiles[profile]?.urls : null;
   if (!Array.isArray(urls)) return ["This bot browser profile is not configured.", "browser-profile"];
-  if (!state.approved || !state.browser?.includes(profile)) {
+  if (!approved || !state.browser?.includes(profile)) {
     return ["This bot browser profile needs a Browser task grant in the current approved Manager turn.", "browser-grant"];
   }
   if (tool === "preview_evaluate") return ["Script evaluation is blocked in a bot browser session.", "browser-evaluate"];
-  if (open && (input.reuseExistingTab !== false || Object.hasOwn(input, "tabId") || Object.hasOwn(input, "target"))) {
-    return ["Bot session opens require reuseExistingTab: false with no tabId or target.", "browser-tab"];
-  }
+  if (open && ((state.botProfile && state.botProfile !== profileId) || state.personalBrowserProfile)) return BROWSER_PROFILE_SWITCH;
+  if (open && !freshBrowserTab(input)) return ["Bot session opens require reuseExistingTab: false with no tabId or target.", "browser-tab"];
   if ((tool === "preview_navigate" || (open && url !== undefined)) && !matchesBrowserUrl(url, urls)) {
     return ["The URL is outside this bot browser profile’s allowed HTTPS prefixes.", "browser-url"];
   }
-  if (open && !personal) {
-    if (state.botProfile && state.botProfile !== profileId) return ["Use a fresh session to open a different bot browser profile.", "browser-profile-switch"];
-    try {
-      updateManagerState(stateFile, (current) => {
-        if (current.turn !== state.turn || current.invalidBrowser || (current.botProfile && current.botProfile !== profile)) {
-          throw new Error("browser session changed");
-        }
-        return current.botProfile === profile ? current : { ...current, botProfile: profile };
-      });
-    } catch {
-      return ["Could not record the bot browser profile for this session.", "browser-state"];
-    }
-  }
-  return null;
+  return open ? expectBrowserTab(stateFile, state, event, profile) :
+    scopedBrowserTab(tool, input, state, stateFile, event, profile);
 }
 
 function auditBrowserCall(stateFile, event, input, profile, tool, decision, worker) {
@@ -2495,7 +2568,9 @@ function resetManagerTurn(previous, prompt, turn, worker = previous.worker || /^
     worker, count: 0, approved, turn,
     ...(browser.length ? { browser, grantPrompt: crypto.createHash("sha256").update(prompt).digest("hex") } : {}),
     ...(isProfileId(previous.botProfile) ? { botProfile: previous.botProfile } : {}),
-    ...(previous.invalidBrowser && !isProfileId(previous.botProfile) ? { invalidBrowser: true } : {}),
+    ...(isPersonalProfile(previous.personalBrowserProfile) ? { personalBrowserProfile: previous.personalBrowserProfile } : {}),
+    ...(!previous.invalidBrowser && previous.browserTabs ? { browserTabs: previous.browserTabs } : {}),
+    ...(previous.invalidBrowser ? { invalidBrowser: true } : {}),
   };
 }
 
@@ -2531,8 +2606,15 @@ function readManagerState(file) {
     const value = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!isDict(value) || typeof value.worker !== "boolean" || !Number.isSafeInteger(value.count) ||
         value.count < 0 || typeof value.approved !== "boolean") throw new Error("invalid state");
+    const pinnedProfile = value.botProfile ?? value.personalBrowserProfile;
+    const validEntries = (entries, pending) => entries === undefined || (pinnedProfile && isDict(entries) &&
+      Object.entries(entries).every(([id, entry]) => isBrowserId(id) && isDict(entry) &&
+        (entry.actor === null || isBrowserId(entry.actor)) &&
+        (!pending || entry.turnId === null || isBrowserId(entry.turnId))));
     if ((value.browser !== undefined && (!Array.isArray(value.browser) || !value.browser.every(isProfileId))) ||
         (value.botProfile !== undefined && !isProfileId(value.botProfile)) ||
+        (value.personalBrowserProfile !== undefined && (!isPersonalProfile(value.personalBrowserProfile) || value.botProfile !== undefined)) ||
+        !validEntries(value.browserTabs, false) || !validEntries(value.browserOpens, true) ||
         (value.turn !== undefined && (typeof value.turn !== "string" || !value.turn))) {
       return { ...value, invalidBrowser: true };
     }
