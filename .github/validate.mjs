@@ -138,9 +138,10 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
       hook_event_name: "PreToolUse", tool_name: toolName, tool_input: { command },
     }, powershell);
     assert.equal(preToolUse(read).trim(), "", "Expected read to pass");
-    const decision = JSON.parse(preToolUse(write)).hookSpecificOutput;
+    assert.equal(preToolUse(write).trim(), "", "Expected routine work to use native permissions");
+    const decision = JSON.parse(preToolUse("git push origin HEAD:main")).hookSpecificOutput;
     assert.equal(decision.permissionDecision, "deny");
-    assert.match(decision.permissionDecisionReason, /Manager work approval/);
+    assert.match(decision.permissionDecisionReason, /task branch/);
   }
   verify(claude, ".*", tool);
   const codexMatcher = windows ? "^(PowerShell|powershell)$" : "^exec_command$";
@@ -181,27 +182,27 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
   });
   const installedSends = [[claude, ".*"], [codex, `^${toolName}$`]];
   for (const [hooks, matcher] of installedSends) {
-    assert.equal(JSON.parse(send(hooks, matcher, coordinator.thread)).hookSpecificOutput.permissionDecisionReason, rule.reason);
+    assert.equal(JSON.parse(send(hooks, matcher, coordinator.thread)).hookSpecificOutput.additionalContext, rule.reason);
   }
 
   const evaluator = path.join(home, ".agents", "skills", "workbench-setup", "scripts", "typed-rules.mjs");
   fs.renameSync(evaluator, evaluator + ".missing");
   for (const [hooks, matcher] of installedSends) {
-    assert.equal(JSON.parse(send(hooks, matcher, coordinator.thread)).hookSpecificOutput.permissionDecisionReason, legacyReason);
+    assert.equal(JSON.parse(send(hooks, matcher, coordinator.thread)).hookSpecificOutput.additionalContext, legacyReason);
     assert.equal(send(hooks, matcher, "unrelated-thread").trim(), "");
   }
 
   const chiefEvaluator = path.join(path.dirname(evaluator), "chief-routing.mjs");
   fs.renameSync(chiefEvaluator, chiefEvaluator + ".missing");
   for (const [hooks, matcher] of installedSends) {
-    assert.equal(JSON.parse(send(hooks, matcher, chief.thread)).hookSpecificOutput.permissionDecisionReason, legacyReason);
+    assert.equal(JSON.parse(send(hooks, matcher, chief.thread)).hookSpecificOutput.additionalContext, legacyReason);
   }
   compiled.base.routing = { ...compiled.base.routing, chief: { allowed_senders: [coordinator] } };
   fs.writeFileSync(workers, JSON.stringify(compiled));
   for (const [hooks, matcher] of installedSends) {
     const result = JSON.parse(send(hooks, matcher, chief.thread)).hookSpecificOutput;
-    assert.equal(result.permissionDecision, "deny");
-    assert.match(result.permissionDecisionReason, /Could not load or validate installed Chief PM routing/);
+    assert.notEqual(result.permissionDecision, "deny");
+    assert.equal(result.additionalContext, legacyReason);
     assert.equal(send(hooks, matcher, "unrelated-thread").trim(), "");
   }
 }

@@ -7,8 +7,8 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const hook = fileURLToPath(new URL("../skills/orchestrate-harnesses/scripts/policy-hook.mjs", import.meta.url));
-const invoke = (args, input) => spawnSync(process.execPath, [hook, "--host", "copilot", ...args], {
-  input, encoding: "utf8",
+const invoke = (args, input, stateHome) => spawnSync(process.execPath, [hook, "--host", "copilot", ...args], {
+  input, encoding: "utf8", env: { ...process.env, ...(stateHome && { AGENT_WORKBENCH_STATE_HOME: stateHome }) },
 });
 
 test("Copilot emits an opt-in local exec hook registration", () => {
@@ -25,24 +25,30 @@ test("Copilot emits an opt-in local exec hook registration", () => {
   });
 });
 
-test("Copilot returns a denial for protected-branch shell calls in both input formats", (t) => {
+test("Copilot records local Git advice and blocks protected history in both input formats", (t) => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "awb-copilot-"));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
   const git = spawnSync("git", ["init", "-b", "main", cwd], { encoding: "utf8" });
   assert.equal(git.status, 0, git.stderr);
-  for (const event of [
-    { toolName: "bash", toolArgs: { command: "git switch main" } },
-    { toolName: "powershell", toolArgs: JSON.stringify({ command: "git push origin HEAD:master" }) },
-    { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "git commit -m change" } },
+  const advisory = invoke([], JSON.stringify({ toolName: "bash", toolArgs: { command: "git switch main" }, cwd }), cwd);
+  assert.equal(advisory.stdout, "");
+  for (const [event, reason] of [
+    [{ toolName: "powershell", toolArgs: JSON.stringify({ command: "git push origin HEAD:master" }) }, /task branch/],
+    [{ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "git push --force origin feature" } }, /history rewrites/],
+    [{ toolName: "bash", toolArgs: { command: "git reset --hard HEAD" } }, /discard work/],
   ]) {
-    const result = invoke([], JSON.stringify({ ...event, cwd }));
+    const result = invoke([], JSON.stringify({ ...event, cwd }), cwd);
     assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(JSON.parse(result.stdout), {
-      permissionDecision: "deny",
-      permissionDecisionReason: "The local main branch is protected. Use a task branch, origin/main, " +
-        "or git switch -c <task> origin/main.",
-    });
+    const decision = JSON.parse(result.stdout);
+    assert.equal(decision.permissionDecision, "deny");
+    assert.match(decision.permissionDecisionReason, reason);
   }
+  const log = path.join(cwd, "agent-workbench", "denials");
+  const entries = fs.readdirSync(log).flatMap((name) => fs.readFileSync(path.join(log, name), "utf8").trim().split("\n").map(JSON.parse));
+  assert.deepEqual(entries.map(({ host, rule, outcome }) => [host, rule, outcome]), [
+    ["copilot", "protected-branch", "override"], ["copilot", "protected-branch-push", "block"],
+    ["copilot", "force-push", "block"], ["copilot", "protected-branch-reset", "block"],
+  ]);
 });
 
 test("Copilot defers unrelated calls to native permissions without granting access", () => {

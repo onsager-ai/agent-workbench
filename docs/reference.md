@@ -80,15 +80,15 @@ Check the route's model metadata and effective context window: an unknown ID can
 
 Workbench has no custom orchestration runtime, task database, or process supervisor. Native runs use their tool IDs, briefs, and existing task/PR evidence; they do not create another task record.
 
-Codex CLI 0.141 or newer (hooks are on by default) gets the same policy hook through `~/.codex/hooks.json` when `~/.codex` exists. Codex hooks cannot ask, so the interactive L3 and approval-required tier approvals become denials that tell the model to get your approval and retry, and the built-in-agent model inheritance rule is not applied. Codex runs hooks only after you trust them. Install leaves them untrusted and says so; run `awb trust` (it asks before recording trust hashes in `~/.codex/config.toml`) or run `/hooks` in Codex once. `awb status` shows `codex_hooks` and `codex_trust`.
+Codex CLI 0.141 or newer uses AWB's hook through `~/.codex/hooks.json` when `~/.codex` exists. Install leaves the hooks untrusted. Run `awb trust` or use `/hooks` to approve the installed entries. Check `codex_hooks` and `codex_trust` in `awb status`.
 
-Antigravity CLI can use a workspace `PreToolUse` hook with the installed `policy-hook --host antigravity` adapter. Its [documented hook payload](https://antigravity.google/docs/hooks) uses `toolCall.name` and `toolCall.args`. For every role, the hook checks shell calls for protected branches and GitHub polling, checks T3 delegation against the Worker ladder (including exact provider and model matching for provider tiers), and stamps Worker briefs and WB_MSG footers. It returns changed arguments in `overwrite`. Antigravity's native `invoke_subagent`, `define_subagent`, `swarm`, and `run_workflow` tools are denied because they bypass the Worker ladder.
+Antigravity CLI can use a workspace `PreToolUse` hook with `policy-hook --host antigravity`. Its hook uses `toolCall.name` and `toolCall.args` and returns changed arguments in `overwrite`. The hook checks protected shell and dispatch operations, monitors GitHub waits and schedule use, and stamps supported Worker briefs and WB_MSG footers. [Antigravity hook payload](https://antigravity.google/docs/hooks)
 
-A corrupt WB_MSG send-counter file causes Antigravity to deny a `t3_thread_send` that needs a stamp rather than send it unstamped.
+If the WB_MSG counter is unavailable, a send can proceed without a generated stamp. Queue protection remains active.
 
-The common T3 observation policy bounds `t3_thread_list` (`limit` at most 25) and `t3_thread_read` (`limit` at most 20, explicit `runLimit` at most 3), with lower-only `policy.thread_limits` overrides. Lists need a useful settled/status filter and extra project/title scope for broad listing; subagent inclusion requires `projectId`. The shared policy hook checks these calls for Managers and Workers before role-specific allow paths. Hook coverage depends on harness registration: Claude Code matches all PreToolUse tools, Codex requires the installed and trusted hook, and Antigravity requires its opt-in workspace hook and a matching tool name. Without those events, shared instructions provide guidance only. The exact override shape and CI fixture coverage are documented in [configuration](../skills/orchestrate-harnesses/references/configuration.md#worker-configuration-and-native-controls).
+The T3 observation defaults prefer a `limit` of at most 25 for lists and 20 for reads, with a `runLimit` of at most 3. `policy.thread_limits` can lower those values. Include useful settled/status and project/title filters. The hook records deviations, and T3 applies its native visibility and input rules.
 
-Run `awb install --antigravity` to enable shared instructions account-wide. To also register the policy hook for a workspace, add `--workspace PATH` and select the hook in Antigravity before activation. Both plain install and update refresh tracked, unchanged workspace registrations, including the earlier Manager matcher that lacks ACP file tool names. If the registration is missing `--workers` or its `workers.json` cannot be read, T3 delegation is denied. Rerun the workspace install command to repair the registration. Remove the workspace registration with `awb uninstall --antigravity --workspace PATH`.
+Run `awb install --antigravity` to enable shared instructions account-wide. Add `--workspace PATH` to register the workspace hook and select it in Antigravity. Install and update refresh tracked, unchanged registrations. If the installed Worker bundle is unavailable, routine paths report the problem and protected dispatches that need the bundle fail closed. Remove workspace registration with `awb uninstall --antigravity --workspace PATH`.
 
 
 ### Read-only Worker hooks
@@ -99,11 +99,11 @@ For Codex Luna review or research, use `codex exec -m gpt-6-luna -s read-only --
 
 User-configured MCP servers can run outside the shell sandbox. Disable each enabled server with `-c mcp_servers.<name>.enabled=false` or in `~/.codex/config.toml`. Bare `codex` and `timeout` resolve through the Manager's `PATH`. The exemption excludes custom and relative executable paths. Pass pre-fetched refs or a PR diff using a single-quoted positional brief or a literal `<<'EOF'` heredoc with `-`. Each invocation counts toward the per-turn limit of eight calls for Antigravity Managers and five for Claude and Codex Managers. [Codex Workers through the CLI](../skills/orchestrate-harnesses/references/codex-workers.md)
 
-The Manager exemption requires zero flags before `exec`, explicit `-s read-only` and all three `--disable` flags after it, and only allowlisted config overrides. Ordinary `codex exec` relies on Codex's `-s` flag and its own policy for sandbox configuration. The hook denies `--dangerously-bypass-approvals-and-sandbox`, `--full-auto`, and sandbox flag values outside `read-only` and `workspace-write`.
+For a scoped read-only child, use a standalone `codex exec` with the read-only sandbox, the three `--disable` flags above, and supported read-only configuration. The shell hook blocks recognized attempts to defeat the assigned sandbox.
 
 Antigravity's read-only tiers continue to use hook-checked `run_command` until T3 adds native read-only sandboxing for `delegate_task`. [pingdotgg/t3code#46442](https://github.com/pingdotgg/t3code/discussions/46442)
 
-The `PreToolUse` hook denies the native edit tools listed below and shell calls recognized by the same write classifier used for unapproved Managers. Ordinary reads such as `git status`, `git show`, `git log`, `cat`, `grep`, and `gh pr view` remain available under the existing shell rules. Manager work approval and the Manager's memory exception do not grant write access to a read-only Worker.
+The `PreToolUse` hook denies the native edits below and recognized shell writes for read-only Workers. Ordinary reads such as `git status`, `git show`, `git log`, `cat`, `grep`, and `gh pr view` use the effective sandbox and tool settings.
 
 | Harness | Tier identity | Native edits covered |
 | --- | --- | --- |
@@ -113,21 +113,21 @@ The `PreToolUse` hook denies the native edit tools listed below and shell calls 
 
 On Claude, a marker-free Worker resolves its tier from the T3 thread identified by `T3CODE_THREAD_ID`. On Codex, a T3-delegated thread without native agent fields can resolve its tier from its own T3 row. A resolved mapped tier takes precedence over native markers; if it does not resolve, Codex keeps its native marker checks, and a mapped child does not borrow its parent or ambient thread's tier. An agent ID alone or a generic subagent profile used with a model override does not identify the configured tier. A standalone Worker launched without native tier identity or a T3 delegation record may have only its brief and native permissions.
 
-The Antigravity workspace matcher uses an explicit list, and write tools omitted from it bypass this hook. Antigravity's native `schedule` tool is denied for both Managers and Workers. Read-only Workers are also blocked from mutating `manage_task` and `manage_subagents` calls; explicit task listing, task status, and subagent listing remain available. T3's ACP `edit`, `delete`, and `move` labels describe file-change events. The hook matches the native `toolCall.name` reported by Antigravity.
+The Antigravity workspace matcher uses an explicit list. Read-only Workers are blocked from mutating `manage_task` and `manage_subagents` calls. Explicit task listing, task status, and subagent listing remain available. Native schedules for callers with write access are monitored.
 
-The shell classifier recognizes patterns such as output redirection, mutating Git commands, and common file operations. It does not analyze arbitrary scripts (such as `python -c`) or recognize every CLI mutation (such as `dd`, `install`, and `ln` without a shell output redirection). Writes through tools outside the hook's coverage remain possible. Use native permissions and isolation for a security boundary.
+The shell classifier recognizes common commands, file mutations and redirections. Native permissions cover opaque scripts and tools outside hook coverage.
 
 ### Manager models for T3 thread creation
 
-Set `policy.manager_models` in your `workers.yml` override to a list of exact, nonblank model IDs, for example `[example/manager-model]`, then rerun `awb install`. Managers can launch or create threads with those models by including `L3 approval: <link to the approval>` on its own line in the launch text or each applicable thread prompt. The default `[]` grants no exception. Profiles can replace the list. Model changes require an explicit `threadId`. For targets in the optional `policy.manager_threads` list, Managers can select a model from `policy.manager_models` in addition to eligible L1/L2 models. This also works across hosts. This list does not enrol callers as Codex Managers. For this exception, with provider `codex`, model IDs match with or without a single `codex/` prefix.
+Mark reserved thread-launch models with `policy.manager_models` in `workers.yml`. A launch or thread creation selecting one of these models, or an L3 Worker model, needs a separate `L3 approval: <link to the approval>` line. T3 validates its arguments and applies native permissions. For existing configured `policy.manager_threads`, the listed Manager models can be selected through the existing configure route without a fresh launch approval.
 
-For an exception limited to one target and model, set `policy.manager_model_pairs`, for example `[{thread: example-t3-thread, model: example/trial-model}]`. Each entry matches the exact `threadId` and `modelSelection.model` of a Manager configure call and grants configure-only scope to that exact pair. Scoped single-thread failover and failback routes belong in `policy.manager_model_pairs`, with an entry for each direction; do not widen `policy.manager_models` for a thread/model that should remain limited to a configure-only pair. Use `policy.manager_threads` with `policy.manager_models` for shared Manager models authorized across the enrolled threads.
+Use an exact `policy.manager_model_pairs` entry to authorize configuration of one existing thread and model. Scoped failover and failback routes can list one entry per direction.
 
 The Manager sync reference defines the opt-in gate, enrollment requirements, and switch requests for [hard-outage Manager failover](../skills/orchestrate-harnesses/references/manager-sync.md#hard-outage-manager-failover).
 
 ### Chief PM inbox
 
-Set `policy.chief_pm: {environment: example-env, thread: example-thread}` in the base private `workers.yml` and rerun `awb install`. A Manager's `t3_thread_send` to that exact T3 environment and thread requires a single final `WB_MSG` footer with `kind=decision-request`, `kind=blocked`, `kind=alert`, `kind=review`, `kind=decision`, `kind=handover`, or an admitted `kind=result`. When `policy.inbox_intake` is off, a `kind=status` reply also qualifies if `re` uses the Chief PM thread's last eight characters followed by a colon and a positive decimal ordinal, and the reply has a valid ETA. AWB checks the authored ETA or infers it from one explicit UTC `ETA: YYYY-MM-DDTHH:MMZ` in the prose. The hook checks syntax without opening message history. Scheduled turns use the same rule. Send routine lane status and heartbeats to Ostrom.
+Set `policy.chief_pm: {environment: example-env, thread: example-thread}` in the base `workers.yml`. Prefer messages with a single final WB_MSG footer and an original reply reference when available. Routine inbox routing and footer syntax are defaults. The hook keeps queue safety separate.
 
 The [WB_MSG footer contract](../skills/orchestrate-harnesses/references/manager-sync.md#wb-msg-footer) supports `kind=task` with an optional `goal=<opaque-id>`. For the first ETA reply and any revision, copy the exact delivered task ID into `re` so reporting can join the reply to its task.
 
@@ -145,11 +145,11 @@ With default POSIX shell and login settings, `--summary` and `--owner-line` also
 
 Base `policy.inbox_intake` is off when absent or `false`. Set `policy.inbox_intake: {coordinator: {environment: example-env, thread: example-coordinator}}` in the base private `workers.yml` to enable it alongside a distinct `policy.chief_pm` address. The setting belongs in the base policy.
 
-When intake is enabled, the hook denies `WB_MSG` kinds `status`, `eta`, `progress`, and `ack` at both configured addresses and directs the sender to their Ostrom lane record. This also applies to correlated `status` replies with a valid ETA. The hook uses the same parsed kind it would stamp. Accepted native MCP sends to either inbox use `mode: queue` through the direct tool and the deferred forms supported by Claude Code, Codex, and Antigravity. Workers must explicitly use `mode: queue` at either inbox and at existing Manager targets. A Worker queue send that already qualified for delivery without a footer keeps its original message.
+With intake enabled, the hook can suggest the lane record for routine status, ETAs, progress and acknowledgments. Sends to either configured inbox use queue mode through covered direct and deferred tools. Workers must explicitly queue sends to these inboxes and other recognized Manager targets.
 
-The inbox result rule requires a native enrolled Manager with a verified T3 sender identity and a valid final `WB_MSG` footer. Use `re=none` for a standalone result or the original message ID for a reply.
+For a result, use `re=none` for a standalone receipt or the original message ID for a reply. T3 supplies the authenticated sender identity.
 
-Set `policy.manager_result_checkpoint: ostrom` in the base private `workers.yml` and rerun `awb install` to direct results for either inbox to `ostrom checkpoint add` when the executable resolves on the native hook's `PATH`. Omit the setting or set it to `false` to use the inbox. On a host without Ostrom, the hook also uses the inbox, stamps the result, and provides a short hint.
+Set `policy.manager_result_checkpoint: ostrom` to suggest a checkpoint for inbox results when the executable is available on the hook's PATH.
 
 `awb install` and `awb status` report advisory warnings when a configured inbox rule references a tool missing from their own `PATH`. The hook checks the native sender's `PATH` at send time.
 
@@ -205,7 +205,7 @@ Without `--json`, the command prints the target and message as plain text. The `
 
 ### Registered T3 schedules
 
-For an automation already listed in the private registry, put its `name`, T3 `thread` ID, and exact `schedule` in `policy.schedules` in your `workers.yml` override, then rerun `awb install`. No schedules are allowlisted by default, and the hook does not read the registry. A Claude Manager main loop or an enrolled Antigravity or Codex Manager can create or re-enable schedules only from that T3 thread and within a current Manager turn. Codex uses the T3 thread mapped to its native session and denies the call if there is no unique top-level match. Codex can create `fixed_time` and `once` schedules. Workers cannot create or re-enable schedules.
+Use `policy.schedules` to record preferred title, thread and schedule for a registered automation. The hook logs deviations and recurring-work usage. T3 validates native schedule arguments, and the runner enforces job admission and capacity where applicable.
 
 To create a schedule, use the entry's `name` as `title`, supply a nonblank `prompt`, and set `bindToCurrentThread: true` to run on the thread's current model. Match the configured `schedule` object exactly:
 
@@ -221,23 +221,9 @@ A bound Manager in a current turn can update an existing registered task's sched
 
 To let an enrolled Codex Manager re-enable an existing interval, set `allow_interval_enable: true` on its registered entry after approval. Pass only the matching `scheduledTaskId` and `enabled: true` from the bound thread in the local environment. This update keeps the stored prompt and cadence.
 
-### Hook denial log
+### Policy event log
 
-Each tool denial appends one JSON object to `<state root>/agent-workbench/denials/<YYYY-MM-DD>.jsonl`, using the UTC date. The state root is shared with `manager-turns` and comes from `AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`. The fields are:
-
-| Field | Value |
-| --- | --- |
-| `time` | ISO 8601 UTC timestamp |
-| `host` | `claude`, `codex`, or `antigravity` |
-| `tool` | Tool name |
-| `rule` | Stable denial identifier, for example `manager-work-limit`, `manager-shell-write`, or `schedule` |
-| `role` | `manager`, `worker`, or `unknown` |
-| `model` | Allowlisted model ID or `null` |
-| `lane` | Normalized workspace slug or `null` |
-
-Managers can use one-shot shell reads for GitHub status and CI logs within the per-turn limit of eight calls for Antigravity Managers and five for Claude and Codex Managers. Use `watch_pull_request` for waits. Claude Managers can redirect shell output to `/dev/null` and to literal absolute or `~/` paths in the Claude project memory directory.
-
-Denial rows exclude command text, tool arguments, full paths, and message content. A denial log write error leaves the decision intact. A denial on an unenrolled top-level Codex session logs role `worker`; an unenrolled top-level Antigravity thread logs `unknown`. When the hook can identify the top-level thread, it tells the session which ID to enrol. Categorical policy observations and exception records share the same files. An audited Chief failover requires a successful exception log write before dispatch.
+The hook writes metadata-only JSON Lines to `<state root>/agent-workbench/denials/<YYYY-MM-DD>.jsonl`. The state root comes from `AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`. Records include UTC `time`, harness `host`, OS hostname `machine`, `lane`, rule ID `rule`, `group`, and `outcome`. The outcome pairs are `hard/block`, `monitored/warn`, and `default/override`. Earlier records can lack the new fields. Denial counts continue to include hard blocks and exclude advisories. [Policy event schema](../website/docs/policy-hooks.md#event-records)
 
 ### Enrol a native Codex Manager
 
@@ -245,7 +231,7 @@ Set `reasoningEffort: medium` in the T3 thread's Codex model options when settin
 
 After upgrading, run `awb install` and trust the new hook entries with `/hooks` or, for the default Codex home, `awb trust`. If the previous install still had the managed `Read|Grep|Glob` entry, removing it shifts later entries. Use `/hooks` to re-trust all entries, including hooks installed by other tools.
 
-This opt-in was designed for T3's native Codex provider on Codex 0.172. In a top-level Codex session enrolled by T3 thread ID or native session ID, the first prompt for a new native Codex turn ID resets the work count and sets approval and browser grants for that turn. Additional input with the same turn ID preserves that state. Work approval and browser grants require the tool call to carry the matching native turn ID. A `Role: Worker` brief at the start of a turn marks the session as a Worker. An enrolled Codex Manager can use one-shot `gh pr view`, `gh pr checks`, `gh run view` (including CI logs), `gh run list`, and GET `gh api` shell calls without approval. Put `Manager work approval: <link>` at the start of the turn to enable other shell work. The edit gate still applies to native `apply_patch`, and the sixth counted work call in an unapproved turn is blocked. Delegation lifecycle calls (`orchestrator_capabilities`, `task_status`, `task_cancel`, `t3_thread_wait`, `SendMessage`, and `TaskStop`) do not count toward the Manager work limit on Claude or enrolled Codex, so Managers can inspect and coordinate delegated work after reaching the limit. Only tools matched by the installed hooks count. T3 thread launch, creation and model changes follow the shared allowlist and quoted `L3 approval:` rules. [Browser rules](#t3-bot-browser-profiles) also apply. Other Codex sessions keep the ordinary Codex policy.
+An enrolled native Codex Manager resets the work count and browser grants with each new native turn ID. Further input with the same turn ID preserves that state. A browser grant requires the matching native turn. A `Role: Worker` assignment takes Worker rules. The sixth counted work call warns, including in an approved turn. Routine shell and edit operations use native permissions. Delegation lifecycle calls remain exempt from counting.
 
 1. Install the current Workbench hooks on the host running T3's Codex provider. Review and trust them with `/hooks` in Codex using that provider's Codex home (including the new `UserPromptSubmit` and `PreToolUse` entries). For the default home, `awb trust` is the alternative; `awb status` reports what is trusted.
 2. Copy the **T3 thread ID** from the top-level thread's T3 link. It stays the same when Codex starts a new native session in that thread.
@@ -261,7 +247,7 @@ Both keys are optional. A single invalid `threads` entry disables the entire `th
 
 Remove the ID from the file to end Manager enrollment (from both lists if enrolled both ways). The next hook call uses Worker rules, without needing a restart or reinstall.
 
-This is a cooperative guardrail, not a permission boundary. It trusts an operator-maintained file and approval text in prompts, and only sees the tools its hooks match. Indirect calls that Codex does not surface as those tools are outside the gate. The Codex adapter does not register a `PostToolUse` Worker-model check. For a question that blocks progress, the Stop hook points Codex at `request_user_input` or the Chief PM rather than Claude's question tool.
+Keep the native permission and trust configuration active. The hook sees registered tools, and Codex has no registered PostToolUse model report.
 
 ### Enrol an Antigravity Manager
 
@@ -280,7 +266,7 @@ The hook reads the trimmed `T3CODE_THREAD_ID` and checks its lineage in `${T3COD
 
 **Troubleshooting:** A missing or invalid enrolment file, absent thread ID or row, database error, or unavailable SQLite support gives the session Worker rules. The same applies when the database cannot be opened or queried read-only, for example if a database in WAL mode needs its `-shm` file and the hook process cannot access it. Node's built-in SQLite is available without a feature flag in Node 22.13+; Workbench's hook launcher requires Node 22.20+. Remove the ID to return the thread to Worker policy on the next hook call.
 
-The first matched tool call with changed `lastUserInput` resets the Manager's count and approval. Antigravity has no `UserPromptSubmit` event, and `PreInvocation` runs before a model invocation, not necessarily once per user prompt. The hook stores a digest rather than the prompt text. Identical consecutive prompts are treated as one turn; change the wording to start a distinct turn. Put `Manager work approval: <link>` on its own line in the user prompt for direct work. Without it, the hook blocks native writes and state changes listed under [Read-only Worker hooks](#read-only-worker-hooks), mutating `run_command` calls, and the ninth counted work call. The Claude memory-path exception applies to `write_to_file`, `replace_file_content`, and `multi_replace_file_content`. Only matched tools count, including the native read tools covered by the installer. Managers can make counted, one-shot GitHub status and CI log reads. Use `watch_pull_request` for waits and a Worker for artifact downloads.
+Antigravity uses the native active run and current user input to track Manager turns, retaining a digest of the input. The ninth counted call warns. Tool scope and actual host limits still apply.
 
 The workspace hook enforces shared T3 thread, watch, scheduling, and [browser rules](#t3-bot-browser-profiles) on the tools it matches under `mcp_t3-code_`. Workers cannot launch, configure, or create T3 threads. The hook does not map Claude's native wakeup tools, `PostToolUse` Worker-model observation, or `Stop` question check. Native Antigravity browser calls, other MCP server names, and any tools outside the workspace matcher are not covered.
 
@@ -304,7 +290,7 @@ Run bot chores in the Claude Manager main loop or an enrolled Codex or Antigravi
 
 A Manager may use the owner's default profile only for browser work the owner asks for directly in that thread. The hook can't tell an owner message from a peer message, so this is a rule Managers follow, not something the gate enforces. Workers, subagents, and unenrolled Codex or Antigravity sessions have no browser access, including incognito; only `preview_status` is allowed where the hook sees browser calls.
 
-Bot opens require `reuseExistingTab: false`, no `tabId`, and no `target`. Open and navigate URLs must match the configured HTTPS origin and path on a segment boundary. Once a session opens a bot profile, every browser call except status needs a current grant, even opens naming `default` or omitting the profile. Script evaluation is blocked. The hook checks tool calls, not redirects or page clicks; keep the bot account's service permissions narrow. The `chmod 700` step restricts filesystem access by other OS users, and denying Worker browser calls protects the browser path. The hook does not block file reads, and mode `0700` does not isolate processes running as the same OS user.
+Bot opens require `reuseExistingTab: false`, no `tabId`, and no `target`. Open and navigate URLs must match the configured HTTPS origin and path. A bot session stays pinned to its profile and requires a current grant for each protected browser call. Script evaluation remains blocked. Native permissions and the bot account's own rights govern redirects, clicks and other browser routes.
 
 The hook records allowed bot opens and subsequent preview decisions in `agent-workbench/browser-audit.jsonl` under `AGENT_WORKBENCH_STATE_HOME`, `XDG_STATE_HOME`, or `~/.local/state` (in that order). It logs decision metadata, not typed text, selected values, uploaded paths, or scripts. To revoke access, revoke the bot's access or sign-in at the service first, then remove the config entry, apply the config again, and delete that profile's directory.
 
@@ -504,7 +490,7 @@ On Windows, use `& "$env:USERPROFILE\.local\bin\awb.cmd" status` from PowerShell
 | `~/.claude/agents/<tier>.md` | Generated Claude Code subagents, one per routable Worker tier when `orchestrate-harnesses` is installed; each blocks `AskUserQuestion`, and optional `worker_window` sets a minimum-only compaction target for these subagents |
 | `~/.claude/settings.json` → `autoCompactWindow`, `modelSettings.<model>.autoCompactWindow`, and optional `env.CLAUDE_CODE_MAX_CONTEXT_TOKENS` | Shared and per-model compaction windows and optional gateway context size |
 | `~/.codex/config.toml` → `model_auto_compact_token_limit` and optional `model_context_window` | Shared Codex compaction limit and optional context size |
-| `~/.claude/settings.json` → `hooks.PreToolUse` | Owned hooks for L3 approval (Opus by default), GitHub polling and sleep-loop policy, Manager work limits, and protection of local `main`/`master` branches when `orchestrate-harnesses` is installed |
+| `~/.claude/settings.json` → `hooks.PreToolUse` | Owned hook for protected actions and policy advisories when `orchestrate-harnesses` is installed |
 | `~/.codex/hooks.json` | Owned Codex policy hooks when `orchestrate-harnesses` is installed and `~/.codex` exists |
 | `[hooks.state]` in `~/.codex/config.toml` | Hook trust entries recorded after approval through `awb trust` or `/hooks` in Codex |
 | `~/.local/state/agent-workbench/` | Ownership, hashes, exclusive lock, private backups |
@@ -567,9 +553,9 @@ Run `awb triage report` for today's UTC counts and a ranking of senders by drop 
 
 Each host needs an owner-controlled `~/.config/agent-workbench` directory with mode `0700` and a regular `share.json` with mode `0600`. Both must belong to the CLI user. Place the file directly in the directory and keep both free of symlinks. Set the four JSON strings `endpoint` (the account's HTTPS R2 S3 origin, without a path), `bucket` (a private R2 bucket), `accessKeyId`, and `secretAccessKey`. Use credentials scoped to the bucket and keep the file out of source control. SigV4 uses region `auto` and service `s3`.
 
-In a shell covered by the Workbench hook, Managers can upload a readable regular file directly from its original location. The hook blocks uploads of the local share credential file. A Manager's first default download creates the share directory with mode `0700` if needed and saves the file as `~/.local/share/agent-workbench/share/<id>` from any working directory. Keep the share directory and its subdirectories under your control and free of symlinks.
+Use a readable regular file as an upload source. The transfer refuses recognized credential files. A default download creates the share directory with mode `0700` if needed and saves the file as `~/.local/share/agent-workbench/share/<id>`. Keep the share directory and its subdirectories under your control.
 
-Workers with write access use the existing share directory to stage uploads and run default downloads from within it. For either role, `--out` requires an unoccupied path within that directory and an existing parent.
+Prefer staging for transfers. With `--out`, choose an unoccupied path in an existing, non-protected parent directory. The transfer CLI validates the destination.
 
 Run each transfer as a standalone `awb share put|get` or `agent-workbench share put|get` command, with the bare program name and with any options after the operation. Spell out absolute paths or use literal paths relative to the shell working directory.
 
@@ -579,7 +565,6 @@ awb share get '<id>'
 ```
 
 Aliases and variables can hide the launcher from this check. The Codex read-only sandbox and Claude read-only profiles enforce their own access rules.
-The hook errs on the side of denial. An ordinary command such as `ls awb share put` can be denied when its arguments look like a transfer.
 
 Put uploads up to 50,000,000 bytes and prints one JSON object with `id`, `url`, `sha256`, and `size`. Passing the URL as a command argument makes it visible in command activity. Prefer the opaque ID when both hosts are configured for the same bucket.
 The printed presigned URL is a bearer link valid for 15 minutes. Share it only with the intended recipient through T3 or agent messages and keep it out of public issues and PRs.

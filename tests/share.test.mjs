@@ -49,6 +49,27 @@ test("GET presign matches the published Amazon S3 SigV4 example", () => {
     "X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404");
 });
 
+test("the transfer boundary refuses credential uploads and protected destinations", posix, async (t) => {
+  const f = fixture(t);
+  const alias = path.join(f.home, "upload.bin");
+  fs.linkSync(f.config, alias);
+  for (const source of [f.config, alias]) {
+    assert.equal(await f.run(["put", source]), 1);
+    assert.match(f.error(), /credential file/);
+  }
+  const trusted = path.join(f.home, ".local", "state", "agent-workbench");
+  fs.mkdirSync(trusted, { recursive: true });
+  const link = path.join(f.home, "transfer");
+  fs.symlinkSync(trusted, link);
+  for (const directory of [trusted, link]) {
+    const destination = path.join(directory, "workers.json");
+    assert.equal(await f.run(["get", id, "--out", destination], async () =>
+      new Response(payload, { headers: { [metadata]: hash(payload) } })), 1);
+    assert.match(f.error(), /trusted configuration or state/);
+    assert.equal(fs.existsSync(destination), false);
+  }
+});
+
 function verifySignature(canonical, signature) {
   const scope = "20261203/auto/s3/aws4_request";
   const key = scope.split("/").reduce((key, value) => createHmac("sha256", key).update(value).digest(),
