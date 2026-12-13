@@ -288,7 +288,7 @@ Bot opens require `reuseExistingTab: false`, no `tabId`, and no `target`. Open a
 
 The hook records allowed bot opens and subsequent preview decisions in `agent-workbench/browser-audit.jsonl` under `AGENT_WORKBENCH_STATE_HOME`, `XDG_STATE_HOME`, or `~/.local/state` (in that order). It logs decision metadata, not typed text, selected values, uploaded paths, or scripts. To revoke access, revoke the bot's access or sign-in at the service first, then remove the config entry, apply the config again, and delete that profile's directory.
 
-Limits: This gate is a cooperative guardrail for agents that follow these rules, not a sandbox. `Browser task:` grants trust to prompt text in the same way as `Manager work approval:`, so a peer message containing those lines can grant access. A process running as the same user can rewrite the hook's state file. The Antigravity hook matches T3 browser tools only under `mcp_t3-code_`; other browser paths are not covered. The real limit is the bot account's own rights; keep them minimal and revoke access at the service.
+The hook checks the current native turn and the profile grant. Prompts marked as forwarded from T3 agents or tools cannot grant browser access. Native account permissions remain the boundary for browser paths outside hook coverage and for other processes running as the same OS user.
 
 ### Neutral profile for provider switching
 

@@ -1789,7 +1789,8 @@ async function readOnlyWorker(workers, event, agy, agyManager, workerThread) {
 
 function resetManagerTurn(previous, prompt, turn, worker = previous.worker || /^Role: Worker\r?$/m.test(prompt)) {
   const approved = /^Manager work approval: \S/m.test(prompt);
-  const browser = approved && !worker ? browserGrants(prompt) : [];
+  const forwarded = /^\s*\[T3 Code: (?:the agent in T3 thread |this message came through T3 Code's tools)/.test(prompt);
+  const browser = approved && !worker && !forwarded ? browserGrants(prompt) : [];
   return {
     worker, count: 0, approved, turn,
     ...(browser.length ? { browser, grantPrompt: crypto.createHash("sha256").update(prompt).digest("hex") } : {}),
@@ -2727,6 +2728,8 @@ async function main() {
     const defaultPosix = !windows && !nativeWindowsShell && defaultShell;
     const conflictingCommands = codex && tool === "exec_command" && shellInput.command != null &&
       shellInput.cmd != null && shellInput.command !== shellInput.cmd;
+    const commands = shellTool
+      ? [shellCommand, ...(conflictingCommands && typeof shellInput.cmd === "string" ? [shellInput.cmd] : [])] : [];
     const githubDefaultShell = defaultShell && !conflictingCommands;
     const literalHelp = shellTool && githubDefaultShell &&
       (CHECKPOINT_ADD_HELP.test(shellCommand) || SHARE_TRANSFER_HELP.test(shellCommand));
@@ -2751,24 +2754,28 @@ async function main() {
     }
     const suppliedCwd = shellInput.workdir ?? shellInput.Cwd ?? event.cwd;
     const callCwd = typeof suppliedCwd === "string" ? suppliedCwd : process.cwd();
-    const shareTransfer = shellTool && !literalHelp && mentionsShareTransfer(shellCommand, nativeWindowsShell);
-    const share = shareTransfer && standaloneShare(shellCommand);
-    if (shareTransfer) {
-      if (!share) observe(RULE.managerSharePath, "default", SHARE_COMMAND_REASON);
+    const shareCommands = literalHelp ? [] : commands.filter((value) => mentionsShareTransfer(value, nativeWindowsShell));
+    if (shareCommands.length) {
       protectedEvaluation = RULE.shareSafety;
       if (await readOnlyWorker(workers, event, agy, agyManager, workerThread)) {
         emitPreToolUse("deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker);
         return;
       }
-      const [denial, shareRule] = share && !windows ? sharePathOutcome(share, callCwd, workers, observe) : [];
-      if (denial) {
-        emitPreToolUse("deny", denial, shareRule);
-        return;
+      for (const value of shareCommands) {
+        const share = standaloneShare(value);
+        if (!share) observe(RULE.managerSharePath, "default", SHARE_COMMAND_REASON);
+        else if (!windows) {
+          const [denial, shareRule] = sharePathOutcome(share, callCwd, workers, observe);
+          if (denial) {
+            emitPreToolUse("deny", denial, shareRule);
+            return;
+          }
+        }
       }
       protectedEvaluation = undefined;
     }
-    const oneShot = shellTool && ONE_SHOT_CALL.exec(shellCommand);
-    if (oneShot || (shellTool && mentionsOneShotCall(shellCommand))) {
+    const oneShot = !conflictingCommands && shellTool && ONE_SHOT_CALL.exec(shellCommand);
+    if (oneShot || commands.some(mentionsOneShotCall)) {
       try {
         if (oneShot && event.agent_id == null && event.agent_type == null &&
             shellInput.run_in_background !== true && shellInput.Blocking !== false) {
@@ -2810,7 +2817,7 @@ async function main() {
           isOneShotGithubRead(shellCommand, nativeWindowsShell, githubDefaultShell))
       : mutatingBash(shellCommand, false, githubDefaultShell));
     const assignedReadOnly = () => readOnlyWorker(workers, event, agy, agyManager, workerThread);
-    if ((isEdit || agyStateWrite || isPatch || shellWrite || (codexCall && !cleanCodexReview)) &&
+    if ((isEdit || agyStateWrite || isPatch || shellWrite || conflictingCommands || (codexCall && !cleanCodexReview)) &&
         await assignedReadOnly()) {
       emitPreToolUse("deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker);
       return;
@@ -2823,8 +2830,7 @@ async function main() {
         ? patchPaths(typeof args === "string" ? args : shellInput.command)?.some((file) => matches(file, callCwd))
         : isEdit ? [shellInput.file_path, shellInput.notebook_path, shellInput.TargetFile, shellInput.Path, shellInput.path]
           .some((file) => matches(file, callCwd, true))
-          : shellTool && [shellCommand, ...(conflictingCommands ? [shellInput.cmd] : [])]
-            .some((value) => typeof value === "string" && shellWritesProtectedPath(value, callCwd, matches, nativeWindowsShell, true));
+          : commands.some((value) => shellWritesProtectedPath(value, callCwd, matches, nativeWindowsShell, true));
     };
     if (writesProtectedPath("exceptions")) {
       emitPreToolUse("deny", EXCEPTION_WRITE_REASON, RULE.exceptionState);
@@ -2838,20 +2844,17 @@ async function main() {
       emitPreToolUse("deny", "Agent tools cannot change installed credentials, grants, or trusted harness configuration.", RULE.protectedConfig);
       return;
     }
-    if (shellTool) {
-      for (const value of [shellCommand, ...(conflictingCommands ? [shellInput.cmd] : [])]) {
-        if (typeof value !== "string") continue;
-        [reason, rule] = classifyBash(value, shellEvent, nativeWindowsShell, observe);
-        if (reason) {
-          emitPreToolUse("deny", reason, rule);
-          return;
-        }
-        const call = value === shellCommand ? codexCall : readCodexExecCommand(value, nativeWindowsShell);
-        [decision, reason, rule] = codexExecDispatch(call, workers, shellEvent, observe);
-        if (decision) {
-          emitPreToolUse(decision, reason, rule);
-          return;
-        }
+    for (const value of commands) {
+      [reason, rule] = classifyBash(value, shellEvent, nativeWindowsShell, observe);
+      if (reason) {
+        emitPreToolUse("deny", reason, rule);
+        return;
+      }
+      const call = value === shellCommand ? codexCall : readCodexExecCommand(value, nativeWindowsShell);
+      [decision, reason, rule] = codexExecDispatch(call, workers, shellEvent, observe);
+      if (decision) {
+        emitPreToolUse(decision, reason, rule);
+        return;
       }
     }
     const normalizedTool = typeof tool === "string" ? tool.replaceAll("-", "_") : tool;
@@ -2885,8 +2888,7 @@ async function main() {
     const isCreateThreads = canonicalTool === "mcp__t3_code__create_threads";
     const isPrWatch = canonicalTool === "watch_pull_request" || canonicalTool === "mcp__t3_code__watch_pull_request";
     const isLocalWakeup = tool === "CronCreate" || (tool === "Skill" && isDict(args) && args.skill === "loop");
-    const isLocalAutomation = isLocalWakeup ||
-      (shellTool && !managerGoalCommand && isAutomationShellCommand(shellCommand));
+    const isLocalAutomation = isLocalWakeup || commands.some(isAutomationShellCommand);
     const localAutomationWorker = isLocalAutomation && !workerContext &&
       (agyThread ?? await t3Thread(process.env.T3CODE_THREAD_ID?.trim()))?.relationship === "subagent";
     const configureModelSelection = isThreadConfigure && isDict(args) && Object.hasOwn(args, "modelSelection");
@@ -2932,7 +2934,7 @@ async function main() {
       const automationThread = codex ? codexThread?.threadId : agy ? agyThread?.threadId : thread;
       observe(!automationThread ? RULE.unknownAutomation :
         workerContext || localAutomationWorker ? RULE.workerPersistentAutomation : RULE.scheduleAuthority, "monitored");
-      if (shellTool && startsUnregisteredHostJob(shellCommand, nativeWindowsShell) &&
+      if (commands.some((value) => startsUnregisteredHostJob(value, nativeWindowsShell)) &&
           readBaseConfig(workers).policy?.one_shot_jobs?.some(({ host }) => host === os.hostname().split(".")[0])) {
         [decision, reason, rule] = ["deny", "Use the registered one-shot runner so this host can apply resource limits.", RULE.hostJobAdmission];
       }
@@ -3021,7 +3023,7 @@ async function main() {
           ((isEdit || agyStateWrite) && !isMemoryEdit(agy ? inputObject(args).TargetFile :
             inputObject(args).file_path ?? inputObject(args).notebook_path, callCwd))) observe(RULE.managerEdit, "default");
       if (isShell && shellWrite && !managerGoalCommand && !managerGithubRead && !managerOstromBookkeepingCommand &&
-          !managerCheckpointCommand && !managerEscalationCommand && !share && !SHARE_HELP.test(shellCommand) &&
+          !managerCheckpointCommand && !managerEscalationCommand && !shareCommands.length && !SHARE_HELP.test(shellCommand) &&
           (host !== "claude" || nativeWindowsShell || mutatingBash(shellCommand, true, githubDefaultShell))) {
         observe(RULE.managerShellWrite, "default");
       }
