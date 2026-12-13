@@ -210,7 +210,15 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
 async function hookUpgrade(tmp, env, release64, release65) {
   const combined = "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$";
   const direct = "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$";
-  const deferred = "^mcp__t3_code__tool_call$";
+  const observation = "mcp__t3_code__t3_thread_(list|read)";
+  const directObservation = "^mcp__t3_code_direct__t3_thread_(list|read)$";
+  const addedMatchers = [
+    "^mcp__t3_code__tool_call$",
+    "^mcp__t3_code_direct__tool_call$",
+    observation,
+    directObservation,
+    "^(?:mcp__t3_code(?:_direct)?__)?request_secret$",
+  ];
   for (const key of ["AGENT_WORKBENCH_STATE_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "T3CODE_HOME", "T3CODE_THREAD_ID"]) {
     delete env[key];
   }
@@ -252,7 +260,9 @@ async function hookUpgrade(tmp, env, release64, release65) {
     const installed = readJson(codexHooks);
     const list = installed.hooks.PreToolUse;
     assert.deepEqual(list[0], foreign);
-    const deferredHook = { matcher: deferred, hooks: list[1].hooks };
+    const addedHooks = addedMatchers.filter((matcher) =>
+      !list.some((entry) => entry.matcher === matcher) && (matcher !== directObservation || scenario !== "stock"))
+      .map((matcher) => ({ matcher, hooks: list[1].hooks }));
     let toAppend;
     if (scenario === "append-only") {
       // A locally absent registration must be appended after both existing and foreign entries.
@@ -260,7 +270,7 @@ async function hookUpgrade(tmp, env, release64, release65) {
       assert.equal(toAppend.matcher, "Agent|spawn_agent");
     } else {
       assert.ok(list.some(({ matcher }) => matcher === combined));
-      assert.ok(list.some(({ matcher }) => matcher === "mcp__t3_code__t3_thread_(list|read)"));
+      assert.ok(list.some(({ matcher }) => matcher === observation));
     }
     const tables = Object.entries(installed.hooks).flatMap(([event, entries]) =>
       entries.map(({ matcher, hooks: [handler] }, index) => {
@@ -293,7 +303,7 @@ async function hookUpgrade(tmp, env, release64, release65) {
     if (scenario === "append-only") {
       const configBefore = fs.readFileSync(codexSettings);
       assert.doesNotMatch(awb(".", "install"), /Open \/hooks in Codex to review awb's hook registrations/);
-      list.push(toAppend, deferredHook);
+      list.push(toAppend, ...addedHooks);
       assert.deepEqual(readJson(codexHooks), installed);
       assert.deepEqual(fs.readFileSync(codexSettings), configBefore);
 
@@ -332,10 +342,11 @@ async function hookUpgrade(tmp, env, release64, release65) {
       if (scenario === "stock") {
         const priorTrust = fs.readFileSync(codexSettings);
         assertNativeReview(awb(".", "setup", "--skills-cmd", skillsCmd));
-        list.push(deferredHook);
+        const firstAddedIndex = list.length;
+        list.push(...addedHooks);
         assert.deepEqual(readJson(codexHooks), installed);
         assert.deepEqual(fs.readFileSync(codexSettings), priorTrust,
-          "Appending the new matcher must not write or change any native trust tables");
+          "Appending new matchers must not write or change any native trust tables");
 
         const modifiedTrust = tables[combinedIndex].replace(/trusted_hash = "[^"]+"/, 'trusted_hash = "sha256:changed"');
         const modified = Buffer.concat([priorTrust, Buffer.from(modifiedTrust)]);
@@ -344,11 +355,13 @@ async function hookUpgrade(tmp, env, release64, release65) {
         assert.deepEqual(fs.readFileSync(codexSettings), modified);
         assert.deepEqual(readJson(codexHooks), installed);
 
-        const deferredKey = codexHookKey(codexHooks, "PreToolUse", list.length - 1);
-        const deferredHash = codexHookHash("PreToolUse", deferred, deferredHook.hooks[0]);
-        const deferredTrust = `\n[hooks.state.${JSON.stringify(deferredKey)}]\ntrusted_hash = ${JSON.stringify(deferredHash)}\n`;
-        // Simulate native /hooks approval of both pending registrations.
-        const approved = tables[combinedIndex] + deferredTrust;
+        const addedTrust = addedHooks.map(({ matcher, hooks: [handler] }, index) => {
+          const key = codexHookKey(codexHooks, "PreToolUse", firstAddedIndex + index);
+          const hash = codexHookHash("PreToolUse", matcher, handler);
+          return `\n[hooks.state.${JSON.stringify(key)}]\ntrusted_hash = ${JSON.stringify(hash)}\n`;
+        }).join("");
+        // Simulate native /hooks approval of the pending registrations.
+        const approved = tables[combinedIndex] + addedTrust;
         fs.writeFileSync(codexSettings, Buffer.concat([priorTrust, Buffer.from(approved)]));
         retainedTrust += approved;
         const trusted = files();
@@ -363,7 +376,7 @@ async function hookUpgrade(tmp, env, release64, release65) {
         const appended = { matcher: direct, hooks: original.hooks };
         const output = awb(".", "install");
         const updated = readJson(codexHooks);
-        assert.deepEqual(updated.hooks.PreToolUse, [...list, appended, deferredHook]);
+        assert.deepEqual(updated.hooks.PreToolUse, [...list, appended, ...addedHooks]);
         assert.deepEqual(fs.readFileSync(codexSettings), configBeforeAppend,
           "Appending replacement and new matchers must not write native trust tables");
         assert.doesNotMatch(output, /Open \/hooks in Codex to review awb's hook registrations/);
