@@ -70,6 +70,40 @@ test("the transfer boundary refuses credential uploads and protected destination
   }
 });
 
+test("share refuses a symlinked SSH tree and workspace hook destinations", posix, async (t) => {
+  const f = fixture(t);
+  const ssh = path.join(f.home, ".ssh");
+  const credentialRoot = path.join(f.home, "credentials");
+  fs.mkdirSync(credentialRoot);
+  fs.symlinkSync(credentialRoot, ssh);
+  fs.writeFileSync(path.join(credentialRoot, "key"), payload);
+  for (const directory of [ssh, credentialRoot]) {
+    assert.equal(await f.run(["put", path.join(directory, "key")]), 1);
+    assert.match(f.error(), /credential file/);
+  }
+
+  const workspace = path.join(f.home, "workspace");
+  const hookDirectory = path.join(f.home, "workspace-hooks");
+  fs.mkdirSync(hookDirectory);
+  fs.mkdirSync(path.join(workspace, ".claude", "agents"), { recursive: true });
+  fs.symlinkSync(hookDirectory, path.join(workspace, ".agents"));
+  const cwd = process.cwd();
+  process.chdir(workspace);
+  try {
+    const fetch = () => new Response(payload, { headers: { [metadata]: hash(payload) } });
+    for (const destination of [".agents/hooks.json", path.join(hookDirectory, "hooks.json"),
+      ".claude/settings.json", ".claude/settings.local.json", ".claude/agents/new.md", path.join(credentialRoot, "new")]) {
+      assert.equal(await f.run(["get", id, "--out", destination], fetch), 1, destination);
+      assert.match(f.error(), /trusted configuration or state/);
+      assert.equal(fs.existsSync(destination), false);
+    }
+    assert.equal(await f.run(["get", id, "--out", ".agents/notes.md"], fetch), 0, f.error());
+    assert.deepEqual(fs.readFileSync(path.join(hookDirectory, "notes.md")), payload);
+  } finally {
+    process.chdir(cwd);
+  }
+});
+
 function verifySignature(canonical, signature) {
   const scope = "20261203/auto/s3/aws4_request";
   const key = scope.split("/").reduce((key, value) => createHmac("sha256", key).update(value).digest(),

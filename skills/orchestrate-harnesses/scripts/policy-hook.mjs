@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { denialLane, denialModel } from "./denial-metadata.mjs";
-import { protectedPolicyPaths } from "./protected-paths.mjs";
+import { expandHome, protectedPolicyPaths } from "./protected-paths.mjs";
 import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
 
@@ -722,22 +722,29 @@ function shellCommands(command, nativeWindows = false) {
   return commands;
 }
 
-// Return git argv, honoring `git -C <directory> ...`.
+// Global Git path options are relative to the directory selected by -C.
 function gitCommand(words) {
-  if (executableName(words[0]) !== "git") return [null, null];
+  if (executableName(words[0]) !== "git") return [];
   let index = 1;
   let directory = null;
+  let gitDir;
   while (index < words.length) {
     const flag = words[index];
-    if (flag === "-C" && words[index + 1]) {
-      const next = words[index + 1];
-      directory = directory && !path.isAbsolute(next) ? `${directory}${path.sep}${next}` : next;
+    if (flag === "-C" && index + 1 < words.length) {
+      const next = expandHome(words[index + 1]);
+      if (next) directory = directory && !path.isAbsolute(next) ? `${directory}${path.sep}${next}` : next;
       index += 2;
-    } else if (["-c", "--git-dir", "--work-tree", "--config-env", "--namespace"].includes(flag)) index += 2;
+    } else if (flag === "--git-dir") {
+      gitDir = words[index + 1];
+      index += 2;
+    } else if (flag.startsWith("--git-dir=")) {
+      gitDir = flag.slice("--git-dir=".length);
+      index++;
+    } else if (["-c", "--work-tree", "--config-env", "--namespace"].includes(flag)) index += 2;
     else if (flag.startsWith("--") || flag === "-p" || flag === "-P") index++;
     else break;
   }
-  return [words.slice(index), directory];
+  return [words.slice(index), directory, gitDir];
 }
 
 function resolveGitContext(event, gitCwd) {
@@ -747,40 +754,43 @@ function resolveGitContext(event, gitCwd) {
   return resolvePath(directory);
 }
 
-function branchFromHead(directory) {
-  let resolved;
+function readGitHead(gitDir) {
+  const head = `${gitDir}${path.sep}HEAD`;
+  if (!fs.statSync(head, { throwIfNoEntry: false })?.isFile()) return null;
+  const contents = fs.readFileSync(head, "utf8").trim();
+  if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(contents)) return "";
+  return /^ref: (refs\/heads\/.+)$/.exec(contents)?.[1] ?? null;
+}
+
+function branchFromHead(directory, gitDir) {
   try {
     // The JS realpath implementation normalizes `..` before following symlinks.
-    resolved = fs.realpathSync.native(directory);
+    const resolved = fs.realpathSync.native(directory);
+    if (!fs.statSync(resolved, { throwIfNoEntry: false })?.isDirectory()) return null;
+    if (gitDir !== undefined) return readGitHead(path.isAbsolute(gitDir) ? gitDir : `${resolved}${path.sep}${gitDir}`);
+    for (let candidate = resolved;; candidate = path.dirname(candidate)) {
+      const dotGit = path.join(candidate, ".git");
+      const entry = fs.statSync(dotGit, { throwIfNoEntry: false });
+      if (entry?.isDirectory()) return readGitHead(dotGit);
+      if (entry?.isFile()) {
+        const target = /^gitdir: (.+)$/.exec(fs.readFileSync(dotGit, "utf8").trim())?.[1];
+        return target ? readGitHead(path.isAbsolute(target) ? target : `${candidate}${path.sep}${target}`) : null;
+      }
+      if (entry || candidate === path.dirname(candidate)) return null;
+    }
   } catch {
     return null;
   }
-  if (!fs.statSync(resolved, { throwIfNoEntry: false })?.isDirectory()) return null;
-  for (let candidate = resolved;; candidate = path.dirname(candidate)) {
-    const dotGit = path.join(candidate, ".git");
-    const entry = fs.statSync(dotGit, { throwIfNoEntry: false });
-    if (entry) {
-      let gitDirectory = dotGit;
-      if (!entry.isDirectory()) {
-        if (!entry.isFile()) return null;
-        const target = /^gitdir: (.+)$/.exec(fs.readFileSync(dotGit, "utf8").trim());
-        if (!target) return null;
-        gitDirectory = path.resolve(candidate, target[1]);
-      }
-      const head = path.join(gitDirectory, "HEAD");
-      if (!fs.statSync(head, { throwIfNoEntry: false })?.isFile()) return null;
-      return /^ref: refs\/heads\/(.+)$/.exec(fs.readFileSync(head, "utf8").trim())?.[1] ?? null;
-    }
-    if (candidate === path.dirname(candidate)) return null;
-  }
 }
 
-function currentBranch(directory) {
-  const result = spawnSync("git", ["-C", directory, "symbolic-ref", "--quiet", "--short", "HEAD"],
+function currentBranch(directory, gitDir) {
+  const options = gitDir === undefined ? [] : [`--git-dir=${gitDir}`];
+  const result = spawnSync("git", ["-C", directory, ...options, "symbolic-ref", "--quiet", "HEAD"],
     { encoding: "utf8", timeout: 2000, shell: false });
-  if (result.error?.code === "ENOENT") return branchFromHead(directory);
-  if (result.error || result.status !== 0) return null;
-  return result.stdout.trim();
+  if (result.error?.code === "ENOENT") return branchFromHead(directory, gitDir ?? process.env.GIT_DIR);
+  if (result.error) return null;
+  if (result.status === 1) return ""; // A detached HEAD has no branch to protect.
+  return result.status === 0 && result.stdout.startsWith("refs/heads/") ? result.stdout.trim() : null;
 }
 
 const GIT_PUSH_OPTIONS_WITH_VALUE = new Set(["--repo", "--receive-pack", "--exec", "--push-option", "-o"]);
@@ -791,18 +801,21 @@ function protectedBranchGit(command, event, nativeWindows, observe) {
   for (const words of shellCommands(command, nativeWindows)) {
     const afterCd = afterCdPrefix(words);
     const statement = commandWords(afterCd);
-    const here = afterCd === words ? cwd : path.resolve(cwd, words[1]);
+    const here = afterCd === words ? cwd : path.resolve(cwd, expandHome(words[1]));
     const [program, dir] = statement;
-    if (program === "cd" && dir) cwd = path.resolve(here, dir);
+    if (program === "cd" && dir) cwd = path.resolve(here, expandHome(dir));
     const body = literalShellBody(statement);
     if (body) {
       const violation = protectedBranchGit(body, { ...event, cwd: here }, false, observe);
       if (violation) return violation;
     }
-    const [argv, gitCwd] = gitCommand(statement);
+    const [argv, gitCwd, explicitGitDir] = gitCommand(statement);
     if (!argv?.length) continue;
     const [operation, ...args] = argv;
     const directory = resolveGitContext({ ...event, cwd: here }, gitCwd);
+    const gitDirAssignment = afterCd.slice(0, afterCd.length - statement.length).findLast((arg) => arg.startsWith("GIT_DIR="));
+    const gitDir = explicitGitDir ?? gitDirAssignment?.slice("GIT_DIR=".length);
+    const branch = () => currentBranch(directory, gitDir === undefined ? undefined : expandHome(gitDir));
     if (operation === "push") {
       const operands = [];
       let repoOption = false;
@@ -823,13 +836,24 @@ function protectedBranchGit(command, event, nativeWindows, observe) {
       if (refs.some((ref) => ref.startsWith("+"))) {
         return ["Remote history rewrites require the repository's authorization path.", RULE.forcePush];
       }
-      if (refs.some((ref) => ref === ":" || ref.includes("*") || ref.split(":").some(protectedRef)) ||
-          ((!refs.length || refs.some((ref) => ref === "HEAD" || ref === "@")) && protectedRef(currentBranch(directory)))) {
+      const destinations = refs.map((ref) => {
+        const [source, destination] = ref.split(":", 2);
+        return destination || source;
+      });
+      if (refs.includes(":") || refs.some((ref) => /:(?:HEAD|@)$/.test(ref)) ||
+          destinations.some((ref) => protectedRef(ref) || /[$`*?\[]/.test(ref))) {
         return [PROTECTED_PUSH_REASON, RULE.protectedPush];
+      }
+      if (!refs.length || destinations.some((ref) => ref === "HEAD" || ref === "@")) {
+        const current = branch();
+        if (current === null || protectedRef(current)) return [PROTECTED_PUSH_REASON, RULE.protectedPush];
       }
       continue;
     }
-    if ((operation === "reset" && (args.includes("--hard") || protectedRef(currentBranch(directory)))) ||
+    const separator = args.indexOf("--");
+    const resetsBranch = operation === "reset" && (separator === -1 || separator === args.length - 1);
+    const resetBranch = resetsBranch && !args.includes("--hard") ? branch() : undefined;
+    if ((resetsBranch && (args.includes("--hard") || resetBranch === null || protectedRef(resetBranch))) ||
         (["checkout", "switch"].includes(operation) && args.some((arg, index) =>
           ["-B", "-C", "--force-create"].includes(arg) && protectedRef(args[index + 1]))) ||
         (operation === "worktree" && args[0] === "add" && args.some((arg, index) =>
@@ -840,7 +864,7 @@ function protectedBranchGit(command, event, nativeWindows, observe) {
     const worktree = operation === "worktree" && args[0] === "add" && !args.includes("-b");
     const writingLocal = ["commit", "merge", "rebase", "cherry-pick", "revert", "am"].includes(operation);
     if ((switching && protectedRef(args.at(-1))) || (worktree && protectedRef(args.at(-1))) ||
-        (writingLocal && protectedRef(currentBranch(directory)))) {
+        (writingLocal && protectedRef(branch()))) {
       observe(RULE.protectedBranch, "default", PROTECTED_BRANCH_REASON);
     }
   }
@@ -1921,11 +1945,6 @@ function hasOutputRedirect(tokens, allowMemoryRedirect) {
       ? path.join(os.homedir(), output.slice(2)) : output;
     return !path.isAbsolute(file) || !isMemoryEdit(file, process.cwd()) || !isMemoryEdit(resolvePath(file), process.cwd());
   });
-}
-
-function expandHome(file) {
-  const prefix = windows ? /^(?:~|\$HOME|\$\{HOME\})(?=[\\/]|$)/i : /^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/;
-  return file.replace(prefix, () => os.homedir());
 }
 
 function registeredPath(file, cwd) {
