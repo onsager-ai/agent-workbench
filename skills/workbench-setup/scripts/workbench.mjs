@@ -37,6 +37,7 @@ if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
 }
 const { isAlias, isMap, isScalar, isSeq, LineCounter, parseDocument, visit } = await import("../vendor/yaml/index.js");
 const { parse: parseToml } = await import("../vendor/smol-toml/index.js");
+const parseCodexToml = (text, onStatement) => parseToml(text, { integersAsBigInt: true, onStatement });
 
 export const VERSION = "1";
 // Agent Workbench release; tests keep it equal to package.json.
@@ -137,7 +138,7 @@ export { Conflict, shellSplit };
 
 const powershellQuote = (word) => "'" + word.replaceAll("'", "''") + "'";
 
-const CONTEXT_INTEGER_KEYS = ["max_tokens", "gateway_window", "codex_window", "manager_window", "worker_window"];
+const CONTEXT_INTEGER_KEYS = ["max_tokens", "gateway_window", "codex_window", "codex_compact_tokens", "manager_window", "worker_window"];
 const INTEGER_KEYS = new Set(["version", "timeout_s", "max_auto_rework", "everyMs", "cpu_quota_percent", ...CONTEXT_INTEGER_KEYS]);
 
 class WorkerYamlIntegerError extends Error {}
@@ -1452,10 +1453,6 @@ function utf8(data) {
   return new TextDecoder("utf-8", { fatal: true }).decode(data);
 }
 
-function splitTextLines(text) {
-  return text.match(/[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]*(?:\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029])|[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]+/g) ?? [];
-}
-
 function strictBase64(text) {
   const decoded = Buffer.from(text, "base64");
   if (decoded.toString("base64") !== text) throw new TypeError("invalid base64");
@@ -1892,8 +1889,10 @@ export class Setup {
   contextValues(bundle = this.workersBundle()) {
     if (bundle === null) return null;
     const context = bundle.base.policy.context;
-    const target = context.max_tokens;
-    const values = { claude: { autoCompactWindow: target }, codex: { model_auto_compact_token_limit: target } };
+    const values = {
+      claude: { autoCompactWindow: context.max_tokens },
+      codex: { model_auto_compact_token_limit: context.codex_compact_tokens ?? context.max_tokens },
+    };
     if (context.manager_window != null) {
       for (const model of context.manager_models) {
         values.claude[`${MODEL_SETTINGS_PREFIX}${model}${AUTO_COMPACT_SUFFIX}`] = context.manager_window;
@@ -1936,13 +1935,13 @@ export class Setup {
         }
         return [data, current];
       }
-      return [data, parseToml(utf8(data))];
+      return [data, parseCodexToml(utf8(data))];
     } catch {
       throw new Conflict(`invalid ${kind} configuration: ${file}; correct the configuration, then rerun the command`);
     }
   }
 
-  nativeEdit(kind, data, changes) {
+  nativeEdit(kind, data, changes, codexTrust) {
     if (!Object.keys(changes).length) return data;
     if (kind === "claude") {
       const parsed = data.length ? JSON.parse(data.toString("utf8")) : {};
@@ -1955,41 +1954,68 @@ export class Setup {
       }
       return Buffer.from(dumps(parsed, { indent: 2, ascii: false }) + "\n");
     }
-    const lines = splitTextLines(data.toString("utf8"));
-    let firstTable = lines.findIndex((line) => /^\s*\[/.test(line));
-    if (firstTable === -1) firstTable = lines.length;
-    const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    for (const [key, value] of Object.entries(changes)) {
-      const pattern = new RegExp("^([ \\t]*(?:" + escape(key) + "|\"" + escape(key) + "\"|'" + escape(key) +
-        "')[ \\t]*=[ \\t]*)([^#\\r\\n]*?)([ \\t]*(?:#[^\\r\\n]*)?)(\\r?\\n)?$");
-      let found = -1;
-      let match = null;
-      for (let i = 0; i < firstTable && found === -1; i++) {
-        match = pattern.exec(lines[i]);
-        if (match) found = i;
-      }
-      if (found !== -1) {
-        if (value === null) {
-          const comment = match[3].trimStart();
-          lines[found] = comment ? comment + (match[4] ?? "") : "";
-        } else {
-          lines[found] = match[1] + String(value) + match[3] + (match[4] ?? "");
+    const text = data.toString("utf8");
+    const contentStart = text.startsWith("\uFEFF") ? 1 : 0;
+    const lineStart = (offset) => Math.max(contentStart, text.lastIndexOf("\n", offset - 1) + 1);
+    const assignments = new Map();
+    let firstTable;
+    const expected = parseCodexToml(text, ({ key, start, valueStart, valueEnd }) => {
+      if (firstTable !== undefined) return;
+      if (valueStart === undefined) firstTable = lineStart(start);
+      else if (key.length === 1 && has(changes, key[0])) assignments.set(key[0], { start, valueStart, valueEnd });
+    });
+    // Trust can own the separator before the first table, including the newline
+    // that terminates a previously unterminated root setting.
+    let tableBoundary = firstTable ?? text.length;
+    if (firstTable !== undefined) {
+      for (const { text: chunk } of codexTrust) {
+        const start = firstTable - (chunk.length - chunk.trimStart().length);
+        if (start >= contentStart && text.startsWith(chunk, start)) {
+          tableBoundary = start;
+          break;
         }
-      } else if (value !== null) {
-        const prefix = firstTable === 0 || lines[firstTable - 1].endsWith("\n") ? "" : "\n";
-        lines.splice(firstTable, 0, prefix + key + " = " + String(value) + "\n");
-        firstTable += 1;
-      } else {
-        throw new Conflict(`cannot safely edit ${kind} key: ${key}; edit the key manually, then rerun the command`);
       }
     }
-    const result = Buffer.from(lines.join(""), "utf8");
-    try {
-      parseToml(result.toString("utf8"));
-    } catch {
-      throw new Conflict("invalid Codex configuration after edit; restore config.toml and retry the command");
+    const conflict = () => new Conflict(`cannot safely edit Codex context settings: ${this.codexSettings}; check the root settings, then rerun the command`);
+    const edits = [];
+    const insertions = [];
+    for (const [key, value] of Object.entries(changes)) {
+      if (value !== null && !Number.isSafeInteger(value)) {
+        throw new Conflict(`invalid Codex setting: ${key} must be a safe integer; correct the configured value, then rerun awb install`);
+      }
+      const assignment = assignments.get(key);
+      if (!assignment) {
+        if (value === null || has(expected, key)) throw conflict();
+        insertions.push(`${key} = ${value}`);
+      } else if (value === null) {
+        const { start, valueEnd } = assignment;
+        const newline = text.indexOf("\n", valueEnd);
+        const end = newline === -1 ? text.length : Math.min(newline + 1, tableBoundary);
+        const comment = text.slice(valueEnd, end).indexOf("#");
+        // Keep a trailing comment on its own line, with the original indentation.
+        edits.push(comment === -1 ? { start: lineStart(start), end, replacement: "" }
+          : { start, end: valueEnd + comment, replacement: "" });
+      } else {
+        edits.push({ start: assignment.valueStart, end: assignment.valueEnd, replacement: String(value) });
+      }
+      if (value === null) delete expected[key];
+      else expected[key] = BigInt(value);
     }
-    return result;
+    if (insertions.length) {
+      const insertAt = tableBoundary;
+      const newline = /\r?\n/.exec(text)?.[0] ?? "\n";
+      const prefix = insertAt > contentStart && text[insertAt - 1] !== "\n" ? newline : "";
+      edits.push({ start: insertAt, end: insertAt, replacement: prefix + insertions.join(newline) + newline });
+    }
+    let result = text;
+    for (const { start, end, replacement } of edits.sort((a, b) => b.start - a.start)) {
+      result = result.slice(0, start) + replacement + result.slice(end);
+    }
+    // Check the full parsed document before publishing the write plan.
+    try {
+      if (isDeepStrictEqual(parseCodexToml(result), expected)) return Buffer.from(result, "utf8");
+    } catch {}
+    throw conflict();
   }
 
   nativePlans(state, desired, { uninstall = false, status = false, preserveCodex = false } = {}) {
@@ -1997,6 +2023,7 @@ export class Setup {
     const plans = new Map();
     const record = {};
     const report = {};
+    const adoptionNotes = [];
     for (const kind of ["claude", "codex"]) {
       if (kind === "codex" && preserveCodex) {
         if (has(owned, kind)) record[kind] = owned[kind];
@@ -2024,8 +2051,13 @@ export class Setup {
       for (const key of settingKeys) {
         const exists = has(current, key);
         const value = current[key];
+        const matches = (expected) => kind === "codex"
+          ? Number.isSafeInteger(expected) && value === BigInt(expected)
+          : value === expected;
         const expected = has(old, key) ? old[key] : wanted[key];
-        const conflict = exists && value !== expected;
+        const edited = exists && !matches(expected);
+        const adopt = edited && has(old, key) && has(wanted, key) && matches(wanted[key]);
+        const conflict = edited && !adopt;
         report[kind][key] = conflict ? "conflict" : exists ? "applied" : "missing";
         if (status) continue;
         if (conflict) {
@@ -2036,7 +2068,8 @@ export class Setup {
           // An identical user-set window already works and remains user-owned.
           if (kind === "claude" && claudeWindow(key) && exists && !has(old, key)) continue;
           entries[key] = wanted[key];
-          if (!exists || value !== wanted[key]) changes[key] = wanted[key];
+          if (adopt) adoptionNotes.push(`Adopted managed ${kind} setting ${JSON.stringify(key)}`);
+          if (!exists || !matches(wanted[key])) changes[key] = wanted[key];
         } else if (exists && has(old, key)) {
           changes[key] = null;
         }
@@ -2044,10 +2077,10 @@ export class Setup {
       if (Object.keys(entries).length) record[kind] = entries;
       if (Object.keys(changes).length) {
         plans.set(kind === "claude" ? this.claudeSettings : this.codexSettings,
-          ["file", this.nativeEdit(kind, data, changes), 0o600]);
+          ["file", this.nativeEdit(kind, data, changes, state?.codex_trust ?? []), 0o600]);
       }
     }
-    return [plans, record, report];
+    return [plans, record, report, adoptionNotes];
   }
 
   // Own complete entries, never a matcher or another hook's command.
@@ -2316,7 +2349,7 @@ export class Setup {
     if (!added.length) return owned;
     const unsafeEdit = () => new Conflict(`cannot append Codex trust for ${added[0].key} in ${this.codexSettings}; move inline hooks.state entries to TOML tables, then rerun awb trust`);
     let updated;
-    try { updated = this.codexHookStates(parseToml(text), { validate: true }); } catch { throw unsafeEdit(); }
+    try { updated = this.codexHookStates(parseCodexToml(text), { validate: true }); } catch { throw unsafeEdit(); }
     if (!added.every(({ key, hash }) => codexTrustMatches(updated[key], hash))) throw unsafeEdit();
     plans.set(this.codexSettings, ["file", Buffer.from(text, "utf8"), mode]);
     const addedKeys = new Set(added.map(({ key }) => key));
@@ -2330,7 +2363,7 @@ export class Setup {
     if (data === null) throw new Conflict(`Codex config is missing: ${this.codexSettings}; restore the file, then rerun the command`);
     const original = (plans.has(this.codexSettings) ? plans.get(this.codexSettings)[1] : data).toString("utf8");
     let text = original;
-    const config = parseToml(text);
+    const config = parseCodexToml(text);
     const states = this.codexHookStates(config);
     const removed = [];
     for (const record of owned.toReversed()) {
@@ -2345,7 +2378,7 @@ export class Setup {
     if (!removed.length) return removed;
     const unsafeEdit = () => new Conflict(`cannot remove owned Codex trust tables safely from ${this.codexSettings}; resolve their layout, then rerun the command`);
     let parsed;
-    try { parsed = parseToml(text); } catch { throw unsafeEdit(); }
+    try { parsed = parseCodexToml(text); } catch { throw unsafeEdit(); }
     // Removing the last table can also remove its implicit parent tables.
     if (!Object.keys(states).length && !has(parsed.hooks ?? {}, "state")) delete config.hooks.state;
     if (!Object.keys(config.hooks).length && !has(parsed, "hooks")) delete config.hooks;
@@ -2807,7 +2840,7 @@ export class Setup {
     }
   }
 
-  install({ skipWorkspace, fromSetup = false, rulesReference } = {}) {
+  install({ workspace, fromSetup = false, rulesReference } = {}) {
     this.preflight({ config: false });
     let changed = false;
     let desired;
@@ -2816,7 +2849,7 @@ export class Setup {
     let workersAside;
     let preserveCodex;
     let dependencyWarnings;
-    this.withLock(() => {
+    const adoptionNotes = this.withLock(() => {
       const migration = planConfigMigration({ home: this.home, directory: this.configDirectory, override: this.override,
         user: readUserConfig(this.configDirectory, this.home) });
       this.userConfig = migration.user;
@@ -2890,7 +2923,7 @@ export class Setup {
           agySeparator = false;
         }
       }
-      const [nativePlans, nativeRecord] = this.nativePlans(state, this.contextValues(), { preserveCodex });
+      const [nativePlans, nativeRecord, , notes] = this.nativePlans(state, this.contextValues(), { preserveCodex });
       const [hookRecord] = this.hookPlans(state, nativePlans);
       let codexHookRecord = state?.codex_hooks ?? [];
       let codexTrustRecord = state?.codex_trust ?? [];
@@ -2923,6 +2956,7 @@ export class Setup {
         const timestamp = new Date().toISOString();
         workersAside = `${this.workersPath}.edited-${windows ? timestamp.replaceAll(":", "-") : timestamp}`;
       }
+      const workspacePlan = workspace === undefined ? undefined : planAntigravityWorkspace(workspace, this);
       migration.publish?.();
       for (const name of ["shared", "codex", "claude", "launcher"]) this.backup(name, this[name]);
       if (installAwb) this.backup("awb_launcher", this.awbLauncher);
@@ -3002,6 +3036,7 @@ export class Setup {
       else if (state && state.workers_hash) agents.set(this.workersPath, ["absent", null, null]);
       for (const [file, plan] of agents) plans.set(file, plan);
       for (const [file, plan] of nativePlans) plans.set(file, plan);
+      if (workspacePlan) for (const [file, plan] of workspacePlan.plans) plans.set(file, plan);
       let publishedAside;
       if (workersAside) plans.set(workersAside, ["file", currentWorkers, 0o600, () => {
         if (!publishedAside) return false;
@@ -3076,8 +3111,13 @@ export class Setup {
           throw new Conflict("personal skill or native commit changed during install; rerun awb install to record a consistent baseline");
         }
         statePlan[1] = Buffer.from(dumps(record, { indent: 2, sortKeys: true }) + "\n");
+        if (workspacePlan) {
+          workspacePlan.apply();
+          changed = true;
+        }
         changed = atomic(this.statePath, statePlan[1]) || changed;
       });
+      return notes;
     });
     if (workersAside) console.log(`Regenerated resolved Worker configuration and saved the previous file to ${workersAside}`);
     console.log(changed ? "installed" : "no-op: already installed");
@@ -3089,11 +3129,12 @@ export class Setup {
     const name = collision ? "agent-workbench" : "awb";
     const { command, onPath } = this.launcherHint(name);
     if (this.isRealHome && !onPath) this.printPathHint(name);
-    refreshAntigravityWorkspaces(this, { skipWorkspace });
+    refreshAntigravityWorkspaces(this, { skipWorkspace: workspace });
     if (fromSetup) this.status({ internalSetup: true });
     if (needsTrust || preserveCodex) {
       console.log(`Run ${collision ? command : name} trust to trust awb's Codex hooks.`);
     }
+    for (const note of adoptionNotes) console.log(note);
     return command;
   }
 
@@ -3592,6 +3633,13 @@ function validAntigravityGroup(group) {
 }
 
 function antigravityWorkspace(workspace, setup, remove = false, { requireOwned = false } = {}) {
+  return setup.withLock(() => {
+    const plan = planAntigravityWorkspace(workspace, setup, remove, { requireOwned });
+    if (plan) return transaction(plan.plans, plan.apply);
+  });
+}
+
+function planAntigravityWorkspace(workspace, setup, remove = false, { requireOwned = false } = {}) {
   const root = path.resolve(workspace);
   const hooksFile = path.join(root, ".agents/hooks.json");
   const ownershipDir = path.join(setup.root, "antigravity-workspaces");
@@ -3599,83 +3647,81 @@ function antigravityWorkspace(workspace, setup, remove = false, { requireOwned =
   inspect(hooksFile, root);
   inspect(ownershipFile, setup.home);
 
-  return setup.withLock(() => {
-    const hooksBefore = snapshot(hooksFile);
-    const ownershipBefore = snapshot(ownershipFile);
-    if (!["absent", "file"].includes(hooksBefore[0]) || !["absent", "file"].includes(ownershipBefore[0])) {
-      throw new Conflict("Antigravity hook or ownership path changed to an unsafe file type; resolve it manually before retrying");
+  const hooksBefore = snapshot(hooksFile);
+  const ownershipBefore = snapshot(ownershipFile);
+  if (!["absent", "file"].includes(hooksBefore[0]) || !["absent", "file"].includes(ownershipBefore[0])) {
+    throw new Conflict("Antigravity hook or ownership path changed to an unsafe file type; resolve it manually before retrying");
+  }
+  if (!remove && requireOwned && ownershipBefore[0] !== "file") return;
+  let owned;
+  if (ownershipBefore[0] === "file") {
+    let record;
+    try { record = JSON.parse(utf8(ownershipBefore[1])); }
+    catch { throw new Conflict(`invalid Antigravity workspace ownership record: ${ownershipFile}; preserve it and resolve it manually`); }
+    if (!isDict(record) || Object.keys(record).sort().join(",") !== "group,schema,workspace" ||
+        record.schema !== 1 || record.workspace !== root || !validAntigravityGroup(record.group)) {
+      throw new Conflict(`invalid Antigravity workspace ownership record: ${ownershipFile}; preserve it and resolve it manually`);
     }
-    if (!remove && requireOwned && ownershipBefore[0] !== "file") return;
-    let owned;
-    if (ownershipBefore[0] === "file") {
-      let record;
-      try { record = JSON.parse(utf8(ownershipBefore[1])); }
-      catch { throw new Conflict(`invalid Antigravity workspace ownership record: ${ownershipFile}; preserve it and resolve it manually`); }
-      if (!isDict(record) || Object.keys(record).sort().join(",") !== "group,schema,workspace" ||
-          record.schema !== 1 || record.workspace !== root || !validAntigravityGroup(record.group)) {
-        throw new Conflict(`invalid Antigravity workspace ownership record: ${ownershipFile}; preserve it and resolve it manually`);
-      }
-      owned = record.group;
-    }
+    owned = record.group;
+  }
 
-    let config = {};
-    if (hooksBefore[0] === "file") {
-      try { config = JSON.parse(utf8(hooksBefore[1])); }
-      catch { throw new Conflict(`invalid Antigravity hooks configuration: ${hooksFile}; correct hooks.json, then retry`); }
-      if (!isDict(config)) throw new Conflict(`invalid Antigravity hooks configuration: ${hooksFile}; correct hooks.json, then retry`);
-    }
-    const hasGroup = has(config, "agent-workbench");
-    const current = config["agent-workbench"];
+  let config = {};
+  if (hooksBefore[0] === "file") {
+    try { config = JSON.parse(utf8(hooksBefore[1])); }
+    catch { throw new Conflict(`invalid Antigravity hooks configuration: ${hooksFile}; correct hooks.json, then retry`); }
+    if (!isDict(config)) throw new Conflict(`invalid Antigravity hooks configuration: ${hooksFile}; correct hooks.json, then retry`);
+  }
+  const hasGroup = has(config, "agent-workbench");
+  const current = config["agent-workbench"];
 
-    if (remove) {
-      if (!owned) return;
-      if (hasGroup && !isDeepStrictEqual(current, owned)) {
-        throw new Conflict(`Agent Workbench Antigravity hook was changed: ${hooksFile}; restore the recorded group or resolve it manually before uninstalling`);
-      }
-      const { ["agent-workbench"]: ignored, ...remaining } = config;
-      const plans = new Map([[ownershipFile, ["absent", null, null]]]);
-      if (hasGroup) plans.set(hooksFile, ["file", Buffer.from(JSON.stringify(remaining, null, 2) + "\n"), 0o600]);
-      return transaction(plans, () => {
-        if (!unchangedSnapshot(hooksFile, hooksBefore) || !unchangedSnapshot(ownershipFile, ownershipBefore)) {
-          throw new Conflict("Antigravity hooks or ownership changed during removal; no further changes were made");
-        }
-        if (hasGroup) atomic(hooksFile, plans.get(hooksFile)[1], 0o600);
-        fs.unlinkSync(ownershipFile);
-        syncDir(path.dirname(ownershipFile));
-      });
-    }
-
-    if (hasGroup && !owned) {
-      throw new Conflict(`hooks.json already contains an unowned agent-workbench group: ${hooksFile}; resolve it manually; the existing hook was not adopted`);
-    }
+  if (remove) {
+    if (!owned) return;
     if (hasGroup && !isDeepStrictEqual(current, owned)) {
-      throw new Conflict(`Agent Workbench Antigravity hook conflicts with its ownership record: ${hooksFile}; changed configuration was left untouched`);
+      throw new Conflict(`Agent Workbench Antigravity hook was changed: ${hooksFile}; restore the recorded group or resolve it manually before uninstalling`);
     }
-
-    let group = owned;
-    if (owned?.PreToolUse[0].matcher !== ANTIGRAVITY_MATCHER) {
-      const adapter = path.resolve(setup.policyHook);
-      let info;
-      try { info = fs.statSync(adapter); } catch {}
-      if (!info?.isFile() || (!windows && !(info.mode & 0o111))) {
-        throw new Conflict(`Antigravity policy adapter is not installed or executable: ${adapter}; install orchestrate-harnesses, then retry`);
-      }
-      const command = [path.resolve(process.execPath), adapter, "--host", "antigravity", "--workers", setup.workersPath].map(shellQuote).join(" ");
-      group = { enabled: true, PreToolUse: [{ matcher: ANTIGRAVITY_MATCHER, hooks: [{ type: "command", command }] }] };
-    } else if (hasGroup) return;
-
-    mkdirLeaf(ownershipDir, 0o700);
-    const record = Buffer.from(JSON.stringify({ schema: 1, workspace: root, group }, null, 2) + "\n");
-    const hookBytes = Buffer.from(JSON.stringify({ ...config, "agent-workbench": group }, null, 2) + "\n");
-    const plans = new Map([[hooksFile, ["file", hookBytes, 0o600]], [ownershipFile, ["file", record, 0o600]]]);
-    return transaction(plans, () => {
+    const { ["agent-workbench"]: ignored, ...remaining } = config;
+    const plans = new Map([[ownershipFile, ["absent", null, null]]]);
+    if (hasGroup) plans.set(hooksFile, ["file", Buffer.from(JSON.stringify(remaining, null, 2) + "\n"), 0o600]);
+    return { plans, apply() {
       if (!unchangedSnapshot(hooksFile, hooksBefore) || !unchangedSnapshot(ownershipFile, ownershipBefore)) {
-        throw new Conflict("Antigravity hooks or ownership changed during installation; no further changes were made");
+        throw new Conflict("Antigravity hooks or ownership changed during removal; no further changes were made");
       }
-      atomic(hooksFile, hookBytes, 0o600);
-      atomic(ownershipFile, record, 0o600);
-    });
-  });
+      if (hasGroup) atomic(hooksFile, plans.get(hooksFile)[1], 0o600);
+      fs.unlinkSync(ownershipFile);
+      syncDir(path.dirname(ownershipFile));
+    } };
+  }
+
+  if (hasGroup && !owned) {
+    throw new Conflict(`hooks.json already contains an unowned agent-workbench group: ${hooksFile}; resolve it manually; the existing hook was not adopted`);
+  }
+  if (hasGroup && !isDeepStrictEqual(current, owned)) {
+    throw new Conflict(`Agent Workbench Antigravity hook conflicts with its ownership record: ${hooksFile}; changed configuration was left untouched`);
+  }
+
+  let group = owned;
+  if (owned?.PreToolUse[0].matcher !== ANTIGRAVITY_MATCHER) {
+    const adapter = path.resolve(setup.policyHook);
+    let info;
+    try { info = fs.statSync(adapter); } catch {}
+    if (!info?.isFile() || (!windows && !(info.mode & 0o111))) {
+      throw new Conflict(`Antigravity policy adapter is not installed or executable: ${adapter}; install orchestrate-harnesses, then retry`);
+    }
+    const command = [path.resolve(process.execPath), adapter, "--host", "antigravity", "--workers", setup.workersPath].map(shellQuote).join(" ");
+    group = { enabled: true, PreToolUse: [{ matcher: ANTIGRAVITY_MATCHER, hooks: [{ type: "command", command }] }] };
+  } else if (hasGroup) return;
+
+  const record = Buffer.from(JSON.stringify({ schema: 1, workspace: root, group }, null, 2) + "\n");
+  const hookBytes = Buffer.from(JSON.stringify({ ...config, "agent-workbench": group }, null, 2) + "\n");
+  const plans = new Map([[hooksFile, ["file", hookBytes, 0o600]], [ownershipFile, ["file", record, 0o600]]]);
+  return { plans, apply() {
+    if (!unchangedSnapshot(hooksFile, hooksBefore) || !unchangedSnapshot(ownershipFile, ownershipBefore)) {
+      throw new Conflict("Antigravity hooks or ownership changed during installation; no further changes were made");
+    }
+    mkdirLeaf(ownershipDir, 0o700);
+    atomic(hooksFile, hookBytes, 0o600);
+    atomic(ownershipFile, record, 0o600);
+  } };
 }
 
 function refreshAntigravityWorkspaces(setup, { skipWorkspace } = {}) {
@@ -3913,10 +3959,9 @@ export async function main(argv = process.argv.slice(2)) {
     else if (args.command === "trust") setup.trust();
     else if (args.command === "install") {
       const rulesReference = args.workspace === undefined ? await setup.readRulesReference() : null;
-      setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup, rulesReference });
+      setup.install({ workspace: args.workspace, fromSetup: args.fromSetup, rulesReference });
     }
     else setup[args.command]();
-    if (args.workspace !== undefined) antigravityWorkspace(args.workspace, setup);
     return 0;
   } catch (error) {
     const prefix = args.command === "lanes" ? "awb lanes" : "awb";

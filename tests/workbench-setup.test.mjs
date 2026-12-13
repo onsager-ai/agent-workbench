@@ -14,6 +14,7 @@ import { Setup, cliErrorMessage, codexHookHash, codexHookKey, effectiveWorkers, 
 import { readOperatorConfig } from "../skills/workbench-setup/scripts/cli.mjs";
 import { readDecisionConfig, readLegacyDecisionConfig } from "../skills/workbench-setup/scripts/decide.mjs";
 import { readConfig } from "../skills/workbench-setup/scripts/config-source.mjs";
+import { parse as parseToml } from "../skills/workbench-setup/vendor/smol-toml/index.js";
 
 import { launcherName, runLauncher, windows, writeNodeTool } from "./fixtures/executables.mjs";
 
@@ -3423,7 +3424,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     const f = new Fixture();
     f.installOrchestration();
     const config = path.join(f.home, ".codex/config.toml");
-    const original = Buffer.from('model = "x"\n[projects."/tmp"]\ntrust_level = "trusted"');
+    const original = Buffer.from('model = "x"\n[profiles.example]\nmodel_context_window = 9007199254740993\n[projects."/tmp"]\ntrust_level = "trusted"');
     f.write(config, original);
     f.run("install");
     const hooks = f.json(f.codexHooksPath).hooks;
@@ -3448,6 +3449,27 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(f.snapshot(), before);
     f.run("uninstall");
     assert.deepEqual(read(config), original);
+  });
+
+  test("uninstall removes Codex trust after adopting a setting without a final newline", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const config = path.join(f.home, ".codex/config.toml");
+    const original = 'model = "x"\n';
+    const key = "model_auto_compact_token_limit";
+    f.write(config, original);
+    f.run("install");
+
+    const adopted = `${original}${key} = 370000`;
+    f.write(config, adopted);
+    f.write(f.userConfig, JSON.stringify({ policy: { context: { codex_compact_tokens: 370000 } } }));
+    assert.match(f.run("install").stdout, /^Adopted managed codex setting "model_auto_compact_token_limit"$/m);
+    assert.equal(read(config).toString(), adopted);
+    f.run("trust");
+    assert.ok(f.stateJson().codex_trust[0].text.startsWith("\n\n[hooks.state."));
+
+    f.run("uninstall");
+    assert.equal(read(config).toString(), original);
   });
 
   test("install leaves Codex hooks untrusted until trust is run", () => {
@@ -3535,6 +3557,38 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("uninstall");
     assert.equal(read(config).toString("utf8"), foreignTrust + edited);
     assert.deepEqual(f.json(f.codexHooksPath).hooks.PreToolUse, [foreign]);
+  });
+
+  test("install clears stale Codex trust while removing an unterminated root setting", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const config = path.join(f.home, ".codex/config.toml");
+    const original = 'model = "x"\n';
+    const setWindow = (codex_window) => f.write(f.userConfig, JSON.stringify({ policy: { context: { codex_window } } }));
+    f.write(config, original);
+    setWindow(700000);
+    f.run("install");
+    f.write(config, read(config).toString().replace(/\n$/, ""));
+    f.run("trust");
+    const { codex_trust: records } = f.stateJson();
+    assert.ok(records[0].text.startsWith("\n\n[hooks.state."));
+    const retained = records.filter(({ key }) => /:(stop|user_prompt_submit):/.test(key));
+    const installed = f.json(f.codexHooksPath);
+    installed.hooks.PreToolUse.unshift({ matcher: "Bash", hooks: [{ type: "command", command: "foreign" }] });
+    f.write(f.codexHooksPath, JSON.stringify(installed));
+
+    setWindow(null);
+    f.run("install");
+    const root = original + "model_auto_compact_token_limit = 300000\n";
+    const trust = retained.map(({ text }) => text).join("");
+    assert.equal(read(config).toString(), root + trust);
+    assert.deepEqual(f.stateJson().codex_trust, retained);
+
+    setWindow(700000);
+    f.run("install");
+    assert.equal(read(config).toString(), root + "model_context_window = 700000\n" + trust);
+    f.run("uninstall");
+    assert.equal(read(config).toString(), original);
   });
 
   test("Windows reinstall refreshes owned Codex commands after Node moves", { skip: !windows }, () => {
@@ -3769,6 +3823,256 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(read(codex), original);
   });
 
+  test("Codex compaction override reconciles a matching live limit and preserves other edits", () => {
+    const f = new Fixture();
+    const max_tokens = 310000;
+    const codex_compact_tokens = 370000;
+    const codex_window = 700000;
+    const key = "model_auto_compact_token_limit";
+    const configuration = (limit) => `${key} = ${limit} # compaction\nmodel_context_window = ${codex_window}\n`;
+    const claude = path.join(f.home, ".claude/settings.json");
+    const codex = path.join(f.home, ".codex/config.toml");
+    f.installOrchestration({ policy: { context: { max_tokens } } });
+    f.run("install");
+    assert.equal(f.stateJson().native.codex[key], max_tokens);
+
+    f.write(f.userConfig, JSON.stringify({ policy: { context: { max_tokens, codex_compact_tokens, codex_window } } }));
+    f.write(codex, configuration(375000));
+    assert.match(f.run("install", [], false).stderr, /edited codex setting: model_auto_compact_token_limit/);
+    assert.equal(read(codex).toString(), configuration(375000));
+    assert.equal(f.stateJson().native.codex[key], max_tokens);
+
+    const matching = configuration("+370_000");
+    f.write(codex, matching);
+    assert.equal(JSON.parse(f.run("status").stdout).native_settings.codex[key], "applied");
+    assert.match(f.run("install").stdout, /^Adopted managed codex setting "model_auto_compact_token_limit"$/m);
+    assert.equal(read(codex).toString(), matching);
+    assert.equal(f.stateJson().native.codex[key], codex_compact_tokens);
+    assert.equal(f.json(claude).autoCompactWindow, max_tokens);
+    assert.match(f.run("install").stdout, /no-op/);
+
+    f.write(f.userConfig, JSON.stringify({ policy: { context: { max_tokens, codex_compact_tokens: null, codex_window } } }));
+    assert.doesNotMatch(f.run("install").stdout, /Adopted managed/);
+    assert.equal(read(codex).toString(), configuration(max_tokens));
+    assert.equal(f.stateJson().native.codex[key], max_tokens);
+    assert.equal(f.json(claude).autoCompactWindow, max_tokens);
+  });
+
+  test("Codex native edits preserve assignments and table headers inside multiline values", () => {
+    const f = new Fixture();
+    const codex = path.join(f.home, ".codex/config.toml");
+    const limit = "model_auto_compact_token_limit";
+    const window = "model_context_window";
+    const instructions = `Use these settings as examples.\r\n${limit} = 123\r\n[example.table]\r\n`;
+    const before = `\uFEFFdeveloper_instructions = """\r\n${instructions}"""\r\n` +
+      'values = [\r\n  ["one", "two"],\r\n]\r\n';
+    const after = `\t[[profiles.example]]\r\n${limit} = 456\r\n`;
+    const rootLimit = (value) => `  "model\\u005fauto_compact_token_limit" = ${value}  # compaction\r\n`;
+    const setContext = (context) => f.write(f.userConfig, JSON.stringify({ policy: { context } }));
+    const assertConfig = (rootLines, compact, size) => {
+      const text = read(codex).toString("utf8");
+      assert.equal(text, before + rootLines + after);
+      const parsed = parseToml(text);
+      assert.equal(parsed[limit], compact);
+      assert.equal(parsed[window], size);
+      assert.equal(parsed.developer_instructions, instructions);
+      assert.equal(parsed.profiles.example[0][limit], 456);
+    };
+
+    f.installOrchestration();
+    f.write(codex, before + after);
+    f.run("install");
+    assertConfig(`${limit} = 300000\r\n`, 300000, undefined);
+
+    setContext({ codex_compact_tokens: 400000, codex_window: 800000 });
+    const rootWindow = `'${window}' = 0xc_3500\r\n`;
+    f.write(codex, before + rootLimit("+400_000") + rootWindow + after);
+    assert.match(f.run("install").stdout, /^Adopted managed codex setting "model_auto_compact_token_limit"$/m);
+    assertConfig(rootLimit("+400_000") + rootWindow, 400000, 800000);
+    assert.deepEqual(f.stateJson().native.codex, { [limit]: 400000, [window]: 800000 });
+
+    setContext({ codex_compact_tokens: null, codex_window: null });
+    f.run("install");
+    assertConfig(rootLimit("300000"), 300000, undefined);
+    assert.deepEqual(f.stateJson().native.codex, { [limit]: 300000 });
+
+    f.run("uninstall");
+    assertConfig("  # compaction\r\n", undefined, undefined);
+  });
+
+  test("Codex native context requires TOML integers even when floats have the same value", () => {
+    const f = new Fixture();
+    const codex = path.join(f.home, ".codex/config.toml");
+    const limit = "model_auto_compact_token_limit";
+    const window = "model_context_window";
+    const config = (compact, size) => `${limit} = ${compact}\n"${window}" = ${size} # context\n`;
+    const setContext = (codex_compact_tokens, codex_window) => f.write(f.userConfig,
+      JSON.stringify({ policy: { context: { codex_compact_tokens, codex_window } } }));
+    const status = () => JSON.parse(f.run("status").stdout).native_settings.codex;
+    f.installOrchestration();
+    setContext(400000, 800000);
+    const integers = config("+400_000", "0xc_3500");
+    f.write(codex, integers);
+    f.run("install");
+    assert.deepEqual(status(), { [limit]: "applied", [window]: "applied" });
+    assert.match(f.run("install").stdout, /no-op/);
+    assert.equal(read(codex).toString(), integers);
+    const owned = f.stateJson().native.codex;
+
+    const assertConflict = (contents, key) => {
+      f.write(codex, contents);
+      assert.equal(status()[key], "conflict");
+      const failed = f.run("install", [], false);
+      assert.match(failed.stderr, new RegExp(`edited codex setting: ${key}`));
+      assert.doesNotMatch(failed.stdout, /Adopted managed/);
+      assert.equal(read(codex).toString(), contents);
+      assert.deepEqual(f.stateJson().native.codex, owned);
+    };
+    assertConflict(config("400000.0", "0xc_3500"), limit);
+    assertConflict(config("+400_000", "8e5"), window);
+    setContext(410000, 820000);
+    assertConflict(config("4.1e5", "0xc_3500"), limit);
+    assertConflict(config("+400_000", "820000.0"), window);
+
+    setContext(410000, Number.MAX_SAFE_INTEGER + 1);
+    f.write(codex, integers);
+    assert.match(f.run("install", [], false).stderr, /must be a safe integer/);
+    assert.equal(read(codex).toString(), integers);
+    assert.deepEqual(f.stateJson().native.codex, owned);
+
+    const floats = config("400000.0", "8e5");
+    f.write(codex, floats);
+    f.run("uninstall");
+    assert.equal(read(codex).toString(), floats);
+  });
+
+  test("install reports each adopted context setting once after publishing ownership", () => {
+    const f = new Fixture();
+    const claude = path.join(f.home, ".claude/settings.json");
+    const codex = path.join(f.home, ".codex/config.toml");
+    const hooks = path.join(f.home, ".codex/hooks.json");
+    f.installOrchestration();
+    const setContext = (context) => f.write(f.userConfig, JSON.stringify({ policy: { context } }));
+    setContext({ max_tokens: 300000, codex_window: 700000, gateway_window: 800000, manager_window: 200000 });
+    f.run("install");
+    const oldState = f.stateJson().native;
+    setContext({ max_tokens: 310000, codex_window: 710000, gateway_window: 810000, manager_window: 210000 });
+    const settings = f.json(claude);
+    settings.autoCompactWindow = 310000;
+    settings.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = "810000";
+    settings.modelSettings["claude-opus-5-5"].autoCompactWindow = 210000;
+    const claudeBytes = JSON.stringify(settings);
+    const codexText = "model_auto_compact_token_limit = 300000\nmodel_context_window = 710000 # manual edit\n";
+    f.write(claude, claudeBytes);
+    f.write(codex, codexText);
+
+    const notes = ({ stdout, stderr }) => (stdout + stderr).split(/\r?\n/).filter((line) => line.startsWith("Adopted managed "));
+    const status = f.run("status");
+    assert.equal(JSON.parse(status.stdout).native_settings.codex.model_context_window, "applied");
+    assert.deepEqual(notes(status), []);
+    assert.deepEqual(f.stateJson().native, oldState);
+
+    const hooksBytes = read(hooks);
+    f.write(hooks, "{invalid");
+    const failed = f.run("install", [], false);
+    assert.match(failed.stderr, /invalid Codex hooks configuration/);
+    assert.deepEqual(notes(failed), []);
+    assert.deepEqual(f.stateJson().native, oldState);
+    assert.equal(read(claude).toString(), claudeBytes);
+    assert.equal(read(codex).toString(), codexText);
+    f.write(hooks, hooksBytes);
+
+    assert.deepEqual(notes(f.run("install")), [
+      'Adopted managed claude setting "CLAUDE_CODE_MAX_CONTEXT_TOKENS"',
+      'Adopted managed claude setting "autoCompactWindow"',
+      'Adopted managed claude setting "modelSettings.claude-opus-5-5.autoCompactWindow"',
+      'Adopted managed codex setting "model_context_window"',
+    ]);
+    assert.equal(read(claude).toString(), claudeBytes);
+    assert.equal(read(codex).toString(), codexText.replace("300000", "310000"));
+    assert.deepEqual(f.stateJson().native, {
+      claude: { CLAUDE_CODE_MAX_CONTEXT_TOKENS: "810000", autoCompactWindow: 310000,
+        "modelSettings.claude-opus-5-5.autoCompactWindow": 210000 },
+      codex: { model_auto_compact_token_limit: 310000, model_context_window: 710000 },
+    });
+    const repeated = f.run("install");
+    assert.match(repeated.stdout, /no-op/);
+    assert.deepEqual(notes(repeated), []);
+
+    setContext({ max_tokens: 310000, codex_window: 720000 });
+    f.write(codex, read(codex).toString().replace("710000", "720000"));
+    assert.deepEqual(notes(f.run("uninstall")), []);
+    assert.equal(read(codex).toString(), "model_context_window = 720000 # manual edit\n");
+    const uninstalled = f.json(claude);
+    assert.equal(uninstalled.autoCompactWindow, undefined);
+    assert.equal(uninstalled.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, undefined);
+    assert.equal(uninstalled.modelSettings["claude-opus-5-5"].autoCompactWindow, undefined);
+  });
+
+  test("explicit workspace install adopts native settings only after workspace registration succeeds", (t) => {
+    const f = new Fixture();
+    const workspace = path.join(f.temporary, "workspace");
+    const hooksFile = path.join(workspace, ".agents/hooks.json");
+    const ownershipDir = path.join(f.state, "antigravity-workspaces");
+    const stateFile = path.join(f.state, "state.json");
+    const claude = path.join(f.home, ".claude/settings.json");
+    const codex = path.join(f.home, ".codex/config.toml");
+    const key = "model_auto_compact_token_limit";
+    const live = `${key} = 400000 # manual edit\n`;
+    const args = ["--antigravity", "--workspace", workspace];
+    f.installOrchestration();
+    f.run("install");
+    const priorState = read(stateFile);
+    const priorClaude = read(claude);
+    f.write(f.userConfig, JSON.stringify({ policy: { context: { max_tokens: 310000, codex_compact_tokens: 400000 } } }));
+    f.write(codex, live);
+    f.write(hooksFile, "{broken");
+
+    const status = f.run("status");
+    assert.equal(JSON.parse(status.stdout).native_settings.codex[key], "applied");
+    assert.doesNotMatch(status.stdout, /Adopted managed/);
+    const failed = f.run("install", args, false);
+    assert.match(failed.stderr, /invalid Antigravity hooks configuration/);
+    assert.doesNotMatch(failed.stdout, /Adopted managed/);
+    assert.deepEqual(read(stateFile), priorState);
+    assert.equal(read(codex).toString(), live);
+    assert.equal(read(hooksFile).toString(), "{broken");
+
+    const foreign = { other: { enabled: true } };
+    const hooks = JSON.stringify(foreign);
+    f.write(hooksFile, hooks);
+    const rename = fs.renameSync;
+    const failPublish = t.mock.method(fs, "renameSync", (source, target) => {
+      if (path.dirname(target) === ownershipDir) throw new Error("fixture: cannot publish workspace ownership");
+      return rename(source, target);
+    });
+    try {
+      assert.throws(() => new Setup(f.home, { antigravity: true, explicitHome: true }).install({ workspace }),
+        /cannot publish workspace ownership/);
+    } finally {
+      failPublish.mock.restore();
+    }
+    assert.deepEqual(read(stateFile), priorState);
+    assert.deepEqual(read(claude), priorClaude);
+    assert.equal(read(codex).toString(), live);
+    assert.equal(read(hooksFile).toString(), hooks);
+    assert.deepEqual(fs.readdirSync(ownershipDir), []);
+
+    const retried = f.run("install", args);
+    assert.equal(count(retried.stdout, `Adopted managed codex setting "${key}"`), 1);
+    assert.equal(f.stateJson().native.codex[key], 400000);
+    assert.equal(read(codex).toString(), live);
+    assert.deepEqual(f.json(hooksFile), { ...foreign, "agent-workbench": antigravityGroup(f) });
+    const repeated = f.run("install", args);
+    assert.match(repeated.stdout, /no-op/);
+    assert.doesNotMatch(repeated.stdout, /Adopted managed/);
+
+    f.run("uninstall", args);
+    assert.deepEqual(f.json(hooksFile), foreign);
+    f.run("uninstall");
+    assert.equal(read(codex).toString(), "# manual edit\n");
+  });
+
   test("native preexisting values and invalid files", () => {
     const cases = [
       ["claude", '{"autoCompactWindow":300000}', true],
@@ -3788,7 +4092,7 @@ process.stdout.write(${JSON.stringify(stdout)});
       f.installOrchestration({ policy: { context: { manager_window: 200000 } } });
       const file = path.join(f.home, kind === "claude" ? ".claude/settings.json" : ".codex/config.toml");
       f.write(file, data);
-      f.run("install", [], succeeds);
+      assert.doesNotMatch(f.run("install", [], succeeds).stdout, /Adopted managed/);
       if (succeeds) {
         f.run("uninstall");
         if (kind === "claude") {
@@ -4006,6 +4310,7 @@ profile: selected
       "version: 1", "roles: {}", "sol_weekly_brake_percent: 100", "tiers: []",
       "defaults: {timeout_s: false}", "policy: {context: {oops: 1}}",
       "policy: {context: {manager_window: 100000.0}}", "policy: {context: {manager_window: -1}}",
+      "policy: {context: {codex_compact_tokens: 370000.0}}", "policy: {context: {codex_compact_tokens: 0}}",
       "policy: {context: {worker_window: 99999}}", "policy: {context: {worker_window: -1}}",
       "policy: {context: {worker_window: 1.5}}", 'policy: {context: {worker_window: "100000"}}',
       "policy: {context: {manager_models: opus}}", "policy: {context: {manager_models: [opus, 5]}}",

@@ -7,7 +7,7 @@ import { RepositoryConfigError } from "./repository-config.mjs";
 
 const INTEGER_KEYS = new Set([
   "version", "timeout_s", "max_auto_rework", "everyMs", "cpu_quota_percent",
-  "max_tokens", "gateway_window", "codex_window", "manager_window", "worker_window",
+  "max_tokens", "gateway_window", "codex_window", "codex_compact_tokens", "manager_window", "worker_window",
   "list_limit", "read_limit", "run_limit",
 ]);
 const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);

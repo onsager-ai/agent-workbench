@@ -52,6 +52,7 @@ policy:
     max_tokens: 300000
     gateway_window: null
     codex_window: null
+    codex_compact_tokens: null
     manager_window: null
     # Optional minimum-only compaction window for generated Claude Workers.
     worker_window: null

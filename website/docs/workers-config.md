@@ -113,10 +113,13 @@ In the user file, `version` is `3` when supplied. Each entry of `profiles` can s
 | `policy.context.max_tokens` | `300000`. Default compaction target for Claude Code and Codex. |
 | `policy.context.gateway_window` | `null`. Optional assumed context size for Claude Code gateway models. Set it to the advertised window. |
 | `policy.context.codex_window` | `null`. Optional Codex `model_context_window` setting. |
+| `policy.context.codex_compact_tokens` | `null`. Set a positive integer for Codex's `model_auto_compact_token_limit`. When unset, Codex uses `max_tokens`. |
 | `policy.context.manager_window` | `null` uses the shared target. Set a window for Claude models in `policy.context.manager_models` (default `[claude-opus-5-5]`). For a separate Codex Manager target, pass `-c model_auto_compact_token_limit=<tokens>` at launch. |
 | `policy.context.worker_window` | `null`. If set, use at least `100000`. Adds a compaction window to generated Claude subagents, capped by the model's native window. |
 
 Context settings use the merged base policy because native settings apply across directories. Compaction shortens conversation history in the same session. Native context and request limits still apply.
+
+If a manual edit to a managed native context setting exactly matches the new policy target, a successful `awb install` updates the ownership record and prints one note naming the setting. Other manual edits to managed context settings cause a conflict. Uninstall removes only values that still match the ownership record.
 
 ## Advanced policy {#team-policy}
 

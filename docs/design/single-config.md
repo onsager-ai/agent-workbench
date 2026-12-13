@@ -58,7 +58,7 @@ policy:
   max_auto_rework: 2
   thread_limits: {list_limit: 25, read_limit: 20, run_limit: 3}
   context: {}                        # max_tokens, gateway_window, codex_window,
-                                     # manager_window, worker_window, manager_models
+                                     # codex_compact_tokens, manager_window, worker_window, manager_models
   stop_classifier: null              # or {url, model}
   browser: {}                        # profiles.<name>.urls
   schedules: []
