@@ -4,7 +4,9 @@ Owner decision 3097 approved the revised adapter order on December 8, 2026, with
 
 ## Contract Delta
 
-On December 13, 2026, decision 3949 (“Let others go first”) replaced Copilot-first live verification with the sequence below. OpenCode v2, Grok Build 2.0 Worker, Qwen Code, and DeepSeek Harness Worker now go before GitHub Copilot CLI, which requires the owner's January 2, 2027 login before live verification. The full v0.5 release target remains December 16, 2026, independent of this adapter sequence.
+On December 13, 2026, decision 3949 (“Let others go first”) amended decision 3097 by replacing Copilot-first live verification with the sequence below. OpenCode v2, Grok Build 2.0 Worker, Qwen Code, and DeepSeek Harness Worker now go before GitHub Copilot CLI, which requires the owner's January 2, 2027 login before live verification. The full v0.5 release target remains December 16, 2026, independent of this adapter sequence.
+
+If OpenCode v2 live verification slips, Grok Build 2.0 Worker preparation may proceed in parallel. Live verification must follow the approved sequence below. Score the Grok adapter merge against its original December 15, 2026, 16:00 UTC forecast and record any miss.
 
 ## One-plan setups
 
