@@ -17,9 +17,17 @@ description: 查看受保护的操作、策略提醒、默认做法和各客户�
 
 钩子识别受支持的工具和常见 shell 命令。其他路径由原生沙箱、工具权限和仓库分支保护处理。[排查钩子拒绝](./troubleshooting.md#denials)
 
+钩子会逐一检查 shell 调用里可识别的 Codex 调用，以及 T3 批量创建的各个线程。模型需要审批时，把审批记录写进该次调用的任务说明或该线程的提示词。T3 启动调用沿用当前模型时，钩子检查调用方已记录的模型。
+
+## 已登记任务的准入规则 {#job-admission}
+
+如果当前主机在 `policy.one_shot_jobs` 中有已登记的任务，钩子可以拦截它识别到的直接 `systemd-run` 调用。符合条件的 T3 Worker 可以单独在前台调用 `agent-workbench ops run-once <job-id>`，运行登记给当前主机和父线程、且仍在有效期内的任务。运行器执行登记的命令，应用 CPU 配额和超时限制，并在配置了温度门槛的主机上检查温度。
+
+任务仍须遵守团队的主机选用和资源规则。在运行线上服务的主机上做重活，或在主机之间大量传输数据前，先核对网络路径（包括共享中继）以及哪些服务可能受影响。通用的 shell 和传输限制由主机及网络控制承担。钩子只检查它能识别的任务和工具调用。
+
 ## 策略事件记录 {#event-records}
 
-每条触发的规则各写一行 JSON，文件在状态目录的 `agent-workbench/denials/YYYY-MM-DD.jsonl`。日期使用 UTC。状态目录依次取 `AGENT_WORKBENCH_STATE_HOME`、`XDG_STATE_HOME` 或 `~/.local/state`。
+策略事件逐行写入 JSON，文件在状态目录的 `agent-workbench/denials/YYYY-MM-DD.jsonl`。日期使用 UTC。状态目录依次取 `AGENT_WORKBENCH_STATE_HOME`、`XDG_STATE_HOME` 或 `~/.local/state`。同一次调用中，同一规则和分组的提醒只记录一次。如果调用被拦截，除提醒外还会记录首个拦截结果。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -31,6 +39,8 @@ description: 查看受保护的操作、策略提醒、默认做法和各客户�
 | `group` 和 `outcome` | `hard/block` 表示拦截，`monitored/warn` 表示监控，`default/override` 表示偏离默认做法。 |
 
 记录不包含提示词、命令文本、工具参数或消息正文。旧记录可能缺少新增字段。兼容标记使提示和默认偏离不计入 `awb status` 的拒绝统计。
+
+启用直接投递的备用路径后，钩子在通过队列检查并成功改写页脚后记录 `decision: "exception-used"`。如果审计写入失败，钩子会以 `chief-routing-failover` 拦截发送。仓库配置诊断仍沿用 `decision: "repository-warning"`，包含警告代码，以及能确定时的文件名。这些记录可能没有 `rule`、`group` 或 `outcome`，也不计入 `awb status` 的拒绝统计。
 
 ## 客户端与平台覆盖范围 {#coverage}
 

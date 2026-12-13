@@ -17,11 +17,11 @@ Run `awb trust` to review Codex hooks and `awb status` to check setup. For setup
 
 **Work you can trust when it says "done".** The Manager writes each Worker a brief, reviews what comes back, and reports the branch, commit and CI result it actually checked. Workers are told not to start their own sub-agents, and a hook warns when a Worker ran on a different model than the one requested.
 
-**Fewer interruptions you have to decode.** When the agent needs your decision, it asks through your harness's question tool, with its recommended option first. If it ends a turn with a question buried in prose, the Stop hook sends it back to ask properly.
+**Fewer interruptions you have to decode.** When the agent needs your decision, it asks through your harness's question tool, with its recommended option first.
 
-**No accidents on `main`.** The policy hook blocks checking out, committing to or pushing a local `main` or `master`, so every change starts on a task branch from `origin/main`.
+**Work on a task branch.** Start from your remote default branch. The policy hook blocks recognized protected pushes, force pushes, and destructive resets.
 
-**Wait for CI notifications.** The hook blocks GitHub polling, `while` or `until` loops with `sleep`, and `for` loops with both `sleep` and `gh`. Claude Code Managers delegate CI log retrieval to Workers.
+**Wait for CI notifications.** The hook can warn about GitHub polling. Check CI status once, then use the harness's PR watch tool or wait for a CI notification. Routine CI reads follow native permissions.
 
 **Tasks that survive a new session.** The Manager keeps what you asked for, what you approved and which task owns what. A later session can pick the task up from a handover note without repeating actions. With T3 Code, so can a session in another harness or on another machine.
 

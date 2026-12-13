@@ -82,7 +82,7 @@ You’ll need Linux, macOS, or Windows, Node.js 22.20 or newer, Git, and Claude 
 
    > Delegate a small fix to a Worker. Have it fix a typo in this repository’s README on a new task branch. Review the diff and tell me what changed.
 
-   In Codex, enable the built-in subagent tools if needed. To apply the same per-turn Manager limits as Claude Code, follow the [Codex Manager setup](docs/reference.md#enrol-a-native-codex-manager).
+   In Codex, enable the built-in subagent tools if needed. For Manager work-count advisories, follow the [Codex Manager setup](docs/reference.md#enrol-a-native-codex-manager).
 
    From the repository, see the local worktrees and their branches. If the GitHub CLI (`gh`) is installed and signed in, the command also shows your open pull requests.
 
@@ -96,15 +96,13 @@ For provider-specific setup with Claude Pro/Max, ChatGPT Plus/Pro, or DeepSeek A
 
 Setup writes to your home directory. It installs the skills and launcher, adds shared instructions while preserving your own text, and registers the policy hook. It configures a default 300,000-token compaction target for Claude Code and for Codex when its config directory exists. The first upgrade from v0.2.65 with managed Codex hooks preserves the existing Codex config. Setup adds Haiku, Sonnet, and Opus Worker definitions for Claude Code. Setup never writes Codex hook trust. See the [list of files and settings](docs/reference.md#apply-shared-global-instructions).
 
-## What the policy hook enforces
+## What the policy hook checks
 
-- Blocks agent commands that check out, commit to, or push a local `main` or `master` branch.
+- Blocks recognized pushes to protected branches, force pushes, and destructive Git resets. Working on a task branch is the default.
 - Requires approval before dispatching an L3 Worker, which is Opus in the default profile.
-- Blocks GitHub polling, `while` or `until` loops with `sleep`, and `for` loops with both `sleep` and `gh`.
-- Limits an unapproved Claude Code or enrolled Codex Manager to five counted work calls per turn. The Manager can make a one-off CI log read within that limit and delegate longer investigations.
-- Sends a final reply back when it ends in a question the agent should ask through the coding tool’s question interface.
+- Can warn about GitHub polling and Manager work counts. Routine edits and shell commands follow the client's native permissions.
 
-See the [hook rules and Codex differences](docs/reference.md#profiles-and-worker-ladder).
+See the [hook rules and client coverage](website/docs/policy-hooks.md).
 
 An opt-in preview for the local GitHub Copilot CLI checks protected-branch shell commands. It is off by default and has not been tested with a live Copilot CLI; see the [preview guide](docs/reference.md#local-github-copilot-cli-preview) for its limits and manual setup.
 
