@@ -48,7 +48,7 @@ Every hook execution writes one `invocation` row, including a clean pre-tool all
 | `lane_id` | Verified roster lane ID or `null`. AWB reuses an already loaded roster and requires an exact active owner match on the environment and natively mapped top-level T3 thread. |
 | `tool`, `tool_namespace` | Native hook tool name and namespace, each a string or `null`. Hard blocks use the legacy `unknown` tool when the native name is unavailable. Manager cap records use the effective name for recognized routes and the native wrapper for other deferred calls. Namespace is `native`, the server segment of `mcp__<server>__<tool>`, or `t3_code` for recognized T3 aliases and wrappers. Unrecognized MCP forms can have a null namespace. |
 | `awb_version` | Installed AWB release string, or `null` if the setup CLI is unavailable. |
-| `hook_event` | `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`, or `null`. Antigravity and Copilot use `PreToolUse`. |
+| `hook_event` | `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `PreInvocation`, `Stop`, or `null`. Antigravity uses `PreToolUse` and `PreInvocation`. Copilot uses `PreToolUse`. |
 | `rule` | Stable rule ID, or `null` for invocation rows and repository configuration diagnostics. |
 | `group` | `hard`, `monitored`, or `default` on rule rows. `null` on invocation rows. |
 | `outcome` | Rule pairs are `hard/block`, `monitored/warn`, and `default/override`. Invocation outcomes are `allow`, `block`, `ask`, `observed` (a non-pre-tool hook event), `error`, or `unknown`. An `allow` records the AWB decision at this hook. The native tool can still require permission, fail, or never execute. |
@@ -65,6 +65,7 @@ Every hook execution writes one `invocation` row, including a clean pre-tool all
 | `origin`, `scope` | Categorical policy layer and scope. Repository observations can use `origin: "repository"` or `"user"` and `scope: "repository"`. Failover uses `origin: "user"`, `scope: "host"`. |
 | `warning`, `file` | A repository configuration diagnostic code and `.awb.yml`, `config.yml`, or `null`. |
 | `event`, `count`, `limit`, `mode`, `approved`, `scope` | Manager cap advisories retain `event: "manager_turn_cap_exceeded"`, integer count and limit, `mode: "advisory"`, boolean approval, and `scope: "turn"`. |
+| `queue_size`, `oldest_age_seconds` | Non-negative integer counts for the monitored `manager-queue-reminder` rule. The unavailable-lookup rule carries neither field. |
 
 #### Native mapping and provenance
 
@@ -94,14 +95,14 @@ The Antigravity adapter may use a T3 thread or a prompt-derived key internally f
 
 On retry or resume, each execution gets a new `invocation_id`. The native IDs follow the harness envelope and can repeat across retries and across pre- and post-tool events. Preserve nulls. Deduplicate native calls with a verified `(origin_id, harness, harness_session_id, call_id)` key, keeping a separate record of each hook invocation. T3 thread and run keys need their environment namespace. Use only verified native or ingest links for joins. Count metered cost once at the inference record and link calls, invocations, and rules to it. AWB emits no costs or timestamp-based joins.
 
-The streams carry metadata only. The hook accepts bounded identifiers from explicit fields, rejects raw paths, whitespace, and common credential shapes in IDs, and writes no prompts, command text, tool arguments, message bodies, reasons, or credentials. It adds no per-invocation subprocess or network work. An interrupted hook or failed audit write can leave missing rows. Retained CI compares a synthetic fixture with real hook output.
+The streams carry metadata only. The hook accepts bounded identifiers from explicit fields, rejects raw paths, whitespace, and common credential shapes in IDs, and writes no prompts, command text, tool arguments, message bodies, reasons, or credentials. Audit recording uses local file writes. The Manager queue lookup uses one deadline-bound local subprocess. An interrupted hook or failed audit write can leave missing rows. Retained CI compares a synthetic fixture with real hook output.
 
 `awb status` reads up to 9 MiB per daily file in `denials` and counts `rule` rows with `outcome: "block"` and legacy hard denials. It skips advisories, repository diagnostics, exception uses, and any older invocation rows in those files. Readers should tolerate older rows without a schema or lineage fields.
 
 | Group | Built-in rule IDs |
 | --- | --- |
 | Hard | `protected-branch-push`, `protected-branch-reset`, `force-push`, `protected-config-write`, `github-jq-secret`, `reviewer-isolation`, `l3-approval`, `worker-config`, `worker-sandbox`, `share-safety`, `manager-turn-grant`, `read-only-worker`, `worker-secret`, `worker-environment-link`, `one-shot-job`, `one-shot-state`, `host-job-admission`, `exception-state`, `worker-send-mode`, `antigravity-ask-question`, `ostrom-connect`, `browser-profile`, `browser-grant`, `browser-evaluate`, `browser-tab`, `browser-url`, `browser-profile-switch`, `browser-state` |
-| Monitored | `github-polling`, `worker-config-unavailable`, `thread-launch-authority`, `schedule-authority`, `manager-work-limit`, `inherited-model`, `worker-persistent-automation`, `unknown-automation`, `policy-error`, `node-runtime` |
+| Monitored | `github-polling`, `worker-config-unavailable`, `thread-launch-authority`, `schedule-authority`, `manager-work-limit`, `manager-queue-reminder`, `manager-queue-reminder-unavailable`, `inherited-model`, `worker-persistent-automation`, `unknown-automation`, `policy-error`, `node-runtime` |
 | Default | `protected-branch`, `github-api-shape`, `delegation-model`, `delegation-tier`, `delegation-isolation`, `worker-effort`, `thread-launch`, `schedule`, `browser-manager`, `manager-edit`, `manager-shell-write`, `manager-share-path`, `model-override`, `native-subagent`, `pr-watch-target`, `pr-watch-status`, `worker-automation`, `chief-inbox`, `chief-routing`, `chief-routing-failover`, `wb-msg-footer`, `ostrom-checkpoint`, `thread-observation` |
 
 A configured direct inbox failover records `decision: "exception-used"` after the queue check and a successful footer rewrite, before emitting the rewritten tool input. If that write fails, the hook blocks the send under `chief-routing-failover`. Other writes are best-effort.

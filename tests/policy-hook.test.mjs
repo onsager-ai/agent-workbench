@@ -938,6 +938,199 @@ Array.prototype.find = function (...args) {
     )), expected);
   }
 
+  function managerQueueFixture(t, host) {
+    const thread = "queue-manager";
+    const session = "queue-native";
+    const env = { ...t3Env(thread), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+      AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
+    const driver = host === "claude" ? "claudeAgent" : host;
+    mapT3Sessions(env.T3CODE_HOME, thread, { relationshipToParent: null }, [session], driver);
+    mapT3Sessions(env.T3CODE_HOME, "queue-child", { relationshipToParent: "subagent" }, ["child-native"], driver);
+    const db = new DatabaseSync(path.join(env.T3CODE_HOME, "userdata/statev2.sqlite"));
+    t.after(() => db.close());
+    db.exec(`
+      CREATE TABLE orchestration_v2_projection_runs (
+        run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL,
+        requested_at TEXT NOT NULL, payload_json TEXT NOT NULL
+      );
+      CREATE INDEX orchestration_v2_projection_runs_thread_status_idx
+        ON orchestration_v2_projection_runs(thread_id, status);
+      CREATE TABLE orchestration_v2_projection_messages (
+        message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, payload_json TEXT NOT NULL
+      );
+    `);
+    const base = path.join(env.AGENT_WORKBENCH_STATE_HOME, "agent-workbench");
+    if (host !== "claude") {
+      fs.mkdirSync(base, { recursive: true });
+      fs.writeFileSync(path.join(base, `${host}-managers.json`), JSON.stringify({ threads: [thread, "queue-child"] }));
+    }
+    const submit = (event = {}, override = {}) => {
+      const result = run(JSON.stringify({
+        hook_event_name: "UserPromptSubmit", session_id: session, prompt: "private-prompt-sentinel",
+        ...(host === "codex" && { turn_id: "native-turn" }), ...event,
+      }), { args: ["--workers", workers, "--host", host], env: { ...env, ...override } });
+      return result.stdout ? JSON.parse(result.stdout).hookSpecificOutput : null;
+    };
+    const add = (id, {
+      threadId = thread, status = "queued", requestedAt = new Date().toISOString(), queueHeld, message,
+    } = {}) => {
+      const userMessageId = "message-" + id;
+      db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?)")
+        .run(id, threadId, status, requestedAt, JSON.stringify({ userMessageId, queueHeld }));
+      db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?)")
+        .run(userMessageId, threadId, JSON.stringify({ text: "private-message-sentinel", ...message }));
+    };
+    return { add, base, db, driver, env, session, submit, thread };
+  }
+
+  test("Claude joins the privacy-preserving queue reminder with existing triage once per T3 run", (t) => {
+    const queue = managerQueueFixture(t, "claude");
+    const overlay = path.join(directory, "triage-workers.yml");
+    fs.writeFileSync(overlay, JSON.stringify({ policy: {
+      prompt_triage: true, chief_pm: { thread: queue.thread, environment: "env-1" },
+    } }));
+    writeBundle([overlay]);
+    const old = Date.now() - (23 * 60 + 10) * 1000;
+    const requestedAt = new Date(old).toISOString();
+    queue.add("active", { status: "running" });
+    queue.add("held", { requestedAt: "2000-01-01T00:00:00.000Z", queueHeld: true });
+    queue.add("ordinary", { requestedAt });
+    queue.add("cancelled", { status: "cancelled", requestedAt });
+    queue.add("preparing", { status: "preparing", requestedAt });
+    queue.add("starting", { status: "starting", requestedAt });
+    queue.add("other", { threadId: "another-thread", requestedAt });
+    queue.add("notification-wake", { queueHeld: false, message: { notification: {} } });
+    const first = queue.submit();
+    assert.deepEqual(first, {
+      hookEventName: "UserPromptSubmit",
+      additionalContext: "awb triage: keep (guard: owner/no-preamble)\nQueue: 2 waiting, oldest 23 min. Batch or answer them this turn.",
+    });
+    const state = path.join(queue.base, "manager-turns", `${queue.session}.json`);
+    const firstTurn = JSON.parse(fs.readFileSync(state)).turn;
+    assert.deepEqual(queue.submit({ prompt: "Steer this turn." }), {
+      hookEventName: "UserPromptSubmit", additionalContext: "awb triage: keep (guard: owner/no-preamble)",
+    });
+    assert.notEqual(JSON.parse(fs.readFileSync(state)).turn, firstTurn, "keep the existing Claude state reset");
+    const [event, ...others] = policyEntries();
+    assert.deepEqual(others, []);
+    assert.equal(event.rule, "manager-queue-reminder");
+    assert.equal(event.group, "monitored");
+    assert.equal(event.queue_size, 2);
+    assert.ok(event.oldest_age_seconds >= 1390 && event.oldest_age_seconds <= Math.floor((Date.now() - old) / 1000));
+    const invocations = policyEntries(undefined, "invocations");
+    assert.equal(invocations.length, 2);
+    assert.equal(event.invocation_id, invocations[0].invocation_id);
+    assert.equal(event.t3_thread_id, queue.thread);
+    assert.equal(event.provenance.t3_thread_id.linkage_status, "verified");
+    assert.doesNotMatch(JSON.stringify([event, ...invocations]), /private-(?:prompt|message)-sentinel|message-held/);
+
+    queue.db.exec("UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = 'active'");
+    queue.add("next-active", { status: "running" });
+    assert.match(queue.submit().additionalContext, /Queue: 2 waiting/);
+  });
+
+  test("Codex reads its enrolled native thread's queue and keeps the turn state across steers", (t) => {
+    const queue = managerQueueFixture(t, "codex");
+    queue.add("own-queue");
+    queue.add("child-queue", { threadId: "queue-child" });
+    assert.deepEqual(queue.submit({}, { T3CODE_THREAD_ID: "queue-child" }), {
+      hookEventName: "UserPromptSubmit", additionalContext: "Queue: 1 waiting, oldest <1 min. Batch or answer them this turn.",
+    });
+    const state = path.join(queue.base, "manager-turns", `${queue.session}.json`);
+    const beforeSteer = fs.readFileSync(state, "utf8");
+    assert.equal(queue.submit({ prompt: APPROVED }), null);
+    assert.equal(fs.readFileSync(state, "utf8"), beforeSteer);
+    assert.equal(queue.submit({ session_id: "child-native" }), null);
+    assert.equal(queue.submit({ agent_type: "native-worker" }), null);
+
+    queue.db.exec("DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'own-queue'");
+    assert.equal(queue.submit({ turn_id: "empty-turn" }), null);
+    queue.add("new-entry");
+    assert.equal(queue.submit({ turn_id: "empty-turn" }), null);
+    assert.match(queue.submit({ turn_id: "next-turn" }).additionalContext, /Queue: 1 waiting/);
+    assert.deepEqual(policyEntries().map((event) => event.rule), Array(2).fill("manager-queue-reminder"));
+  });
+
+  test("Claude requires unambiguous top-level mapping and preserves Worker prompt state", (t) => {
+    const queue = managerQueueFixture(t, "claude");
+    queue.add("active", { status: "running" });
+    queue.add("waiting");
+    assert.equal(queue.submit({ session_id: "child-native" }), null);
+    assert.equal(queue.submit({ agent_type: "native-worker" }), null);
+    assert.equal(queue.submit({ prompt: "Role: Worker\nFinish the task." }), null);
+    assert.equal(queue.submit(), null);
+    mapT3Sessions(queue.env.T3CODE_HOME, queue.thread, { relationshipToParent: null }, ["ambiguous-native"], queue.driver);
+    mapT3Sessions(queue.env.T3CODE_HOME, "other-manager", { relationshipToParent: null }, ["ambiguous-native"], queue.driver);
+    assert.equal(queue.submit({ session_id: "ambiguous-native" }), null);
+    assert.deepEqual(policyEntries().map((event) => event.rule), ["manager-queue-reminder-unavailable"]);
+  });
+
+  test("Antigravity only injects on the enrolled root conversation's first native invocation", (t) => {
+    const queue = managerQueueFixture(t, "antigravity");
+    queue.add("waiting");
+    queue.add("child-waiting", { threadId: "queue-child" });
+    const invokeAgy = (details, thread = queue.thread) => {
+      const envelope = { hookEventName: "PreInvocation", invocationNum: 0, conversationId: "conversation",
+        rootConversationId: "conversation", lastUserInput: "private-prompt-sentinel", ...details };
+      const result = run(JSON.stringify(envelope), { args: ["--host", "antigravity", "--workers", workers],
+        env: { ...queue.env, T3CODE_THREAD_ID: thread } });
+      return result.stdout ? JSON.parse(result.stdout) : null;
+    };
+    assert.deepEqual(invokeAgy({}), { injectSteps: [
+      { systemMessage: { systemMessage: "Queue: 1 waiting, oldest <1 min. Batch or answer them this turn." } },
+    ] });
+    assert.equal(invokeAgy({ invocationNum: 1 }), null);
+    assert.equal(invokeAgy({ conversationId: "subagent" }), null);
+    assert.equal(invokeAgy({ rootConversationId: undefined }), null);
+    assert.equal(invokeAgy({}, "queue-child"), null);
+    assert.equal(invokeAgy({}, "unregistered"), null);
+    assert.deepEqual(invokeAgy({ hookEventName: "PreToolUse", toolCall: { name: "view_file", args: {} } }), { decision: "allow" });
+    const [event, ...others] = policyEntries();
+    assert.deepEqual(others, []);
+    assert.equal(event.rule, "manager-queue-reminder");
+    assert.equal(event.hook_event, "PreInvocation");
+    assert.equal(event.harness_session_id, "conversation");
+    assert.equal(event.t3_thread_id, queue.thread);
+    assert.equal(event.provenance.t3_thread_id.linkage_status, "ambient_hint");
+  });
+
+  test("a missing queue projection records an unavailable lookup and keeps the turn grant", (t) => {
+    const queue = managerQueueFixture(t, "codex");
+    // Keep the columns for native-session mapping and omit the queue data.
+    queue.db.exec("ALTER TABLE orchestration_v2_projection_runs DROP COLUMN requested_at");
+    assert.equal(queue.submit({ prompt: APPROVED }), null);
+    const [event, ...others] = policyEntries();
+    assert.deepEqual(others, []);
+    assert.equal(event.rule, "manager-queue-reminder-unavailable");
+    assert.equal(event.queue_size, undefined);
+    assert.equal(event.oldest_age_seconds, undefined);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(queue.base, "manager-turns", `${queue.session}.json`))).approved, true);
+  });
+
+  test("a stalled synchronous queue query times out without delaying hook exit", (t) => {
+    const queue = managerQueueFixture(t, "codex");
+    queue.add("waiting");
+    const reached = path.join(directory, "reached-query");
+    const slowSql = path.join(directory, "slow-query.mjs");
+    fs.writeFileSync(slowSql, `
+      import fs from "node:fs";
+      import { DatabaseSync } from "node:sqlite";
+      const prepare = DatabaseSync.prototype.prepare;
+      DatabaseSync.prototype.prepare = function (sql) {
+        if (sql.includes("min(run.requested_at)")) {
+          fs.writeFileSync(${JSON.stringify(reached)}, String(process.pid));
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10_000);
+        }
+        return prepare.call(this, sql);
+      };
+    `);
+    const started = performance.now();
+    assert.equal(queue.submit({}, { NODE_OPTIONS: `--disable-warning=ExperimentalWarning --import=${pathToFileURL(slowSql).href}` }), null);
+    assert.ok(fs.existsSync(reached), "fixture reached the slow SQLite path");
+    assert.ok(performance.now() - started < 3_000, "hook exit is bounded while SQLite is stalled");
+    assert.deepEqual(policyEntries().map((event) => event.rule), ["manager-queue-reminder-unavailable"]);
+  });
+
   test("hook lineage matches the synthetic stream fixture", () => {
     const compiled = '{ "select": [], "base": { "tiers": { "sample": { "model": "example-model" } }, ' +
       '"ladder": [{ "level": "L1", "tiers": ["sample"] }], "policy": {} } }\n';

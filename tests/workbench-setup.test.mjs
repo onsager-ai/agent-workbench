@@ -275,9 +275,12 @@ describe("workbench setup", () => {
   const askAntigravityMatcher = `${sendAntigravityMatcher.slice(0, -2)}|ask_question)$`;
   const deferredAntigravityMatcher = `${askAntigravityMatcher.slice(0, -2)}|mcp_t3-code_tool_call|call_mcp_tool)$`;
   const antigravityMatcher = `${askAntigravityMatcher.slice(0, -2)}|(?:mcp_t3-code_)?request_secret|mcp_t3-code_tool_call|call_mcp_tool)$`;
-  const antigravityGroup = (f) => ({ enabled: true, PreToolUse: [{ matcher: antigravityMatcher, hooks: [{ type: "command",
-    command: [path.resolve(process.execPath), path.resolve(f.hook), "--host", "antigravity", "--workers", path.join(f.state, "workers.json")].map(shellQuote).join(" "),
-  }] }] });
+  const antigravityGroup = (f) => {
+    const handler = { type: "command",
+      command: [path.resolve(process.execPath), path.resolve(f.hook), "--host", "antigravity", "--workers", path.join(f.state, "workers.json")].map(shellQuote).join(" "),
+    };
+    return { enabled: true, PreToolUse: [{ matcher: antigravityMatcher, hooks: [handler] }], PreInvocation: [handler] };
+  };
 
   test("explicit Antigravity workspace hook records ownership and removes only its unchanged group", () => {
     const f = new Fixture();
@@ -323,7 +326,7 @@ describe("workbench setup", () => {
   });
 
   for (const matcher of ["run_command", legacyAntigravityMatcher, managerAntigravityMatcher, previousAntigravityMatcher,
-    environmentLinkAntigravityMatcher, sendAntigravityMatcher, askAntigravityMatcher, deferredAntigravityMatcher]) {
+    environmentLinkAntigravityMatcher, sendAntigravityMatcher, askAntigravityMatcher, deferredAntigravityMatcher, antigravityMatcher]) {
     test(`explicit install upgrades an unchanged owned Antigravity hook with matcher ${matcher}`, () => {
       const f = new Fixture();
       const workspace = path.join(f.temporary, "workspace");
@@ -364,7 +367,7 @@ describe("workbench setup", () => {
       const ownershipFile = path.join(ownershipDir, fs.readdirSync(ownershipDir)[0]);
       const ownership = f.json(ownershipFile);
       const current = ownership.group;
-      const previous = { ...current, PreToolUse: [{ ...current.PreToolUse[0], matcher: previousAntigravityMatcher }] };
+      const previous = { enabled: true, PreToolUse: current.PreToolUse };
       f.write(ownershipFile, JSON.stringify({ ...ownership, group: previous }));
       f.write(path.join(workspace, ".agents/hooks.json"), JSON.stringify({ "agent-workbench": previous }));
       if (command === "update") {

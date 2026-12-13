@@ -67,7 +67,7 @@ export function delegateTier(readWorkers, event, { model, providerInstanceId, dr
 }
 
 
-async function openT3State() {
+export async function openT3State() {
   const home = process.env.T3CODE_HOME || path.join(os.homedir(), ".t3");
   const file = path.join(home, "userdata", "statev2.sqlite");
   if (!fs.existsSync(file)) return undefined;
@@ -191,6 +191,17 @@ export async function t3HasActiveBackgroundWork(threadId) {
 }
 
 export const topLevelT3Thread = (row) => row?.lineage === "object" && row.relationshipType === "null";
+
+export const isT3ThreadId = (value) => typeof value === "string" && value.length > 0 && value === value.trim();
+
+export function antigravityEnrolled(thread, stateDirectory) {
+  try {
+    const { threads } = JSON.parse(fs.readFileSync(path.join(stateDirectory, "antigravity-managers.json"), "utf8"));
+    return Array.isArray(threads) && threads.every(isT3ThreadId) && threads.includes(thread);
+  } catch {
+    return false;
+  }
+}
 
 export function t3WorkerTier(readWorkers, event, row) {
   if (row?.relationship !== "subagent" || typeof row.model !== "string" || !row.model.trim()) return undefined;

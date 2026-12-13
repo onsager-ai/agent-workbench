@@ -3612,7 +3612,8 @@ const OWNED_ANTIGRAVITY_MATCHERS = new Set([
 ]);
 
 function validAntigravityGroup(group) {
-  if (!isDict(group) || Object.keys(group).sort().join(",") !== "PreToolUse,enabled" || group.enabled !== true ||
+  if (!isDict(group) || !["PreToolUse,enabled", "PreInvocation,PreToolUse,enabled"].includes(Object.keys(group).sort().join(",")) ||
+      group.enabled !== true ||
       !Array.isArray(group.PreToolUse) || group.PreToolUse.length !== 1) return false;
   const [entry] = group.PreToolUse;
   if (!isDict(entry) || Object.keys(entry).sort().join(",") !== "hooks,matcher" ||
@@ -3620,7 +3621,8 @@ function validAntigravityGroup(group) {
       !Array.isArray(entry.hooks) || entry.hooks.length !== 1) return false;
   const [handler] = entry.hooks;
   if (!isDict(handler) || Object.keys(handler).sort().join(",") !== "command,type" || handler.type !== "command" ||
-      typeof handler.command !== "string") return false;
+      typeof handler.command !== "string" ||
+      (has(group, "PreInvocation") && !isDeepStrictEqual(group.PreInvocation, [handler]))) return false;
   try {
     const parts = shellSplit(handler.command);
     const validArgs = entry.matcher === "run_command" ? parts.length === 4
@@ -3700,7 +3702,7 @@ function planAntigravityWorkspace(workspace, setup, remove = false, { requireOwn
   }
 
   let group = owned;
-  if (owned?.PreToolUse[0].matcher !== ANTIGRAVITY_MATCHER) {
+  if (owned?.PreToolUse[0].matcher !== ANTIGRAVITY_MATCHER || !owned?.PreInvocation) {
     const adapter = path.resolve(setup.policyHook);
     let info;
     try { info = fs.statSync(adapter); } catch {}
@@ -3708,7 +3710,8 @@ function planAntigravityWorkspace(workspace, setup, remove = false, { requireOwn
       throw new Conflict(`Antigravity policy adapter is not installed or executable: ${adapter}; install orchestrate-harnesses, then retry`);
     }
     const command = [path.resolve(process.execPath), adapter, "--host", "antigravity", "--workers", setup.workersPath].map(shellQuote).join(" ");
-    group = { enabled: true, PreToolUse: [{ matcher: ANTIGRAVITY_MATCHER, hooks: [{ type: "command", command }] }] };
+    const handler = { type: "command", command };
+    group = { enabled: true, PreToolUse: [{ matcher: ANTIGRAVITY_MATCHER, hooks: [handler] }], PreInvocation: [handler] };
   } else if (hasGroup) return;
 
   const record = Buffer.from(JSON.stringify({ schema: 1, workspace: root, group }, null, 2) + "\n");
