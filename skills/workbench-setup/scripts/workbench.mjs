@@ -120,6 +120,10 @@ function latestPublishedRelease() {
 }
 
 const CODEX_POLICY_EVENTS = ["PreToolUse", "Stop", "UserPromptSubmit"];
+// HookEventsToml in Codex 0.177.4 (codex-rs/protocol/src/hooks.rs).
+const CODEX_NATIVE_EVENTS = [...CODEX_POLICY_EVENTS, "PreModelRequest", "PostModelRequest",
+  "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact", "SessionStart", "SessionEnd",
+  "SubagentStart", "SubagentStop", "Interrupt"];
 // Existing ownership records have no event field: a matcher identifies PreToolUse, otherwise Stop.
 const codexPolicyEvent = (entry) => entry.event ?? (has(entry, "matcher") ? "PreToolUse" : "Stop");
 const CODEX_HOOK_TIMEOUT = 30;
@@ -956,7 +960,57 @@ export const codexHookKey = (file, event, group, handler = 0) => `${file}:${CODE
 const codexTrustMatches = (state, hash) => isDict(state) && state.trusted_hash === hash &&
   (!has(state, "enabled") || typeof state.enabled === "boolean") &&
   (!has(state, "trusted_content_hash") || typeof state.trusted_content_hash === "string");
-const codexTrustAliases = (states) => new Set(Object.keys(states).filter((key) => key !== key.trim()).map((key) => key.trim()));
+function codexTrustAliases(states) {
+  const aliases = new Set();
+  for (const key of Object.keys(states)) {
+    // Rust str::trim uses Unicode White_Space.
+    const trimmed = key.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+    if (trimmed !== key) aliases.add(trimmed);
+  }
+  return aliases;
+}
+
+function codexTrustStatus({ key, hash }, states, aliases) {
+  if (aliases.has(key)) return "modified";
+  if (!has(states, key)) return "untrusted";
+  return codexTrustMatches(states[key], hash) ? "trusted" : "modified";
+}
+
+// Check the fields consumed by Codex's HooksFile deserializer. Unknown nested
+// fields are ignored by Codex. Discovery can skip individual valid declarations
+// (for example an unsupported prompt hook) without discarding the whole file.
+function validCodexHookHandler(handler, numberSource) {
+  if (!isDict(handler)) return false;
+  if (handler.type === "prompt" || handler.type === "agent") return true;
+  const optionalString = (key) => handler[key] == null || typeof handler[key] === "string";
+  const optionalUnsigned = (key) => {
+    const value = handler[key];
+    if (value == null) return true;
+    if (typeof value !== "number") return false;
+    const source = numberSource(handler, key);
+    return /^\d{1,20}$/.test(source) && BigInt(source) < 2n ** 64n;
+  };
+  if (!optionalString("statusMessage") || !optionalUnsigned("timeout") || !optionalUnsigned("additionalContextLimit") ||
+      (handler.onFailure != null && !["continue", "block"].includes(handler.onFailure))) return false;
+  if (handler.type === "command") {
+    return typeof handler.command === "string" && (!has(handler, "async") || typeof handler.async === "boolean") &&
+      optionalString("commandWindows") && optionalString("command_windows") &&
+      !(has(handler, "commandWindows") && has(handler, "command_windows"));
+  }
+  // MCP hook input is a JSON object whose values must be representable in TOML.
+  const tomlValue = (container, key) => {
+    const value = container[key];
+    if (value === null) return false;
+    if (typeof value === "object") return Object.keys(value).every((child) => tomlValue(value, child));
+    if (typeof value !== "number") return true;
+    const source = numberSource(container, key);
+    if (!/^\d{1,20}$/.test(source)) return Number.isFinite(value);
+    const integer = BigInt(source);
+    return integer < 2n ** 63n || (integer >= 2n ** 64n && Number.isFinite(value));
+  };
+  return handler.type === "mcp_tool" && typeof handler.server === "string" && typeof handler.tool === "string" &&
+    (!has(handler, "input") || (isDict(handler.input) && Object.keys(handler.input).every((key) => tomlValue(handler.input, key))));
+}
 
 const isFile = (target) => {
   try {
@@ -1983,7 +2037,7 @@ export class Setup {
     return [status ? owned : record, report];
   }
 
-  codexPolicyHandler() {
+  codexPolicyHandler(nodePath = process.execPath) {
     inspect(this.nativePolicyHook, this.home);
     if (!isFile(this.nativePolicyHook)) {
       throw new Conflict("missing canonical policy hook; distribute orchestrate-harnesses first, then rerun awb install");
@@ -1997,25 +2051,44 @@ export class Setup {
       if (!/^[a-z]:\\[a-z0-9_.\\-]+$/i.test(powershell)) {
         throw new Conflict("Windows Codex hooks require the built-in Windows PowerShell at its system path");
       }
-      const invocation = "& " + [process.execPath, ...args].map(powershellQuote).join(" ") +
+      const invocation = "& " + [nodePath, ...args].map(powershellQuote).join(" ") +
         "; if ($?) { exit 0 }; if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1";
       command = powershell + " -NoLogo -NoProfile -NonInteractive -EncodedCommand " + Buffer.from(invocation, "utf16le").toString("base64");
     } else command = args.map(shellQuote).join(" ");
     return { type: "command", command, timeout: CODEX_HOOK_TIMEOUT };
   }
 
+  canRefreshWindowsCodexHandler(previous, current) {
+    if (!windows || !current || isDeepStrictEqual(previous, current)) return false;
+    // Use the old executable path only to recognize an exact AWB command.
+    // The replacement always uses the current process.execPath.
+    const invocation = Buffer.from(previous.command.split(" ").at(-1), "base64").toString("utf16le");
+    const nodePath = /^& '((?:[^']|'')+)' /.exec(invocation)?.[1]?.replaceAll("''", "'");
+    return Boolean(nodePath && path.isAbsolute(nodePath) && isDeepStrictEqual(previous, this.codexPolicyHandler(nodePath)));
+  }
+
   readCodexHooks({ trust = false } = {}) {
     inspect(this.codexHooks, this.home);
     const data = read(this.codexHooks);
+    const numberSources = new WeakMap();
     let parsed;
     try {
-      parsed = data.length ? JSON.parse(utf8(data)) : {};
+      const decode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+      // Keep number literals that JS would round or reformat. Codex distinguishes
+      // integer fields from floats, and a repair must preserve foreign numbers.
+      parsed = present(this.codexHooks) ? JSON.parse(decode.decode(data), function (key, value, context) {
+        if (typeof value === "number" && context.source !== JSON.stringify(value)) {
+          if (!numberSources.has(this)) numberSources.set(this, new Map());
+          numberSources.get(this).set(key, context.source);
+        }
+        return value;
+      }) : {};
     } catch {
-      throw new Conflict(`invalid Codex hooks configuration: ${this.codexHooks}; correct hooks.json, then rerun awb install`);
+      throw new Conflict(`invalid Codex hooks configuration: ${this.codexHooks}; correct hooks.json, then rerun the command`);
     }
     const hooks = isDict(parsed) && has(parsed, "hooks") ? parsed.hooks : {};
-    if (!isDict(parsed) || !isDict(hooks) || CODEX_POLICY_EVENTS.some((event) => has(hooks, event) && !Array.isArray(hooks[event]))) {
-      throw new Conflict("invalid Codex hooks.PreToolUse, hooks.Stop or hooks.UserPromptSubmit configuration; correct hooks.json, then rerun awb install");
+    if (!isDict(parsed) || !isDict(hooks)) {
+      throw new Conflict(`invalid Codex hooks configuration: ${this.codexHooks}; correct hooks.json, then rerun the command`);
     }
     if (trust) {
       // Codex rejects the whole source if its root has unknown fields.
@@ -2024,7 +2097,16 @@ export class Setup {
         throw new Conflict(`invalid Codex hook field in ${this.codexHooks}; correct the file, then rerun awb trust`);
       }
     }
-    return [parsed, hooks];
+    const numberSource = (entry, key) => numberSources.get(entry)?.get(key) ?? String(entry[key]);
+    const validGroup = (group) => isDict(group) && (group.matcher == null || typeof group.matcher === "string") &&
+      (!has(group, "hooks") || (Array.isArray(group.hooks) && group.hooks.every((entry) => validCodexHookHandler(entry, numberSource))));
+    for (const event of CODEX_NATIVE_EVENTS) {
+      if (!has(hooks, event)) continue;
+      if (!Array.isArray(hooks[event]) || !hooks[event].every(validGroup)) {
+        throw new Conflict(`invalid Codex hooks.${event} configuration in ${this.codexHooks}; correct hooks.json, then rerun the command`);
+      }
+    }
+    return [parsed, hooks, numberSources];
   }
 
   // Codex keys native trust by group and handler index. Keep existing entries and append new ones.
@@ -2034,7 +2116,7 @@ export class Setup {
     inspect(directory, this.home, { directory: true });
     const available = present(directory);
     if (!available && owned.length) throw new Conflict(`owned Codex hooks are missing from ${this.codexHooks}; restore the file, then rerun the command`);
-    const [parsed, hooks] = this.readCodexHooks({ trust });
+    const [parsed, hooks, numberSources] = this.readCodexHooks({ trust });
     const handler = !uninstall && available && present(this.models) && present(this.worker)
       ? this.codexPolicyHandler() : null;
     const entryFor = (matcher) => ({ ...(matcher === undefined ? {} : { matcher }), hooks: [{ ...handler }] });
@@ -2059,8 +2141,15 @@ export class Setup {
         if (status) continue;
         if (uninstall) {
           if (matches.length) updated.splice(updated.indexOf(matches[0]), 1);
+        } else if (matches.length && this.canRefreshWindowsCodexHandler(entry.hooks[0], handler)) {
+          const replacement = entryFor(entry.matcher);
+          if (contains(updated, replacement)) {
+            throw new Conflict(`cannot refresh owned Codex hook ${entry.matcher ?? event} in ${this.codexHooks}; the replacement already exists`);
+          }
+          updated[updated.indexOf(matches[0])] = replacement;
+          record.push({ ...ownership, hooks: replacement.hooks });
+          installedMatchers.add(entry.matcher);
         } else {
-          // A local edit does not replace the original ownership record.
           record.push(ownership);
           if (matches.length) installedMatchers.add(entry.matcher);
         }
@@ -2078,8 +2167,12 @@ export class Setup {
       lists[event] = updated;
     }
     if (Object.keys(changes).length) {
-      parsed.hooks = { ...hooks, ...changes };
-      plans.set(this.codexHooks, ["file", Buffer.from(dumps(parsed, { indent: 2, ascii: false }) + "\n"), 0o600]);
+      parsed.hooks = Object.assign(hooks, changes);
+      const text = JSON.stringify(parsed, function (key, value) {
+        const source = numberSources.get(this)?.get(key);
+        return source === undefined ? value : JSON.rawJSON(source);
+      }, 2);
+      plans.set(this.codexHooks, ["file", Buffer.from(text + "\n"), 0o600]);
     }
     return [status ? owned : record, report, lists, handler];
   }
@@ -2100,7 +2193,7 @@ export class Setup {
       }
       const key = codexHookKey(this.codexHooks, event, index);
       if (expectedHandler && !isDeepStrictEqual(entry.hooks[0], expectedHandler)) {
-        throw new Conflict(`owned Codex hook ${key} has an unexpected handler; restore the original AWB installation, then rerun awb trust`);
+        throw new Conflict(`owned Codex hook ${label} (${key}) has an unexpected handler; run awb install to refresh the registration, then rerun awb trust`);
       }
       items.push({
         label, key,
@@ -2127,11 +2220,11 @@ export class Setup {
     const aliases = codexTrustAliases(states);
     const added = [];
     for (const item of items) {
-      const existing = states[item.key];
-      if (aliases.has(item.key) || (existing !== undefined && !codexTrustMatches(existing, item.hash))) {
+      const status = codexTrustStatus(item, states, aliases);
+      if (status === "modified") {
         throw new Conflict(`foreign or changed Codex trust for ${item.key} in ${this.codexSettings}; review and resolve that hooks.state entry, then rerun awb trust`);
       }
-      if (existing !== undefined) continue;
+      if (status === "trusted") continue;
       const chunk = (text.length && !text.endsWith("\n") ? "\n" : "") + (text.length ? "\n" : "") +
         `[hooks.state.${JSON.stringify(item.key)}]\ntrusted_hash = ${JSON.stringify(item.hash)}\n`;
       text += chunk;
@@ -2148,24 +2241,26 @@ export class Setup {
   }
 
   // Remove only the unmodified trust tables written by AWB.
-  removeCodexTrust(state, plans) {
-    const owned = state.codex_trust ?? [];
-    if (!owned.length) return;
+  removeCodexTrust(owned, plans) {
+    if (!owned.length) return [];
     const [data] = this.nativeConfig("codex");
-    if (data === null) throw new Conflict(`Codex config is missing: ${this.codexSettings}; restore the file, then rerun awb uninstall`);
+    if (data === null) throw new Conflict(`Codex config is missing: ${this.codexSettings}; restore the file, then rerun the command`);
     const original = (plans.has(this.codexSettings) ? plans.get(this.codexSettings)[1] : data).toString("utf8");
     let text = original;
     const config = parseToml(text);
     const states = this.codexHookStates(config);
-    for (const { key, hash, text: chunk } of owned.toReversed()) {
+    const removed = [];
+    for (const record of owned.toReversed()) {
+      const { key, hash, text: chunk } = record;
       const at = text.lastIndexOf(chunk);
       const entry = states[key];
       if (at === -1 || !isDict(entry) || Object.keys(entry).length !== 1 || entry.trusted_hash !== hash) continue;
       text = text.slice(0, at) + text.slice(at + chunk.length);
       delete states[key];
+      removed.push(record);
     }
-    if (text === original) return;
-    const unsafeEdit = () => new Conflict(`cannot remove owned Codex trust tables safely from ${this.codexSettings}; resolve their layout, then rerun awb uninstall`);
+    if (!removed.length) return removed;
+    const unsafeEdit = () => new Conflict(`cannot remove owned Codex trust tables safely from ${this.codexSettings}; resolve their layout, then rerun the command`);
     let parsed;
     try { parsed = parseToml(text); } catch { throw unsafeEdit(); }
     // Removing the last table can also remove its implicit parent tables.
@@ -2173,16 +2268,15 @@ export class Setup {
     if (!Object.keys(config.hooks).length && !has(parsed, "hooks")) delete config.hooks;
     if (!isDeepStrictEqual(parsed, config)) throw unsafeEdit();
     plans.set(this.codexSettings, ["file", Buffer.from(text, "utf8"), 0o600]);
+    return removed;
   }
 
-  // Report trust per owned hook: trusted, untrusted (no state entry) or modified (state names another hash).
+  // An alias is a conflict because Codex merges it with the exact key.
   codexTrustStatuses(items) {
     const [, config] = this.nativeConfig("codex");
     const states = config === null ? {} : this.codexHookStates(config);
-    return items.map((item) => {
-      const existing = states[item.key];
-      return [item.label, existing === undefined ? "untrusted" : codexTrustMatches(existing, item.hash) ? "trusted" : "modified"];
-    });
+    const aliases = codexTrustAliases(states);
+    return items.map((item) => [item.label, codexTrustStatus(item, states, aliases)]);
   }
 
   // Use the files left after the transaction, including after a failed or skipped rollback.
@@ -2674,8 +2768,10 @@ export class Setup {
         codexHookRecord = owned;
         const trustItems = this.codexTrustItems(owned, lists);
         needsTrust = trustItems.length > 0 && this.codexTrustStatuses(trustItems).some(([, status]) => status !== "trusted");
-        codexTrustRecord = codexTrustRecord.filter((entry) =>
-          trustItems.some((item) => item.key === entry.key && item.hash === entry.hash));
+        const staleTrust = codexTrustRecord.filter((entry) =>
+          !trustItems.some((item) => item.key === entry.key && item.hash === entry.hash));
+        const removed = this.removeCodexTrust(staleTrust, nativePlans);
+        codexTrustRecord = codexTrustRecord.filter((entry) => !removed.includes(entry));
       }
       const layout = present(this.models) ? this.personalWorkerLayout() : null;
       const bundle = this.workersBundle({ layout });
@@ -3110,7 +3206,7 @@ export class Setup {
       const [nativePlans] = this.nativePlans(state, null, { uninstall: true });
       this.hookPlans(state, nativePlans, { uninstall: true });
       this.codexHookPlans(state, nativePlans, { uninstall: true });
-      this.removeCodexTrust(state, nativePlans);
+      this.removeCodexTrust(state.codex_trust ?? [], nativePlans);
       for (const file of nativePlans.keys()) this.backup(this.backupName(file), file);
       // Keep current personal bytes, never restore an old snapshot over them.
       const agents = new Map(Object.keys(state.agents).map((name) => [this.agentPath(name), ["absent", null, null]]));
