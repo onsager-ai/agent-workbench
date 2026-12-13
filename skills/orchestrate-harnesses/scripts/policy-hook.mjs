@@ -836,12 +836,78 @@ const forcePush = ["Remote history rewrites require the repository's authorizati
 const unresolvedPush = [PROTECTED_PUSH_REASON, RULE.protectedPush];
 const symbolicRef = (ref) => ref === "HEAD" || ref === "@";
 
-function pushRefViolation(ref, branch) {
+function pushDestinationViolation(target) {
+  if (!target || PROTECTED_BRANCHES.has(target.replace(/^(?:refs\/)?heads\//, "")) ||
+      /[\s$\x60*?[\]{}^~\\]/.test(target) || symbolicRef(target)) return unresolvedPush;
+}
+
+function pushRefViolation(ref) {
   if (ref.startsWith("+")) return forcePush;
   const [source, destination, extra] = ref.split(":");
-  const target = destination ?? (symbolicRef(source) ? branch : source);
-  if (extra !== undefined || !target || protectedRef(target.replace(/^heads\//, "")) ||
-      /[\s$\x60*?[\]{}^~\\]/.test(target) || symbolicRef(target)) return unresolvedPush;
+  return extra === undefined ? pushDestinationViolation(destination ?? source) : unresolvedPush;
+}
+
+function localPushRef(git, name) {
+  // Match get_local_heads and count_refspec_match in Git's remote.c.
+  const candidates = [name, `refs/${name}`, `refs/tags/${name}`, `refs/heads/${name}`,
+    `refs/remotes/${name}`, `refs/remotes/${name}/HEAD`].filter((ref) => /^refs\/[^/]+\/.+/.test(ref));
+  const result = git.read("for-each-ref", "--format=%(refname)%00%(symref)", "--", ...candidates);
+  if (result.error || result.status !== 0) return null;
+  const matches = result.stdout.split(/\r?\n/).map((line) => line.split("\0"))
+    .filter(([ref]) => candidates.includes(ref));
+  const strong = matches.filter(([ref]) => ref === name || ref === `refs/${name}` || /^refs\/(heads|tags)\//.test(ref));
+  const selected = strong.length ? strong : matches;
+  if (selected.length > 1) return null;
+  if (selected.length === 1) {
+    const [ref, symref] = selected[0];
+    return { ref, symref };
+  }
+}
+
+function applyPushRefspec(pattern, source, destination = source) {
+  const star = pattern.indexOf("*");
+  if (star === -1) return pattern === source ? destination : undefined;
+  const prefix = pattern.slice(0, star);
+  const suffix = pattern.slice(star + 1);
+  const end = source.length - suffix.length;
+  if (end >= prefix.length && source.startsWith(prefix) && source.endsWith(suffix)) {
+    return destination.replace("*", () => source.slice(prefix.length, end));
+  }
+}
+
+function configuredPushMapping(refspecs, source) {
+  const positive = [];
+  const negative = [];
+  for (const refspec of refspecs) {
+    const force = refspec.startsWith("+");
+    const excluded = refspec.startsWith("^");
+    const spec = force || excluded ? refspec.slice(1) : refspec;
+    const colon = spec.lastIndexOf(":");
+    const name = colon === -1 ? spec : spec.slice(0, colon);
+    const pattern = name === "@" ? "HEAD" : name;
+    if (excluded) negative.push(pattern);
+    else positive.push({ pattern, destination: colon === -1 ? undefined : spec.slice(colon + 1), force });
+  }
+
+  // refspec_find_match checks negatives against the reverse of positive mappings first.
+  if (negative.length && positive.some(({ pattern, destination }) => {
+    const matching = !pattern && destination === "";
+    const reversed = matching ? source : applyPushRefspec(destination && pattern.includes("*") ? destination : pattern,
+      source, pattern);
+    return reversed !== undefined && negative.some((excluded) => applyPushRefspec(excluded, reversed) !== undefined);
+  })) return;
+
+  for (const { pattern, destination, force } of positive) {
+    if (destination === undefined) continue;
+    const target = applyPushRefspec(pattern, source, destination);
+    if (target !== undefined) return { target, force };
+  }
+}
+
+function unmappedPushViolation(name, matched, current) {
+  if (matched === undefined && symbolicRef(name)) return pushDestinationViolation(current);
+  if (!matched || (matched.symref && !matched.symref.startsWith("refs/heads/"))) return unresolvedPush;
+  return pushDestinationViolation(matched.symref || matched.ref);
 }
 
 function gitPushConfig(git) {
@@ -919,8 +985,6 @@ function protectedPush(args, git, branch) {
       if (violation) return violation;
     } else sourceOnly.push(ref);
   }
-  if (!sourceOnly.length && (refs.length || tags)) return;
-
   if (!git) return unresolvedPush;
   const config = gitPushConfig(git);
   if (!config) return unresolvedPush;
@@ -937,6 +1001,7 @@ function protectedPush(args, git, branch) {
       unresolvedLegacyRemote(git, remote)) return unresolvedPush;
   const mirror = value(remoteKey + ".mirror");
   if (mirror !== undefined && !/^(?:false|no|off|0)$/i.test(mirror)) return forcePush;
+  if (!sourceOnly.length && (refs.length || tags)) return;
 
   const mappings = values(remoteKey + ".push");
   const mode = value("push.default") ?? "simple";
@@ -944,49 +1009,46 @@ function protectedPush(args, git, branch) {
   if (!sourceOnly.length) {
     if (mappings.length) {
       for (const mapping of mappings) {
-        const violation = pushRefViolation(mapping, current);
+        const name = mapping === "@" ? "HEAD" : mapping;
+        const violation = /[:*]/.test(name) || /^[+^]/.test(name) ? pushRefViolation(name)
+          : unmappedPushViolation(name, localPushRef(git, name), current);
         if (violation) return violation;
-        if (mapping.includes("*")) return unresolvedPush;
       }
       return;
     }
     if (!current || !["simple", "current", "upstream", "tracking"].includes(mode)) return unresolvedPush;
-    if (!upstream) return pushRefViolation(current);
+    if (!upstream) return pushDestinationViolation(current);
     const mergeRefs = values(branchKey(current) + ".merge");
-    if (mergeRefs.length === 1) return pushRefViolation(mergeRefs[0]);
+    if (mergeRefs.length === 1) return pushDestinationViolation(mergeRefs[0]);
     if (mergeRefs.length === 0 && /^(?:true|yes|on|1)$/i.test(value("push.autosetupremote") ?? "")) {
-      return pushRefViolation(current);
+      return pushDestinationViolation(current);
     }
     return unresolvedPush;
   }
 
   for (const ref of sourceOnly) {
-    // Source-only refspecs can still use remote.push or upstream routing.
-    const result = symbolicRef(ref) ? null : git.read("rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", ref);
-    const resolved = result ? result.status === 0 && result.stdout.trim() : current;
-    if (!resolved || !resolved.startsWith("refs/")) return unresolvedPush;
-    // Check the branch itself too. Git can leave a shorthand refspec unmapped.
-    const direct = pushRefViolation(resolved);
-    if (direct) return direct;
-    const mapped = mappings.find((mapping) => {
-      const source = mapping.split(":", 1)[0].replace(/^\+/, "");
-      return !source || source.includes("*") || [ref, resolved, resolved.replace(/^refs\/(?:heads|tags)\//, "")].includes(source);
-    });
-    if (mapped !== undefined) {
-      const source = mapped.split(":", 1)[0];
-      if (!source || source.includes("*")) return unresolvedPush;
-      const violation = pushRefViolation(mapped, current);
-      if (violation) return violation;
-      if (source === ref && ref === resolved && mapped.includes(":")) continue;
-    }
-    // With a shorthand mapping Git may fall back to the upstream rule.
-    if (upstream && resolved.startsWith("refs/heads/")) {
-      const mergeRefs = values(branchKey(resolved) + ".merge");
-      if (mergeRefs.length === 1) {
-        const violation = pushRefViolation(mergeRefs[0]);
+    // set_refspecs only applies remote.push and upstream mapping to a unique local ref.
+    const matched = localPushRef(git, ref);
+    if (matched === null) return unresolvedPush;
+    if (matched) {
+      const mapped = configuredPushMapping(mappings, matched.ref);
+      if (mapped) {
+        const violation = mapped.force ? forcePush : pushDestinationViolation(mapped.target);
         if (violation) return violation;
+        continue;
+      }
+      const source = matched.ref === "refs/heads/HEAD" ? current : matched.ref;
+      if (upstream && source.startsWith("refs/heads/") && value(branchKey(source) + ".remote")) {
+        const mergeRefs = values(branchKey(source) + ".merge");
+        if (mergeRefs.length === 1) {
+          const violation = pushDestinationViolation(mergeRefs[0]);
+          if (violation) return violation;
+          continue;
+        }
       }
     }
+    const violation = unmappedPushViolation(ref, ref === "@" ? localPushRef(git, "HEAD") : matched, current);
+    if (violation) return violation;
   }
 }
 

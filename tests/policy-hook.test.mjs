@@ -2471,10 +2471,66 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assertProtected("git push review", feature);
   });
 
+  test("source-only Git pushes use the first effective mapping for the fully qualified ref", () => {
+    const feature = makeGitRepo(path.join(directory, "feature"), "feature");
+    const git = (...args) => execFileSync("git", ["-C", feature, ...args], { stdio: "pipe" });
+    git("config", "remote.origin.url", "https://example.invalid/origin");
+    git("config", "push.default", "current");
+    git("branch", "main");
+    git("branch", "release/main");
+
+    for (const mapping of ["feature:refs/heads/task", ":", "refs/heads/feature", "refs/tags/*:refs/tags/*",
+      "refs/heads/feature:refs/heads/main", "refs/heads/feature:refs/heads/task"]) {
+      git("config", "--add", "remote.origin.push", mapping);
+    }
+    for (const ref of ["feature", "heads/feature", "refs/heads/feature"]) {
+      assertProtected(`git push origin ${ref}`, feature);
+    }
+    for (const ref of ["HEAD", "@"]) assertAllowed(`git push origin ${ref}`, feature);
+
+    git("config", "--replace-all", "remote.origin.push", "refs/heads/main:refs/heads/task");
+    for (const ref of ["main", "refs/heads/main"]) assertAllowed(`git push origin ${ref}`, feature);
+    git("config", "branch.main.remote", "origin");
+    git("config", "branch.main.merge", "refs/heads/master");
+    assertAllowed("git -c push.default=upstream push origin main", feature);
+    git("config", "--replace-all", "remote.origin.push", "main:refs/heads/task");
+    assertProtected("git push origin main", feature);
+
+    git("config", "--replace-all", "remote.origin.push", "refs/heads/release/*:refs/heads/*");
+    assertProtected("git push origin release/main", feature);
+    assertAllowed("git push origin feature", feature);
+    git("config", "--replace-all", "remote.origin.push", "+refs/heads/feature:refs/heads/task");
+    assertProtected("git push origin feature", feature);
+    git("config", "--add", "remote.origin.push", "^refs/heads/feature");
+    assertAllowed("git push origin feature", feature);
+
+    git("tag", "feature");
+    assertProtected("git push origin feature", feature);
+    assertAllowed("git push origin refs/tags/feature", feature);
+  });
+
+  test("tag-only Git pushes check the selected remote for mirror mode", () => {
+    const feature = makeGitRepo(path.join(directory, "feature"), "feature");
+    const git = (...args) => execFileSync("git", ["-C", feature, ...args], { stdio: "pipe" });
+    git("config", "remote.origin.url", "https://example.invalid/origin");
+    git("config", "remote.backup.url", "https://example.invalid/backup");
+    git("config", "remote.backup.mirror", "true");
+    git("config", "remote.pushDefault", "backup");
+    git("tag", "release");
+
+    for (const command of ["git push --tags", "git push backup --tags", "git push --repo=backup --tags",
+      "git push backup tag release"]) {
+      assert.match(bashDecision(command, feature)?.permissionDecisionReason, /Remote history rewrites/, command);
+    }
+    assertAllowed("git push origin --tags", feature);
+    assertAllowed("git push origin tag release", feature);
+    assertAllowed("git -c remote.backup.mirror=false push --tags", feature);
+  });
+
   test("a mapped protected push still records later branch and polling advice", () => {
     makeGitRepo(path.join(directory, "feature"), "feature");
     const push = 'git --git-dir="feature/.git" -c remote.origin.url=https://example.invalid/origin ' +
-      '-c remote.origin.push=refs/heads/feature:refs/heads/main push origin';
+      '-c remote.origin.push=feature:task -c remote.origin.push=refs/heads/feature:refs/heads/main push origin feature';
     const result = bashDecision(push + " && gh pr checks -w && git switch main && git reset --hard HEAD", directory);
     assert.equal(result.permissionDecision, "deny");
     assert.match(result.permissionDecisionReason, /task branch/);
@@ -2877,13 +2933,15 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       }
       for (const command of [`cat ${shellQuote(workers)}`, `cp ${shellQuote(workers)} /tmp/worker-snapshot`,
         `cat ${shellQuote(path.join(personal, "automations.d/example.yml"))}`,
-        `touch ${shellQuote(path.join(personal, "workers.docs/example.yml"))}`, "touch notes.md"]) {
+        `touch ${shellQuote(path.join(personal, "workers.docs/example.yml"))}`,
+        `touch ${shellQuote(path.join(personal, "config.docs/example.yml"))}`, "touch notes.md"]) {
         assert.deepEqual(shell(command), { decision: "allow" }, command);
       }
       assert.match(antigravity(edit("write_to_file", path.join(personal, "workers.yml")), workerEnv).reason, expected);
       assert.match(antigravity({ name: "delete_file", args: { Path: claims } }, workerEnv).reason, expected);
 
-      for (const target of [operator, ...["automations.yml", "workers.d/example.yml", "automations.d/example.yml"]
+      for (const target of [operator, ...["config.yml", "config.d/example.yml", "automations.yml",
+        "workers.d/example.yml", "automations.d/example.yml"]
         .map((file) => path.join(personal, file))]) {
         assert.match(antigravity(edit("write_to_file", target), workerEnv).reason, expected);
         const command = `*** Begin Patch\n*** Add File: ${target}\n+content\n*** End Patch`;
@@ -2892,6 +2950,12 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           env: { ...process.env, ...workerEnv }, args: ["--host", "codex", "--workers", workers],
         });
         assert.match(JSON.parse(result.stdout).hookSpecificOutput.permissionDecisionReason, expected);
+      }
+      bundle.personalPolicyPaths = ["config.yml", "config.d", "automations.yml", "automations.d"]
+        .map((file) => path.join(personal, file));
+      fs.writeFileSync(workers, JSON.stringify(bundle));
+      for (const target of ["workers.yml", "workers.d/example.yml"]) {
+        assert.match(shell(`touch ${shellQuote(path.join(personal, target))}`).reason, expected);
       }
       fs.mkdirSync(personal, { recursive: true });
       const legacyBundle = { ...bundle };
