@@ -2581,7 +2581,7 @@ async function shouldBlockQuestion(text, classifier) {
   return endsWithUserQuestion(text);
 }
 
-async function main() {
+export async function runPolicyHook(onEvaluationError) {
   const argv = process.argv.slice(2);
   const host = hostArgument(argv);
   if (host === "copilot") {
@@ -3380,10 +3380,11 @@ async function main() {
     if (decision || agy || turnCapAdvisory) emitPreToolUse(decision ?? "allow", reason ?? turnCapAdvisory, rule,
       agy ? undefined : turnCapAdvisory);
   } catch {
+    onEvaluationError?.();
     if (agyRoleResolved) emitPreToolUse("deny", "Could not evaluate the Antigravity tool policy.", RULE.policyError);
   } finally {
     await denialLog;
   }
 }
 
-main();
+if (import.meta.main) runPolicyHook();
