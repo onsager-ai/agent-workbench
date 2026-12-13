@@ -936,6 +936,23 @@ Array.prototype.find = function (...args) {
     return policyEntries(stateHome).filter(({ decision }) => decision === "approval-used");
   }
 
+  function replaceTurnAtCounterLock(stateFile, next) {
+    const replacement = path.join(directory, "next-turn.json");
+    const loader = path.join(directory, "replace-turn.mjs");
+    fs.writeFileSync(replacement, JSON.stringify(next));
+    fs.writeFileSync(loader, `import fs from "node:fs";
+const mkdirSync = fs.mkdirSync;
+fs.mkdirSync = (file, ...args) => {
+  const result = mkdirSync(file, ...args);
+  if (file === ${JSON.stringify(`${stateFile}.lock`)}) {
+    fs.renameSync(${JSON.stringify(replacement)}, ${JSON.stringify(stateFile)});
+  }
+  return result;
+};
+`);
+    return `--disable-warning=ExperimentalWarning --import=${pathToFileURL(loader).href}`;
+  }
+
   function assertLegacyFields(entries, expected) {
     assert.equal(entries.length, expected.length);
     assert.deepEqual(entries.map((entry, index) => Object.fromEntries(
@@ -1693,6 +1710,21 @@ Array.prototype.find = function (...args) {
     assert.ok(denialEntries().some(({ call_id, decision, rule }) =>
       call_id === "different-turn" && rule === "manager-edit" && decision === "would-deny"));
     assert.doesNotMatch(JSON.stringify([...invocations, ...policyEntries()]), /private-(?:file|edit|command|prompt)-sentinel/i);
+  });
+
+  test("a Claude edit cannot borrow approval from the turn that replaced its counter state", () => {
+    const session_id = "concurrent-claude-turn";
+    const stateFile = path.join(directory, "state/agent-workbench/manager-turns", `${session_id}.json`);
+    browserPrompt(session_id, "Inspect the workspace.");
+    const next = { worker: false, count: 3, approved: true, turn: "next-turn",
+      approved_at: "2000-01-01T00:00:00.000Z", approval_ref: "decision:101" };
+    const result = invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id, tool_name: "Edit", tool_input: { file_path: "notes.md" },
+    }), { ...process.env, NODE_OPTIONS: replaceTurnAtCounterLock(stateFile, next) });
+
+    assert.equal(result?.permissionDecision, undefined);
+    assertLegacyFields(policyEntries(), [{ rule: "manager-edit", decision: "would-deny" }]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, "utf8")), next);
   });
 
   test("advisory cap audits use the wrapper for unrecognized deferred tool names", () => {
@@ -4307,6 +4339,30 @@ process.stdout.write("[]");
       assert.equal(fs.readFileSync(browserAudit, "utf8"), before);
       assert.match(antigravity(call("preview_evaluate"), env, granted).reason, /Script evaluation is blocked/);
       assert.match(antigravity(call("preview_open"), env, { lastUserInput: "Next task." }).reason, /needs a Browser task grant/);
+      assertLegacyFields(approvalEntries(), [
+        { rule: "browser-grant", tool: open.name, decision_ref: null },
+        { rule: "browser-grant", tool: "call_mcp_tool", tool_namespace: "t3_code", decision_ref: null },
+      ]);
+      assert.doesNotMatch(JSON.stringify([...policyEntries(), ...policyEntries(undefined, "invocations")]),
+        /preview_unknown_antigravity_route_sentinel|antigravity-browser-field-sentinel/);
+    });
+
+    test("an Antigravity browser call cannot consume a newer turn's grant", () => {
+      configureBrowser();
+      const previous = { lastUserInput: "Inspect the workspace." };
+      const open = call("preview_open", { profileId: BOT, url: BOT_URL, reuseExistingTab: false });
+      assert.match(antigravity(open, env, previous).reason, /needs a Browser task grant/);
+      const suffix = createHash("sha256").update(manager).digest("hex");
+      const stateFile = path.join(directory, "state/agent-workbench/manager-turns", `antigravity-${suffix}.json`);
+      const next = { worker: false, count: 3, approved: true, turn: "next-turn", botProfile: BOT, browser: [BOT],
+        approved_at: "2000-01-01T00:00:00.000Z", approval_ref: "decision:102" };
+      const navigate = call("preview_navigate", { url: BOT_URL });
+      const result = antigravity(navigate, { ...env, NODE_OPTIONS: replaceTurnAtCounterLock(stateFile, next) }, previous);
+
+      assert.equal(result.decision, "deny");
+      assert.match(result.reason, /needs a Browser task grant/);
+      assert.deepEqual(approvalEntries(), []);
+      assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, "utf8")), next);
     });
 
   });
@@ -4681,9 +4737,63 @@ process.stdout.write("[]");
       prompt("other-session", APPROVED);
       assert.ok(!fs.existsSync(stateFile("other-session")));
       prompt("manager", APPROVED, { turn_id: "turn-1" });
-      assert.deepEqual(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")), {
-        worker: false, approved: true, approvalRef: null, count: 0, turn: "turn-1",
+      const { approved_at, ...state } = JSON.parse(fs.readFileSync(stateFile("manager"), "utf8"));
+      assert.equal(new Date(approved_at).toISOString(), approved_at);
+      assert.deepEqual(state, {
+        worker: false, approved: true, approval_ref: null, count: 0, turn: "turn-1",
       });
+    });
+
+    test("Codex records Manager approval receipt once and clears it at the next turn", () => {
+      const session = "approval-receipt";
+      enrol(session);
+      prompt(session, "Manager work approval: Decision #103", { turn_id: "approved-turn" });
+      const stored = () => JSON.parse(fs.readFileSync(stateFile(session), "utf8"));
+      const receipt = stored();
+      assert.equal(new Date(receipt.approved_at).toISOString(), receipt.approved_at);
+      assert.equal(receipt.approval_ref, "decision:103");
+      prompt(session, "Continue this turn.", { turn_id: "approved-turn" });
+      assert.deepEqual(stored(), receipt);
+      assert.equal(patch(session), null);
+      const [use] = approvalEntries();
+      assert.equal(use.decision_ref, receipt.approval_ref);
+      assert.ok(use.time >= receipt.approved_at);
+      assert.equal(Object.hasOwn(use, "approved_at"), false);
+      assert.equal(stored().approved_at, receipt.approved_at);
+
+      prompt(session, "Start the next turn.");
+      assert.equal(stored().approved, false);
+      assert.equal(Object.hasOwn(stored(), "approved_at"), false);
+      assert.equal(Object.hasOwn(stored(), "approval_ref"), false);
+      patch(session, { turn_id: "approved-turn" });
+      assert.equal(approvalEntries().length, 1);
+    });
+
+    test("conflicting Codex command fields audit only common L3 uses", () => {
+      const dispatch = (ref) => `codex exec -m claude-opus-5-5 'L3 approval: ${ref}'`;
+      const first = dispatch("decision:104");
+      const common = dispatch("Decision #104");
+      const shell = (command, cmd) => tool("conflicting-dispatch", "exec_command", { command, cmd, workdir: directory });
+      assert.equal(shell(first, common), null);
+      assert.equal(shell(first, dispatch("decision:105")), null);
+      assert.equal(shell(first, "pwd"), null);
+      assert.equal(shell(dispatch("https://example.test/a"), dispatch("https://example.test/b")), null);
+      assert.match(shell(first, `${common}; codex exec -m claude-opus-5-5 'Inspect.'`).permissionDecisionReason,
+        /needs the user's approval/);
+      assertLegacyFields(approvalEntries(), [{ rule: "l3-approval", tool: "exec_command", decision_ref: "decision:104" }]);
+    });
+
+    test("conflicting Codex command fields audit a common Manager shell-write use once", () => {
+      const session = "conflicting-manager-shell";
+      enrol(session);
+      prompt(session, "Manager work approval: decision:106");
+      const shell = (command, cmd) => tool(session, "exec_command", { command, cmd, workdir: directory });
+      assert.equal(shell("touch alpha.txt", "touch beta.txt"), null);
+      assert.equal(shell("touch alpha.txt", "pwd"), null);
+      assert.equal(shell("touch alpha.txt", "gh api rate_limit"), null);
+      assertLegacyFields(approvalEntries(), [
+        { rule: "manager-shell-write", tool: "exec_command", decision_ref: "decision:106" },
+      ]);
     });
 
     test("Codex thread enrolment follows native session restarts", () => {

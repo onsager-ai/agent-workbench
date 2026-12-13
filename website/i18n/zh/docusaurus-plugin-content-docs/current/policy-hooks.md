@@ -50,6 +50,10 @@ description: 查看受保护的操作、策略提醒、默认做法和各客户�
 
 整个调用通过钩子检查后，只有实际用到审批才记录 `decision: "approval-used"`。对应的规则包括 `manager-edit`、`manager-shell-write`、`browser-grant` 和 `l3-approval`。审批引用支持显式决策编号、T3 短消息编号或 T3 v2 线程链接，日志只保存规范化的标识。钩子按 `(invocation_id, rule, decision_ref)` 去重。调用是否执行或成功需要另外核实。`awb status` 的拒绝统计不计入审批使用记录。
 
+Manager 的回合状态在收到有效的 `Manager work approval:` 行时记录 `approved_at`（ISO 8601 UTC 时间）和 `approval_ref`（规范化引用，无法识别时为 `null`）。Codex 在同一原生回合内收到补充输入时保留这两个字段。新回合会重置它们。审批使用记录中的 `time` 是工具钩子运行的时间，引用字段为 `decision_ref`。
+
+如果 Codex 的 `cmd` 和 `command` 冲突，只有两边都使用同一规则和同一规范化 L3 引用时才记录这次 L3 审批使用。Manager 的 shell 写入审批也要求两边都符合写入提醒的条件。经包装器调用未知的浏览器操作时，如果用到了浏览器授权，审批日志只记录外层工具名，其他日志也不记录未知的内部名称或参数。
+
 ## 客户端与平台覆盖范围 {#coverage}
 
 - **Claude Code** 注册通用的 `PreToolUse` 钩子、回合初始化、Stop 页脚提示和部分调用后的检查。

@@ -2208,7 +2208,7 @@ function browserProfiles(workers, event) {
   }
 }
 
-function previewDecision(tool, input, state, stateFile, workers, event) {
+function previewDecision(tool, input, state, stateFile, workers, event, useApproval) {
   const open = tool === "preview_open";
   const { profileId = "default", url } = input;
   const personal = profileId === "default" || profileId === "incognito";
@@ -2241,6 +2241,7 @@ function previewDecision(tool, input, state, stateFile, workers, event) {
       return ["Could not record the bot browser profile for this session.", "browser-state"];
     }
   }
+  useApproval(RULE.browserGrant, "hard", state.approval_ref);
   return null;
 }
 
@@ -2487,12 +2488,13 @@ async function readOnlyWorker(workers, event, agy, agyManager, workerThread) {
 }
 
 function resetManagerTurn(previous, prompt, turn, worker = previous.worker || /^Role: Worker\r?$/m.test(prompt)) {
-  const approvalRef = approvalReference(prompt, /^Manager work approval: (\S.*)/gm);
-  const approved = approvalRef !== undefined;
+  const reference = approvalReference(prompt, /^Manager work approval: (\S.*)/gm);
+  const approved = reference !== undefined;
   const forwarded = /^\s*\[T3 Code: (?:the agent in T3 thread |this message came through T3 Code's tools)/.test(prompt);
   const browser = approved && !worker && !forwarded ? browserGrants(prompt) : [];
   return {
-    worker, count: 0, approved, approvalRef, turn,
+    worker, count: 0, approved, turn,
+    ...(approved ? { approved_at: new Date().toISOString(), approval_ref: reference } : {}),
     ...(browser.length ? { browser, grantPrompt: crypto.createHash("sha256").update(prompt).digest("hex") } : {}),
     ...(isProfileId(previous.botProfile) ? { botProfile: previous.botProfile } : {}),
     ...(previous.invalidBrowser && !isProfileId(previous.botProfile) ? { invalidBrowser: true } : {}),
@@ -3436,8 +3438,8 @@ async function main() {
     if (agyManager && managerState.turn !== agyTurn) {
       const prompt = typeof event.lastUserInput === "string" ? event.lastUserInput : "";
       try {
-        managerState = updateManagerState(stateFile, (current) => current.turn === agyTurn
-          ? current : resetManagerTurn(current, prompt, agyTurn, false));
+        managerState = updateManagerState(stateFile, (current) => current.turn === storedState.turn
+          ? resetManagerTurn(current, prompt, agyTurn, false) : current);
       } catch {
         managerState = { ...managerState, approved: false, turn: undefined };
         observe(RULE.policyError, "monitored", "Could not refresh the Manager turn state.");
@@ -3487,17 +3489,10 @@ async function main() {
       }
       return;
     }
-    // Never carry an approval or browser grant over to a different native Codex turn.
-    const codexTurnMatches = () => !codexManager || Boolean(managerState.turn && managerState.turn === event.turn_id);
-    const workApproved = () => managerState.approved && codexTurnMatches();
-    const approvalTurn = managerState.turn;
-    const useManagerApproval = (rule, group) => {
-      if (approvalTurn && managerState.turn === approvalTurn) useApproval(rule, group, managerState.approvalRef);
-    };
-    const managerWorkRule = (rule, traceable = true) => {
-      if (!workApproved()) observe(rule, "default");
-      else if (traceable) useManagerApproval(rule, "default");
-    };
+    // A newer state can supply the browser assignment, but its grants belong to its own turn.
+    const expectedTurn = agyManager ? agyTurn : managerState.turn;
+    const currentTurn = (state) => typeof expectedTurn === "string" && expectedTurn.length > 0 &&
+      state.turn === expectedTurn && (!codexManager || expectedTurn === event.turn_id);
     const powerShell = tool === "PowerShell" || tool === "powershell";
     const nativeWindowsShell = powerShell || (windows && codex && tool === "exec_command");
     const isShell = powerShell || (agy ? tool === "run_command" : tool === "Bash" || (codexManager && tool === "exec_command"));
@@ -3516,25 +3511,42 @@ async function main() {
     const suppliedCwd = shellInput.workdir ?? shellInput.Cwd ?? event.cwd;
     const callCwd = typeof suppliedCwd === "string" ? suppliedCwd : process.cwd();
     const commands = rawCommands.map((value) => shellSource(value, nativeWindowsShell));
-    const codexInvocations = commands.flatMap((parsed) => readCodexExecCalls(parsed, nativeWindowsShell, callCwd));
-    const codexCalls = codexInvocations.filter((call) => call.dispatch && !call.info);
-    const codexCall = codexCalls[0];
-    const codexReview = githubDefaultShell && codexInvocations.length === 1 && codexCall?.clean && !codexCall.unsafeSandbox &&
-      !codexCall.uncertain && codexCall.sandbox === "read-only" && codexCall.brief?.trim();
-    const codexHelp = githubDefaultShell && codexInvocations.length === 1 && codexInvocations[0].standalone &&
-      codexInvocations[0].info;
-    const literalHelp = shellTool && githubDefaultShell &&
-      (CHECKPOINT_ADD_HELP.test(shellCommand) || SHARE_TRANSFER_HELP.test(shellCommand));
-    const checkpoint = shellTool && (CHECKPOINT_READ.test(shellCommand) || (defaultPosix
-      ? CHECKPOINT_ADD_POSIX.test(shellCommand) || CHECKPOINT_WITH_OWNER_COMMA.test(shellCommand)
-      : CHECKPOINT_ADD_LITERAL.test(shellCommand)));
-    const escalationJson = isShell && ESCALATION_JSON_LITERAL.test(shellCommand) && !ESCALATION_HELP_OR_SEND.test(shellCommand);
+    const codexInvocationsByCommand = commands.map((parsed) => readCodexExecCalls(parsed, nativeWindowsShell, callCwd));
+    const codexInvocations = codexInvocationsByCommand.flat();
+    const codexCall = codexInvocations.find((call) => call.dispatch && !call.info);
     const windowsBookkeepingShell = nativeWindowsShell || (windows && agy && tool === "run_command");
-    const ostromBookkeepingCandidate = shellTool && shellInput.shell === undefined && shellInput.login === undefined &&
-      isOstromBookkeeping(shellCommand, checkpoint, windowsBookkeepingShell, powerShell);
-    const managerShellException = (checkpoint || escalationJson || ostromBookkeepingCandidate) && mainLoop && !workerContext &&
-      !conflictingCommands && event.agent_id == null && event.agent_type == null &&
-      typeof managerState.turn === "string" && codexTurnMatches() &&
+    const shellPolicy = (index, useDefaultShell) => {
+      const command = rawCommands[index] ?? "";
+      const invocations = codexInvocationsByCommand[index];
+      const standaloneCodex = useDefaultShell && invocations?.length === 1 ? invocations[0] : undefined;
+      const codexReview = standaloneCodex?.dispatch && !standaloneCodex.info && standaloneCodex.clean &&
+        !standaloneCodex.unsafeSandbox && !standaloneCodex.uncertain && standaloneCodex.sandbox === "read-only" &&
+        standaloneCodex.brief?.trim();
+      const codexHelp = standaloneCodex?.standalone && standaloneCodex.info;
+      const literalHelp = shellTool && useDefaultShell &&
+        (CHECKPOINT_ADD_HELP.test(command) || SHARE_TRANSFER_HELP.test(command));
+      const checkpoint = shellTool && (CHECKPOINT_READ.test(command) || (defaultPosix
+        ? CHECKPOINT_ADD_POSIX.test(command) || CHECKPOINT_WITH_OWNER_COMMA.test(command)
+        : CHECKPOINT_ADD_LITERAL.test(command)));
+      const escalation = isShell && ESCALATION_JSON_LITERAL.test(command) && !ESCALATION_HELP_OR_SEND.test(command);
+      const bookkeeping = shellTool && defaultShell &&
+        isOstromBookkeeping(command, checkpoint, windowsBookkeepingShell, powerShell);
+      const standaloneProgram = nativeWindowsShell ? WINDOWS_STANDALONE.exec(command)?.[1].toLowerCase()
+        : isShell ? STANDALONE_SHELL.exec(command)?.[1] : undefined;
+      const githubRead = isShell && isOneShotGithubRead(command, windows || nativeWindowsShell, useDefaultShell);
+      const shellWrite = shellTool && !codexReview && !codexHelp && !literalHelp && (nativeWindowsShell
+        ? !WINDOWS_READS.has(standaloneProgram) && !isReadOnlyWorkbenchCommand(command, nativeWindowsShell) &&
+          !((GITHUB_API_PREFIX.test(command) || /^[ \t]*gh[ \t]+(?:pr|issue|run)[ \t]/.test(command)) && githubRead)
+        : mutatingBash(commands[index], false, useDefaultShell));
+      return { codexReview, literalHelp, checkpoint, escalation, bookkeeping, standaloneProgram, githubRead, shellWrite };
+    };
+    const primaryShell = shellPolicy(0, githubDefaultShell);
+    const { codexReview, literalHelp, checkpoint, escalation: escalationJson, bookkeeping: ostromBookkeepingCandidate,
+      shellWrite } = primaryShell;
+    const managerShellAuthority = mainLoop && !workerContext && event.agent_id == null && event.agent_type == null &&
+      currentTurn(managerState);
+    const managerShellException = (checkpoint || escalationJson || ostromBookkeepingCandidate) &&
+      !conflictingCommands && managerShellAuthority &&
       (host !== "claude" || !thread || topLevelT3Thread(await t3Thread(thread)));
     const managerCheckpointCommand = checkpoint && managerShellException;
     const managerOstromBookkeepingCommand = ostromBookkeepingCandidate && managerShellException;
@@ -3591,12 +3603,6 @@ async function main() {
       return;
     }
     const shellEvent = { ...event, cwd: callCwd };
-    const windowsProgram = nativeWindowsShell ? WINDOWS_STANDALONE.exec(shellCommand)?.[1].toLowerCase() : undefined;
-    const standaloneProgram = nativeWindowsShell ? windowsProgram : isShell ? STANDALONE_SHELL.exec(shellCommand)?.[1] : undefined;
-    const localRead = (nativeWindowsShell ? WINDOWS_READS : LOCAL_READS).has(standaloneProgram);
-    const managerGoalCommand = mainLoop && !workerContext && standaloneProgram === "ostrom-goal";
-    const managerGithubRead = mainLoop && !workerContext && isShell &&
-      isOneShotGithubRead(shellCommand, windows || nativeWindowsShell, githubDefaultShell);
     const isEdit = (agy ? AGY_EDITS : NATIVE_EDITS).has(tool);
     const agyManagementTool = agy && (tool === "manage_task" || tool === "manage_subagents");
     const agyActions = agyManagementTool ? [args.Action, args.action].filter((action) => action !== undefined) : [];
@@ -3606,11 +3612,6 @@ async function main() {
     const agyManagementWrite = agyManagementTool && !agyManagementRead;
     const agyStateWrite = agyManagementWrite;
     const isPatch = codex && tool === "apply_patch";
-    const shellWrite = shellTool && !codexReview && !codexHelp && !literalHelp && (nativeWindowsShell
-      ? !localRead && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) &&
-        !((GITHUB_API_PREFIX.test(shellCommand) || /^[ \t]*gh[ \t]+(?:pr|issue|run)[ \t]/.test(shellCommand)) &&
-          isOneShotGithubRead(shellCommand, nativeWindowsShell, githubDefaultShell))
-      : mutatingBash(commands[0], false, githubDefaultShell));
     const assignedReadOnly = () => readOnlyWorker(workers, event, agy, agyManager, workerThread);
     let protectedPaths;
     const writesProtectedPath = (kind) => {
@@ -3639,13 +3640,26 @@ async function main() {
       // Continue collecting shell advisories while keeping the first blocking decision.
       if (!decision && violation) [decision, reason, rule] = ["deny", ...violation];
     }
-    for (const call of codexCalls) {
-      try {
-        const dispatch = codexExecDispatch(call, workers, shellEvent, observe, conflictingCommands ? undefined : useApproval);
-        if (!decision && dispatch[0]) [decision, reason, rule] = dispatch;
-      } catch {
-        observe(RULE.policyError, "monitored", "Could not evaluate part of the AWB policy.");
-        if (!decision) [decision, reason, rule] = ["deny", "Could not verify this protected action.", RULE.workerConfig];
+    const commandApprovals = conflictingCommands ? commands.map(() => new Map()) : [];
+    for (const [index, invocations] of codexInvocationsByCommand.entries()) {
+      const recordApproval = !conflictingCommands ? useApproval : (rule, group, reference) => {
+        // Two missing references cannot establish a common approval.
+        if (reference) commandApprovals[index].set(`${rule}|${reference}`, [rule, group, reference]);
+      };
+      for (const call of invocations) {
+        try {
+          const dispatch = codexExecDispatch(call, workers, shellEvent, observe, recordApproval);
+          if (!decision && dispatch[0]) [decision, reason, rule] = dispatch;
+        } catch {
+          observe(RULE.policyError, "monitored", "Could not evaluate part of the AWB policy.");
+          if (!decision) [decision, reason, rule] = ["deny", "Could not verify this protected action.", RULE.workerConfig];
+        }
+      }
+    }
+    if (!decision && commandApprovals.length === 2) {
+      const [first, second] = commandApprovals;
+      for (const [key, approval] of first) {
+        if (second.has(key)) useApproval(...approval);
       }
     }
     if (decision) {
@@ -3672,10 +3686,10 @@ async function main() {
     const rawPreviewTool = browserToolName(tool);
     const previewTool = rawPreviewTool?.replace(/^t3_/, "");
     const auditPreview = !routed || auditedRoute;
-    const browserWorker = () => workerContext || !mainLoop || !managerState.turn || !codexTurnMatches();
+    const browserWorker = (state) => workerContext || !mainLoop || !currentTurn(state);
     if (previewTool === "preview_status") {
       if (auditPreview) {
-        auditBrowserCall(stateFile, event, inputObject(args), managerState.botProfile, "status", null, browserWorker());
+        auditBrowserCall(stateFile, event, inputObject(args), managerState.botProfile, "status", null, browserWorker(managerState));
       }
       if (agy) emitPreToolUse("allow");
       return;
@@ -3749,18 +3763,17 @@ async function main() {
       topLevelT3Thread(claudeCaller);
     const enrolledSend = Boolean(nativeSend && (agyManager || codexManager || claudeManagerSend));
     const validWrappedSend = wrappedSend && validDeferredSend(wrappedSend.input, enrolledSend);
-    const approvalForCap = workApproved();
-    if (!decision && mainLoop && !workerContext && managerState.turn && codexTurnMatches() && typeof tool === "string" &&
+    if (!decision && mainLoop && !workerContext && currentTurn(managerState) && typeof tool === "string" &&
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" ? event.cwd : process.cwd(), host) &&
         !isScheduleTask && !validWrappedSend && !COUNT_EXEMPT.test(previewTool ?? (codex ? canonicalTool : tool)) &&
         !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite) &&
         !await isObserverThread(workers, event, thread, agy ? undefined : codex ? codexNativeThread : claudeNativeThread) &&
         !managerOstromBookkeepingCommand) {
-      const countedTurn = managerState.turn;
       let counted = false;
+      let countedState;
       try {
-        managerState = updateManagerState(stateFile, (current) => {
-          if (current.turn !== countedTurn || (managerEscalationCommand && current.count >= workLimit)) return current;
+        countedState = updateManagerState(stateFile, (current) => {
+          if (!currentTurn(current) || (managerEscalationCommand && current.count >= workLimit)) return current;
           counted = true;
           return { ...current, count: current.count + 1 };
         });
@@ -3768,28 +3781,42 @@ async function main() {
         counted = false;
         observe(RULE.policyError, "monitored", "Could not update the Manager work count.");
       }
-      if (counted && managerState.count > workLimit) {
+      if (counted && countedState.count > workLimit) {
         observe(RULE.managerWorkLimit, "monitored",
-          `Manager turn cap exceeded: ${managerState.count} counted calls; limit ${workLimit}.`,
-          { event: "manager_turn_cap_exceeded", count: managerState.count, limit: workLimit, mode: "advisory",
-            approved: approvalForCap, tool: !routed || auditedRoute ? tool : undefined, scope: "turn" });
+          `Manager turn cap exceeded: ${countedState.count} counted calls; limit ${workLimit}.`,
+          { event: "manager_turn_cap_exceeded", count: countedState.count, limit: workLimit, mode: "advisory",
+            approved: countedState.approved, tool: !routed || auditedRoute ? tool : undefined, scope: "turn" });
       }
     }
+    const managerEdit = mainLoop && !workerContext && ((isPatch && !isMemoryPatch(inputObject(args).command, callCwd)) ||
+      ((isEdit || agyStateWrite) && !isMemoryEdit(agy ? inputObject(args).TargetFile :
+        inputObject(args).file_path ?? inputObject(args).notebook_path, callCwd)));
+    const needsShellApproval = (policy, command, managerException) => policy.shellWrite &&
+      policy.standaloneProgram !== "ostrom-goal" && !policy.githubRead &&
+      !(managerException && (policy.checkpoint || policy.bookkeeping || policy.escalation)) &&
+      !shareCommands.length && !SHARE_HELP.test(command);
+    const managerShellWrite = mainLoop && !workerContext && isShell &&
+      needsShellApproval(primaryShell, shellCommand, managerShellException) &&
+      (host !== "claude" || nativeWindowsShell || mutatingBash(commands[0], true, githubDefaultShell));
+    // The counter may have found a new turn, and some grant users skip counting.
+    const approvalState = previewTool || managerEdit || managerShellWrite ? readManagerState(stateFile) : managerState;
+    const workApproved = currentTurn(approvalState) && approvalState.approved;
+    const useManagerApproval = (rule, group) => useApproval(rule, group, approvalState.approval_ref);
     if (previewTool) {
       const input = inputObject(args);
-      const privateBrowser = managerState.botProfile || (previewTool === "preview_open" && isProfileId(input.profileId));
+      const browserIsWorker = browserWorker(approvalState);
+      const privateBrowser = approvalState.botProfile || (previewTool === "preview_open" && isProfileId(input.profileId));
       if (!decision) {
-        if (managerState.invalidBrowser) {
+        if (approvalState.invalidBrowser) {
           [reason, rule] = ["Could not verify the browser session assignment.", RULE.managerTurnGrant];
         } else if (privateBrowser) {
           protectedEvaluation = RULE.managerTurnGrant;
           [reason, rule] = previewDecision(previewTool, input,
-            { ...managerState, approved: !browserWorker() && workApproved() && await nativeAuthority() &&
-              (host !== "claude" || claudeGrantMatchesTranscript(event, managerState)) },
-            stateFile, workers, event) ?? [];
+            { ...approvalState, approved: !browserIsWorker && workApproved && await nativeAuthority() &&
+              (host !== "claude" || claudeGrantMatchesTranscript(event, approvalState)) },
+            stateFile, workers, event, useApproval) ?? [];
           protectedEvaluation = undefined;
-          if (!reason && auditPreview) useManagerApproval(RULE.browserGrant, "hard");
-        } else if (browserWorker()) {
+        } else if (browserIsWorker) {
           observe(RULE.browserManager, "default");
           if (await assignedReadOnly() || previewTool !== "preview_open") {
             // Implicit tab selection can fall back to another session's tab.
@@ -3802,19 +3829,20 @@ async function main() {
         if (reason) decision = "deny";
       }
       const profile = previewTool === "preview_open" && !decision && isProfileId(input.profileId)
-        ? input.profileId : managerState.botProfile;
+        ? input.profileId : approvalState.botProfile;
       if (auditPreview) {
-        auditBrowserCall(stateFile, event, input, profile, rawPreviewTool.replace(/^preview_/, ""), decision, browserWorker());
+        auditBrowserCall(stateFile, event, input, profile, rawPreviewTool.replace(/^preview_/, ""), decision, browserIsWorker);
       }
     }
-    if (mainLoop && !workerContext) {
-      if ((isPatch && !isMemoryPatch(inputObject(args).command, callCwd)) ||
-          ((isEdit || agyStateWrite) && !isMemoryEdit(agy ? inputObject(args).TargetFile :
-            inputObject(args).file_path ?? inputObject(args).notebook_path, callCwd))) managerWorkRule(RULE.managerEdit);
-      if (isShell && shellWrite && !managerGoalCommand && !managerGithubRead && !managerOstromBookkeepingCommand &&
-          !managerCheckpointCommand && !managerEscalationCommand && !shareCommands.length && !SHARE_HELP.test(shellCommand) &&
-          (host !== "claude" || nativeWindowsShell || mutatingBash(commands[0], true, githubDefaultShell))) {
-        managerWorkRule(RULE.managerShellWrite, !conflictingCommands);
+    if (managerEdit) {
+      if (workApproved) useManagerApproval(RULE.managerEdit, "default");
+      else observe(RULE.managerEdit, "default");
+    }
+    if (managerShellWrite) {
+      if (!workApproved) observe(RULE.managerShellWrite, "default");
+      else if (!conflictingCommands || (rawCommands.length === 2 && typeof command === "string" &&
+        rawCommands.every((value, index) => needsShellApproval(shellPolicy(index, defaultShell), value, managerShellAuthority)))) {
+        useManagerApproval(RULE.managerShellWrite, "default");
       }
     }
     if (wrappedSend && !isDict(wrappedSend.input)) {
