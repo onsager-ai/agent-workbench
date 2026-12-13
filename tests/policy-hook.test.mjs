@@ -908,21 +908,27 @@ Array.prototype.find = function (...args) {
     "Do not use heredocs, python3 or node scripts, git fetch, or shell redirections. " +
     "Use native read tools or simple read-only commands. Return drafted text or reports in your reply without writing them to disk.\nReview this change.";
 
-  function policyEntries(stateHome = path.join(directory, "state")) {
-    const out = path.join(stateHome, "agent-workbench", "denials");
+  function policyEntries(stateHome = path.join(directory, "state"), stream = "denials") {
+    const out = path.join(stateHome, "agent-workbench", stream);
     if (!fs.existsSync(out)) return [];
+    if (!windows) assert.equal(fs.statSync(out).mode & 0o777, 0o700);
     const files = fs.readdirSync(out).sort();
     assert.ok(files.every((name) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name)));
-    return files.flatMap((name) => fs.readFileSync(path.join(out, name), "utf8").trimEnd().split("\n").map((line) => {
-      const entry = JSON.parse(line);
-      assert.equal(new Date(entry.time).toISOString(), entry.time);
-      assert.equal(entry.time.slice(0, 10), name.slice(0, 10));
-      return entry;
-    }));
+    return files.flatMap((name) => {
+      const file = path.join(out, name);
+      if (!windows) assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+      return fs.readFileSync(file, "utf8").trimEnd().split("\n").map((line) => {
+        const entry = JSON.parse(line);
+        assert.equal(entry.event_kind, stream === "invocations" ? "invocation" : "rule");
+        assert.equal(new Date(entry.time).toISOString(), entry.time);
+        assert.equal(entry.time.slice(0, 10), name.slice(0, 10));
+        return entry;
+      });
+    });
   }
 
   function denialEntries(stateHome) {
-    return policyEntries(stateHome).filter(({ event_kind }) => event_kind === "rule").map(({ time, ...entry }) => entry);
+    return policyEntries(stateHome).map(({ time, ...entry }) => entry);
   }
 
   function assertLegacyFields(entries, expected) {
@@ -966,7 +972,16 @@ Array.prototype.find = function (...args) {
       cwd, toolCall: { name: "view_file", id: "sk-synthetic-credential", args: { Path: path.join(cwd, "content-sentinel") } },
     }).stdout), { decision: "allow" });
 
-    const actual = policyEntries(stateHome);
+    const lineageEntries = () => {
+      const rules = policyEntries(stateHome);
+      const invocations = policyEntries(stateHome, "invocations");
+      const rows = invocations.flatMap((invocation) => [
+        ...rules.filter(({ invocation_id }) => invocation_id === invocation.invocation_id), invocation,
+      ]);
+      assert.equal(rows.length, rules.length + invocations.length);
+      return rows;
+    };
+    const actual = lineageEntries();
     const ids = [...new Set(actual.map(({ invocation_id }) => invocation_id))];
     assert.equal(ids.length, 2);
     for (const id of ids) assert.match(id, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
@@ -985,14 +1000,14 @@ Array.prototype.find = function (...args) {
     assert.ok(!JSON.stringify(actual).includes(directory));
 
     runHook("codex", call);
-    const afterRetry = policyEntries(stateHome).slice(actual.length);
+    const afterRetry = lineageEntries().slice(actual.length);
     assert.equal(afterRetry.length, 4);
     assert.ok(afterRetry.every(({ invocation_id, call_id }) => invocation_id === afterRetry[0].invocation_id && call_id === call.tool_use_id));
     assert.ok(!ids.includes(afterRetry[0].invocation_id));
 
     mapT3Sessions(env.T3CODE_HOME, "other-thread", { relationshipToParent: null }, ["native-session"], "codex");
     runHook("codex", call);
-    const ambiguous = policyEntries(stateHome).at(-1);
+    const ambiguous = lineageEntries().at(-1);
     assert.equal(ambiguous.t3_thread_id, null);
     assert.equal(ambiguous.lane_id, null);
     assert.equal(ambiguous.provenance.t3_thread_id.linkage_status, "ambiguous");
@@ -1284,6 +1299,11 @@ Array.prototype.find = function (...args) {
     }, { cwd }), null);
     assert.equal(preview(session, "evaluate", { tabId: "tab-1", expression: "script-secret" }, { cwd }).permissionDecision, "deny");
     assert.equal(browserCall(session, "mcp__t3-code__t3_preview_close", { tabId: "tab-1" }, worker).permissionDecision, "deny");
+    const unknownPreview = browserCall(session, "mcp__t3_code__tool_call", {
+      name: "preview_unknown_route", arguments: { locator: "unrecognized-secret" },
+    }, worker);
+    assert.equal(unknownPreview.permissionDecision, "deny");
+    assert.match(unknownPreview.permissionDecisionReason, /current approved Manager turn/);
     assert.equal(preview(session, "status", {}, { cwd }), null);
     browserPrompt(session, "Next turn.");
     assert.equal(preview(session, "navigate", { tabId: "tab-1", url: "https://user:secret@example.test/" }, { cwd }).permissionDecision, "deny");
@@ -1628,6 +1648,30 @@ Array.prototype.find = function (...args) {
     assert.equal((events.match(/manager_turn_cap_exceeded/g) ?? []).length, 3);
     assert.equal((events.match(/\"decision\":\"would-deny\"/g) ?? []).length, 3);
     assert.match(events, /"approved":true/);
+  });
+
+  test("advisory cap audits use the wrapper for unrecognized deferred tool names", () => {
+    const session_id = "manager-deferred-cap";
+    const wrapper = "mcp__t3_code__tool_call";
+    const stateHome = path.join(directory, "deferred-cap-state");
+    const env = { ...process.env, AGENT_WORKBENCH_STATE_HOME: stateHome, T3CODE_HOME: directory, T3CODE_THREAD_ID: "" };
+    const call = (tool_name, tool_input = {}) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id, tool_name, tool_input,
+    }), env);
+    invoke(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id, prompt: "Review this turn." }), env);
+    for (let i = 0; i < 5; i++) assert.equal(call("Read"), null);
+
+    for (const [index, name] of ["unknown_route_sentinel", "preview_unknown_route_sentinel", "preview_snapshot"].entries()) {
+      const response = call(wrapper, { name, arguments: { locator: "nested-argument-sentinel" } });
+      assert.equal(response.permissionDecision, undefined);
+      assert.match(response.additionalContext, new RegExp(`${index + 6} counted calls; limit 5`));
+    }
+
+    const rows = policyEntries(stateHome);
+    const overages = rows.filter(({ rule }) => rule === "manager-work-limit");
+    assert.deepEqual(overages.map(({ tool }) => tool), [wrapper, wrapper, "mcp__t3_code__preview_snapshot"]);
+    assert.doesNotMatch(JSON.stringify([...rows, ...policyEntries(stateHome, "invocations")]),
+      /unknown_route_sentinel|nested-argument-sentinel/);
   });
 
   test("advisory cap warnings survive successful direct Claude T3 rewrites", () => {
@@ -2167,8 +2211,7 @@ Array.prototype.find = function (...args) {
 
     const date = new Date().toISOString().slice(0, 10);
     const audit = path.join(stateHome, "agent-workbench", "denials", `${date}.jsonl`);
-    const readEntries = () => fs.readFileSync(audit, "utf8").trim().split("\n").map(JSON.parse)
-      .filter(({ event_kind }) => event_kind === "rule");
+    const readEntries = () => fs.readFileSync(audit, "utf8").trim().split("\n").map(JSON.parse);
     const entries = readEntries();
     assertLegacyFields(entries, [{
       time: entries[0].time, host: "claude", rule: "demo-worker-dispatch",
@@ -2232,9 +2275,11 @@ Array.prototype.find = function (...args) {
       assert.equal(output.updatedInput.task, "Role: Worker\nReview the change.");
     };
     assertAllowed(undefined);
-    assert.deepEqual(policyEntries(stateHome).map(({ event_kind }) => event_kind), ["invocation"]);
+    assert.equal(policyEntries(stateHome, "invocations").length, 1);
+    assert.deepEqual(policyEntries(stateHome), []);
     assertAllowed(directory);
-    assert.deepEqual(policyEntries(stateHome).map(({ event_kind }) => event_kind), ["invocation", "invocation"]);
+    assert.equal(policyEntries(stateHome, "invocations").length, 2);
+    assert.deepEqual(policyEntries(stateHome), []);
 
     for (const source of ["version: 1\nrules: not-a-sequence\n",
       "version: 1\nrules: [{id: unknown-rule, decide: deny}]\n"]) {
@@ -2251,7 +2296,7 @@ Array.prototype.find = function (...args) {
     assertAllowed(repository);
 
     const audit = policyEntries(stateHome);
-    assert.deepEqual(audit.filter(({ event_kind }) => event_kind === "rule").map((entry) => [entry.decision, entry.warning, entry.file]), [
+    assert.deepEqual(audit.map((entry) => [entry.decision, entry.warning, entry.file]), [
       ["repository-warning", "invalid", ".awb.yml"], ["repository-warning", "invalid", ".awb.yml"],
       ["repository-warning", "invalid", "config.yml"], ["repository-warning", "invalid", "config.yml"],
     ]);

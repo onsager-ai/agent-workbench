@@ -2351,6 +2351,43 @@ process.exitCode = ${exit};
     assert.equal(Object.hasOwn(json, "recent_denials"), false);
   });
 
+  test("status keeps a same-day legacy denial visible alongside more than 9 MiB of clean invocation rows", () => {
+    const f = new Fixture();
+    f.run("install");
+    const stateRoot = path.join(f.temporary, "state-root");
+    const state = path.join(stateRoot, "agent-workbench");
+    const env = { ...process.env, XDG_CONFIG_HOME: "", AGENT_WORKBENCH_STATE_HOME: stateRoot };
+    const hook = spawnSync(f.nodeExecutable, [path.join(ORCHESTRATION, "scripts/policy-hook.mjs"), "--host", "copilot"], {
+      input: JSON.stringify({ toolName: "bash", toolArgs: { command: "git status" }, cwd: f.temporary }),
+      encoding: "utf8", env,
+    });
+    assert.equal(hook.status, 0, hook.stderr);
+    assert.equal(hook.stdout, "");
+    const invocations = path.join(state, "invocations");
+    const [name] = fs.readdirSync(invocations);
+    const file = path.join(invocations, name);
+    const clean = fs.readFileSync(file, "utf8");
+    const invocation = JSON.parse(clean);
+    assert.equal(invocation.schema, "awb-hook/v1");
+    assert.equal(invocation.event_kind, "invocation");
+    assert.equal(invocation.outcome, "allow");
+    assert.equal(name, `${invocation.time.slice(0, 10)}.jsonl`);
+    const denials = path.join(state, "denials", name);
+    assert.equal(fs.existsSync(denials), false);
+    f.write(denials, JSON.stringify({ time: invocation.time, host: "claude", rule: "legacy-block" }) + "\n");
+
+    const limit = 9 * 1024 * 1024;
+    const copies = Math.ceil(limit / Buffer.byteLength(clean));
+    fs.appendFileSync(file, Array.from({ length: copies }, (_, index) => JSON.stringify({
+      ...invocation, invocation_id: `00000000-0000-4000-8000-${index.toString(16).padStart(12, "0")}`,
+    }) + "\n").join(""));
+    assert.ok(fs.statSync(file).size > limit);
+    const status = spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status", "--verbose"], { encoding: "utf8", env });
+    assert.equal(status.status, 0, status.stdout + status.stderr);
+    assert.match(status.stdout, /^Recent policy denials \(past 24h\): 1$/m);
+    assert.match(status.stdout, /legacy-block: 1 \(denial; harnesses: claude\)/);
+  });
+
   test("status distinguishes missing, malformed, and unreadable denial logs", () => {
     const f = new Fixture();
     f.run("install");

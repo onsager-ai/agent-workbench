@@ -49,7 +49,7 @@ Codex CLI 0.141 及以上版本可以运行 AWB 钩子。默认 Codex 配置目�
 
 ## 处理常见拒绝 {#denials}
 
-先读钩子返回的原始提示。AWB 按 UTC 日期在状态根目录下的 `agent-workbench/denials/YYYY-MM-DD.jsonl` 记录策略事件。状态根目录依次取 `AGENT_WORKBENCH_STATE_HOME`、`XDG_STATE_HOME`、`~/.local/state`。新记录中的 `group: hard` 和 `outcome: block` 表示调用被拦截，用 `rule` 字段定位检查项。同一次调用可以同时留下提醒和拦截记录。对于旧记录，`awb status` 仍会把 `decision` 为 `would-deny`、`repository-warning` 和 `exception-used` 的记录排除在拒绝统计之外。[策略事件记录](./policy-hooks.md#event-records)
+先读钩子返回的原始提示。AWB 按 UTC 日期在状态根目录下的 `agent-workbench/denials/YYYY-MM-DD.jsonl` 记录规则结果。状态根目录依次取 `AGENT_WORKBENCH_STATE_HOME`、`XDG_STATE_HOME`、`~/.local/state`。新记录中的 `group: hard` 和 `outcome: block` 表示调用被拦截，用 `rule` 字段定位检查项。同一次调用可以同时留下提醒和拦截记录。对于旧记录，`awb status` 仍会把 `decision` 为 `would-deny`、`repository-warning` 和 `exception-used` 的记录排除在拒绝统计之外。[策略事件记录](./policy-hooks.md#event-records)
 
 | 拒绝规则 | 怎么继续 |
 | --- | --- |

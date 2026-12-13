@@ -29,7 +29,7 @@ description: 查看受保护的操作、策略提醒、默认做法和各客户�
 
 ## 策略事件记录 {#event-records}
 
-策略事件以 `awb-hook/v1` 格式逐行写入 JSON，文件在状态目录的 `agent-workbench/denials/YYYY-MM-DD.jsonl`。日期使用 UTC。状态目录依次取 `AGENT_WORKBENCH_STATE_HOME`、`XDG_STATE_HOME` 或 `~/.local/state`。每次钩子执行都会写一条 `invocation` 记录，包括直接放行的情况。同一次执行触发的规则结果写入 `rule` 记录，共用一个 `invocation_id`。
+策略事件以 `awb-hook/v1` 格式逐行写入 JSON。规则记录（包括必需的故障切换审计）写入 `agent-workbench/denials/YYYY-MM-DD.jsonl`，每次钩子执行的记录写入同级的 `agent-workbench/invocations/YYYY-MM-DD.jsonl`，直接放行也会记录。两个文件都按 UTC 日期命名。状态目录依次取 `AGENT_WORKBENCH_STATE_HOME`、`XDG_STATE_HOME` 或 `~/.local/state`。同一次执行先写 `rule` 记录，再写 `invocation` 记录，两者共用一个 `invocation_id`。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -43,7 +43,7 @@ description: 查看受保护的操作、策略提醒、默认做法和各客户�
 | `policy_revision` | 计算策略时实际读取的 `workers.json` 字节的 SHA-256。没有可用的策略文件时为 `null`。 |
 | `provenance` | 每个关联字段的来源、版本和核验状态。T3 标识来自环境提示时，仅供参考。接收端核验注册来源后可填写 `origin_id`。 |
 
-记录只包含元数据。旧记录可能缺少新增字段。`awb status` 统计拦截规则和旧格式的拒绝记录。
+记录只包含元数据。旧记录可能缺少新增字段。`awb status` 读取 `denials` 中的每日文件，每个文件最多读取 9 MiB，统计拦截规则和旧格式的拒绝记录。
 
 启用直接投递的备用路径后，钩子在通过队列检查并成功改写页脚后记录 `decision: "exception-used"`。如果审计写入失败，钩子会以 `chief-routing-failover` 拦截发送。仓库配置诊断沿用 `decision: "repository-warning"`，包含警告代码，以及能确定时的文件名。
 

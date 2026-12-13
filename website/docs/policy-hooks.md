@@ -31,11 +31,11 @@ Follow your team's host placement and resource rules independently. Before heavy
 
 ## Policy event records {#event-records}
 
-The hook appends JSON Lines to `agent-workbench/denials/YYYY-MM-DD.jsonl` under the state root. The root comes from `AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`. The filename uses the UTC date in `time`.
+The hook appends rule records, including required failover audits, to `agent-workbench/denials/YYYY-MM-DD.jsonl`. It appends invocation records to the sibling `agent-workbench/invocations/YYYY-MM-DD.jsonl`. Both files contain JSON Lines and use the UTC date in `time`. The state root comes from `AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`.
 
 ### `awb-hook/v1` schema
 
-Every hook execution writes one `invocation` row, including a clean pre-tool allow. It also writes a `rule` row for each distinct fired advisory rule and group, the first hard block, and any repository diagnostics or required exception audit. Rule rows precede the invocation row from the same execution. Concurrent executions can interleave. CLI commands that print hook registration are outside this stream.
+Every hook execution writes one `invocation` row, including a clean pre-tool allow. It also writes a `rule` row for each distinct fired advisory rule and group, the first hard block, and any repository diagnostics or required exception audit. The hook appends rule rows before appending the invocation row from the same execution. Concurrent executions can interleave. Match records across the files by `invocation_id`. CLI commands that print hook registration are outside these streams.
 
 | Required field | Type and meaning |
 | --- | --- |
@@ -46,7 +46,7 @@ Every hook execution writes one `invocation` row, including a clean pre-tool all
 | `machine` | Local OS hostname or `null` if invalid. |
 | `lane` | Legacy workspace label derived from the event working directory's basename, lowercased and normalized, up to 64 characters, or `null`. |
 | `lane_id` | Verified roster lane ID or `null`. AWB reuses an already loaded roster and requires an exact active owner match on the environment and natively mapped top-level T3 thread. |
-| `tool`, `tool_namespace` | Native hook tool name and namespace, each a string or `null`. Hard blocks use the legacy `unknown` tool when the native name is unavailable. Manager cap records preserve the validated effective tool name when present. Namespace is `native`, the server segment of `mcp__<server>__<tool>`, or `t3_code` for recognized T3 aliases and wrappers. Unrecognized MCP forms can have a null namespace. |
+| `tool`, `tool_namespace` | Native hook tool name and namespace, each a string or `null`. Hard blocks use the legacy `unknown` tool when the native name is unavailable. Manager cap records use the effective name for recognized routes and the native wrapper for other deferred calls. Namespace is `native`, the server segment of `mcp__<server>__<tool>`, or `t3_code` for recognized T3 aliases and wrappers. Unrecognized MCP forms can have a null namespace. |
 | `awb_version` | Installed AWB release string, or `null` if the setup CLI is unavailable. |
 | `hook_event` | `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`, or `null`. Antigravity and Copilot use `PreToolUse`. |
 | `rule` | Stable rule ID, or `null` for invocation rows and repository configuration diagnostics. |
@@ -94,9 +94,9 @@ The Antigravity adapter may use a T3 thread or a prompt-derived key internally f
 
 On retry or resume, each execution gets a new `invocation_id`. The native IDs follow the harness envelope and can repeat across retries and across pre- and post-tool events. Preserve nulls. Deduplicate native calls with a verified `(origin_id, harness, harness_session_id, call_id)` key, keeping a separate record of each hook invocation. T3 thread and run keys need their environment namespace. Use only verified native or ingest links for joins. Count metered cost once at the inference record and link calls, invocations, and rules to it. AWB emits no costs or timestamp-based joins.
 
-The stream carries metadata only. The hook accepts bounded identifiers from explicit fields, rejects raw paths, whitespace, and common credential shapes in IDs, and writes no prompts, command text, tool arguments, message bodies, reasons, or credentials. It adds no per-invocation subprocess or network work. An interrupted hook or failed audit write can leave missing rows. Retained CI compares a synthetic fixture with real hook output.
+The streams carry metadata only. The hook accepts bounded identifiers from explicit fields, rejects raw paths, whitespace, and common credential shapes in IDs, and writes no prompts, command text, tool arguments, message bodies, reasons, or credentials. It adds no per-invocation subprocess or network work. An interrupted hook or failed audit write can leave missing rows. Retained CI compares a synthetic fixture with real hook output.
 
-`awb status` counts `rule` rows with `outcome: "block"` and continues to count legacy hard denials. Invocation records, advisories, repository diagnostics, and exception uses are excluded. Readers should tolerate older rows without a schema or lineage fields.
+`awb status` reads up to 9 MiB per daily file in `denials` and counts `rule` rows with `outcome: "block"` and legacy hard denials. It skips advisories, repository diagnostics, exception uses, and any older invocation rows in those files. Readers should tolerate older rows without a schema or lineage fields.
 
 | Group | Built-in rule IDs |
 | --- | --- |

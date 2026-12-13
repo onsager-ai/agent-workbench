@@ -49,7 +49,7 @@ The dry run prints detailed diagnostics in the terminal. The hook records `repos
 
 ## Resolve a denial {#denials}
 
-Read the exact hook message first. AWB records policy events by UTC date under `agent-workbench/denials/YYYY-MM-DD.jsonl` in its state root. It uses `AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`. In new records, `group: hard` and `outcome: block` identify a denial. Use `rule` to identify the check. One call can record an advisory and a denial. For older records, `awb status` still excludes the legacy `decision` values `would-deny`, `repository-warning`, and `exception-used` from denial counts. [Policy event records](./policy-hooks.md#event-records)
+Read the exact hook message first. AWB records policy rule events by UTC date under `agent-workbench/denials/YYYY-MM-DD.jsonl` in its state root. It uses `AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`. In new records, `group: hard` and `outcome: block` identify a denial. Use `rule` to identify the check. One call can record an advisory and a denial. For older records, `awb status` still excludes the legacy `decision` values `would-deny`, `repository-warning`, and `exception-used` from denial counts. [Policy event records](./policy-hooks.md#event-records)
 
 | Denial | Next step |
 | --- | --- |

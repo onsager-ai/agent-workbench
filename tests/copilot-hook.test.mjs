@@ -45,16 +45,19 @@ test("Copilot records local Git advice and blocks protected history in both inpu
     assert.equal(decision.permissionDecision, "deny");
     assert.match(decision.permissionDecisionReason, reason);
   }
-  const log = path.join(cwd, "agent-workbench", "denials");
-  const entries = fs.readdirSync(log).flatMap((name) => fs.readFileSync(path.join(log, name), "utf8").trim().split("\n").map(JSON.parse));
-  assert.deepEqual(entries.filter(({ event_kind }) => event_kind === "rule").map(({ host, rule, outcome }) => [host, rule, outcome]), [
-    ["copilot", "protected-branch", "override"], ["copilot", "protected-branch-push", "block"],
-    ["copilot", "force-push", "block"], ["copilot", "protected-branch-reset", "block"],
+  const read = (stream) => {
+    const log = path.join(cwd, "agent-workbench", stream);
+    return fs.readdirSync(log).sort().flatMap((name) => fs.readFileSync(path.join(log, name), "utf8").trim().split("\n").map(JSON.parse));
+  };
+  const entries = read("denials");
+  assert.deepEqual(entries.map(({ event_kind, host, rule, outcome }) => [event_kind, host, rule, outcome]), [
+    ["rule", "copilot", "protected-branch", "override"], ["rule", "copilot", "protected-branch-push", "block"],
+    ["rule", "copilot", "force-push", "block"], ["rule", "copilot", "protected-branch-reset", "block"],
   ]);
-  const invocations = entries.filter(({ event_kind }) => event_kind === "invocation");
-  assert.deepEqual(invocations.map(({ harness_session_id, call_id, outcome }) => [harness_session_id, call_id, outcome]), [
-    ["copilot-native-session", null, "allow"], [null, null, "block"],
-    ["copilot-compatible-session", null, "block"], [null, null, "block"],
+  const invocations = read("invocations");
+  assert.deepEqual(invocations.map(({ event_kind, harness_session_id, call_id, outcome }) => [event_kind, harness_session_id, call_id, outcome]), [
+    ["invocation", "copilot-native-session", null, "allow"], ["invocation", null, null, "block"],
+    ["invocation", "copilot-compatible-session", null, "block"], ["invocation", null, null, "block"],
   ]);
 });
 

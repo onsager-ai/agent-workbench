@@ -139,9 +139,13 @@ export function createHookAudit(host, append, { policyRevision = () => null, t3E
     if (!includeInvocation && !pending.length) return;
     try {
       const base = metadata();
-      const rows = pending.map((row) => ruleRow(base, row));
-      if (includeInvocation) rows.push({ ...base, event_kind: "invocation", rule: null, group: null, outcome: context.outcome });
-      if (rows.length) append(rows);
+      try {
+        if (pending.length) append(pending.map((row) => ruleRow(base, row)));
+      } finally {
+        if (includeInvocation) {
+          append([{ ...base, event_kind: "invocation", rule: null, group: null, outcome: context.outcome }]);
+        }
+      }
     } catch {
       // Metadata I/O must not change a hook decision.
     } finally {

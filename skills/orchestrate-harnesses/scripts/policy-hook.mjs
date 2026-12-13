@@ -116,6 +116,15 @@ const WB_MSG_KINDS = new Map([
 ]);
 const WB_MSG_ID = /^[A-Za-z0-9_:-]{1,8}:[1-9]\d{0,15}$/;
 const DEFERRED_T3_CALL = /^mcp__t3[-_]code(?:_direct)?__tool_call$/;
+// Deferred names come from tool input. Only record routes AWB recognizes by name.
+// Browser enforcement still covers the preview namespace, including future tools.
+const AUDITED_T3_ROUTES = new Set([
+  "delegate_task", "t3_thread_list", "t3_thread_read", "t3_thread_send", "t3_thread_launch", "t3_thread_configure",
+  "create_threads", "schedule_task", "watch_pull_request", "request_secret", "t3_environment_link", "t3_environment_unlink",
+  "preview_act", "preview_close", "preview_dialog", "preview_evaluate", "preview_list", "preview_navigate", "preview_open",
+  "preview_recording_start", "preview_recording_stop", "preview_resize", "preview_set_appearance", "preview_snapshot",
+  "preview_status", "preview_wait_for", "t3_preview_close", "t3_preview_list",
+]);
 const DEFERRED_SEND_FIELDS = new Set(["threadId", "message", "environmentId", "mode", "freshContext", "outputSchema", "clientRequestId"]);
 
 const isDict = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -2279,9 +2288,10 @@ function policyStateDirectory() {
 }
 
 function appendPolicyEvents(entries) {
-  const directory = path.join(policyStateDirectory(), "denials");
+  const [first] = entries;
+  const directory = path.join(policyStateDirectory(), first.event_kind === "invocation" ? "invocations" : "denials");
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const fd = openAuditFile(path.join(directory, `${entries[0].time.slice(0, 10)}.jsonl`), fs.constants.O_NONBLOCK ?? 0);
+  const fd = openAuditFile(path.join(directory, `${first.time.slice(0, 10)}.jsonl`), fs.constants.O_NONBLOCK ?? 0);
   try {
     if (!fs.fstatSync(fd).isFile()) throw new Error("Policy audit must be a regular file");
     fs.writeFileSync(fd, entries.map((entry) => JSON.stringify(entry) + "\n").join(""));
@@ -3405,7 +3415,8 @@ async function main() {
     const deferred = deferredCall(outerTool, inputObject(outerArgs), agy);
     const routed = typeof deferred?.name === "string" && /^[a-z][a-z0-9_]+$/.test(deferred.name)
       ? deferred : undefined;
-    audit.context.routed = Boolean(routed);
+    const auditedRoute = AUDITED_T3_ROUTES.has(routed?.name);
+    audit.context.routed = auditedRoute;
     const tool = routed ? `mcp__t3_code__${routed.name}` : outerTool;
     const args = routed ? routed.input : outerArgs;
     const emitRoutedUpdate = (input, overwrite) => {
@@ -3747,7 +3758,7 @@ async function main() {
         observe(RULE.managerWorkLimit, "monitored",
           `Manager turn cap exceeded: ${managerState.count} counted calls; limit ${workLimit}.`,
           { event: "manager_turn_cap_exceeded", count: managerState.count, limit: workLimit, mode: "advisory",
-            approved: approvalForCap, tool: String(tool), scope: "turn" });
+            approved: approvalForCap, tool: !routed || auditedRoute ? tool : undefined, scope: "turn" });
       }
     }
     if (previewTool) {
@@ -3777,7 +3788,9 @@ async function main() {
       }
       const profile = previewTool === "preview_open" && !decision && isProfileId(input.profileId)
         ? input.profileId : managerState.botProfile;
-      auditBrowserCall(stateFile, event, input, profile, rawPreviewTool.replace(/^preview_/, ""), decision, browserWorker());
+      if (!routed || auditedRoute) {
+        auditBrowserCall(stateFile, event, input, profile, rawPreviewTool.replace(/^preview_/, ""), decision, browserWorker());
+      }
     }
     if (mainLoop && !workerContext && !workApproved()) {
       if ((isPatch && !isMemoryPatch(inputObject(args).command, callCwd)) ||
