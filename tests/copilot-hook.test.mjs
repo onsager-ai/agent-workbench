@@ -62,6 +62,28 @@ test("Copilot defers unrelated calls to native permissions without granting acce
   }
 });
 
+test("Copilot checks executable heredocs and trailing commands while leaving data to native permissions", (t) => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "awb-copilot-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const git = spawnSync("git", ["init", "-b", "feature", cwd], { encoding: "utf8" });
+  assert.equal(git.status, 0, git.stderr);
+  const push = "git push origin HEAD:main";
+  const data = (header) => `${header} <<'TEXT'\nIt's example data.\n${push}\nTEXT\n`;
+  const cat = data("cat");
+  const codex = data("codex exec -");
+  for (const [command, denied] of [
+    [cat, false], [codex, false], [`${cat}git status`, false], [codex + push, true], [cat + push, true],
+    [`sh <<'SCRIPT'\n${push}\nSCRIPT`, true],
+    ["for target in; do cd elsewhere; done; git status", false],
+    ["for target in; do cd elsewhere; done; git push origin HEAD:topic", true],
+  ]) {
+    const result = invoke([], JSON.stringify({ toolName: "bash", toolArgs: { command }, cwd }), cwd);
+    assert.equal(result.status, 0, result.stderr || command);
+    if (denied) assert.match(JSON.parse(result.stdout).permissionDecisionReason, /task branch/, command);
+    else assert.equal(result.stdout, "", command);
+  }
+});
+
 test("Copilot reports invalid shell payloads as command-hook errors without echoing input", () => {
   for (const input of [
     "invalid-input",

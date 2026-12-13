@@ -2128,6 +2128,25 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.deepEqual(denialEntries().map(({ rule }) => rule), Array(4).fill("protected-branch-push"));
   });
 
+  test("shell input and unquoted heredoc substitutions get Git checks", () => {
+    const repo = makeGitRepo(path.join(directory, "heredoc-repo"), "feature");
+    const push = "git push origin HEAD:main";
+    for (const command of [
+      `sh <<'SCRIPT'\n${push}\nSCRIPT`,
+      `env bash -s <<-'SCRIPT'\n\t${push}\n\tSCRIPT`,
+      `cat <<'SCRIPT' | sh\n${push}\nSCRIPT`,
+      `cat <<TEXT\nIt's data around $(${push}).\nTEXT`,
+      `cat <<'TEXT'; bash <<'SCRIPT'\nIt's data.\nTEXT\n${push}\nSCRIPT`,
+      `sh <<'SCRIPT'\ngit status\nSCRIPT\n${push}`,
+    ]) assertProtected(command, repo);
+
+    for (const command of [
+      "sh <<'SCRIPT'\ngit status\nSCRIPT",
+      `cat <<TEXT\nIt's data.\n${push}\nTEXT`,
+      `cat <<'TEXT'\n$(${push})\nTEXT`,
+    ]) assertAllowed(command, repo);
+  });
+
   test("trailing Git checks use the shell's directory after a quoted Codex review", () => {
     const main = makeGitRepo(path.join(directory, "main"), "main");
     const feature = makeGitRepo(path.join(directory, "feature"), "feature");
@@ -2646,6 +2665,24 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assertProtected("git switch main && git push origin HEAD:refs/heads/topic", feature);
   });
 
+  test("conditional and zero-trip shells leave Git directory and ref changes uncertain", () => {
+    const main = makeGitRepo(path.join(directory, "main"), "main");
+    const feature = makeGitRepo(path.join(directory, "feature"), "feature");
+    const reset = "git reset --mixed HEAD";
+    for (const prefix of [
+      "for target in; do cd ../feature; done;",
+      "if false; then if true; then :; fi; cd ../feature; fi;",
+      "false && cd ../feature && printf ready\n",
+      "false && { printf ready; cd ../feature; };",
+    ]) {
+      assertProtected(`${prefix} ${reset}`, main);
+      assertAllowed(`${prefix} git status`, main);
+      assertAllowed(`${prefix} git -C "${feature}" reset --mixed HEAD`, main);
+    }
+    assertProtected("for target in main; do git switch \"$target\"; done; git push origin HEAD", feature);
+    assertAllowed("for target in main; do git switch \"$target\"; done; git push origin HEAD:refs/heads/topic", feature);
+  });
+
   test("Windows Git metadata reads skip the current directory and command shims", { skip: !windows }, () => {
     const repo = makeGitRepo(path.join(directory, "feature"), "feature");
     const shims = path.join(directory, "shims");
@@ -2692,6 +2729,31 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assertAllowed("git push review", feature);
     git("config", "--add", "remote.review.push", "refs/heads/*:refs/heads/*");
     assertProtected("git push review", feature);
+  });
+
+  test("upstream changes invalidate implicit destinations while explicit destinations still check mirror mode", () => {
+    const feature = makeGitRepo(path.join(directory, "feature"), "feature");
+    const git = (...args) => execFileSync("git", ["-C", feature, ...args], { stdio: "pipe" });
+    git("config", "remote.origin.url", "https://example.invalid/origin");
+    git("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+    git("update-ref", "refs/remotes/origin/main", "HEAD");
+    git("config", "push.default", "upstream");
+    git("config", "branch.feature.remote", "origin");
+    git("config", "branch.feature.merge", "refs/heads/topic");
+
+    assertAllowed("git push", feature);
+    for (const change of ["git branch --set-upstream-to origin/main", "git branch -u origin/main",
+      "git branch --set-upstream-to=origin/main", "git branch --unset-upstream"]) {
+      assertProtected(`${change} && git push`, feature);
+      assertProtected(`${change} && git push origin feature`, feature);
+      assertAllowed(`${change} && git push origin HEAD:refs/heads/topic`, feature);
+      assertAllowed(`${change} && git reset --mixed HEAD`, feature);
+    }
+    assertProtected("git push -u origin HEAD:topic && git push", feature);
+    git("config", "remote.mirror.url", "https://example.invalid/mirror");
+    git("config", "remote.mirror.mirror", "true");
+    assert.match(bashDecision("git branch -u origin/main; git push mirror HEAD:topic", feature)
+      ?.permissionDecisionReason, /history rewrites/);
   });
 
   test("source-only Git pushes use the first effective mapping for the fully qualified ref", () => {
@@ -3523,6 +3585,10 @@ process.stdout.write("[]");
       assert.deepEqual(run(`printf '%s' '${review} ${push}'`, child), { decision: "allow" });
       assert.deepEqual(run("git status", child), { decision: "allow" });
       assert.match(run("git status > report", child).reason, readOnlyDenial);
+      assert.deepEqual(run("cat <<'TEXT'\nIt's data.\ntouch report\nTEXT", child), { decision: "allow" });
+      assert.deepEqual(run("sh <<'SCRIPT'\ngit status\nSCRIPT", child), { decision: "allow" });
+      assert.match(run("sh <<'SCRIPT'\ntouch report\nSCRIPT", child).reason, readOnlyDenial);
+      assert.match(run("bash -s <<'SCRIPT'\nprintf ok > report\nSCRIPT", child).reason, readOnlyDenial);
     });
 
     test("T3-delegated Claude and Codex sessions can resolve tier without native subagent fields", () => {
