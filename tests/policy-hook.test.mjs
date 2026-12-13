@@ -2359,14 +2359,17 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     env.PATH = emptyPath;
     assert.equal(spawnSync("git", ["--version"], { env }).error?.code, "ENOENT");
 
-    const commit = (executable, target) => invoke(JSON.stringify({
+    const gitDecision = (executable, command) => invoke(JSON.stringify({
       tool_name: windows ? "PowerShell" : "Bash", cwd,
-      tool_input: { command: `${windows ? "& " : ""}"${executable}" -C "${target}" commit -m x` },
+      tool_input: { command: `${windows ? "& " : ""}"${executable}" ${command}` },
     }), env);
+    const commit = (executable, target) => gitDecision(executable, `-C "${target}" commit -m x`);
     const subdirectory = path.join(repository, "nested");
     fs.mkdirSync(subdirectory);
     const relativeSubdirectory = path.relative(cwd, subdirectory);
     assert.match(commit(gitPath, relativeSubdirectory)?.additionalContext, /Prefer a task branch/);
+    assert.match(gitDecision(gitPath, `--git-dir="${path.join(repository, ".git")}" push origin HEAD`)
+      ?.permissionDecisionReason, /task branch/);
     assert.equal(commit(gitPath, "missing-directory"), null);
     if (!windows) {
       assert.equal(commit(gitPath, `${path.relative(cwd, repository)}/missing-dir/..`), null);
@@ -2412,6 +2415,91 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }
     assertAllowed("git push origin feature", feature);
     assertAllowed("git push -u origin HEAD", feature);
+  });
+
+  test("Git protection resolves the selected repository and the push destination", () => {
+    const main = makeGitRepo(path.join(directory, "main"), "main");
+    const feature = makeGitRepo(path.join(directory, "feature"), "feature");
+    for (const prefix of ["git --git-dir ../main/.git", "git --git-dir=.git -C ../main",
+      'git -C "" --git-dir=../main/.git', "GIT_DIR=../main/.git git"]) {
+      assertProtected(`${prefix} push origin HEAD`, feature);
+      assertProtected(`${prefix} reset --soft HEAD`, feature);
+    }
+    assert.match(bashDecision("git --git-dir ../main/.git commit -m x", feature)?.additionalContext, /Prefer a task branch/);
+
+    for (const command of ["git push origin main:task", "git push origin refs/heads/main:refs/heads/task",
+      "git push origin HEAD:refs/heads/task", "git --git-dir=../feature/.git push origin HEAD",
+      "git reset -- tracked"]) assertAllowed(command, main);
+
+    for (const command of ["git --git-dir=missing.git push", "git --git-dir=missing.git push origin HEAD",
+      "git --git-dir=missing.git reset --soft HEAD", "git reset HEAD --", "git push origin main:"]) {
+      assertProtected(command, main);
+    }
+    execFileSync("git", ["-C", feature, "switch", "--detach"], { stdio: "pipe" });
+    assertAllowed("git reset --soft HEAD", feature);
+  });
+
+  test("Git push resolves configured destinations using local metadata", () => {
+    const feature = makeGitRepo(path.join(directory, "feature"), "feature");
+    const git = (...args) => execFileSync("git", ["-C", feature, ...args], { stdio: "pipe" });
+    git("config", "remote.origin.url", "https://example.invalid/origin");
+    git("config", "remote.review.url", "https://example.invalid/review");
+    git("config", "branch.feature.remote", "origin");
+    git("config", "branch.feature.merge", "refs/heads/main");
+    git("config", "push.default", "upstream");
+
+    for (const command of ["git push", "git push origin", "git push origin feature",
+      "git -c push.default=matching push origin"]) assertProtected(command, feature);
+    assertAllowed("git -c push.default=current push origin", feature);
+    assertAllowed("git push origin main:task", feature);
+    git("config", "branch.feature.merge", "refs/heads/task");
+    assertAllowed("git push", feature);
+
+    git("config", "remote.review.push", "refs/heads/feature:refs/heads/master");
+    git("config", "remote.pushDefault", "review");
+    for (const command of ["git push", "git push review", "git push --repo review", "git push review feature",
+      "git --git-dir=feature/.git push review", "git -c remote.origin.push=feature:main push origin"]) {
+      assertProtected(command, command.startsWith("git --git-dir=") ? directory : feature);
+    }
+    assertAllowed("git push origin", feature);
+    assertAllowed("git push review main:task", feature);
+    git("config", "branch.feature.pushRemote", "origin");
+    assertAllowed("git push", feature);
+    git("config", "remote.review.push", "refs/heads/feature:refs/heads/task");
+    assertAllowed("git push review", feature);
+    git("config", "--add", "remote.review.push", "refs/heads/*:refs/heads/*");
+    assertProtected("git push review", feature);
+  });
+
+  test("a mapped protected push still records later branch and polling advice", () => {
+    makeGitRepo(path.join(directory, "feature"), "feature");
+    const push = 'git --git-dir="feature/.git" -c remote.origin.url=https://example.invalid/origin ' +
+      '-c remote.origin.push=refs/heads/feature:refs/heads/main push origin';
+    const result = bashDecision(push + " && gh pr checks -w && git switch main && git reset --hard HEAD", directory);
+    assert.equal(result.permissionDecision, "deny");
+    assert.match(result.permissionDecisionReason, /task branch/);
+    assert.deepEqual(denialEntries().map(({ rule, group, outcome, decision }) => [rule, group, outcome, decision]), [
+      ["github-polling", "monitored", "warn", "would-deny"],
+      ["protected-branch", "default", "override", "would-deny"],
+      ["protected-branch-push", "hard", "block", undefined],
+    ]);
+    assert.doesNotMatch(JSON.stringify(denialEntries()), /feature|example\.invalid/);
+  });
+
+  test("shell home forms and modern trust paths reach the installed path checks", () => {
+    const home = path.join(directory, "home");
+    const t3Home = path.join(directory, "t3-home");
+    fs.mkdirSync(home);
+    const env = { ...process.env, HOME: home, USERPROFILE: home, T3CODE_HOME: t3Home };
+    const decision = (command) => invoke(JSON.stringify({ cwd: directory,
+      tool_name: windows ? "PowerShell" : "Bash", tool_input: { command } }), env);
+    const orchestration = ".agents/skills/orchestrate-harnesses/config.yml";
+    for (const command of [`touch $HOME/${orchestration}`, 'echo x > "${HOME}/' + orchestration + '"']) {
+      assert.match(decision(command)?.permissionDecisionReason, /installed one-shot job policy/, command);
+    }
+    const identity = path.join(t3Home, "userdata", "environment-id");
+    assert.match(decision(`touch "${identity}"`)?.permissionDecisionReason, /trusted harness configuration/);
+    assert.equal(decision(`touch "${identity}.notes"`), null);
   });
 
   const antigravity = (toolCall, env, event = {}) => {

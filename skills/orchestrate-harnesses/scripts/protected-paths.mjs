@@ -3,7 +3,11 @@ import os from "node:os";
 import path from "node:path";
 
 const windows = process.platform === "win32";
-const expandHome = (file) => /^~[\\/]/.test(file) ? path.join(os.homedir(), file.slice(2)) : file;
+export function expandHome(file) {
+  const prefix = windows ? /^(?:~|\$HOME|\$\{HOME\})(?=[\\/]|$)/i : /^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/;
+  return file.replace(prefix, () => os.homedir());
+}
+
 function containsPath(root, file) {
   const relative = path.relative(root, file);
   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
@@ -66,7 +70,7 @@ export function protectedPolicyPaths(workers, realHome = path.resolve(os.homedir
     let entries = [];
     try { entries = fs.readdirSync(skills, { withFileTypes: true }); } catch {}
     personalPaths = entries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
-      .flatMap(({ name }) => ["workers.yml", "workers.d", "automations.yml", "automations.d"]
+      .flatMap(({ name }) => ["config.yml", "config.d", "workers.yml", "workers.d", "automations.yml", "automations.d"]
         .map((file) => path.join(skills, name, file)));
   }
   const codex = process.env.CODEX_HOME || path.join(home, ".codex");
@@ -87,7 +91,8 @@ export function protectedPolicyPaths(workers, realHome = path.resolve(os.homedir
   return {
     config: matchProtectedPaths([
       ...secretPaths, path.join(codex, "hooks.json"), path.join(codex, "config.toml"),
-      path.join(claude, "settings.json"), path.join(claude, "agents"), path.join(t3Home, "userdata", "statev2.sqlite"),
+      path.join(claude, "settings.json"), path.join(claude, "agents"),
+      path.join(t3Home, "userdata", "statev2.sqlite"), path.join(t3Home, "userdata", "environment-id"),
       path.join(cwd, ".agents", "hooks.json"), path.join(cwd, ".claude", "settings.json"),
       path.join(cwd, ".claude", "settings.local.json"), path.join(cwd, ".claude", "agents"),
       path.join(skills, "orchestrate-harnesses", "scripts"), path.join(skills, "workbench-setup", "scripts"),
@@ -105,7 +110,8 @@ export function protectedPolicyPaths(workers, realHome = path.resolve(os.homedir
       });
     },
     jobs: matchProtectedPaths([workers, path.join(installed, "workers.json"), path.join(installed, "one-shot-claims"),
-      path.join(skills, "orchestrate-harnesses/workers.yml"), ...personalPaths,
+      path.join(skills, "orchestrate-harnesses", "config.yml"),
+      path.join(skills, "orchestrate-harnesses", "workers.yml"), ...personalPaths,
       path.join(defaultConfig, "operator.json"), path.join(defaultConfig, "workers.yml"),
       path.relative(home, realHome) === "" && customConfig && path.join(customConfig, "workers.yml")]),
     exceptions: matchProtectedPaths([

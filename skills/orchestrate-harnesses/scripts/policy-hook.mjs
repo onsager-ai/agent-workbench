@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { denialLane, denialModel } from "./denial-metadata.mjs";
-import { protectedPolicyPaths } from "./protected-paths.mjs";
+import { expandHome, protectedPolicyPaths } from "./protected-paths.mjs";
 import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
 
@@ -722,93 +722,271 @@ function shellCommands(command, nativeWindows = false) {
   return commands;
 }
 
-// Return git argv, honoring `git -C <directory> ...`.
+// Global Git path options are relative to the directory selected by -C.
 function gitCommand(words) {
-  if (executableName(words[0]) !== "git") return [null, null];
+  if (executableName(words[0]) !== "git") return [];
   let index = 1;
   let directory = null;
+  let gitDir;
+  const contextOptions = [];
   while (index < words.length) {
     const flag = words[index];
-    if (flag === "-C" && words[index + 1]) {
-      const next = words[index + 1];
-      directory = directory && !path.isAbsolute(next) ? `${directory}${path.sep}${next}` : next;
+    if (flag === "-C" && index + 1 < words.length) {
+      const next = expandHome(words[index + 1]);
+      if (next) directory = directory && !path.isAbsolute(next) ? `${directory}${path.sep}${next}` : next;
       index += 2;
-    } else if (["-c", "--git-dir", "--work-tree", "--config-env", "--namespace"].includes(flag)) index += 2;
-    else if (flag.startsWith("--") || flag === "-p" || flag === "-P") index++;
+    } else if (flag === "--git-dir") {
+      gitDir = words[index + 1];
+      index += 2;
+    } else if (flag.startsWith("--git-dir=")) {
+      gitDir = flag.slice("--git-dir=".length);
+      index++;
+    } else if (["-c", "--work-tree", "--config-env", "--namespace"].includes(flag)) {
+      contextOptions.push(flag, words[index + 1]);
+      index += 2;
+    } else if (/^--(?:work-tree|config-env|namespace)=/.test(flag) || flag === "--bare") {
+      contextOptions.push(flag);
+      index++;
+    } else if (flag.startsWith("--") || flag === "-p" || flag === "-P") index++;
     else break;
   }
-  return [words.slice(index), directory];
+  return [words.slice(index), directory, gitDir, contextOptions];
 }
 
 function resolveGitContext(event, gitCwd) {
   const directory = event.cwd || process.cwd();
   // Preserve Git's symlink lookup order for a relative -C with parent components.
   if (gitCwd) return path.isAbsolute(gitCwd) ? gitCwd : `${directory}${path.sep}${gitCwd}`;
-  return resolvePath(directory);
+  return directory;
 }
 
-function branchFromHead(directory) {
-  let resolved;
+function readGitHead(gitDir) {
+  const head = `${gitDir}${path.sep}HEAD`;
+  if (!fs.statSync(head, { throwIfNoEntry: false })?.isFile()) return null;
+  const contents = fs.readFileSync(head, "utf8").trim();
+  if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(contents)) return "";
+  return /^ref: (refs\/heads\/.+)$/.exec(contents)?.[1] ?? null;
+}
+
+function branchFromHead(directory, gitDir) {
   try {
     // The JS realpath implementation normalizes `..` before following symlinks.
-    resolved = fs.realpathSync.native(directory);
+    const resolved = fs.realpathSync.native(directory);
+    if (!fs.statSync(resolved, { throwIfNoEntry: false })?.isDirectory()) return null;
+    if (gitDir !== undefined) return readGitHead(path.isAbsolute(gitDir) ? gitDir : `${resolved}${path.sep}${gitDir}`);
+    for (let candidate = resolved;; candidate = path.dirname(candidate)) {
+      const dotGit = path.join(candidate, ".git");
+      const entry = fs.statSync(dotGit, { throwIfNoEntry: false });
+      if (entry?.isDirectory()) return readGitHead(dotGit);
+      if (entry?.isFile()) {
+        const target = /^gitdir: (.+)$/.exec(fs.readFileSync(dotGit, "utf8").trim())?.[1];
+        return target ? readGitHead(path.isAbsolute(target) ? target : `${candidate}${path.sep}${target}`) : null;
+      }
+      if (entry || candidate === path.dirname(candidate)) return null;
+    }
   } catch {
     return null;
   }
-  if (!fs.statSync(resolved, { throwIfNoEntry: false })?.isDirectory()) return null;
-  for (let candidate = resolved;; candidate = path.dirname(candidate)) {
-    const dotGit = path.join(candidate, ".git");
-    const entry = fs.statSync(dotGit, { throwIfNoEntry: false });
-    if (entry) {
-      let gitDirectory = dotGit;
-      if (!entry.isDirectory()) {
-        if (!entry.isFile()) return null;
-        const target = /^gitdir: (.+)$/.exec(fs.readFileSync(dotGit, "utf8").trim());
-        if (!target) return null;
-        gitDirectory = path.resolve(candidate, target[1]);
-      }
-      const head = path.join(gitDirectory, "HEAD");
-      if (!fs.statSync(head, { throwIfNoEntry: false })?.isFile()) return null;
-      return /^ref: refs\/heads\/(.+)$/.exec(fs.readFileSync(head, "utf8").trim())?.[1] ?? null;
-    }
-    if (candidate === path.dirname(candidate)) return null;
-  }
 }
 
-function currentBranch(directory) {
-  const result = spawnSync("git", ["-C", directory, "symbolic-ref", "--quiet", "--short", "HEAD"],
-    { encoding: "utf8", timeout: 2000, shell: false });
-  if (result.error?.code === "ENOENT") return branchFromHead(directory);
-  if (result.error || result.status !== 0) return null;
-  return result.stdout.trim();
+const GIT_CONTEXT_ENV = /^(?:HOME|USERPROFILE|XDG_CONFIG_HOME|GIT_(?:DIR|WORK_TREE|COMMON_DIR|NAMESPACE|CEILING_DIRECTORIES|DISCOVERY_ACROSS_FILESYSTEM|CONFIG_(?:SYSTEM|GLOBAL|NOSYSTEM|COUNT|PARAMETERS|KEY_\d+|VALUE_\d+)))$/;
+const SHELL_EXPANSION = /[$`*?[{}]/;
+
+function localGit(directory, gitDir, options, assignments) {
+  const env = { ...process.env, GIT_NO_LAZY_FETCH: "1" };
+  // Git push ignores GIT_CONFIG, which overrides the file read by git config.
+  delete env.GIT_CONFIG;
+  for (const word of assignments) {
+    const separator = word.indexOf("=");
+    if (separator === -1) continue;
+    const key = word.slice(0, separator);
+    if (!GIT_CONTEXT_ENV.test(key)) {
+      if (options.some((option) => option.endsWith("=" + key))) return null;
+      continue;
+    }
+    const value = expandHome(word.slice(separator + 1));
+    if (SHELL_EXPANSION.test(value)) return null;
+    env[key] = value;
+  }
+  if ([directory, gitDir, ...options].some((item) => item !== undefined && SHELL_EXPANSION.test(item))) return null;
+  if (gitDir !== undefined) options = [...options, `--git-dir=${gitDir}`];
+  // Only built-in metadata reads use this context. Git never opens a push transport here.
+  const read = (...args) => spawnSync("git", ["-C", directory, ...options, ...args],
+    { env, encoding: "utf8", timeout: 2000, shell: false });
+  return { read, gitDir: gitDir ?? env.GIT_DIR };
+}
+
+function currentBranch(directory, git) {
+  if (!git) return null;
+  const result = git.read("symbolic-ref", "--quiet", "HEAD");
+  if (result.error?.code === "ENOENT") return branchFromHead(directory, git.gitDir);
+  if (result.error) return null;
+  if (result.status === 1) return ""; // A detached HEAD has no branch to protect.
+  return result.status === 0 && result.stdout.startsWith("refs/heads/") ? result.stdout.trim() : null;
 }
 
 const GIT_PUSH_OPTIONS_WITH_VALUE = new Set(["--repo", "--receive-pack", "--exec", "--push-option", "-o"]);
+const GIT_PUSH_SWITCHES = new Set(["--atomic", "--no-atomic", "--delete", "--no-delete", "--dry-run", "--no-dry-run",
+  "--follow-tags", "--no-follow-tags", "--ipv4", "--ipv6", "--no-verify", "--verify", "--porcelain", "--no-porcelain",
+  "--progress", "--no-progress", "--quiet", "--verbose", "--set-upstream", "--no-set-upstream",
+  "--signed", "--no-signed", "--tags", "--no-tags", "--thin", "--no-thin",
+  "--no-all", "--no-branches", "--no-prune", "--no-force", "--no-force-with-lease", "--no-force-if-includes", "--no-mirror"]);
 const protectedRef = (ref) => PROTECTED_BRANCHES.has(ref?.replace(/^refs\/heads\//, ""));
+const forcePush = ["Remote history rewrites require the repository's authorization path.", RULE.forcePush];
+const unresolvedPush = [PROTECTED_PUSH_REASON, RULE.protectedPush];
+const symbolicRef = (ref) => ref === "HEAD" || ref === "@";
 
-function protectedPush(args, directory) {
+function pushRefViolation(ref, branch) {
+  if (ref.startsWith("+")) return forcePush;
+  const [source, destination, extra] = ref.split(":");
+  const target = destination ?? (symbolicRef(source) ? branch : source);
+  if (extra !== undefined || !target || protectedRef(target.replace(/^heads\//, "")) ||
+      /[\s$\x60*?[\]{}^~\\]/.test(target) || symbolicRef(target)) return unresolvedPush;
+}
+
+function gitPushConfig(git) {
+  const result = git.read("config", "--null", "--includes", "--get-regexp",
+    "^(branch\\..*\\.(remote|pushremote|merge)|remote\\..*|push\\.(default|autosetupremote))$");
+  if (result.error || ![0, 1].includes(result.status)) return null;
+  const config = new Map();
+  for (const entry of result.stdout.split("\0").filter(Boolean)) {
+    const separator = entry.indexOf("\n");
+    const key = separator === -1 ? entry : entry.slice(0, separator);
+    const value = separator === -1 ? "" : entry.slice(separator + 1);
+    if (!config.has(key)) config.set(key, []);
+    config.get(key).push(value);
+  }
+  return config;
+}
+
+function unresolvedLegacyRemote(git, remote) {
+  // Older repositories may define push refspecs in $GIT_DIR/remotes or branches.
+  if (!remote || remote === "." || remote === ".." || /[\\/]/.test(remote)) return false;
+  const result = git.read("rev-parse", "--path-format=absolute", "--git-path", "remotes/" + remote, "--git-path", "branches/" + remote);
+  if (result.error || result.status !== 0) return true;
+  const files = result.stdout.trimEnd().split(/\r?\n/);
+  try {
+    return files.length !== 2 || files.some((file) => fs.statSync(file, { throwIfNoEntry: false }));
+  } catch {
+    return true;
+  }
+}
+
+function protectedPush(args, git, branch) {
   const operands = [];
-  let repoOption = false;
+  let repoOption;
   let options = true;
+  let tags = false;
+  let deleting = false;
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (options && arg === "--") options = false;
-    else if (options && arg.startsWith("-")) {
-      if (/^--(?:force(?:-with-lease|-if-includes)?|mirror)(?:=|$)|^-(?!-)[a-zA-Z]*f/i.test(arg)) {
-        return ["Remote history rewrites require the repository's authorization path.", RULE.forcePush];
+    else if (!options || arg === "-" || !arg.startsWith("-")) operands.push(arg);
+    else if (arg.startsWith("--")) {
+      const name = arg.split("=", 1)[0];
+      if (["--force", "--force-with-lease", "--force-if-includes", "--mirror"].includes(name)) return forcePush;
+      if (["--all", "--branches", "--prune"].includes(name)) return unresolvedPush;
+      if (name === "--recurse-submodules") {
+        const mode = name === arg ? args[++index] : arg.slice(name.length + 1);
+        if (mode !== "check" && mode !== "no") return unresolvedPush;
+      } else if (GIT_PUSH_OPTIONS_WITH_VALUE.has(name)) {
+        const value = name === arg ? args[++index] : arg.slice(name.length + 1);
+        if (name === "--repo") repoOption = value;
+      } else if (!GIT_PUSH_SWITCHES.has(name)) return unresolvedPush;
+      else if (["--tags", "--no-tags"].includes(name)) tags = name === "--tags";
+      else if (["--delete", "--no-delete"].includes(name)) deleting = name === "--delete";
+    } else {
+      const switches = arg.slice(1).split("o", 1)[0];
+      if (switches.includes("f")) return forcePush;
+      if (!/^[nquvd46]*$/.test(switches)) return unresolvedPush;
+      if (switches.includes("d")) deleting = true;
+      if (arg === "-" + switches + "o") index++;
+    }
+  }
+
+  // Git treats a positional repository as overriding --repo.
+  const [repository = repoOption, ...refs] = operands;
+  if (repoOption !== undefined && operands.length && !refs.length) return unresolvedPush;
+  if (repository && SHELL_EXPANSION.test(repository)) return unresolvedPush;
+  const sourceOnly = [];
+  for (let index = 0; index < refs.length; index++) {
+    const ref = refs[index];
+    if (SHELL_EXPANSION.test(ref)) return unresolvedPush;
+    if (ref === "tag") {
+      if (pushRefViolation("refs/tags/" + (refs[++index] ?? "*"))) return unresolvedPush;
+    } else if (deleting || ref.includes(":") || ref.startsWith("+")) {
+      const violation = pushRefViolation(deleting ? ":" + ref : ref);
+      if (violation) return violation;
+    } else sourceOnly.push(ref);
+  }
+  if (!sourceOnly.length && (refs.length || tags)) return;
+
+  if (!git) return unresolvedPush;
+  const config = gitPushConfig(git);
+  if (!config) return unresolvedPush;
+  const values = (key) => config.get(key) ?? [];
+  const value = (key) => values(key).at(-1);
+  const current = branch();
+  if (current === null) return unresolvedPush;
+  const branchKey = (ref) => "branch." + ref.replace(/^refs\/heads\//, "");
+  const remotes = new Set([...config.keys()].flatMap((key) => /^remote\.(.+)\.[^.]+$/.exec(key)?.[1] ?? []));
+  const remote = repository ?? value(branchKey(current) + ".pushremote") ?? value("remote.pushdefault") ??
+    value(branchKey(current) + ".remote") ?? (remotes.size === 1 ? remotes.values().next().value : "origin");
+  const remoteKey = "remote." + remote;
+  if (!values(remoteKey + ".url").length && !values(remoteKey + ".pushurl").length &&
+      unresolvedLegacyRemote(git, remote)) return unresolvedPush;
+  const mirror = value(remoteKey + ".mirror");
+  if (mirror !== undefined && !/^(?:false|no|off|0)$/i.test(mirror)) return forcePush;
+
+  const mappings = values(remoteKey + ".push");
+  const mode = value("push.default") ?? "simple";
+  const upstream = mode === "upstream" || mode === "tracking";
+  if (!sourceOnly.length) {
+    if (mappings.length) {
+      for (const mapping of mappings) {
+        const violation = pushRefViolation(mapping, current);
+        if (violation) return violation;
+        if (mapping.includes("*")) return unresolvedPush;
       }
-      if (/^--(?:all|branches|prune)(?:=|$)/.test(arg)) return [PROTECTED_PUSH_REASON, RULE.protectedPush];
-      if (/^--repo(?:=|$)/.test(arg)) repoOption = true;
-      if (GIT_PUSH_OPTIONS_WITH_VALUE.has(arg)) index++;
-    } else operands.push(arg);
+      return;
+    }
+    if (!current || !["simple", "current", "upstream", "tracking"].includes(mode)) return unresolvedPush;
+    if (!upstream) return pushRefViolation(current);
+    const mergeRefs = values(branchKey(current) + ".merge");
+    if (mergeRefs.length === 1) return pushRefViolation(mergeRefs[0]);
+    if (mergeRefs.length === 0 && /^(?:true|yes|on|1)$/i.test(value("push.autosetupremote") ?? "")) {
+      return pushRefViolation(current);
+    }
+    return unresolvedPush;
   }
-  const refs = operands.slice(repoOption ? 0 : 1);
-  if (refs.some((ref) => ref.startsWith("+"))) {
-    return ["Remote history rewrites require the repository's authorization path.", RULE.forcePush];
-  }
-  if (refs.some((ref) => ref === ":" || ref.includes("*") || ref.split(":").some(protectedRef)) ||
-      ((!refs.length || refs.some((ref) => ref === "HEAD" || ref === "@")) && protectedRef(currentBranch(directory)))) {
-    return [PROTECTED_PUSH_REASON, RULE.protectedPush];
+
+  for (const ref of sourceOnly) {
+    // Source-only refspecs can still use remote.push or upstream routing.
+    const result = symbolicRef(ref) ? null : git.read("rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", ref);
+    const resolved = result ? result.status === 0 && result.stdout.trim() : current;
+    if (!resolved || !resolved.startsWith("refs/")) return unresolvedPush;
+    // Check the branch itself too. Git can leave a shorthand refspec unmapped.
+    const direct = pushRefViolation(resolved);
+    if (direct) return direct;
+    const mapped = mappings.find((mapping) => {
+      const source = mapping.split(":", 1)[0].replace(/^\+/, "");
+      return !source || source.includes("*") || [ref, resolved, resolved.replace(/^refs\/(?:heads|tags)\//, "")].includes(source);
+    });
+    if (mapped !== undefined) {
+      const source = mapped.split(":", 1)[0];
+      if (!source || source.includes("*")) return unresolvedPush;
+      const violation = pushRefViolation(mapped, current);
+      if (violation) return violation;
+      if (source === ref && ref === resolved && mapped.includes(":")) continue;
+    }
+    // With a shorthand mapping Git may fall back to the upstream rule.
+    if (upstream && resolved.startsWith("refs/heads/")) {
+      const mergeRefs = values(branchKey(resolved) + ".merge");
+      if (mergeRefs.length === 1) {
+        const violation = pushRefViolation(mergeRefs[0]);
+        if (violation) return violation;
+      }
+    }
   }
 }
 
@@ -819,23 +997,31 @@ function protectedBranchGit(command, event, nativeWindows, observe) {
     for (const words of shellCommands(command, nativeWindows)) {
       const afterCd = afterCdPrefix(words);
       const statement = commandWords(afterCd);
-      const here = afterCd === words ? cwd : path.resolve(cwd, words[1]);
+      const here = afterCd === words ? cwd : resolveGitContext({ cwd }, expandHome(words[1]));
       const [program, dir] = statement;
-      if (program === "cd" && dir) cwd = path.resolve(here, dir);
+      if (program === "cd" && dir) cwd = resolveGitContext({ cwd: here }, expandHome(dir));
       const body = literalShellBody(statement);
       if (body) {
         const nested = protectedBranchGit(body, { ...event, cwd: here }, false, observe);
         violation ??= nested;
       }
-      const [argv, gitCwd] = gitCommand(statement);
+      const [argv, gitCwd, explicitGitDir, options] = gitCommand(statement);
       if (!argv?.length) continue;
       const [operation, ...args] = argv;
       const directory = resolveGitContext({ ...event, cwd: here }, gitCwd);
+      const gitDir = explicitGitDir === undefined ? undefined : expandHome(explicitGitDir);
+      const assignments = afterCd.slice(0, afterCd.length - statement.length);
+      const git = localGit(directory, gitDir, options, assignments);
+      const branch = () => currentBranch(directory, git);
       if (operation === "push") {
-        violation ??= protectedPush(args, directory);
+        const push = protectedPush(args, git, branch);
+        violation ??= push;
         continue;
       }
-      if ((operation === "reset" && (args.includes("--hard") || protectedRef(currentBranch(directory)))) ||
+      const separator = args.indexOf("--");
+      const resetsBranch = operation === "reset" && (separator === -1 || separator === args.length - 1);
+      const resetBranch = resetsBranch && !args.includes("--hard") ? branch() : undefined;
+      if ((resetsBranch && (args.includes("--hard") || resetBranch === null || protectedRef(resetBranch))) ||
           (["checkout", "switch"].includes(operation) && args.some((arg, index) =>
             ["-B", "-C", "--force-create"].includes(arg) && protectedRef(args[index + 1]))) ||
           (operation === "worktree" && args[0] === "add" && args.some((arg, index) =>
@@ -847,7 +1033,7 @@ function protectedBranchGit(command, event, nativeWindows, observe) {
       const worktree = operation === "worktree" && args[0] === "add" && !args.includes("-b");
       const writingLocal = ["commit", "merge", "rebase", "cherry-pick", "revert", "am"].includes(operation);
       if ((switching && protectedRef(args.at(-1))) || (worktree && protectedRef(args.at(-1))) ||
-          (writingLocal && protectedRef(currentBranch(directory)))) {
+          (writingLocal && protectedRef(branch()))) {
         observe(RULE.protectedBranch, "default", PROTECTED_BRANCH_REASON);
       }
     }
@@ -1937,11 +2123,6 @@ function hasOutputRedirect(tokens, allowMemoryRedirect) {
       ? path.join(os.homedir(), output.slice(2)) : output;
     return !path.isAbsolute(file) || !isMemoryEdit(file, process.cwd()) || !isMemoryEdit(resolvePath(file), process.cwd());
   });
-}
-
-function expandHome(file) {
-  const prefix = windows ? /^(?:~|\$HOME|\$\{HOME\})(?=[\\/]|$)/i : /^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/;
-  return file.replace(prefix, () => os.homedir());
 }
 
 function registeredPath(file, cwd) {

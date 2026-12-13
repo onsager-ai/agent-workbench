@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { constants, lstatSync, realpathSync } from "node:fs";
-import { link, lstat, mkdir, mkdtemp, open, realpath, rm } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, open, realpath, rm, stat as statPath } from "node:fs/promises";
 import path from "node:path";
 
 const MAX_BYTES = 50_000_000;
@@ -174,11 +174,13 @@ async function readUpload(filename, home, configStat) {
         path.join(process.env.GH_CONFIG_DIR || path.join(home, ".config", "gh"), "hosts.yml"),
         path.join(home, ".aws", "credentials"),
       ]) {
-        const entry = await lstat(candidate).catch(() => undefined);
+        const entry = await statPath(candidate).catch(() => undefined);
         if (entry) credentials.push(entry);
       }
+      const ssh = path.join(home, ".ssh");
+      const sshRoot = await realpath(ssh).catch(() => ssh);
       if (credentials.some((entry) => stat.dev === entry.dev && stat.ino === entry.ino) ||
-          source.startsWith(path.join(home, ".ssh") + path.sep)) {
+          resolved.startsWith(ssh + path.sep) || source.startsWith(sshRoot + path.sep)) {
         throw new ShareError("upload source is a credential file");
       }
       if (stat.size > MAX_BYTES) throw new ShareError("file exceeds the 50,000,000-byte limit");
@@ -212,6 +214,7 @@ async function saveDownload(filename, content, home, explicit) {
     const parent = await realpath(path.dirname(filename));
     const target = path.join(parent, path.basename(filename));
     if (explicit) {
+      const workspace = process.cwd();
       const configRoot = process.env.XDG_CONFIG_HOME || path.join(home, ".config");
       const stateRoot = process.env.AGENT_WORKBENCH_STATE_HOME || process.env.XDG_STATE_HOME || path.join(home, ".local", "state");
       const trustRoots = [
@@ -221,10 +224,16 @@ async function saveDownload(filename, content, home, explicit) {
         process.env.CODEX_HOME || path.join(home, ".codex"),
         process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude"),
         path.join(process.env.T3CODE_HOME || path.join(home, ".t3"), "userdata"),
+        path.join(workspace, ".agents", "hooks.json"), path.join(workspace, ".claude", "settings.json"),
+        path.join(workspace, ".claude", "settings.local.json"), path.join(workspace, ".claude", "agents"),
       ];
       for (const trusted of trustRoots) {
-        const resolved = await realpath(trusted).catch(() => trusted);
-        if (target === resolved || target.startsWith(resolved + path.sep)) {
+        const resolved = await realpath(trusted).catch(async () => {
+          const directory = path.dirname(trusted);
+          return path.join(await realpath(directory).catch(() => directory), path.basename(trusted));
+        });
+        if (filename === trusted || filename.startsWith(trusted + path.sep) ||
+            target === resolved || target.startsWith(resolved + path.sep)) {
           throw new ShareError("download destination is trusted configuration or state");
         }
       }
