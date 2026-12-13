@@ -31,19 +31,72 @@ Follow your team's host placement and resource rules independently. Before heavy
 
 ## Policy event records {#event-records}
 
-The hook appends JSON Lines to `$AGENT_WORKBENCH_STATE_HOME/agent-workbench/denials/YYYY-MM-DD.jsonl`. The state root falls back to `XDG_STATE_HOME` and then `~/.local/state`. The filename uses the UTC date in `time`. A call records each matched advisory rule and group once. A blocked call records the first hard decision alongside any advisories.
+The hook appends JSON Lines to `agent-workbench/denials/YYYY-MM-DD.jsonl` under the state root. The root comes from `AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`. The filename uses the UTC date in `time`.
 
-| Field | Meaning |
+### `awb-hook/v1` schema
+
+Every hook execution writes one `invocation` row, including a clean pre-tool allow. It also writes a `rule` row for each distinct fired advisory rule and group, the first hard block, and any repository diagnostics or required exception audit. Rule rows precede the invocation row from the same execution. Concurrent executions can interleave. CLI commands that print hook registration are outside this stream.
+
+| Required field | Type and meaning |
 | --- | --- |
-| `time` | UTC ISO 8601 timestamp. |
-| `host` | Existing harness field, for example `claude`, `codex`, `antigravity`, or `copilot`. |
-| `machine` | Local operating system hostname. |
-| `lane` | Existing workspace-derived lane label or `null` when unavailable. |
-| `rule` | Stable rule ID. Mixed rules have distinct IDs at their protected and advisory branches, such as `protected-branch` and `protected-branch-push`. |
-| `group` | `hard`, `monitored`, or `default`. Retired checks emit no event. |
-| `outcome` | `block`, `warn`, or `override`. A warning can be recorded without a user-facing message. |
+| `schema`, `event_kind` | Strings. Schema is `awb-hook/v1`. Kind is `invocation` or `rule`. |
+| `invocation_id` | Random UUID v4 generated once per execution and shared by its rows. |
+| `time` | UTC ISO 8601 timestamp with millisecond precision, captured once per execution. |
+| `host`, `harness` | Strings from the hook registration. Both use `claude`, `codex`, `antigravity`, `copilot`, or `unknown`. `host` is the legacy name. |
+| `machine` | Local OS hostname or `null` if invalid. |
+| `lane` | Legacy workspace label derived from the event working directory's basename, lowercased and normalized, up to 64 characters, or `null`. |
+| `lane_id` | Verified roster lane ID or `null`. AWB reuses an already loaded roster and requires an exact active owner match on the environment and natively mapped top-level T3 thread. |
+| `tool`, `tool_namespace` | Native hook tool name and namespace, each a string or `null`. Hard blocks use the legacy `unknown` tool when the native name is unavailable. Manager cap records preserve the validated effective tool name when present. Namespace is `native`, the server segment of `mcp__<server>__<tool>`, or `t3_code` for recognized T3 aliases and wrappers. Unrecognized MCP forms can have a null namespace. |
+| `awb_version` | Installed AWB release string, or `null` if the setup CLI is unavailable. |
+| `hook_event` | `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`, or `null`. Antigravity and Copilot use `PreToolUse`. |
+| `rule` | Stable rule ID, or `null` for invocation rows and repository configuration diagnostics. |
+| `group` | `hard`, `monitored`, or `default` on rule rows. `null` on invocation rows. |
+| `outcome` | Rule pairs are `hard/block`, `monitored/warn`, and `default/override`. Invocation outcomes are `allow`, `block`, `ask`, `observed` (a non-pre-tool hook event), `error`, or `unknown`. An `allow` records the AWB decision at this hook. The native tool can still require permission, fail, or never execute. |
+| `origin_id` | Registered ingest origin ID or `null`. The hook currently emits `null`. An ingest service may supply an ID after verifying its registered source binding. |
+| `harness_session_id`, `turn_id`, `call_id`, `parent_call_id` | Native IDs, each a string or `null`. The table below lists the exact input fields. |
+| `t3_environment_id`, `t3_thread_id`, `t3_run_id` | T3 IDs, each a string or `null`. Check provenance before using any of them to join records. This producer has no call-to-run binding and emits `t3_run_id: null`. |
+| `policy_revision` | Lowercase hex SHA-256 of the exact compiled `workers.json` bytes read for policy evaluation. It is `null` when those bytes were unused, unavailable, or could not be parsed as an object. It describes the compiled bundle, including whitespace. |
+| `provenance` | Object with a source record for each link listed below. |
 
-Records may also carry existing tool, role, model, call ID, version, or counter metadata. They exclude prompts, command text, tool arguments, message bodies, and reasons. Logging is best-effort. Hard records retain their existing shape and count as denials in `awb status`. Advisory records carry the legacy `decision: "would-deny"` marker so existing readers skip them. Older records can lack the new fields. Use `group` and `outcome` to read new records and tolerate legacy record types.
+| Optional legacy fields | When present |
+| --- | --- |
+| `role`, `model` | Hard rules include `role` (`manager`, `worker`, or `unknown`) and a recognized model string or `null`. |
+| `decision` | `would-deny` on advisories, `repository-warning` on repository diagnostics, and `exception-used` on the required failover audit. |
+| `origin`, `scope` | Categorical policy layer and scope. Repository observations can use `origin: "repository"` or `"user"` and `scope: "repository"`. Failover uses `origin: "user"`, `scope: "host"`. |
+| `warning`, `file` | A repository configuration diagnostic code and `.awb.yml`, `config.yml`, or `null`. |
+| `event`, `count`, `limit`, `mode`, `approved`, `scope` | Manager cap advisories retain `event: "manager_turn_cap_exceeded"`, integer count and limit, `mode: "advisory"`, boolean approval, and `scope: "turn"`. |
+
+#### Native mapping and provenance
+
+| Harness or envelope | `harness_session_id` | `turn_id` | `call_id` | `parent_call_id` |
+| --- | --- | --- | --- | --- |
+| Claude Code | `session_id` | `null` | `tool_use_id` on tool events | `null` |
+| Codex CLI | `session_id` | `turn_id` | `tool_use_id` on tool events | `parent_tool_use_id` on tool events |
+| Antigravity | `conversationId` from the original hook envelope | `null` | `toolCall.id` | `null` |
+| Copilot CLI | `sessionId` in GitHub format, `session_id` in Claude-compatible format | `null` | `null` | `null` |
+
+Every source record has `source_kind` and `source_revision` (each a string or `null`) and a string `linkage_status` from `native`, `verified`, `ambient_hint`, `ambiguous`, or `unavailable`. Missing links use null source fields and `unavailable`. Conflicting native T3 mappings use a null thread ID and `ambiguous`.
+
+| Link | Source kind, revision, and status when available |
+| --- | --- |
+| `invocation_id`, `harness` | `hook_runtime` and `hook_registration`, respectively, at `awb-hook/v1`, `verified`. |
+| `harness_session_id`, `turn_id`, `call_id`, `parent_call_id` | `hook_stdin`, `awb-hook/v1` (AWB's mapping revision), `native`. A missing field stays null. |
+| `t3_thread_id` | `t3_provider_projection`, `v2`, `verified` for a unique native-session mapping. The Codex adapter reuses its provider lookup. The Claude adapter reuses provider lookups already performed by policy and skips native-agent envelopes that can share a parent session. Otherwise a valid `T3CODE_THREAD_ID` is `t3_environment_variable`, null revision, `ambient_hint`. An ambiguous or unresolved native mapping suppresses the ambient thread. |
+| `t3_environment_id` | `t3_environment_file`, null revision. `verified` when paired with a uniquely mapped native thread and `ambient_hint` when paired with an ambient thread. |
+| `lane`, `lane_id` | `workspace_label`, `awb-hook/v1`, `ambient_hint` for the workspace. `roster_snapshot`, decimal roster generation as a string, `verified` for the exact roster owner. |
+| `tool_namespace` | `hook_tool_adapter`, `awb-hook/v1`, `native`. This classifies the hook's tool name or recognized T3 wrapper. |
+| `policy_revision` | `compiled_workers`, the same SHA-256 as `policy_revision`, `verified`. |
+| `origin_id`, `t3_run_id` | Null source fields and `unavailable` in producer rows. |
+
+The Antigravity adapter may use a T3 thread or a prompt-derived key internally for policy state. Only the original Antigravity conversation ID can populate the native session field. AWB emits neither a prompt-derived turn ID nor a T3 run inferred from a running thread. Claude prompt IDs and T3 parent thread IDs have different meanings from native turn IDs and parent call IDs. Recipient addresses from tool arguments never supply caller lineage.
+
+#### Local audit and joins
+
+On retry or resume, each execution gets a new `invocation_id`. The native IDs follow the harness envelope and can repeat across retries and across pre- and post-tool events. Preserve nulls. Deduplicate native calls with a verified `(origin_id, harness, harness_session_id, call_id)` key, keeping a separate record of each hook invocation. T3 thread and run keys need their environment namespace. Use only verified native or ingest links for joins. Count metered cost once at the inference record and link calls, invocations, and rules to it. AWB emits no costs or timestamp-based joins.
+
+The stream carries metadata only. The hook accepts bounded identifiers from explicit fields, rejects raw paths, whitespace, and common credential shapes in IDs, and writes no prompts, command text, tool arguments, message bodies, reasons, or credentials. It adds no per-invocation subprocess or network work. An interrupted hook or failed audit write can leave missing rows. Retained CI compares a synthetic fixture with real hook output.
+
+`awb status` counts `rule` rows with `outcome: "block"` and continues to count legacy hard denials. Invocation records, advisories, repository diagnostics, and exception uses are excluded. Readers should tolerate older rows without a schema or lineage fields.
 
 | Group | Built-in rule IDs |
 | --- | --- |
@@ -51,9 +104,7 @@ Records may also carry existing tool, role, model, call ID, version, or counter 
 | Monitored | `github-polling`, `worker-config-unavailable`, `thread-launch-authority`, `schedule-authority`, `manager-work-limit`, `inherited-model`, `worker-persistent-automation`, `unknown-automation`, `policy-error`, `node-runtime` |
 | Default | `protected-branch`, `github-api-shape`, `delegation-model`, `delegation-tier`, `delegation-isolation`, `worker-effort`, `thread-launch`, `schedule`, `browser-manager`, `manager-edit`, `manager-shell-write`, `manager-share-path`, `model-override`, `native-subagent`, `pr-watch-target`, `pr-watch-status`, `worker-automation`, `chief-inbox`, `chief-routing`, `chief-routing-failover`, `wb-msg-footer`, `ostrom-checkpoint`, `thread-observation` |
 
-A configured direct inbox failover records `decision: "exception-used"` after the queue check and a successful footer rewrite. If the audit write fails, the hook blocks the send under `chief-routing-failover`.
-
-Repository dry-run outcomes can use repository-defined rule IDs. Repository configuration diagnostics still use legacy `decision: "repository-warning"` records with a warning code and, when available, the file basename. Auditors should accept these rows without `rule`, `group`, or `outcome` fields. `awb status` excludes them from denial counts.
+A configured direct inbox failover records `decision: "exception-used"` after the queue check and a successful footer rewrite, before emitting the rewritten tool input. If that write fails, the hook blocks the send under `chief-routing-failover`. Other writes are best-effort.
 
 ## Harness and platform coverage {#coverage}
 

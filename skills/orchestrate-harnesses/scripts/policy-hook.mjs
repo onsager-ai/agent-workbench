@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { denialLane, denialModel } from "./denial-metadata.mjs";
+import { denialModel } from "./denial-metadata.mjs";
+import { createHookAudit, readMetadataPrefix } from "./hook-audit.mjs";
 import { expandHome, protectedPolicyPaths } from "./protected-paths.mjs";
 import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
@@ -16,7 +17,10 @@ import { decodeRosterSnapshot, readBoundedRosterState, readIdentityMode,
 const windows = process.platform === "win32";
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
-  appendAdvisory(hostArgument(process.argv.slice(2)), process.cwd(), "node-runtime", "monitored");
+  const audit = createHookAudit(hostArgument(process.argv.slice(2)), appendPolicyEvents);
+  audit.context.outcome = "error";
+  audit.advisory("node-runtime", "monitored");
+  audit.finish();
   console.error("agent-workbench: Node 22.20 or newer is required (found " + process.versions.node + ").");
   process.exit(1);
 }
@@ -129,7 +133,7 @@ function threadObservationDenial(tool, input, workers, event) {
   const inputArgs = isDict(input) ? input : {};
   let limits = THREAD_LIMIT_MAXIMA;
   try {
-    const bundle = JSON.parse(fs.readFileSync(workers, "utf8"));
+    const bundle = workers.read();
     const configured = selectWorkerProfile(bundle, event).config.policy?.thread_limits;
     if (isDict(configured)) limits = Object.fromEntries(Object.entries(THREAD_LIMIT_MAXIMA).map(([name, maximum]) => {
       const value = configured[name];
@@ -156,16 +160,19 @@ function threadObservationDenial(tool, input, workers, event) {
   return undefined;
 }
 
+let localT3Identity;
 function t3Identity() {
+  if (localT3Identity !== undefined) return localT3Identity;
   const thread = (process.env.T3CODE_THREAD_ID || "").trim();
   const home = process.env.T3CODE_HOME || path.join(os.homedir(), ".t3");
   let environment;
   try {
-    environment = fs.readFileSync(path.join(home, "userdata/environment-id"), "utf8").trim();
+    const raw = readMetadataPrefix(path.join(home, "userdata/environment-id"), 1024);
+    if (Buffer.byteLength(raw) < 1024) environment = raw.trim();
   } catch {
-    return null;
+    // T3 can be absent in a standalone harness session.
   }
-  return environment ? [environment, thread] : null;
+  return localT3Identity = environment ? [environment, thread] : null;
 }
 
 function sleep(milliseconds) {
@@ -433,8 +440,8 @@ function validDeferredSend(input, enrolled) {
 }
 
 function readBaseConfig(workers) {
-  if (!workers) return {};
-  try { return JSON.parse(fs.readFileSync(workers, "utf8")).base ?? {}; } catch { return {}; }
+  if (!workers.file) return {};
+  try { return workers.read().base ?? {}; } catch { return {}; }
 }
 
 function targetsInbox(inbox, thread, environment) {
@@ -490,9 +497,9 @@ function isManagerSendTarget(workers, event, input, targetThread, caller) {
   const localEnvironment = t3Identity()?.[0];
   const targetEnvironment = explicitEnvironment || localEnvironment;
   if ((!explicitEnvironment || explicitEnvironment === localEnvironment) && targetThread === caller?.parentThreadId) return true;
-  if (!workers) return false;
+  if (!workers.file) return false;
   try {
-    const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
+    const { config } = selectWorkerProfile(workers.read(), event);
     const chief = config.policy.chief_pm;
     return config.policy.manager_threads?.includes(targetThread) ||
       (chief && targetEnvironment === chief.environment && targetThread === chief.thread);
@@ -1464,8 +1471,8 @@ function postToolModelContext(workers, event) {
     if (!launched && (response.status !== "completed" || typeof response.agentId !== "string" ||
         !/^[a-zA-Z0-9_-]+$/.test(response.agentId) || typeof event.transcript_path !== "string")) return null;
     const agentType = launched ? event.tool_input?.subagent_type : response.agentType;
-    if (typeof agentType !== "string" || workers === null) return null;
-    const bundle = JSON.parse(fs.readFileSync(workers, "utf8"));
+    if (typeof agentType !== "string" || !workers.file) return null;
+    const bundle = workers.read();
     const { config } = selectWorkerProfile(bundle, event);
     const tier = config.tiers[agentType];
     if (!tier || tier.provider) return null;
@@ -1543,14 +1550,10 @@ function installedClaudeModel(cwd, named, expected) {
   }
 }
 
-function workerProfile(file, event) {
-  let source;
-  try {
-    source = fs.readFileSync(file, "utf8");
-  } catch {
-    return undefined;
-  }
-  const { config } = selectWorkerProfile(JSON.parse(source), event);
+function workerProfile(workers, event) {
+  const bundle = workers.read();
+  if (bundle === undefined) return undefined;
+  const { config } = selectWorkerProfile(bundle, event);
   const validTier = (tier) => isDict(tier) && typeof tier.model === "string" && tier.model.trim() &&
     (tier.access === undefined || ["read-only", "write"].includes(tier.access)) &&
     (tier.isolation === undefined || (Array.isArray(tier.isolation) && tier.isolation.length &&
@@ -1602,10 +1605,10 @@ function threadModelDecision(config, model, brief, { threadId, provider, runtime
   return l3Approval(config, model, [], brief, { launch: true, threadId, provider });
 }
 
-function workerDispatch(file, event, {
+function workerDispatch(workers, event, {
   model, named, providerTier, brief, role, isolation, codexExec, protectedCall, tierMismatchObserved,
 }, observe) {
-  const config = workerProfile(file, event);
+  const config = workerProfile(workers, event);
   const definition = config?.tiers[named];
   const expected = definition && !definition.provider && (definition.harness === "codex" ? definition.claude_route : definition.model);
   const installed = named && installedClaudeModel(resolvePath(event.cwd || process.cwd()), named, expected);
@@ -1662,7 +1665,7 @@ function checkDelegation(workers, event, input, { stampRole, codex, agy, assigne
     if (preferred) target = { ...target, model: preferred.model };
     else observe(RULE.delegationModel, "default", T3_MODEL);
   }
-  const { name, tier, denial } = delegateTier(workers, event, target, agy);
+  const { name, tier, denial } = delegateTier(workers.read, event, target, agy);
   const tierMismatch = Boolean(denial && denial !== CONFIG_MISSING);
   if (tierMismatch) observe(RULE.delegationTier, "default");
   const readOnly = tier?.access === "read-only";
@@ -1716,8 +1719,8 @@ function hasL3Approval(text) {
 const SCHEDULE_CREATE_KEYS = new Set(["title", "prompt", "schedule", "bindToCurrentThread", "clientRequestId", "enabled", "freshSession"]);
 const SCHEDULE_UPDATE_KEYS = new Set(["scheduledTaskId", "enabled", "freshSession", "environmentId"]);
 
-function registeredScheduleAllowed(file, event, input, { thread, codex }) {
-  if (!file || !thread) return false;
+function registeredScheduleAllowed(workers, event, input, { thread, codex }) {
+  if (!workers.file || !thread) return false;
   const update = Object.hasOwn(input, "scheduledTaskId");
   const promptOnly = update && Object.hasOwn(input, "prompt") && Object.keys(input).length === 2 &&
     typeof input.prompt === "string" && Boolean(input.prompt.trim());
@@ -1737,7 +1740,7 @@ function registeredScheduleAllowed(file, event, input, { thread, codex }) {
   const hasFreshSession = Object.hasOwn(input, "freshSession");
   if (hasFreshSession && typeof input.freshSession !== "boolean") return false;
   try {
-    const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(file, "utf8")), event);
+    const { config } = selectWorkerProfile(workers.read(), event);
     if (promptOnly) return config.policy.schedules?.some((entry) => entry.thread === thread &&
       entry.schedule?.type === "interval" && entry.task_id === input.scheduledTaskId) ?? false;
     if (scheduleOnly) return config.policy.schedules?.some((entry) => entry.thread === thread &&
@@ -2111,6 +2114,38 @@ function workersArgument(argv) {
   return null;
 }
 
+// Every reader in a hook invocation sees the same compiled bytes, even if an
+// install replaces the file while the hook is running.
+function compiledWorkers(file) {
+  let loaded = false;
+  let bytes;
+  let bundle;
+  let parseError;
+  let used = false;
+  let revision;
+  function forMetadata() {
+    if (!loaded) {
+      loaded = true;
+      try { if (file) bytes = fs.readFileSync(file); } catch {}
+      if (bytes) {
+        try { bundle = JSON.parse(bytes.toString("utf8")); } catch (error) { parseError = error; }
+      }
+    }
+    if (parseError) throw parseError;
+    return bundle;
+  }
+  return {
+    file,
+    read() {
+      const value = forMetadata();
+      if (isDict(value)) used = true;
+      return value;
+    },
+    forMetadata,
+    revision: () => used ? (revision ??= crypto.createHash("sha256").update(bytes).digest("hex")) : null,
+  };
+}
+
 function hostArgument(argv) {
   for (let index = 0; index < argv.length; index++) {
     if (argv[index] === "--host" && index + 1 < argv.length) return argv[index + 1];
@@ -2157,7 +2192,7 @@ function matchesBrowserUrl(value, prefixes) {
 
 function browserProfiles(workers, event) {
   try {
-    const bundle = JSON.parse(fs.readFileSync(workers, "utf8"));
+    const bundle = workers.read();
     return selectWorkerProfile(bundle, event).config.policy.browser?.profiles ?? {};
   } catch {
     return {};
@@ -2243,22 +2278,23 @@ function policyStateDirectory() {
   return path.join(root, "agent-workbench");
 }
 
-function appendPolicyEvent(entry) {
+function appendPolicyEvents(entries) {
   const directory = path.join(policyStateDirectory(), "denials");
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const fd = openAuditFile(path.join(directory, `${entry.time.slice(0, 10)}.jsonl`));
+  const fd = openAuditFile(path.join(directory, `${entries[0].time.slice(0, 10)}.jsonl`), fs.constants.O_NONBLOCK ?? 0);
   try {
-    fs.writeFileSync(fd, JSON.stringify(entry) + "\n");
+    if (!fs.fstatSync(fd).isFile()) throw new Error("Policy audit must be a regular file");
+    fs.writeFileSync(fd, entries.map((entry) => JSON.stringify(entry) + "\n").join(""));
   } finally {
     fs.closeSync(fd);
   }
 }
 
 async function promptTriageContext(workers, thread, prompt) {
-  if (!workers || typeof thread !== "string" || !/^\S+$/.test(thread)) return;
+  if (!workers.file || typeof thread !== "string" || !/^\S+$/.test(thread)) return;
   let policy;
   try {
-    policy = JSON.parse(fs.readFileSync(workers, "utf8")).base.policy;
+    policy = workers.read().base.policy;
   } catch {
     return;
   }
@@ -2276,69 +2312,29 @@ async function promptTriageContext(workers, thread, prompt) {
 const isSessionId = (value) => typeof value === "string" && /^[A-Za-z0-9_-]+$/.test(value);
 const isT3ThreadId = (value) => typeof value === "string" && value.length > 0 && value === value.trim();
 
-function outcomeMetadata(cwd, rule, group, outcome) {
-  return {
-    time: new Date().toISOString(), machine: os.hostname(), lane: denialLane(cwd, os.homedir()),
-    rule, group, outcome,
-  };
-}
-
-function appendAdvisory(host, cwd, rule, group, details, recorded) {
-  const match = `${group}:${rule}`;
-  if (recorded?.has(match)) return;
-  try {
-    appendPolicyEvent({
-      ...outcomeMetadata(cwd, rule, group, group === "default" ? "override" : "warn"),
-      host, decision: "would-deny", ...details,
-    });
-    recorded?.add(match);
-  } catch {
-    // Audit failures must not affect the action or later safeguards.
-  }
-}
-
-async function appendDenial(host, tool, rule, role, { cwd, rawModel, workers, event, callId }) {
-  try {
-    let model = denialModel(rawModel);
-    if (model === null && typeof rawModel === "string" && workers) {
-      try {
-        const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
-        model = denialModel(rawModel, config);
-      } catch {
-        // An unavailable configuration cannot supply a model match.
-      }
+function denialModelForEvent(raw, workers, event) {
+  let model = denialModel(raw);
+  if (model === null && typeof raw === "string" && workers.file) {
+    try {
+      const { config } = selectWorkerProfile(workers.forMetadata(), event);
+      model = denialModel(raw, config);
+    } catch {
+      // An unavailable configuration cannot supply a model match.
     }
-    // Standalone skill installs may omit package.json. Read the setup release without loading the CLI.
-    const awbVersion = await fs.promises.readFile(new URL("../../workbench-setup/scripts/workbench.mjs", import.meta.url), "utf8")
-      .then((source) => /^export const RELEASE = "(\d+\.\d+\.\d+)";\r?$/m.exec(source)?.[1] ?? null, () => null);
-    appendPolicyEvent({
-      ...outcomeMetadata(cwd, rule, "hard", "block"), host,
-      tool: typeof tool === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(tool) ? tool : "unknown", role, model,
-      call_id: typeof callId === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(callId) ? callId : null, awb_version: awbVersion,
-    });
-  } catch {
-    // A logging failure must never affect a tool decision.
   }
+  return model;
 }
 
-function appendRepositoryObservation(host, observation) {
-  try {
-    const time = new Date().toISOString();
-    appendPolicyEvent({ time, host, ...observation, scope: "repository" });
-  } catch {
-    // Observation is best-effort and cannot affect the tool decision.
-  }
-}
-
-async function observeWorkerDispatch(host, event, tool, workers) {
+async function observeWorkerDispatch(audit, event, tool, workers) {
   const canonicalTool = typeof tool === "string"
     ? tool.replaceAll("-", "_").replace(/^mcp__t3_code_direct__/, "mcp__t3_code__")
     : tool;
   if (!OBSERVED_DISPATCH_TOOLS.has(canonicalTool)) return;
   if (typeof event?.cwd !== "string" || !event.cwd.trim()) return;
-  const warn = (warning, file) => appendRepositoryObservation(host, { decision: "repository-warning", warning, file });
+  const warn = (warning, file) => audit.rule({ group: "monitored", outcome: "warn", decision: "repository-warning",
+    warning, file: [".awb.yml", "config.yml"].includes(file) ? file : null, scope: "repository" });
   try {
-    const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
+    const { config } = selectWorkerProfile(workers.read(), event);
     const { evaluateActionAtRepository } = await import("../../workbench-setup/scripts/rules-test.mjs");
     const { RepositoryConfigConflict, RepositoryConfigError } = await import("../../workbench-setup/scripts/repository-config.mjs");
     try {
@@ -2347,8 +2343,7 @@ async function observeWorkerDispatch(host, event, tool, workers) {
       });
       if (!result.matched || result.rule.decide !== "deny") return;
       const origin = result.rule.shadowed ? "repository" : "user";
-      appendRepositoryObservation(host, { ...outcomeMetadata(event.cwd, result.rule.id, "monitored", "warn"),
-        decision: "would-deny", origin });
+      audit.rule({ rule: result.rule.id, group: "monitored", outcome: "warn", decision: "would-deny", origin, scope: "repository" });
     } catch (error) {
       if (error instanceof RepositoryConfigError) {
         if (!error.cause && error.message === `${error.file}: repositoryRoot must name a Git worktree`) return;
@@ -2362,13 +2357,13 @@ async function observeWorkerDispatch(host, event, tool, workers) {
   }
 }
 
-async function isObserverThread(workers, event, thread, sessionDriver) {
+async function isObserverThread(workers, event, thread, nativeThread) {
   try {
-    const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
+    const { config } = selectWorkerProfile(workers.read(), event);
     const threads = config.policy.observer_threads;
     if (!Array.isArray(threads) || !threads.length) return false;
-    if (sessionDriver) {
-      const row = await t3Thread(event.session_id, { sessionDriver });
+    if (nativeThread) {
+      const row = await nativeThread();
       return topLevelT3Thread(row) && (!thread || thread === row.threadId) && threads.includes(row.threadId);
     }
     if (thread) return threads.includes(thread);
@@ -2455,17 +2450,17 @@ function recordShadowIdentity(stateDirectory, field, snapshot, lane, legacy, ros
 async function readOnlyWorker(workers, event, agy, agyManager, workerThread) {
   if (agy) {
     if (agyManager) return false;
-    const tier = t3WorkerTier(workers, event, workerThread);
+    const tier = t3WorkerTier(workers.read, event, workerThread);
     return !tier || tier.access === "read-only";
   }
   // A resolved T3 delegated tier takes precedence over hook markers, which can be
   // partial or stale. If T3 cannot resolve a tier, retain native marker checks.
-  const mappedTier = workerThread ? t3WorkerTier(workers, event, workerThread) : undefined;
+  const mappedTier = workerThread ? t3WorkerTier(workers.read, event, workerThread) : undefined;
   if (mappedTier) return mappedTier.access === "read-only";
   if (event.agent_type != null || event.agent_id != null) {
     if (typeof event.agent_type === "string") {
       try {
-        const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
+        const { config } = selectWorkerProfile(workers.read(), event);
         const tier = config.tiers[event.agent_type];
         if (tier) return !tier.provider && tier.access === "read-only";
       } catch {
@@ -2478,7 +2473,7 @@ async function readOnlyWorker(workers, event, agy, agyManager, workerThread) {
   // ambient thread when that child has no native markers or resolvable tier.
   if (workerThread) return false;
   const row = await t3Thread(process.env.T3CODE_THREAD_ID?.trim());
-  return t3WorkerTier(workers, event, row)?.access === "read-only";
+  return t3WorkerTier(workers.read, event, row)?.access === "read-only";
 }
 
 function resetManagerTurn(previous, prompt, turn, worker = previous.worker || /^Role: Worker\r?$/m.test(prompt)) {
@@ -2877,7 +2872,7 @@ function sharePathOutcome({ operation, source, destination }, cwd, workers, obse
     observe(RULE.managerSharePath, "default", SHARE_PATH_REASON);
   }
   const home = os.homedir();
-  const paths = protectedPolicyPaths(workers, home, cwd);
+  const paths = protectedPolicyPaths(workers.file, home, cwd, workers.read);
   const root = path.join(fs.realpathSync.native(home), ".local", "share", "agent-workbench", "share");
   if (operation === "put") {
     const filename = registeredPath(source, cwd);
@@ -3174,11 +3169,13 @@ function emit(value) {
   process.stdout.write(JSON.stringify(value) + "\n");
 }
 
-async function copilotPreToolUse() {
+function copilotPreToolUse(audit) {
   try {
     const event = JSON.parse(fs.readFileSync(0, "utf8"));
     if (!isDict(event)) throw new TypeError();
     const claudeFormat = event.hook_event_name === "PreToolUse";
+    audit.capture(event, claudeFormat);
+    audit.context.ambientThread = process.env.T3CODE_THREAD_ID?.trim();
     const tool = claudeFormat ? event.tool_name : event.toolName;
     if (typeof tool !== "string" || !tool) throw new TypeError();
     if (!(claudeFormat ? ["Bash"] : ["bash", "powershell"]).includes(tool)) return;
@@ -3187,20 +3184,23 @@ async function copilotPreToolUse() {
     const args = typeof rawArgs === "string" ? JSON.parse(rawArgs) : rawArgs;
     if (!isDict(args) || typeof args.command !== "string" || !args.command.trim() ||
         typeof event.cwd !== "string" || !event.cwd) throw new TypeError();
-    const recorded = new Set();
     const cwd = (args.workdir ?? event.cwd) || process.cwd();
     const nativeWindows = tool === "powershell" || (claudeFormat && windows);
     const violation = protectedBranchGit(shellSource(args.command, nativeWindows), cwd, nativeWindows,
-      (rule, group) => appendAdvisory("copilot", event.cwd, rule, group, undefined, recorded));
+      (rule, group) => audit.advisory(rule, group));
     // No output leaves the tool in Copilot's normal permission flow.
     if (violation) {
       const [reason, rule] = violation;
-      await appendDenial("copilot", tool, rule, "unknown", { cwd: event.cwd, event });
+      audit.context.outcome = "block";
+      audit.rule({ rule, group: "hard", outcome: "block", role: "unknown", model: null });
       emit({ permissionDecision: "deny", permissionDecisionReason: reason });
     }
   } catch {
+    audit.context.outcome = "error";
     console.error("agent-workbench: Could not evaluate the Copilot preToolUse shell event.");
     process.exitCode = 2;
+  } finally {
+    audit.finish();
   }
 }
 
@@ -3215,24 +3215,30 @@ async function main() {
         exec: process.execPath,
         args: [fileURLToPath(import.meta.url), "--host", "copilot"],
       }] } });
-    } else await copilotPreToolUse();
+    } else copilotPreToolUse(createHookAudit(host, appendPolicyEvents, { t3Environment: () => t3Identity()?.[0] }));
     return;
   }
-  const workers = workersArgument(argv);
+  const workers = compiledWorkers(workersArgument(argv));
+  const audit = createHookAudit(host, appendPolicyEvents, { policyRevision: workers.revision, t3Environment: () => t3Identity()?.[0] });
   const codex = host === "codex";
   const agy = host === "antigravity";
   let event;
-  let logTool;
-  let logCwd;
   let logModel;
-  let logCallId;
-  let denialLog;
+  let codexNative;
+  let claudeNative;
+  const codexNativeThread = () => codexNative ??= t3Thread(event.session_id, { sessionDriver: "codex" });
+  const claudeNativeThread = async () => {
+    claudeNative ??= t3Thread(event.session_id, { sessionDriver: "claudeAgent" });
+    const row = await claudeNative;
+    // Claude native subagents can share their parent session ID.
+    if (event.agent_id == null && event.agent_type == null) audit.context.nativeT3 = row;
+    return row;
+  };
   const warnings = [];
   let role = "unknown";
   let enrolmentHint;
-  const recorded = new Set();
   const observe = (rule, group, warning, details) => {
-    appendAdvisory(host, logCwd, rule, group, details, recorded);
+    audit.advisory(rule, group, details);
     if (warning && !warnings.includes(warning)) warnings.push(warning);
   };
   const emitPreToolUse = (decision, reason, rule) => {
@@ -3241,10 +3247,10 @@ async function main() {
       decision = "deny";
       if (codex) reason += " Get the user's approval, then retry.";
     }
+    audit.context.outcome = decision === "deny" ? "block" : decision;
     if (decision === "deny") {
-      denialLog = appendDenial(agy || codex ? host : "claude", logTool, rule, role, {
-        cwd: logCwd, rawModel: logModel, workers, event, callId: logCallId,
-      });
+      const model = denialModelForEvent(logModel, workers, event);
+      audit.rule({ rule, group: "hard", outcome: "block", role, model });
       if (enrolmentHint) reason += ` ${enrolmentHint}`;
     }
     const additionalContext = decision === "deny" ? "" : warnings.join(" ");
@@ -3268,11 +3274,14 @@ async function main() {
   let protectedEvaluation;
   try {
     event = JSON.parse(fs.readFileSync(0, "utf8"));
-    if (!isDict(event)) return;
-    logCwd = typeof event.cwd === "string" ? event.cwd : undefined;
+    if (!isDict(event)) {
+      audit.context.outcome = "error";
+      return;
+    }
+    audit.capture(event);
     logModel = event.model;
-    logCallId = agy ? event.toolCall?.id : event.tool_use_id;
     const thread = process.env.T3CODE_THREAD_ID?.trim();
+    audit.context.ambientThread = thread;
     let agyManager = false;
     let agyThread;
     let agyTurn;
@@ -3281,7 +3290,6 @@ async function main() {
       const toolCall = isDict(event.toolCall) ? event.toolCall : {};
       const { toolSummary: ignored, ...args } = isDict(toolCall.args) ? toolCall.args : {};
       const tool = typeof toolCall.name === "string" ? toolCall.name.replace(/^mcp_t3-code_/, "mcp__t3_code__") : undefined;
-      logTool = toolCall.name;
       if (tool === "mcp__t3_code__delegate_task" && !isDict(args.target)) args.target = {};
       if (tool === "call_mcp_tool" && args.ServerName !== "t3-code") {
         emitPreToolUse("allow");
@@ -3322,8 +3330,8 @@ async function main() {
     const sessionEnrolled = Array.isArray(sessions) && sessions.every(isSessionId) && sessions.includes(event.session_id);
     // Resolve T3 lineage for every Codex session. Hook marker fields are incomplete on some
     // delegated calls, while T3's native session mapping provides the trusted parent relation.
-    const codexThread = codex && isSessionId(event.session_id)
-      ? await t3Thread(event.session_id, { sessionDriver: "codex" }) : undefined;
+    const codexThread = codex && isSessionId(event.session_id) ? await codexNativeThread() : undefined;
+    if (codex) audit.context.nativeT3 = codexThread;
     logModel ??= codexThread?.model;
     const codexWorker = codexThread?.relationship === "subagent";
     const workerThread = agyThread ?? (codexWorker ? codexThread : undefined);
@@ -3393,11 +3401,11 @@ async function main() {
     }
     if (event.hook_event_name != null && event.hook_event_name !== "PreToolUse") return;
     const outerTool = event.tool_name;
-    if (!agy) logTool = outerTool;
     const outerArgs = "tool_input" in event ? event.tool_input : {};
     const deferred = deferredCall(outerTool, inputObject(outerArgs), agy);
     const routed = typeof deferred?.name === "string" && /^[a-z][a-z0-9_]+$/.test(deferred.name)
       ? deferred : undefined;
+    audit.context.routed = Boolean(routed);
     const tool = routed ? `mcp__t3_code__${routed.name}` : outerTool;
     const args = routed ? routed.input : outerArgs;
     const emitRoutedUpdate = (input, overwrite) => {
@@ -3433,11 +3441,14 @@ async function main() {
         const nativeWorker = event.agent_id != null || event.agent_type != null;
         let rosterThread;
         if (roster.snapshot && !nativeWorker) {
-          rosterThread = agy ? agyThread : codex ? codexThread :
-            (await t3Thread(event.session_id, { sessionDriver: "claudeAgent" })) ?? await t3Thread(thread);
+          rosterThread = agy ? agyThread : codex ? codexThread : (await claudeNativeThread()) ?? await t3Thread(thread);
         }
         const owner = rosterOwner(roster.snapshot, t3Identity()?.[0], rosterThread);
         const rosterManager = Boolean(owner) && !managerState.worker;
+        if (rosterManager && rosterThread === audit.context.nativeT3) {
+          audit.context.laneId = owner.id;
+          audit.context.rosterGeneration = roster.snapshot.generation;
+        }
         shadow = { stateDirectory, snapshot: roster.snapshot, rosterManager };
         const legacyManager = mainLoop && !workerContext;
         recordShadowIdentity(stateDirectory, "caller_role", roster.snapshot, owner, legacyManager, rosterManager, legacyManager);
@@ -3537,7 +3548,7 @@ async function main() {
         if (oneShot && event.agent_id == null && event.agent_type == null &&
             shellInput.run_in_background !== true && shellInput.Blocking !== false) {
           const { authorizedOneShot } = await import("../../workbench-setup/scripts/run-once.mjs");
-          if (await authorizedOneShot(workers, oneShot[1])) {
+          if (await authorizedOneShot(workers.file, oneShot[1], { readWorkers: workers.read })) {
             if (agy) emitPreToolUse("allow");
             return;
           }
@@ -3582,7 +3593,7 @@ async function main() {
     let protectedPaths;
     const writesProtectedPath = (kind) => {
       const baseCwd = typeof event.cwd === "string" ? event.cwd : callCwd;
-      const matches = (...values) => (protectedPaths ??= protectedPolicyPaths(workers, os.homedir(), baseCwd))[kind](...values);
+      const matches = (...values) => (protectedPaths ??= protectedPolicyPaths(workers.file, os.homedir(), baseCwd, workers.read))[kind](...values);
       return isPatch
         ? patchPaths(typeof args === "string" ? args : shellInput.command)?.some((file) => matches(file, callCwd))
         : isEdit ? [shellInput.file_path, shellInput.notebook_path, shellInput.TargetFile, shellInput.Path, shellInput.path]
@@ -3626,7 +3637,7 @@ async function main() {
     const isEnvironmentLink = /^(?:mcp__t3_code(?:_direct)?__)?t3_environment_(?:un)?link$/.test(canonicalTool);
     const nativeAuthority = async () => mainLoop && !workerContext &&
       (host !== "claude" || (isSessionId(event.session_id) &&
-        (!thread || topLevelT3Thread(await t3Thread(event.session_id, { sessionDriver: "claudeAgent" })))));
+        (!thread || topLevelT3Thread(await claudeNativeThread()))));
     if ((isSecretRequest || isEnvironmentLink) && !await nativeAuthority()) {
       if (isEnvironmentLink) {
         emitPreToolUse("deny", "Workers cannot link or unlink environments. Report the needed machine to your Manager.", RULE.workerEnvironmentLink);
@@ -3718,7 +3729,7 @@ async function main() {
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" ? event.cwd : process.cwd(), host) &&
         !isScheduleTask && !validWrappedSend && !COUNT_EXEMPT.test(previewTool ?? (codex ? canonicalTool : tool)) &&
         !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite) &&
-        !await isObserverThread(workers, event, thread, agy ? undefined : codex ? "codex" : "claudeAgent") &&
+        !await isObserverThread(workers, event, thread, agy ? undefined : codex ? codexNativeThread : claudeNativeThread) &&
         !managerOstromBookkeepingCommand) {
       const countedTurn = managerState.turn;
       let counted = false;
@@ -3788,7 +3799,7 @@ async function main() {
       const identity = t3Identity();
       let caller = agyThread ?? (codexThread?.threadId ? codexThread : undefined) ?? claudeCaller;
       if (codex && !codexTopLevel) {
-        const mapped = await t3Thread(event.session_id, { sessionDriver: "codex" });
+        const mapped = await codexNativeThread();
         if (mapped?.threadId) caller = mapped;
       }
       if (!caller && (workerContext || !mainLoop)) caller = await t3Thread(thread);
@@ -3862,7 +3873,7 @@ async function main() {
         const sendInput = shouldQueue ? { ...input, mode: "queue" } : input;
         if (needsStamp) {
           try {
-            stamped = stampFooter(sendInput, workers ? path.dirname(workers) : null, sender,
+            stamped = stampFooter(sendInput, workers.file ? path.dirname(workers.file) : null, sender,
               { parsed, eta, defaultRequest, enrolled: enrolledSend });
           } catch {
             observe(RULE.policyError, "monitored");
@@ -3882,9 +3893,7 @@ async function main() {
               stateDirectory: policyStateDirectory(), harness: host, sender,
               recipient: [explicitSendEnvironment(input) || identity[0], target],
               footerEnd: footer.match.index + footer.match[0].length,
-              observeCaller: () => host === "claude"
-                ? t3Thread(event.session_id, { sessionDriver: "claudeAgent" })
-                : caller,
+              observeCaller: host === "claude" ? claudeNativeThread : () => caller,
             });
           } catch {
             observe(RULE.policyError, "monitored");
@@ -3893,9 +3902,9 @@ async function main() {
       }
       if (auditFailover && stamped && (!queueInbox || stamped.mode === "queue")) {
         try {
-          appendPolicyEvent({
-            ...outcomeMetadata(logCwd, RULE.chiefFailover, "default", "override"),
-            host, decision: "exception-used", origin: "user", scope: "host",
+          audit.required({
+            rule: RULE.chiefFailover, group: "default", outcome: "override",
+            decision: "exception-used", origin: "user", scope: "host",
           });
         } catch {
           emitPreToolUse("deny", "Could not record the Chief PM failover audit event. Send through the Coordinator.", RULE.chiefFailover);
@@ -3918,7 +3927,7 @@ async function main() {
       });
       if (result.decision) ({ decision, reason, rule } = result);
       else {
-        await observeWorkerDispatch(host, event, normalizedTool, workers);
+        await observeWorkerDispatch(audit, event, normalizedTool, workers);
         if (Object.keys(result).length) {
           emitRoutedUpdate({ ...input, ...result }, result);
           return;
@@ -3931,7 +3940,7 @@ async function main() {
       if (await assignedReadOnly()) [decision, reason, rule] = ["deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker];
       else [decision, reason, rule] = workerDispatch(workers, event, { model, brief: message, role: agentType }, observe);
       if (!decision && codex) {
-        const { tier } = delegateTier(workers, event, { model }, false);
+        const { tier } = delegateTier(workers.read, event, { model }, false);
         const result = preferredCodexEffort(tier, reasoning_effort, true);
         if (result.override) observe(RULE.workerEffort, "default");
         if (result.effort) {
@@ -3956,6 +3965,7 @@ async function main() {
     }
     if (decision || agy || warnings.length) emitPreToolUse(decision ?? "allow", reason, rule);
   } catch (error) {
+    audit.context.outcome = "error";
     if (!(error instanceof SyntaxError) || event) {
       observe(RULE.policyError, "monitored", "Could not evaluate part of the AWB policy.");
       if (decision) emitPreToolUse(decision, reason, rule);
@@ -3963,7 +3973,7 @@ async function main() {
       else emitPreToolUse("allow");
     }
   } finally {
-    await denialLog;
+    audit.finish();
   }
 }
 

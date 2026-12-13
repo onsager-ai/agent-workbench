@@ -316,7 +316,9 @@ function recentDenialSummary(now = Date.now()) {
       const time = typeof entry?.time === "string" ? Date.parse(entry.time) : NaN;
       if (!Number.isFinite(time)) { incomplete = true; continue; }
       if (time < cutoff || time > now) continue;
+      if (entry?.schema === "awb-hook/v1" && (entry.event_kind !== "rule" || entry.outcome !== "block")) continue;
       if (["would-deny", "repository-warning", "exception-used"].includes(entry?.decision)) continue;
+      if (["warn", "override"].includes(entry?.outcome)) continue;
       if (!isDict(entry) || typeof entry.rule !== "string" || !entry.rule.trim() || typeof entry.host !== "string" || !entry.host.trim()) {
         incomplete = true;
         continue;

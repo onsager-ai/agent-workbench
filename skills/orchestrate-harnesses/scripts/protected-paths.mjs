@@ -49,7 +49,7 @@ function resolveJobPath(file, cwd = process.cwd()) {
   }
 }
 
-export function protectedPolicyPaths(workers, realHome = path.resolve(os.homedir()), cwd = process.cwd()) {
+export function protectedPolicyPaths(workers, realHome, cwd, readWorkers) {
   const statePath = path.join(".local", "state", "agent-workbench");
   const installedWorkers = workers && path.resolve(workers);
   const selectedHome = installedWorkers && path.resolve(path.dirname(installedWorkers), "../../..");
@@ -63,7 +63,7 @@ export function protectedPolicyPaths(workers, realHome = path.resolve(os.homedir
   const personalNames = ["config.yml", "config.d", "workers.yml", "workers.d", "automations.yml", "automations.d"];
   let personalPaths;
   try {
-    personalPaths = JSON.parse(fs.readFileSync(workers, "utf8")).personalPolicyPaths;
+    personalPaths = readWorkers()?.personalPolicyPaths;
   } catch {}
   let personalRoots;
   if (Array.isArray(personalPaths) && personalPaths.every((file) => typeof file === "string" && path.isAbsolute(file))) {

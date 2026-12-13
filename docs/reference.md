@@ -217,7 +217,7 @@ To let an enrolled Codex Manager re-enable an existing interval, set `allow_inte
 
 ### Policy event log
 
-The hook writes metadata-only JSON Lines to `<state root>/agent-workbench/denials/<YYYY-MM-DD>.jsonl`. The state root comes from `AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`. Records include UTC `time`, harness `host`, OS hostname `machine`, `lane`, rule ID `rule`, `group`, and `outcome`. The outcome pairs are `hard/block`, `monitored/warn`, and `default/override`. Earlier records can lack the new fields. Denial counts continue to include hard blocks and exclude advisories. [Policy event schema](../website/docs/policy-hooks.md#event-records)
+The hook writes metadata-only `awb-hook/v1` JSON Lines to `<state root>/agent-workbench/denials/<YYYY-MM-DD>.jsonl`. The state root comes from `AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`. Each execution shares an `invocation_id` across its invocation row and fired rule rows. Native IDs, verified lineage, and the compiled policy digest are available where the hook has evidence. Status counts hard rule blocks and legacy denials. [Policy event schema](../website/docs/policy-hooks.md#event-records)
 
 ### Enrol a native Codex Manager
 

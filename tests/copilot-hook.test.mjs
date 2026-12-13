@@ -30,11 +30,13 @@ test("Copilot records local Git advice and blocks protected history in both inpu
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
   const git = spawnSync("git", ["init", "-b", "main", cwd], { encoding: "utf8" });
   assert.equal(git.status, 0, git.stderr);
-  const advisory = invoke([], JSON.stringify({ toolName: "bash", toolArgs: { command: "git switch main" }, cwd }), cwd);
+  const advisory = invoke([], JSON.stringify({ sessionId: "copilot-native-session", toolName: "bash",
+    toolArgs: { command: "git switch main" }, cwd }), cwd);
   assert.equal(advisory.stdout, "");
   for (const [event, reason] of [
     [{ toolName: "powershell", toolArgs: JSON.stringify({ command: "git push origin HEAD:master" }) }, /task branch/],
-    [{ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "git push --force origin feature" } }, /history rewrites/],
+    [{ hook_event_name: "PreToolUse", session_id: "copilot-compatible-session", tool_name: "Bash",
+      tool_use_id: "unsupported-call-id", tool_input: { command: "git push --force origin feature" } }, /history rewrites/],
     [{ toolName: "bash", toolArgs: { command: "git reset --hard HEAD" } }, /discard work/],
   ]) {
     const result = invoke([], JSON.stringify({ ...event, cwd }), cwd);
@@ -45,9 +47,14 @@ test("Copilot records local Git advice and blocks protected history in both inpu
   }
   const log = path.join(cwd, "agent-workbench", "denials");
   const entries = fs.readdirSync(log).flatMap((name) => fs.readFileSync(path.join(log, name), "utf8").trim().split("\n").map(JSON.parse));
-  assert.deepEqual(entries.map(({ host, rule, outcome }) => [host, rule, outcome]), [
+  assert.deepEqual(entries.filter(({ event_kind }) => event_kind === "rule").map(({ host, rule, outcome }) => [host, rule, outcome]), [
     ["copilot", "protected-branch", "override"], ["copilot", "protected-branch-push", "block"],
     ["copilot", "force-push", "block"], ["copilot", "protected-branch-reset", "block"],
+  ]);
+  const invocations = entries.filter(({ event_kind }) => event_kind === "invocation");
+  assert.deepEqual(invocations.map(({ harness_session_id, call_id, outcome }) => [harness_session_id, call_id, outcome]), [
+    ["copilot-native-session", null, "allow"], [null, null, "block"],
+    ["copilot-compatible-session", null, "block"], [null, null, "block"],
   ]);
 });
 

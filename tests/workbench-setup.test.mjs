@@ -2318,6 +2318,11 @@ process.exitCode = ${exit};
       { time: new Date(now - 60 * 1000).toISOString(), host: "codex", rule: "observed-rule", decision: "would-deny", origin: "repository", scope: "repository" },
       { time: new Date(now - 60 * 1000).toISOString(), host: "claude", rule: "delegation-tier", decision: "would-deny", group: "default", outcome: "override" },
       { time: new Date(now - 60 * 1000).toISOString(), host: "codex", decision: "repository-warning", scope: "repository", warning: "legacy path" },
+      { time: new Date(now - 60 * 1000).toISOString(), host: "codex", schema: "awb-hook/v1", event_kind: "invocation", outcome: "allow", rule: null },
+      { time: new Date(now - 60 * 1000).toISOString(), host: "codex", schema: "awb-hook/v1", event_kind: "invocation", outcome: "block", rule: null },
+      { time: new Date(now - 60 * 1000).toISOString(), host: "codex", schema: "awb-hook/v1", event_kind: "rule", outcome: "warn", rule: "new-warning" },
+      { time: new Date(now - 60 * 1000).toISOString(), host: "codex", schema: "awb-hook/v1", event_kind: "rule", outcome: "override", rule: "new-override" },
+      { time: new Date(now - 60 * 1000).toISOString(), host: "codex", schema: "awb-hook/v1", event_kind: "rule", outcome: "block", rule: "new-block" },
       { time: new Date(now - 25 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "too-old" },
       { time: new Date(now + 60 * 1000).toISOString(), host: "codex", rule: "future" },
     ];
@@ -2331,7 +2336,7 @@ process.exitCode = ${exit};
     const env = { ...process.env, XDG_CONFIG_HOME: "", AGENT_WORKBENCH_STATE_HOME: stateRoot };
     const textStatus = spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status"], { encoding: "utf8", env });
     assert.equal(textStatus.status, 0, textStatus.stdout + textStatus.stderr);
-    assert.match(textStatus.stdout, /Recent policy denials \(past 24h\): 3/);
+    assert.match(textStatus.stdout, /Recent policy denials \(past 24h\): 4$/m);
     assert.doesNotMatch(textStatus.stdout, /protect-main:/);
     assert.doesNotMatch(textStatus.stdout, /too-old|future|private reason|private transcript|private config/);
     const verbose = spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status", "--verbose"], { encoding: "utf8", env });
@@ -2339,8 +2344,9 @@ process.exitCode = ${exit};
     assert.match(verbose.stdout, /protect-main: 3 \(denials; harnesses: claude, codex\)/);
     assert.match(verbose.stdout, /lane lane-one: 1 denial/);
     assert.match(verbose.stdout, /lane lane-two: 1 denial/);
-    assert.match(verbose.stdout, /unlabeled lane: 1 denial/);
-    assert.doesNotMatch(verbose.stdout, /too-old|future|waived-rule|observed-rule|delegation-tier|private reason|private transcript|private config|call_example|1\.2\.3/);
+    assert.match(verbose.stdout, /new-block: 1 \(denial; harnesses: codex\)/);
+    assert.match(verbose.stdout, /unlabeled lane: 2 denials/);
+    assert.doesNotMatch(verbose.stdout, /too-old|future|waived-rule|observed-rule|delegation-tier|new-warning|new-override|private reason|private transcript|private config|call_example|1\.2\.3/);
     const json = JSON.parse(f.run("status", [], true, { AGENT_WORKBENCH_STATE_HOME: stateRoot }).stdout);
     assert.equal(Object.hasOwn(json, "recent_denials"), false);
   });

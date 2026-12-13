@@ -36,9 +36,9 @@ export function selectWorkerProfile(bundle, event) {
 }
 
 
-export function delegateTier(file, event, { model, providerInstanceId, driverKind }, requireTier) {
+export function delegateTier(readWorkers, event, { model, providerInstanceId, driverKind }, requireTier) {
   try {
-    const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(file, "utf8")), event);
+    const { config } = selectWorkerProfile(readWorkers(), event);
     const entries = Object.entries(config.tiers);
     const providerTiers = entries.filter(([, tier]) => tier.provider);
     const providers = new Set(providerTiers.map(([, tier]) => tier.provider));
@@ -192,7 +192,7 @@ export async function t3HasActiveBackgroundWork(threadId) {
 
 export const topLevelT3Thread = (row) => row?.lineage === "object" && row.relationshipType === "null";
 
-export function t3WorkerTier(workers, event, row) {
+export function t3WorkerTier(readWorkers, event, row) {
   if (row?.relationship !== "subagent" || typeof row.model !== "string" || !row.model.trim()) return undefined;
-  return delegateTier(workers, event, row, false).tier;
+  return delegateTier(readWorkers, event, row, false).tier;
 }

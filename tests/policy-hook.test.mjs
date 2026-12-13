@@ -548,7 +548,7 @@ Array.prototype.find = function (...args) {
       const result = sendFailover(thread, mode);
       assertSendAllowed(result, "queue");
       assert.ok(result.updatedInput.message.includes(`from=env-1/${thread} `));
-      assert.deepEqual(denialEntries().slice(offset), [{
+      assertLegacyFields(denialEntries().slice(offset), [{
         host: "claude", machine: os.hostname(), lane: "checkout", rule: "chief-routing-failover",
         group: "default", outcome: "override", decision: "exception-used", origin: "user", scope: "host",
       }]);
@@ -908,18 +908,95 @@ Array.prototype.find = function (...args) {
     "Do not use heredocs, python3 or node scripts, git fetch, or shell redirections. " +
     "Use native read tools or simple read-only commands. Return drafted text or reports in your reply without writing them to disk.\nReview this change.";
 
-  function denialEntries(stateHome = path.join(directory, "state")) {
+  function policyEntries(stateHome = path.join(directory, "state")) {
     const out = path.join(stateHome, "agent-workbench", "denials");
     if (!fs.existsSync(out)) return [];
     const files = fs.readdirSync(out).sort();
     assert.ok(files.every((name) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name)));
     return files.flatMap((name) => fs.readFileSync(path.join(out, name), "utf8").trimEnd().split("\n").map((line) => {
-      const { time, ...entry } = JSON.parse(line);
-      assert.equal(new Date(time).toISOString(), time);
-      assert.equal(time.slice(0, 10), name.slice(0, 10));
+      const entry = JSON.parse(line);
+      assert.equal(new Date(entry.time).toISOString(), entry.time);
+      assert.equal(entry.time.slice(0, 10), name.slice(0, 10));
       return entry;
     }));
   }
+
+  function denialEntries(stateHome) {
+    return policyEntries(stateHome).filter(({ event_kind }) => event_kind === "rule").map(({ time, ...entry }) => entry);
+  }
+
+  function assertLegacyFields(entries, expected) {
+    assert.equal(entries.length, expected.length);
+    assert.deepEqual(entries.map((entry, index) => Object.fromEntries(
+      Object.keys(expected[index]).map((key) => [key, entry[key]]),
+    )), expected);
+  }
+
+  test("hook lineage matches the synthetic stream fixture", () => {
+    const compiled = '{ "select": [], "base": { "tiers": { "sample": { "model": "example-model" } }, ' +
+      '"ladder": [{ "level": "L1", "tiers": ["sample"] }], "policy": {} } }\n';
+    fs.writeFileSync(workers, compiled);
+    const stateHome = path.join(directory, "state");
+    const env = { ...t3Env("ambient-thread"), AGENT_WORKBENCH_STATE_HOME: stateHome,
+      NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    const state = path.join(stateHome, "agent-workbench");
+    writeRosterMode(state, "shadow");
+    const thread = "verified-thread";
+    mapT3Sessions(env.T3CODE_HOME, thread, { relationshipToParent: null }, ["native-session"], "codex");
+    fs.writeFileSync(path.join(state, "roster.json"), rosterBytes([rosterLane("sample-lane", thread, "codex")]));
+    const db = new DatabaseSync(path.join(env.T3CODE_HOME, "userdata/statev2.sqlite"));
+    try {
+      db.exec("CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, run_id TEXT, status TEXT)");
+      db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?)").run(thread, "active-run-without-call-binding", "running");
+    } finally {
+      db.close();
+    }
+
+    const cwd = path.join(directory, "sample-checkout");
+    const call = {
+      hook_event_name: "PreToolUse", session_id: "native-session", turn_id: "native-turn",
+      tool_use_id: "native-call", parent_tool_use_id: "native-parent-call", cwd,
+      tool_name: "mcp__t3_code__t3_thread_launch",
+      tool_input: { message: "content-sentinel", threadId: "recipient-not-caller", environmentId: "recipient-environment" },
+    };
+    const runHook = (host, event) => run(JSON.stringify(event), { args: ["--workers", workers, "--host", host], env });
+    const blocked = JSON.parse(runHook("codex", call).stdout).hookSpecificOutput;
+    assert.equal(blocked.permissionDecision, "deny");
+    assert.deepEqual(JSON.parse(runHook("antigravity", {
+      cwd, toolCall: { name: "view_file", id: "sk-synthetic-credential", args: { Path: path.join(cwd, "content-sentinel") } },
+    }).stdout), { decision: "allow" });
+
+    const actual = policyEntries(stateHome);
+    const ids = [...new Set(actual.map(({ invocation_id }) => invocation_id))];
+    assert.equal(ids.length, 2);
+    for (const id of ids) assert.match(id, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+    const fixtures = actual.map((row) => {
+      assert.equal(row.awb_version, RELEASE);
+      assert.equal(row.machine, os.hostname());
+      const index = ids.indexOf(row.invocation_id) + 1;
+      return { ...row, time: "2000-01-01T00:00:00.000Z", machine: "example-host", awb_version: "0.0.0",
+        invocation_id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}` };
+    });
+    const fixture = fs.readFileSync(path.join(ROOT, "tests/fixtures/hook-lineage-v1.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+    assert.deepEqual(fixtures, fixture);
+    const digest = createHash("sha256").update(compiled).digest("hex");
+    assert.ok(actual.slice(0, 4).every(({ policy_revision }) => policy_revision === digest));
+    assert.doesNotMatch(JSON.stringify(actual), /content-sentinel|sk-synthetic-credential|recipient-not-caller|recipient-environment|active-run-without-call-binding/);
+    assert.ok(!JSON.stringify(actual).includes(directory));
+
+    runHook("codex", call);
+    const afterRetry = policyEntries(stateHome).slice(actual.length);
+    assert.equal(afterRetry.length, 4);
+    assert.ok(afterRetry.every(({ invocation_id, call_id }) => invocation_id === afterRetry[0].invocation_id && call_id === call.tool_use_id));
+    assert.ok(!ids.includes(afterRetry[0].invocation_id));
+
+    mapT3Sessions(env.T3CODE_HOME, "other-thread", { relationshipToParent: null }, ["native-session"], "codex");
+    runHook("codex", call);
+    const ambiguous = policyEntries(stateHome).at(-1);
+    assert.equal(ambiguous.t3_thread_id, null);
+    assert.equal(ambiguous.lane_id, null);
+    assert.equal(ambiguous.provenance.t3_thread_id.linkage_status, "ambiguous");
+  });
 
   const readOnlyDenial = /Read-only Workers cannot edit files/;
   const shellReads = ["git status --short", "git show HEAD", "git log -1", "cat notes.md", "grep text notes.md", "gh pr view 1"];
@@ -1018,9 +1095,13 @@ Array.prototype.find = function (...args) {
         const output = JSON.parse(result.stdout);
         assert.equal(host === "antigravity" ? output.decision : output.hookSpecificOutput.permissionDecision, "deny");
       }
-      assert.deepEqual(denialEntries(), cases.map(({ expectedModel, lane, expectedCallId = null }) => ({
+      assertLegacyFields(denialEntries(), cases.map(({ expectedModel, lane, expectedCallId = null }) => ({
         ...defaultDenialMetadata, host, tool, rule, role, model: expectedModel, lane, call_id: expectedCallId,
       })));
+      const [first] = policyEntries();
+      assert.equal(first.harness_session_id, `denial-${host}-0`);
+      assert.equal(first.provenance.harness_session_id.linkage_status, "native");
+      assert.equal(first.provenance.call_id.linkage_status, "native");
     });
   }
 
@@ -2086,14 +2167,14 @@ Array.prototype.find = function (...args) {
 
     const date = new Date().toISOString().slice(0, 10);
     const audit = path.join(stateHome, "agent-workbench", "denials", `${date}.jsonl`);
-    const readEntries = () => fs.readFileSync(audit, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const readEntries = () => fs.readFileSync(audit, "utf8").trim().split("\n").map(JSON.parse)
+      .filter(({ event_kind }) => event_kind === "rule");
     const entries = readEntries();
-    assert.deepEqual(entries, [{
+    assertLegacyFields(entries, [{
       time: entries[0].time, host: "claude", rule: "demo-worker-dispatch",
       decision: "would-deny", origin: "repository", scope: "repository",
       machine: os.hostname(), lane: "src", group: "monitored", outcome: "warn",
     }]);
-    assert.deepEqual(Object.keys(entries[0]).sort(), ["decision", "group", "host", "lane", "machine", "origin", "outcome", "rule", "scope", "time"]);
     assert.equal(JSON.stringify(entries[0]).includes(repository), false);
     assert.equal(JSON.stringify(entries[0]).includes("Review the change"), false);
 
@@ -2172,7 +2253,7 @@ Array.prototype.find = function (...args) {
 
     const audit = fs.readdirSync(log).flatMap((name) =>
       fs.readFileSync(path.join(log, name), "utf8").trim().split("\n").map((line) => JSON.parse(line)));
-    assert.deepEqual(audit.map((entry) => [entry.decision, entry.warning, entry.file]), [
+    assert.deepEqual(audit.filter(({ event_kind }) => event_kind === "rule").map((entry) => [entry.decision, entry.warning, entry.file]), [
       ["repository-warning", "invalid", ".awb.yml"], ["repository-warning", "invalid", ".awb.yml"],
       ["repository-warning", "invalid", "config.yml"], ["repository-warning", "invalid", "config.yml"],
     ]);
@@ -3454,7 +3535,7 @@ Array.prototype.find = function (...args) {
       assert.ok(antigravity(launch, unenrolled).reason.endsWith(hint));
       assert.ok(antigravity({ name: "swarm" }, unenrolled).reason.endsWith(hint));
       assert.doesNotMatch(antigravity(edit(), { ...env, T3CODE_THREAD_ID: child }).reason, /enrol thread/);
-      assert.deepEqual(denialEntries().filter(({ group }) => group === "hard"), [
+      assertLegacyFields(denialEntries().filter(({ group }) => group === "hard"), [
         { host: "antigravity", tool: "write_to_file", rule: "read-only-worker", role: "unknown", model: writerModel, lane: null },
         { host: "antigravity", tool: "mcp_t3-code_t3_thread_launch", rule: "read-only-worker", role: "unknown", model: writerModel, lane: null },
         { host: "antigravity", tool: "swarm", rule: "read-only-worker", role: "unknown", model: writerModel, lane: null },
@@ -4076,7 +4157,7 @@ process.stdout.write("[]");
       name: "run_command", args: { CommandLine: "gh run watch 123", Cwd: path.join(directory, "Other Checkout") },
     }, t3Env("denial-antigravity-command"), { cwd: path.join(directory, "Workspace Checkout") });
     assert.equal(result.decision, "allow");
-    assert.deepEqual(denialEntries(), [{
+    assertLegacyFields(denialEntries(), [{
       host: "antigravity", machine: os.hostname(), rule: "github-polling", lane: "workspace-checkout",
       group: "monitored", outcome: "warn", decision: "would-deny",
     }]);
@@ -4674,7 +4755,7 @@ process.stdout.write("[]");
       const child = tool("child-native", name, target, { cwd, agent_id: "child" });
       assert.doesNotMatch(child.permissionDecisionReason, /enrol session/);
       const entries = denialEntries();
-      assert.deepEqual(entries.map(({ lane, ...entry }) => entry), [
+      assertLegacyFields(entries, [
         { host: "codex", tool: name, rule: "worker-secret", role: "worker", model: null },
         { host: "codex", tool: name, rule: "worker-secret", role: "worker", model: null },
       ].map((entry) => ({ ...defaultDenialMetadata, ...entry })));
