@@ -187,8 +187,9 @@ function shadowStatus(file) {
   const counts = () => ({ agreements: 0, disagreements: 0, unavailable: 0 });
   const grouped = () => ({ ...counts(), by_lane_generation: {} });
   const result = { ...grouped(), by_field: { caller_role: grouped(), chief_footer: grouped(), unclassified: grouped() },
-    coverage: { state: "missing", file_bytes: 0, from_byte: 0, to_byte: 0, invalid_rows: 0, capped: false, writer_locked: false } };
-  const coverage = result.coverage;
+    observation: { state: "unverified", reason: "no independent count of expected comparisons" },
+    log_byte_coverage: { state: "missing", file_bytes: 0, from_byte: 0, to_byte: 0, invalid_rows: 0, capped: false, writer_locked: false } };
+  const coverage = result.log_byte_coverage;
   try {
     if (!fs.lstatSync(path.dirname(file)).isDirectory()) throw new Error("shadow state must be a directory");
     coverage.writer_locked = Boolean(fs.lstatSync(`${file}.lock`, { throwIfNoEntry: false }));

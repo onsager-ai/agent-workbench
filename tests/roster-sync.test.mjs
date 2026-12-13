@@ -145,7 +145,8 @@ test("shadow status counts complete recent rows by field and reports skipped evi
   } finally { fs.closeSync(fd); }
 
   const shadow = rosterStatus(home).roster_shadow;
-  assert.deepEqual(shadow.coverage, { state: "partial", file_bytes: fs.statSync(file).size,
+  assert.equal(shadow.observation.state, "unverified");
+  assert.deepEqual(shadow.log_byte_coverage, { state: "partial", file_bytes: fs.statSync(file).size,
     from_byte: limit + 1, to_byte: limit + 1 + Buffer.byteLength(recent), invalid_rows: 1, capped: true, writer_locked: false });
   assert.deepEqual(shadow.by_lane_generation["example@1"], { agreements: 2, disagreements: 1, unavailable: 0 });
   assert.equal(shadow.by_field.caller_role.agreements, 1);
@@ -157,7 +158,8 @@ test("shadow status counts complete recent rows by field and reports skipped evi
 
 test("a shadow writer lock reports partial coverage even before the first row", () => fixture((home) => {
   fs.mkdirSync(path.join(home, ".local/state/agent-workbench/roster-shadow.jsonl.lock"), { recursive: true });
-  const { coverage } = rosterStatus(home).roster_shadow;
+  const { observation, log_byte_coverage: coverage } = rosterStatus(home).roster_shadow;
+  assert.equal(observation.state, "unverified");
   assert.equal(coverage.state, "partial");
   assert.equal(coverage.writer_locked, true);
   assert.equal(coverage.capped, false);

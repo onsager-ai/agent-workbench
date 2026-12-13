@@ -2968,16 +2968,17 @@ export class Setup {
         add(attention ? "action needed" : "ok", "Lane roster", detail,
           report.roster_recovery ?? (modeError ? "run awb mode legacy or awb mode shadow" : attention ? "run awb sync" : ""));
         add("ok", "Roster root", this.rosterRoot);
-        const { coverage, agreements, disagreements, unavailable, error } = report.roster_shadow;
-        if (error) add("action needed", "Roster shadow evidence", error);
-        else if (coverage.state !== "missing") {
-          const bytes = coverage.state === "partial" ?
-            `; examined bytes [${coverage.from_byte}, ${coverage.to_byte}) of ${coverage.file_bytes}, ${coverage.invalid_rows} invalid rows skipped` : "";
-          const capped = coverage.capped ? "; size cap reached, collection stopped" : "";
-          const locked = coverage.writer_locked ? "; writer lock present" : "";
-          add(coverage.state === "partial" ? "partial" : "ok", "Roster shadow evidence",
-            `${agreements} agreements, ${disagreements} disagreements, ${unavailable} unavailable${bytes}${capped}${locked}`);
-        }
+        const { observation, log_byte_coverage: bytes, agreements, disagreements, unavailable, error } = report.roster_shadow;
+        const detailBytes = [
+          `log byte coverage ${bytes.state}`,
+          error,
+          !error && bytes.state !== "missing" && `examined bytes [${bytes.from_byte}, ${bytes.to_byte}) of ${bytes.file_bytes}`,
+          bytes.invalid_rows > 0 && `${bytes.invalid_rows} invalid rows skipped`,
+          bytes.capped && "size cap reached, collection stopped",
+          bytes.writer_locked && "writer lock present",
+        ].filter(Boolean).join("; ");
+        add(observation.state, "Roster shadow observation",
+          `${observation.reason}; recorded ${agreements} agreements, ${disagreements} disagreements, ${unavailable} unavailable; ${detailBytes}`);
       } else if (!internalSetup) add("optional", "roster", "orchestration not installed");
       if (windows) add(report.codex_instructions === "applied" ? "ok" : "action needed", "Codex instructions",
         report.codex_instructions, report.codex_instructions === "applied" ? "" : "run awb install");

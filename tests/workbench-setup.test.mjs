@@ -1524,6 +1524,7 @@ describe("workbench setup", () => {
     const human = runStatus();
     assert.equal(human.status, 0, human.stderr);
     assert.match(human.stdout, new RegExp(`AWB update available: v${newerRelease.replaceAll(".", "\\.")}; run awb update`));
+    assert.match(human.stdout, /^unverified  Roster shadow observation: .*log byte coverage missing$/m);
     assert.deepEqual(f.json(marker), ["view", "@onsager/awb", "version", "--json", "--offline"]);
     fs.unlinkSync(marker);
 
@@ -1551,6 +1552,37 @@ describe("workbench setup", () => {
     });
     assert.equal(internalSetup.status, 0, internalSetup.stderr);
     assert.ok(!fs.existsSync(marker), "internal setup status skips the npm lookup");
+  });
+
+  test("status reports roster shadow observation separately from log byte coverage", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const stateHome = path.join(f.temporary, "roster-state");
+    const log = path.join(stateHome, "agent-workbench", "roster-shadow.jsonl");
+    const env = { AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const row = JSON.stringify({ field: "caller_role", lane: "example", generation: 1, unavailable: false, agreement: true }) + "\n";
+    const human = () => {
+      const result = spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status"], {
+        encoding: "utf8", env: { ...process.env, XDG_CONFIG_HOME: "", ...env },
+      });
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      return result.stdout;
+    };
+    const machine = () => JSON.parse(f.run("status", [], true, env).stdout).roster_shadow;
+
+    f.write(log, row);
+    assert.match(human(), /^unverified  Roster shadow observation: .*recorded 1 agreements.*log byte coverage complete/m);
+    const complete = machine();
+    assert.equal(complete.observation.state, "unverified");
+    assert.equal(complete.log_byte_coverage.state, "complete");
+
+    f.write(log, row + "bad row\n");
+    assert.match(human(), /^unverified  Roster shadow observation: .*log byte coverage partial.*1 invalid rows skipped/m);
+    const partial = machine();
+    assert.equal(partial.observation.state, "unverified");
+    assert.equal(partial.log_byte_coverage.state, "partial");
+    assert.equal(partial.log_byte_coverage.invalid_rows, 1);
   });
 
   test("template update preserves private positions and bytes", () => {

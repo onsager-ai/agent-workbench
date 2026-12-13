@@ -237,7 +237,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const manager = "example-manager";
       const worker = "example-worker";
       const chief = "example-chief";
-      const env = { ...t3Env(manager), AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state"),
+      const env = { ...t3Env(manager), AGENT_WORKBENCH_STATE_HOME: path.join(directory, ".local", "state"),
         NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
       const root = path.join(env.AGENT_WORKBENCH_STATE_HOME, "agent-workbench");
       writeRosterMode(root, "legacy");
@@ -283,6 +283,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       fs.mkdirSync(log);
       assert.equal(call(manager, true, "plan"), legacyReason, "a log open failure preserves the first live denial");
       assert.equal(call(worker, true, "status"), legacyWorkerReason);
+      const blocked = rosterStatus(directory).roster_shadow;
+      assert.equal(blocked.log_byte_coverage.state, "error");
+      assert.equal(blocked.observation.state, "unverified");
       fs.rmdirSync(log);
 
       if (host === "claude" && !windows) {
@@ -311,6 +314,9 @@ Array.prototype.find = function (...args) {
         assert.equal(fs.existsSync(log), false);
         assert.equal(failOnLookup(2), legacyReason, "an exception in Chief shadow evaluation preserves the first live denial");
         assert.deepEqual(shadowRows(root).map(({ field }) => field), ["caller_role"]);
+        const partial = rosterStatus(directory).roster_shadow;
+        assert.equal(partial.log_byte_coverage.state, "complete");
+        assert.equal(partial.observation.state, "unverified");
         fs.unlinkSync(log);
       }
 
@@ -336,6 +342,23 @@ Array.prototype.find = function (...args) {
       fs.writeFileSync(roster, validRoster);
 
       const bytes = fs.readFileSync(log);
+      if (host === "claude") {
+        const lock = `${log}.lock`;
+        fs.mkdirSync(lock);
+        try {
+          const before = rosterStatus(directory).roster_shadow;
+          assert.equal(before.log_byte_coverage.state, "partial");
+          assert.equal(before.log_byte_coverage.writer_locked, true);
+          assert.equal(before.log_byte_coverage.capped, false);
+          // The synchronous hook finishes while the lock is held, exhausting its retry.
+          assert.equal(call(manager, true, "plan"), legacyReason);
+          assert.deepEqual(fs.readFileSync(log), bytes);
+        } finally { fs.rmdirSync(lock); }
+        const after = rosterStatus(directory).roster_shadow;
+        assert.equal(after.log_byte_coverage.state, "complete");
+        assert.equal(after.log_byte_coverage.writer_locked, false);
+        assert.equal(after.observation.state, "unverified");
+      }
       writeRosterMode(root, "legacy");
       assert.equal(call(manager, false, "plan"), legacyReason);
       assert.deepEqual(fs.readFileSync(log), bytes);
@@ -360,7 +383,8 @@ Array.prototype.find = function (...args) {
     assert.deepEqual(outcomes, [null, null, null]);
 
     const shadow = rosterStatus(home).roster_shadow;
-    const { coverage } = shadow;
+    const { log_byte_coverage: coverage } = shadow;
+    assert.equal(shadow.observation.state, "unverified");
     assert.equal(coverage.state, "partial");
     assert.equal(coverage.capped, true);
     assert.equal(coverage.writer_locked, false);
