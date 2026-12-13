@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { readMetadataPrefix } from "./hook-audit.mjs";
 
 export const CONFIG_MISSING = "Worker policy configuration is missing or unreadable; rerun agent-workbench install before dispatching Workers.";
 
@@ -67,9 +68,19 @@ export function delegateTier(readWorkers, event, { model, providerInstanceId, dr
 }
 
 
+const t3Userdata = () => path.join(process.env.T3CODE_HOME || path.join(os.homedir(), ".t3"), "userdata");
+
+export function readT3Environment() {
+  try {
+    const raw = readMetadataPrefix(path.join(t3Userdata(), "environment-id"), 1024);
+    if (Buffer.byteLength(raw) < 1024) return raw.trim();
+  } catch {
+    // T3 can be absent in a standalone harness session.
+  }
+}
+
 export async function openT3State() {
-  const home = process.env.T3CODE_HOME || path.join(os.homedir(), ".t3");
-  const file = path.join(home, "userdata", "statev2.sqlite");
+  const file = path.join(t3Userdata(), "statev2.sqlite");
   if (!fs.existsSync(file)) return undefined;
   const { DatabaseSync } = await import("node:sqlite");
   return new DatabaseSync(file, { readOnly: true, timeout: 1000 });
@@ -193,6 +204,12 @@ export async function t3HasActiveBackgroundWork(threadId) {
 export const topLevelT3Thread = (row) => row?.lineage === "object" && row.relationshipType === "null";
 
 export const isT3ThreadId = (value) => typeof value === "string" && value.length > 0 && value === value.trim();
+
+export function registeredManagerThread(policy, thread, environment) {
+  const { manager_threads: managers, chief_pm: chief } = policy;
+  return (Array.isArray(managers) && managers.includes(thread)) ||
+    Boolean(environment && chief?.environment === environment && chief.thread === thread);
+}
 
 export function antigravityEnrolled(thread, stateDirectory) {
   try {

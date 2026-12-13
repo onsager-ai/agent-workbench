@@ -1,7 +1,8 @@
 // This process is bounded by the prompt hook. Keep all added filesystem and
 // synchronous SQLite work here so a stalled read cannot hold the hook open.
 import fs from "node:fs";
-import { antigravityEnrolled, openT3State, t3Thread, topLevelT3Thread } from "./worker-context.mjs";
+import { antigravityEnrolled, openT3State, readT3Environment, registeredManagerThread, selectWorkerProfile,
+  t3Thread, topLevelT3Thread } from "./worker-context.mjs";
 
 async function readQueue(threadId) {
   const db = await openT3State();
@@ -26,7 +27,7 @@ async function readQueue(threadId) {
   }
 }
 
-async function readClaudeQueue(threadId, sessionId, stateFile) {
+async function readClaudeQueue(threadId, sessionId, stateFile, workersFile, cwd) {
   let previous;
   try {
     previous = JSON.parse(fs.readFileSync(stateFile, "utf8"));
@@ -34,6 +35,9 @@ async function readClaudeQueue(threadId, sessionId, stateFile) {
     if (error.code !== "ENOENT") return;
   }
   if (previous?.worker) return { skipped: true };
+  const bundle = JSON.parse(fs.readFileSync(workersFile, "utf8"));
+  const { config } = selectWorkerProfile(bundle, { cwd });
+  if (!registeredManagerThread(config.policy, threadId, readT3Environment())) return { skipped: true };
   const row = await t3Thread(sessionId, { sessionDriver: "claudeAgent" });
   if (row?.threadId && !topLevelT3Thread(row)) return { skipped: true };
   if (!topLevelT3Thread(row) || row.threadId !== threadId || !row.activeRunId) return;
@@ -41,12 +45,13 @@ async function readClaudeQueue(threadId, sessionId, stateFile) {
   return { runId: row.activeRunId, summary: await readQueue(threadId) };
 }
 
-async function readAntigravityQueue(threadId, stateDirectory) {
+async function readAntigravityQueue(threadId, conversationId, stateDirectory) {
   if (!antigravityEnrolled(threadId, stateDirectory)) return { skipped: true };
-  const row = await t3Thread(threadId);
-  if (!row) return;
+  // T3's Antigravity ACP adapter stores the conversation's session ID as nativeThreadRef.nativeId.
+  const row = await t3Thread(conversationId, { sessionDriver: "antigravity" });
+  if (!row?.threadId || row.threadId !== threadId) return;
   if (!topLevelT3Thread(row)) return { skipped: true };
-  return { summary: await readQueue(threadId) };
+  return { threadId: row.threadId, summary: await readQueue(row.threadId) };
 }
 
 const [host, threadId, ...args] = process.argv.slice(2);

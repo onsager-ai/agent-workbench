@@ -7,10 +7,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { denialModel } from "./denial-metadata.mjs";
-import { createHookAudit, readMetadataPrefix } from "./hook-audit.mjs";
+import { createHookAudit } from "./hook-audit.mjs";
 import { expandHome, protectedPolicyPaths } from "./protected-paths.mjs";
 import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
-import { CONFIG_MISSING, antigravityEnrolled, delegateTier, isT3ThreadId, resolvePath, selectWorkerProfile,
+import { CONFIG_MISSING, antigravityEnrolled, delegateTier, isT3ThreadId, readT3Environment, registeredManagerThread,
+  resolvePath, selectWorkerProfile,
   t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
 import { decodeRosterSnapshot, readBoundedRosterState, readIdentityMode,
   ROSTER_SHADOW_MAX_ROW_BYTES, ROSTER_SHADOW_STOP_BYTES } from "./roster-identity.mjs";
@@ -175,14 +176,7 @@ let localT3Identity;
 function t3Identity() {
   if (localT3Identity !== undefined) return localT3Identity;
   const thread = (process.env.T3CODE_THREAD_ID || "").trim();
-  const home = process.env.T3CODE_HOME || path.join(os.homedir(), ".t3");
-  let environment;
-  try {
-    const raw = readMetadataPrefix(path.join(home, "userdata/environment-id"), 1024);
-    if (Buffer.byteLength(raw) < 1024) environment = raw.trim();
-  } catch {
-    // T3 can be absent in a standalone harness session.
-  }
+  const environment = readT3Environment();
   return localT3Identity = environment ? [environment, thread] : null;
 }
 
@@ -512,9 +506,7 @@ function isManagerSendTarget(workers, event, input, targetThread, caller) {
   if (!workers.file) return false;
   try {
     const { config } = selectWorkerProfile(workers.read(), event);
-    const chief = config.policy.chief_pm;
-    return config.policy.manager_threads?.includes(targetThread) ||
-      (chief && targetEnvironment === chief.environment && targetThread === chief.thread);
+    return registeredManagerThread(config.policy, targetThread, targetEnvironment);
   } catch {
     return false;
   }
@@ -3329,8 +3321,9 @@ async function main() {
     if (agy && event.hookEventName === "PreInvocation") {
       if (event.invocationNum !== 0 || !isT3ThreadId(event.conversationId) ||
           event.conversationId !== event.rootConversationId || !thread) return;
-      const queue = await managerQueueLookup("antigravity", thread, policyStateDirectory());
+      const queue = await managerQueueLookup("antigravity", thread, event.conversationId, policyStateDirectory());
       if (queue.skipped) return;
+      if (queue.threadId) audit.context.nativeT3 = { threadId: queue.threadId };
       const context = queueReminderContext(audit, queue.summary);
       if (context) emit({ injectSteps: [{ systemMessage: { systemMessage: context } }] });
       return;
@@ -3408,8 +3401,9 @@ async function main() {
       const claudeMainLoop = host === "claude" && event.agent_id == null;
       const prompt = typeof event.prompt === "string" ? event.prompt : "";
       const nativeTurn = codexManager && typeof event.turn_id === "string" ? event.turn_id || undefined : undefined;
-      const claudeQueue = claudeMainLoop && event.agent_type == null && stateFile && thread && !isWorkerPrompt(prompt)
-        ? await managerQueueLookup("claude", thread, event.session_id, stateFile) : undefined;
+      const claudeQueue = claudeMainLoop && event.agent_type == null && stateFile && thread && workers.file && !isWorkerPrompt(prompt)
+        ? await managerQueueLookup("claude", thread, event.session_id, stateFile, workers.file,
+          typeof event.cwd === "string" ? event.cwd : "") : undefined;
       let inspectQueue = false;
       if (codexManager || claudeMainLoop) {
         try {

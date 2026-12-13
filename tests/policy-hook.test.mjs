@@ -1051,8 +1051,35 @@ Array.prototype.find = function (...args) {
     assert.deepEqual(policyEntries().map((event) => event.rule), Array(2).fill("manager-queue-reminder"));
   });
 
+  test("Codex skips queues when the native mapping is missing or ambiguous despite enrollment", (t) => {
+    const queue = managerQueueFixture(t, "codex");
+    fs.writeFileSync(path.join(queue.base, "codex-managers.json"), JSON.stringify({
+      sessions: ["unmapped-native", queue.session], threads: [queue.thread],
+    }));
+    queue.add("waiting");
+    assert.equal(queue.submit({ session_id: "unmapped-native" }), null);
+    mapT3Sessions(queue.env.T3CODE_HOME, "another-root", { relationshipToParent: null }, [queue.session], queue.driver);
+    assert.equal(queue.submit(), null);
+    assert.deepEqual(policyEntries().map((event) => event.rule), Array(2).fill("manager-queue-reminder-unavailable"));
+  });
+
+  test("Claude requires explicit enrollment even when its native session maps to its own top-level thread", (t) => {
+    const queue = managerQueueFixture(t, "claude");
+    queue.add("active", { status: "running" });
+    queue.add("waiting");
+    assert.equal(queue.submit(), null);
+    configureChief({ thread: queue.thread, environment: "other-env" }, []);
+    assert.equal(queue.submit(), null);
+    assert.deepEqual(policyEntries(), []);
+
+    configureChief(undefined, [queue.thread]);
+    assert.match(queue.submit()?.additionalContext, /Queue: 1 waiting/);
+    assert.deepEqual(policyEntries().map((event) => event.rule), ["manager-queue-reminder"]);
+  });
+
   test("Claude requires unambiguous top-level mapping and preserves Worker prompt state", (t) => {
     const queue = managerQueueFixture(t, "claude");
+    configureChief(undefined, [queue.thread]);
     queue.add("active", { status: "running" });
     queue.add("waiting");
     assert.equal(queue.submit({ session_id: "child-native" }), null);
@@ -1070,28 +1097,39 @@ Array.prototype.find = function (...args) {
     queue.add("waiting");
     queue.add("child-waiting", { threadId: "queue-child" });
     const invokeAgy = (details, thread = queue.thread) => {
-      const envelope = { hookEventName: "PreInvocation", invocationNum: 0, conversationId: "conversation",
-        rootConversationId: "conversation", lastUserInput: "private-prompt-sentinel", ...details };
+      const envelope = { hookEventName: "PreInvocation", invocationNum: 0, conversationId: queue.session,
+        rootConversationId: queue.session, lastUserInput: "private-prompt-sentinel", ...details };
       const result = run(JSON.stringify(envelope), { args: ["--host", "antigravity", "--workers", workers],
         env: { ...queue.env, T3CODE_THREAD_ID: thread } });
       return result.stdout ? JSON.parse(result.stdout) : null;
     };
+    const invokeRoot = (id, thread) => invokeAgy({ conversationId: id, rootConversationId: id }, thread);
     assert.deepEqual(invokeAgy({}), { injectSteps: [
       { systemMessage: { systemMessage: "Queue: 1 waiting, oldest <1 min. Batch or answer them this turn." } },
     ] });
     assert.equal(invokeAgy({ invocationNum: 1 }), null);
     assert.equal(invokeAgy({ conversationId: "subagent" }), null);
     assert.equal(invokeAgy({ rootConversationId: undefined }), null);
-    assert.equal(invokeAgy({}, "queue-child"), null);
+    assert.equal(invokeRoot("child-native", "queue-child"), null);
     assert.equal(invokeAgy({}, "unregistered"), null);
     assert.deepEqual(invokeAgy({ hookEventName: "PreToolUse", toolCall: { name: "view_file", args: {} } }), { decision: "allow" });
     const [event, ...others] = policyEntries();
     assert.deepEqual(others, []);
     assert.equal(event.rule, "manager-queue-reminder");
     assert.equal(event.hook_event, "PreInvocation");
-    assert.equal(event.harness_session_id, "conversation");
+    assert.equal(event.harness_session_id, queue.session);
     assert.equal(event.t3_thread_id, queue.thread);
-    assert.equal(event.provenance.t3_thread_id.linkage_status, "ambient_hint");
+    assert.equal(event.provenance.t3_thread_id.linkage_status, "verified");
+
+    mapT3Sessions(queue.env.T3CODE_HOME, "another-root", { relationshipToParent: null }, ["other-native", queue.session], queue.driver);
+    mapT3Sessions(queue.env.T3CODE_HOME, queue.thread, { relationshipToParent: null }, ["other-driver-native"], "codex");
+    mapT3Sessions(queue.env.T3CODE_HOME, queue.thread, { relationshipToParent: null }, ["owned-native"], queue.driver, "owner-node");
+    assert.equal(invokeRoot("other-native"), null, "a different native root inherited the enrolled T3 ID");
+    assert.equal(invokeRoot(queue.thread), null, "a T3 ID cannot stand in for an absent native mapping");
+    assert.equal(invokeRoot("other-driver-native"), null);
+    assert.equal(invokeRoot("owned-native"), null, "a provider thread owned by a node cannot establish root ownership");
+    assert.equal(invokeRoot(queue.session), null, "the native ID now resolves to two T3 roots");
+    assert.deepEqual(policyEntries().slice(1).map(({ rule }) => rule), Array(5).fill("manager-queue-reminder-unavailable"));
   });
 
   test("a missing queue projection records an unavailable lookup and keeps the turn grant", (t) => {
@@ -1107,27 +1145,53 @@ Array.prototype.find = function (...args) {
     assert.equal(JSON.parse(fs.readFileSync(path.join(queue.base, "manager-turns", `${queue.session}.json`))).approved, true);
   });
 
-  test("a stalled synchronous queue query times out without delaying hook exit", (t) => {
+  test("the queue reader arms a 275 ms deadline and kills a stalled query", (t) => {
     const queue = managerQueueFixture(t, "codex");
     queue.add("waiting");
     const reached = path.join(directory, "reached-query");
+    const configured = path.join(directory, "configured-deadline");
     const slowSql = path.join(directory, "slow-query.mjs");
     fs.writeFileSync(slowSql, `
+      import childProcess from "node:child_process";
       import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
       import { DatabaseSync } from "node:sqlite";
-      const prepare = DatabaseSync.prototype.prepare;
-      DatabaseSync.prototype.prepare = function (sql) {
-        if (sql.includes("min(run.requested_at)")) {
-          fs.writeFileSync(${JSON.stringify(reached)}, String(process.pid));
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10_000);
-        }
-        return prepare.call(this, sql);
-      };
+      if (process.send) {
+        const prepare = DatabaseSync.prototype.prepare;
+        DatabaseSync.prototype.prepare = function (sql) {
+          if (sql.includes("min(run.requested_at)")) {
+            fs.writeFileSync(${JSON.stringify(reached)}, String(Date.now()));
+            process.send("stalled-query");
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10_000);
+          }
+          return prepare.call(this, sql);
+        };
+      } else {
+        // Keep the requested deadline exact and start the real timer at the stall,
+        // so a cold Node or SQLite startup cannot consume this test's work budget.
+        Object.defineProperty(performance, "now", { value: () => 0 });
+        const { fork } = childProcess;
+        const { setTimeout, clearTimeout } = globalThis;
+        let reader;
+        childProcess.fork = (...args) => (reader = fork(...args));
+        syncBuiltinESMExports();
+        globalThis.setTimeout = (callback, delay, ...args) => {
+          if (!reader) return setTimeout(callback, delay, ...args);
+          fs.writeFileSync(${JSON.stringify(configured)}, String(delay));
+          const timer = {};
+          reader.once("message", (message) => {
+            if (message === "stalled-query") timer.handle = setTimeout(callback, delay, ...args);
+          });
+          reader = undefined;
+          return timer;
+        };
+        globalThis.clearTimeout = (timer) => clearTimeout(timer?.handle ?? timer);
+      }
     `);
-    const started = performance.now();
     assert.equal(queue.submit({}, { NODE_OPTIONS: `--disable-warning=ExperimentalWarning --import=${pathToFileURL(slowSql).href}` }), null);
-    assert.ok(fs.existsSync(reached), "fixture reached the slow SQLite path");
-    assert.ok(performance.now() - started < 3_000, "hook exit is bounded while SQLite is stalled");
+    assert.equal(fs.readFileSync(configured, "utf8"), "275");
+    const stalledAt = Number(fs.readFileSync(reached, "utf8"));
+    assert.ok(Date.now() - stalledAt < 3_000, "hook exit is bounded from the start of the SQLite stall");
     assert.deepEqual(policyEntries().map((event) => event.rule), ["manager-queue-reminder-unavailable"]);
   });
 
