@@ -21,7 +21,7 @@ Agent Workbench covers user and machine instructions and Manager/Worker scope, d
 - `awb ops thermal` requires Linux hardware sensor interfaces in sysfs (such as `/sys/class/hwmon`), `flock`, and `setsid`. The optional logger uses user systemd. `awb ops run-once` requires a Linux systemd user manager with an enforced cgroup v2 CPU quota. On other platforms, run the underlying work in CI or on an authorized Linux host.
 - `awb prune` can clean up eligible branches without worktrees on any OS. Automatic worktree removal requires Linux `/proc` to check whether a process is using the directory. When the check is unavailable, Workbench skips worktrees. Check that a worktree is unused before removing it with `git worktree remove`.
 - `codex exec -s read-only` uses Linux kernel isolation (including Landlock) for read-only filesystem access and no network. Codex uses Seatbelt on macOS and its native Windows sandbox on Windows. Run Codex on Linux or in WSL when you need the Linux kernel guarantees.
-- On Windows, Claude Code hooks launch Node directly using exec form. Codex runs the same policy through Windows PowerShell, whether its hook runner is PowerShell or `cmd.exe`. For unapproved Managers and read-only Workers, the hook allows a limited set of literal reads and blocks unrecognized or compound shell commands. Use native read tools for other read operations.
+- On Windows, Claude Code hooks launch Node directly using exec form. Codex runs the same policy through Windows PowerShell, whether its hook runner is PowerShell or `cmd.exe`. For read-only Workers, the hook allows a limited set of literal reads. Routine Manager commands follow native permissions. Use native read tools for other read operations.
 
 ## Profiles and Worker ladder
 
@@ -178,13 +178,7 @@ routing:
 
 Copy each sender's canonical environment and thread pair from the reviewed roster. The Coordinator sender should match the registered Coordinator and `policy.inbox_intake.coordinator` exactly. AWB does not read the roster itself. The list allows up to 32 distinct pairs with IDs up to 256 characters. Omit the Chief routing entries to keep the existing inbox behavior. Omit `routing.failover` or set `audit: false` to disable the exception.
 
-For the exact Chief PM recipient, the hook uses the native top-level caller and applies the rule across send modes in supported direct and deferred `t3_thread_send` calls. An enrolled Manager outside the allowlist can use the audited exception only with an explicit first-line `AWB Chief failover: <reason>` marker, an escalation footer kind, and the normal inbox checks. The formatter produces the marker with `--to chief --failover --reason <text>`. Authority still comes from the native caller and installed policy. AWB does not check Coordinator health or trigger failover automatically.
-
-Each accepted exception appends one categorical `exception-used` row with rule `chief-routing-failover` to the local policy event stream before dispatch. The reason stays in the delivered body, and AWB still stamps the final WB_MSG footer. The Coordinator can count distinct delivered messages with the marker from verified non-allowlisted lanes using the delivered message ID. The local event count measures exception uses accepted by the hook, including dispatches that fail later. Direct and deferred forms run through the same pre-dispatch check.
-
-The rule runs only on the provider-hook send paths above. Human UI messages, established native CLI alert jobs, attachment sends, edits to queued messages, and clients without installed and trusted provider hooks fall outside its coverage.
-
-When Chief routing is configured, the hook checks it before applying the inbox result rule. Only allowlisted senders can deliver results directly to the Chief PM. Other Managers can deliver eligible inbox results to the Coordinator.
+For the configured recipient, direct delivery outside the preferred sender list produces a local default event. Use the formatter's `--to chief --failover --reason <text>` to preserve a failover receipt. The reason stays in the delivered message. Native sender identity and protected-action checks supply authority.
 
 | Flag | Contract |
 | --- | --- |

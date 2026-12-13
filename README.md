@@ -25,7 +25,7 @@ CLI skills and policy hooks for Claude Code and Codex.
 
 The session you talk to is the **Manager**. It plans the task, gives a **Worker** a specific job, then checks the diff and any test results before reporting back. Workers are subagents built into Claude Code or Codex. Small tasks can start on a faster, cheaper model. The most capable Worker tier needs your approval each time.
 
-A **policy hook** is a script that checks an agent’s actions, such as file edits, shell commands, and Worker launches. If a Claude Code Manager tries to edit a source file without approval, the hook blocks the edit and tells it to delegate to a Worker in one of the first two model tiers (L1 or L2). For a small bug fix, the Manager can ask a Haiku Worker to make the change on a task branch, then review the result.
+A **policy hook** checks actions such as file edits, shell commands, and Worker launches. It can block a protected action such as an unauthorized push to `main`. Routine work uses the client's native permissions. The hook records warnings and deviations from defaults alongside protected denials.
 
 [Read how we run 12 AI managers with this setup.](https://www.marvinzhang.dev/blog/from-five-ai-managers-to-twelve)
 

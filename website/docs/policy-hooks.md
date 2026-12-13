@@ -33,6 +33,14 @@ The hook appends JSON Lines to `$AGENT_WORKBENCH_STATE_HOME/agent-workbench/deni
 
 Records may also carry existing tool, role, model, call ID, version, or counter metadata. They exclude prompts, command text, tool arguments, message bodies, and reasons. Logging is best-effort. Hard records retain their existing shape and count as denials in `awb status`. Advisory records carry the legacy `decision: "would-deny"` marker so existing readers skip them. Older records can lack the new fields. Use `group` and `outcome` to read new records and tolerate legacy record types.
 
+| Group | Built-in rule IDs |
+| --- | --- |
+| Hard | `protected-branch-push`, `protected-branch-reset`, `force-push`, `protected-config-write`, `github-jq-secret`, `reviewer-isolation`, `l3-approval`, `worker-config`, `worker-sandbox`, `share-safety`, `manager-turn-grant`, `read-only-worker`, `worker-secret`, `worker-environment-link`, `one-shot-job`, `one-shot-state`, `host-job-admission`, `exception-state`, `worker-send-mode`, `antigravity-ask-question`, `ostrom-connect`, `browser-profile`, `browser-grant`, `browser-evaluate`, `browser-tab`, `browser-url`, `browser-profile-switch`, `browser-state` |
+| Monitored | `github-polling`, `worker-config-unavailable`, `thread-launch-authority`, `schedule-authority`, `manager-work-limit`, `inherited-model`, `worker-persistent-automation`, `unknown-automation`, `policy-error`, `node-runtime` |
+| Default | `protected-branch`, `github-api-shape`, `delegation-model`, `delegation-tier`, `delegation-isolation`, `worker-effort`, `thread-launch`, `schedule`, `browser-manager`, `manager-edit`, `manager-shell-write`, `manager-share-path`, `model-override`, `native-subagent`, `pr-watch-target`, `pr-watch-status`, `worker-automation`, `chief-inbox`, `chief-routing`, `chief-routing-failover`, `wb-msg-footer`, `ostrom-checkpoint`, `thread-observation` |
+
+When a configured direct inbox failover is recorded, its default event keeps the legacy `decision: "exception-used"` marker. Repository dry-run records can use repository-defined rule IDs.
+
 ## Harness and platform coverage {#coverage}
 
 - **Claude Code** registers a broad PreToolUse hook, turn setup, a footer reminder at Stop, and selected post-tool checks.

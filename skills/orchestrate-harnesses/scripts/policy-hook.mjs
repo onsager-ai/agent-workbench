@@ -429,7 +429,7 @@ function validDeferredSend(input, enrolled) {
     (enrolled || clientRequestId == null || (nonblank(clientRequestId) && clientRequestId.trim().length <= 256 && clientRequestId.isWellFormed()));
 }
 
-function readInboxConfig(workers) {
+function readBaseConfig(workers) {
   if (!workers) return {};
   try { return JSON.parse(fs.readFileSync(workers, "utf8")).base ?? {}; } catch { return {}; }
 }
@@ -1081,6 +1081,7 @@ function checkDelegation(workers, event, input, { stampRole, codex, agy, assigne
   const readOnly = tier?.access === "read-only";
   const isolation = tier?.isolation ?? (readOnly ? ["shared"] : ["shared", "worktree"]);
   const requestedIsolation = input.isolation ?? "shared";
+  if (tier && !readOnly && !isolation.includes(requestedIsolation)) observe(RULE.delegationIsolation, "default");
   const protectedCall = assignedReadOnly || ["full-access", "auto-accept-edits", "auto"].includes(input.runtimeMode);
   const [decision, reason, rule] = workerDispatch(workers, event, {
     model: target.model, providerTier: tier?.provider ? name : undefined, brief: input.task, protectedCall,
@@ -1091,7 +1092,6 @@ function checkDelegation(workers, event, input, { stampRole, codex, agy, assigne
     return { decision: "deny", reason: "This delegation cannot verify the assigned read-only scope.",
       rule: assignedReadOnly ? RULE.readOnlyWorker : RULE.reviewerIsolation };
   }
-  if (tier && !isolation.includes(requestedIsolation)) observe(RULE.delegationIsolation, "default");
   const update = {};
   if (provider === "codex" || target.driverKind === "codex" ||
       (codex && provider === undefined && target.model === tier?.model)) {
@@ -1207,7 +1207,7 @@ function withoutTimeout(words) {
   return TIMEOUT_DURATION.test(words[index] ?? "") ? words.slice(index + 1) : words;
 }
 
-function codexFlags(args, legacy) {
+function codexFlags(args) {
   let model;
   let cwd;
   let sandbox;
@@ -1236,7 +1236,7 @@ function codexFlags(args, legacy) {
         continue;
       }
       const value = equals === -1 ? args[++index] : arg.slice(equals + 1);
-      if (!value && !legacy) uncertain = true;
+      if (!value) uncertain = true;
       if (flag === "-s" || flag === "--sandbox") {
         unsafeSandbox ||= !CODEX_SANDBOXES.has(value);
         sandboxConflict ||= sandbox !== undefined && sandbox !== value;
@@ -1262,7 +1262,7 @@ function codexFlags(args, legacy) {
     clean, disabled, uncertain, info, rest: args.slice(index) };
 }
 
-function readCodexExec(tokens, legacy) {
+function readCodexExec(tokens) {
   const words = tokens.map(({ token }) => token);
   const cdPrefix = words[0] === "cd" && tokens[2]?.operator;
   const offset = cdPrefix ? 3 : 0;
@@ -1273,12 +1273,12 @@ function readCodexExec(tokens, legacy) {
         args.some(isExec)) return { uncertain: true };
     return undefined;
   }
-  const root = codexFlags(args, legacy);
+  const root = codexFlags(args);
   if (!isExec(root.rest[0])) {
     return (root.uncertain || root.unsafeSandbox) && args.some(isExec)
       ? { uncertain: true, unsafeSandbox: root.unsafeSandbox } : undefined;
   }
-  const child = codexFlags(root.rest.slice(1), legacy);
+  const child = codexFlags(root.rest.slice(1));
   const prompt = child.rest[0] === "--" ? child.rest.slice(1) : child.rest;
   const literal = cdPrefix ? words.slice(3) : words;
   const timeout = ["timeout", "/usr/bin/timeout"].includes(literal[0]) && TIMEOUT_DURATION.test(literal[1] ?? "");
@@ -1302,9 +1302,9 @@ function isCodexProgram(word) {
   return executableName(word) === "codex";
 }
 
-function readCodexExecCommand(command, legacy, nativeWindows) {
+function readCodexExecCommand(command, nativeWindows) {
   if (!command.toLowerCase().includes("codex")) return undefined;
-  let source = (legacy ? command.trimStart() : command.replace(/^[ \t\r\n]+/, "")).replace(/(?:\r?\n)+$/, "");
+  let source = command.replace(/^[ \t\r\n]+/, "").replace(/(?:\r?\n)+$/, "");
   if (nativeWindows) source = source.replace(/^&[ \t]*/, "");
   const [header, ...body] = source.split(/\r?\n/);
   let call;
@@ -1312,13 +1312,12 @@ function readCodexExecCommand(command, legacy, nativeWindows) {
     const tokens = shlex(header, true, true, true, nativeWindows);
     const redirect = tokens.findIndex(({ operator, token }) => operator && token === "<<");
     if (redirect !== -1) {
-      call = readCodexExec(tokens.slice(0, redirect), legacy);
+      call = readCodexExec(tokens.slice(0, redirect));
       if (!call) return undefined;
       const delimiterToken = tokens[redirect + 1];
       const delimiter = delimiterToken?.token;
       if (tokens.length !== redirect + 2 || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(delimiter ?? "") ||
           body.indexOf(delimiter) !== body.length - 1 || body.length === 0) return { ...call, uncertain: true };
-      if (legacy) return call;
       if (!delimiterToken.quoted && !delimiterToken.escaped && body.some((line) => /[$`]/.test(line))) {
         return { ...call, uncertain: true };
       }
@@ -1333,7 +1332,7 @@ function readCodexExecCommand(command, legacy, nativeWindows) {
     // A positional brief can span lines. The standalone lexer below handles it.
   }
   try {
-    call = readCodexExec(shlex(source, true, true, true, nativeWindows), legacy);
+    call = readCodexExec(shlex(source, true, true, true, nativeWindows));
     if (call?.clean) call.clean = CODEX_LITERAL_SHELL.test(source) && call.brief !== "-" && !CODEX_EXEC_SUBCOMMANDS.has(call.brief);
     return call;
   } catch {
@@ -1343,7 +1342,7 @@ function readCodexExecCommand(command, legacy, nativeWindows) {
   }
 }
 
-function codexExecDispatch(call, workers, event, legacy, observe) {
+function codexExecDispatch(call, workers, event, observe) {
   if (!call || call.info) return [];
   if (call.unsafeSandbox) return ["deny", "Codex exec sandbox policy denies unsafe sandbox or approval flags. " +
     "Use --sandbox read-only or workspace-write.", RULE.workerSandbox];
@@ -1354,7 +1353,7 @@ function codexExecDispatch(call, workers, event, legacy, observe) {
     cwd = path.resolve(cwd, directory);
   }
   return workerDispatch(workers, { ...event, cwd }, {
-    model: call.model, brief: call.brief, codexExec: legacy ? undefined : call,
+    model: call.model, brief: call.brief, codexExec: call,
   }, observe);
 }
 
@@ -1487,7 +1486,7 @@ function isProfileId(value) {
 }
 
 function browserToolName(tool) {
-  return typeof tool === "string" ? BROWSER_TOOL.exec(tool.toLowerCase().replaceAll("-", "_"))?.[1].replace(/^t3_/, "") : undefined;
+  return typeof tool === "string" ? BROWSER_TOOL.exec(tool.toLowerCase().replaceAll("-", "_"))?.[1] : undefined;
 }
 
 function browserGrants(prompt) {
@@ -1805,21 +1804,8 @@ function resetManagerTurn(previous, prompt, turn, worker = previous.worker || /^
   };
 }
 
-function invalidateManagerGrant(file) {
-  if (!file) return;
-  try {
-    fs.writeFileSync(`${file}.grant-invalid`, "", { mode: 0o600, flag: "wx" });
-  } catch {
-    // A protected call also verifies the native turn, independently of this marker.
-  }
-}
-
-function grantInvalidated(file) {
-  return file && Boolean(fs.lstatSync(`${file}.grant-invalid`, { throwIfNoEntry: false }));
-}
-
 function claudeGrantMatchesTranscript(event, state) {
-  if (typeof event.transcript_path !== "string") return true;
+  if (typeof event.transcript_path !== "string") return false;
   try {
     const descriptor = fs.openSync(event.transcript_path, "r");
     let tail;
@@ -2213,24 +2199,34 @@ function sharePathOutcome({ operation, source, destination }, cwd, workers, obse
   }
   const home = os.homedir();
   const paths = protectedPolicyPaths(workers, home, cwd);
-  const root = path.join(home, ".local", "share", "agent-workbench", "share");
+  const root = path.join(fs.realpathSync.native(home), ".local", "share", "agent-workbench", "share");
   if (operation === "put") {
     const filename = registeredPath(source, cwd);
     const stat = fs.statSync(filename, { throwIfNoEntry: false });
     if (paths.secret(filename, cwd, stat)) {
       return ["Share uploads cannot include credential files.", RULE.shareSafety];
     }
-    if (!containsPath(root, filename)) observe(RULE.managerSharePath, "default", SHARE_STAGING_REASON);
+    if (!containsPath(root, resolvePath(filename))) observe(RULE.managerSharePath, "default", SHARE_STAGING_REASON);
     return [];
   }
-  if (!destination) return [];
+  const defaultGet = destination === undefined;
+  if (defaultGet) {
+    const id = source.split("?", 1)[0].split("/").at(-1);
+    if (!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id)) {
+      observe(RULE.managerSharePath, "default");
+      return [];
+    }
+    destination = path.join(shareDownloadRoot(home, true), id);
+  }
   if (paths.exceptions(destination, cwd)) return [EXCEPTION_WRITE_REASON, RULE.exceptionState];
-  if (paths.jobs(destination, cwd)) return ["Share downloads cannot change the installed job policy or claims.", RULE.oneShotState];
+  if (paths.jobs(destination, cwd)) return ["Share downloads cannot change the installed one-shot job policy or claims.", RULE.oneShotState];
   if (paths.config(destination, cwd)) return ["Share downloads cannot change trusted configuration.", RULE.protectedConfig];
   if (fs.lstatSync(registeredPath(destination, cwd), { throwIfNoEntry: false })) {
     return ["Share downloads cannot overwrite an existing path.", RULE.shareSafety];
   }
-  if (!containsPath(root, registeredPath(destination, cwd))) observe(RULE.managerSharePath, "default", SHARE_STAGING_REASON);
+  if (!defaultGet && !containsPath(root, resolvePath(registeredPath(destination, cwd)))) {
+    observe(RULE.managerSharePath, "default", SHARE_STAGING_REASON);
+  }
   return [];
 }
 
@@ -2436,7 +2432,7 @@ function classifyBash(command, event, nativeWindows, observe) {
       return ["GitHub API filters cannot read the shell environment or local jq inputs.", RULE.githubJqSecret];
     }
   } catch {
-    observe(RULE.policyError, "monitored");
+    observe(RULE.policyError, "monitored", "Could not evaluate part of the AWB policy.");
   }
   return [];
 }
@@ -2579,7 +2575,7 @@ async function main() {
       }
       event = {
         hook_event_name: "PreToolUse", tool_name: tool, tool_input: args,
-        session_id: thread, cwd: event.cwd, lastUserInput: event.lastUserInput,
+        session_id: thread, cwd: event.cwd, lastUserInput: event.lastUserInput, model: logModel,
       };
     }
     const stateFile = agy ? agyStateFile : managerStatePath(event);
@@ -2619,10 +2615,9 @@ async function main() {
             ? previous
             : resetManagerTurn(previous, typeof event.prompt === "string" ? event.prompt : "",
               codexManager ? nativeTurn : crypto.randomUUID()));
-          if (stateFile) fs.rmSync(`${stateFile}.grant-invalid`, { force: true });
         } catch {
           observe(RULE.policyError, "monitored");
-          invalidateManagerGrant(stateFile);
+          // Protected browser calls verify the current native turn before using a grant.
         }
       }
       if (host === "claude" && event.agent_id == null) {
@@ -2780,10 +2775,7 @@ async function main() {
         "from an eligible T3 Worker for an unexpired job registered to this host and parent thread.", RULE.oneShotJob);
       return;
     }
-    // Read-only Antigravity Workers retain the shipped shell and dispatch policy.
-    const legacyCodex = agy && !agyManager && shellTool && shellCommand.includes("codex") &&
-      await readOnlyWorker(workers, event, agy, agyManager, agyThread);
-    const codexCall = shellTool ? readCodexExecCommand(shellCommand, legacyCodex, nativeWindowsShell) : undefined;
+    const codexCall = shellTool ? readCodexExecCommand(shellCommand, nativeWindowsShell) : undefined;
     const shellEvent = { ...event, cwd: callCwd };
     const cleanCodexReview = codexCall?.clean && !codexCall.unsafeSandbox && !codexCall.uncertain &&
       codexCall.sandbox === "read-only" && codexCall.brief?.trim();
@@ -2844,8 +2836,8 @@ async function main() {
           emitPreToolUse("deny", reason, rule);
           return;
         }
-        const call = value === shellCommand ? codexCall : readCodexExecCommand(value, legacyCodex, nativeWindowsShell);
-        [decision, reason, rule] = codexExecDispatch(call, workers, shellEvent, legacyCodex, observe);
+        const call = value === shellCommand ? codexCall : readCodexExecCommand(value, nativeWindowsShell);
+        [decision, reason, rule] = codexExecDispatch(call, workers, shellEvent, observe);
         if (decision) {
           emitPreToolUse(decision, reason, rule);
           return;
@@ -2869,7 +2861,8 @@ async function main() {
       return;
     }
     const isDelegateTask = /^mcp__t3_code(?:_direct)?__delegate_task$/.test(normalizedTool);
-    const previewTool = browserToolName(tool);
+    const rawPreviewTool = browserToolName(tool);
+    const previewTool = rawPreviewTool?.replace(/^t3_/, "");
     const browserWorker = () => workerContext || !mainLoop || !managerState.turn || !codexTurnMatches();
     if (previewTool === "preview_status") {
       auditBrowserCall(stateFile, event, isDict(args) ? args : {}, managerState.botProfile, "status", null, browserWorker());
@@ -2892,7 +2885,7 @@ async function main() {
       const input = inputObject(args);
       const pauseOnly = input.enabled === false && !Object.hasOwn(input, "prompt") && !Object.hasOwn(input, "schedule");
       if (!pauseOnly) {
-        const currentThread = codex ? codexThread?.threadId : thread;
+        const currentThread = codex ? codexThread?.threadId : agy ? agyThread?.threadId : thread;
         if (!registeredScheduleAllowed(workers, event, input, { thread: currentThread, codex })) {
           observe(RULE.schedule, "default");
         }
@@ -2926,10 +2919,11 @@ async function main() {
       if (workerContext) observe(RULE.workerAutomation, "default");
       if (matchesPrWatchStatusRule(args)) observe(PR_WATCH_STATUS_RULE.id, "default", PR_WATCH_STATUS_RULE.reason);
     } else if (isLocalAutomation) {
-      observe(!thread ? RULE.unknownAutomation :
+      const automationThread = codex ? codexThread?.threadId : agy ? agyThread?.threadId : thread;
+      observe(!automationThread ? RULE.unknownAutomation :
         workerContext || localAutomationWorker ? RULE.workerPersistentAutomation : RULE.scheduleAuthority, "monitored");
       if (shellTool && startsUnregisteredHostJob(shellCommand, nativeWindowsShell) &&
-          workerProfile(workers, event)?.policy.one_shot_jobs?.some(({ host }) => host === os.hostname().split(".")[0])) {
+          readBaseConfig(workers).policy?.one_shot_jobs?.some(({ host }) => host === os.hostname().split(".")[0])) {
         [decision, reason, rule] = ["deny", "Use the registered one-shot runner so this host can apply resource limits.", RULE.hostJobAdmission];
       }
     }
@@ -2973,7 +2967,7 @@ async function main() {
       const input = inputObject(args);
       const privateBrowser = managerState.botProfile || (previewTool === "preview_open" && isProfileId(input.profileId));
       if (!decision) {
-        if (managerState.invalidBrowser || grantInvalidated(stateFile)) {
+        if (managerState.invalidBrowser) {
           [reason, rule] = ["Could not verify the browser session assignment.", RULE.managerTurnGrant];
         } else if (privateBrowser) {
           protectedEvaluation = RULE.managerTurnGrant;
@@ -3002,7 +2996,7 @@ async function main() {
             } else {
               [reason, rule] = ["Could not verify the public browser session identity.", "browser-state"];
             }
-          } else if (Object.hasOwn(input, "target")) {
+          } else if (Object.hasOwn(input, "target") || Object.hasOwn(input, "tabId")) {
             [reason, rule] = ["Do not retarget an isolated public browser session.", "browser-tab"];
           }
         }
@@ -3010,7 +3004,7 @@ async function main() {
       }
       const profile = previewTool === "preview_open" && !decision && isProfileId(input.profileId)
         ? input.profileId : managerState.botProfile;
-      auditBrowserCall(stateFile, event, input, profile, previewTool.replace(/^preview_/, ""), decision, browserWorker());
+      auditBrowserCall(stateFile, event, input, profile, rawPreviewTool.replace(/^preview_/, ""), decision, browserWorker());
     }
     if (mainLoop && !workerContext && !workApproved()) {
       if ((isPatch && !isMemoryPatch(inputObject(args).command, callCwd)) ||
@@ -3038,7 +3032,7 @@ async function main() {
       if (!caller && (workerContext || !mainLoop)) caller = await t3Thread(thread);
       const sendingWorker = !mainLoop || workerContext || caller?.relationship === "subagent";
       const target = typeof input.threadId === "string" ? input.threadId.trim() : "";
-      const { policy = {}, routing } = readInboxConfig(workers);
+      const { policy = {}, routing } = readBaseConfig(workers);
       const { chief_pm: chief } = policy;
       const environment = explicitSendEnvironment(input) || identity?.[0];
       const toChief = targetsInbox(chief, target, environment);
@@ -3169,7 +3163,7 @@ async function main() {
     if (!(error instanceof SyntaxError) || event) {
       observe(RULE.policyError, "monitored", "Could not evaluate part of the AWB policy.");
       if (protectedEvaluation) emitPreToolUse("deny", "Could not verify this protected action.", protectedEvaluation);
-      else emitPreToolUse("allow");
+        else emitPreToolUse("allow");
     }
   } finally {
     await denialLog;

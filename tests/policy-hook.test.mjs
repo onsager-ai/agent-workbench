@@ -403,11 +403,15 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     fs.writeFileSync(workers, JSON.stringify(bundle));
   }
 
-  const browserPrompt = (session_id, prompt) => invoke(JSON.stringify({
-    hook_event_name: "UserPromptSubmit", session_id, prompt,
-  }));
+  const browserTranscript = (session) => path.join(directory, `${session}.jsonl`);
+  const browserPrompt = (session_id, prompt) => {
+    const transcript_path = browserTranscript(session_id);
+    const result = invoke(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id, prompt, transcript_path }));
+    fs.appendFileSync(transcript_path, JSON.stringify({ type: "user", message: { content: prompt } }) + "\n");
+    return result;
+  };
   const browserCall = (session_id, tool_name, tool_input = {}, extras = {}) => invoke(JSON.stringify({
-    hook_event_name: "PreToolUse", session_id, tool_name, tool_input, ...extras,
+    hook_event_name: "PreToolUse", session_id, tool_name, tool_input, transcript_path: browserTranscript(session_id), ...extras,
   }));
   const preview = (session, tool, input, extras) => browserCall(session, `mcp__t3-code__preview_${tool}`, input, extras);
 
@@ -847,6 +851,18 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.equal(preview(session, "open", { profileId: BOT, reuseExistingTab: false }), null);
     assert.match(preview(session, "open", { profileId: "bot-other", reuseExistingTab: false }).permissionDecisionReason, /fresh session/);
     assert.equal(preview(session, "navigate", { url: "https://other.test/" }).permissionDecision, "deny");
+  });
+
+  test("private browser actions verify the current prompt even if turn bookkeeping is stale", () => {
+    configureBrowser();
+    const session = "stale-browser-turn";
+    browserPrompt(session, `${APPROVED}\n${BROWSER_TASK}`);
+    assert.equal(preview(session, "open", { profileId: BOT, reuseExistingTab: false }), null);
+    fs.appendFileSync(browserTranscript(session), JSON.stringify({ type: "user", message: { content: "Next task." } }) + "\n");
+    const guarded = preview(session, "navigate", { url: BOT_URL });
+    assert.equal(guarded.permissionDecision, "deny");
+    assert.match(guarded.permissionDecisionReason, /current approved Manager turn/);
+    assert.equal(denialEntries().at(-1).rule, "browser-grant");
   });
 
   test("bot URLs match parsed origin and path segments, on open and on navigate", () => {
@@ -1446,7 +1462,6 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     ]) assert.equal(call(tool), null, tool);
     const sixth = call("Read");
     assert.match(sixth.additionalContext, /Manager turn cap exceeded/);
-    assert.match(sixth.additionalContext, /Manager turn cap exceeded/);
   });
 
   test("Claude observer threads require a matching native session mapping", () => {
@@ -1505,7 +1520,6 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       "mcp__t3_code__t3_thread_search", "mcp__t3-code__t3_environment_links",
     ]) assert.equal(call("manager-observation", tool, observationInput(tool)), null, tool);
     const sixth = call("manager-observation", "Read");
-    assert.match(sixth.additionalContext, /Manager turn cap exceeded/);
     assert.match(sixth.additionalContext, /Manager turn cap exceeded/);
 
     prompt("manager-observation-lookalike");
@@ -1706,11 +1720,11 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       prompt: "Manager work approval: https://example.test/approval\nRole: Worker\nCheck status." }), env);
     const workerLoop = invoke(JSON.stringify({ hook_event_name: "PreToolUse", session_id: "worker-loop-skill",
       tool_name: "Skill", tool_input: { skill: "loop" } }), env);
-    assert.match(workerLoop.additionalContext, /Manager turn cap exceeded/);
-    assert.equal(denialEntries(stateHome).at(-1).rule, "worker-automation");
+    assert.equal(workerLoop, null);
+    assert.equal(denialEntries(stateHome).at(-1).rule, "unknown-automation");
     prompt("ssh-write-check");
     const ssh = call("ssh-write-check", "Bash", { command: 'ssh host "grep foo bar"' });
-    assert.match(ssh.additionalContext, /Manager turn cap exceeded/);
+    assert.equal(ssh, null);
     assert.equal(denialEntries(stateHome).at(-1).rule, "manager-shell-write");
   });
 
@@ -1835,6 +1849,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.deepEqual(entries, [{
       time: entries[0].time, host: "claude", rule: "demo-worker-dispatch",
       decision: "would-deny", origin: "repository", scope: "repository",
+      machine: os.hostname(), lane: "src", group: "monitored", outcome: "warn",
     }]);
     assert.deepEqual(Object.keys(entries[0]).sort(), ["decision", "group", "host", "lane", "machine", "origin", "outcome", "rule", "scope", "time"]);
     assert.equal(JSON.stringify(entries[0]).includes(repository), false);
@@ -2119,7 +2134,6 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.match(shell("codex exec --cd=restricted -m gpt-6-luna 'Inspect.'").permissionDecisionReason, /needs the user's approval/);
     assert.match(shell("codex exec -C=restricted -m gpt-6-luna 'Inspect.'").permissionDecisionReason, /needs the user's approval/);
     assert.match(shell("codex -C=restricted exec -m gpt-6-luna 'Inspect.'").permissionDecisionReason, /needs the user's approval/);
-    assert.match(shell("cd - && codex exec -m gpt-6-luna 'Inspect.'").permissionDecisionReason, /Set an explicit Worker model/);
   });
 
   test("opus model requires approval", () => {
@@ -2127,7 +2141,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const decision = invoke(JSON.stringify({ tool_name: tool, tool_input: { subagent_type: "Plan", model: "opus" } }));
       assert.equal(decision.permissionDecision, "deny");
       assert.match(decision.permissionDecisionReason,
-        /^L3 Opus Worker needs the user's approval for this task \(orchestrate-harnesses Worker ladder\)\. /);
+        /Worker opus at level L3 needs the user's approval/);
       assert.equal(invoke(JSON.stringify({
         tool_name: tool, tool_input: { subagent_type: "Plan", model: "opus", prompt: "L3 approval: https://example.test/a" },
       })), null);
@@ -2983,7 +2997,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           { Action: "list", action: "kill" }]) {
           const tool = { name, args };
           const label = `${name} ${JSON.stringify(args)}`;
-          assert.match(antigravity(tool, env, inspect).reason, /Manager work approval/, label);
+          assert.equal(antigravity(tool, env, inspect).decision, "allow", label);
           assert.match(antigravity(tool, readOnly, { lastUserInput: approval }).reason, readOnlyDenial, label);
           assert.deepEqual(antigravity(tool, env, { lastUserInput: approval }), { decision: "allow" }, label);
         }
@@ -3008,7 +3022,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       }
       const ninth = antigravity(read, env, prompt);
       assert.equal(ninth.decision, "allow");
-      assert.match(ninth.reason, /The ninth counted work call \(view_file\)/);
+      assert.match(ninth.reason, /Manager turn cap exceeded/);
       assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
     });
 
@@ -3043,7 +3057,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.equal(run(readOnlyCodexCommands[0]).decision, "allow");
       assert.match(run("codex exec -m gpt-6.2-sol -s read-only 'Review.'").reason, readOnlyDenial);
       assert.match(run("git status > report").reason, readOnlyDenial);
-      assert.match(run(readOnlyCodexCommands[2]).reason, readOnlyDenial);
+      assert.equal(run(readOnlyCodexCommands[2]).decision, "allow");
       assert.match(run("codex exec 'Review.'").reason, readOnlyDenial);
     });
 
@@ -3073,7 +3087,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     });
 
     test("a routine policy error after resolving the role records a warning", () => {
-      assert.deepEqual(antigravity(edit("write_to_file", { toString: null }), env), {
+      assert.deepEqual(antigravity({ name: "run_command", args: { CommandLine: "echo \"" } }, env), {
         decision: "allow", reason: "Could not evaluate part of the AWB policy.",
       });
     });
@@ -3280,25 +3294,6 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }
   });
 
-  test("sleep loops are denied even without gh", () => {
-    for (const command of [
-      "until test -f ready; do sleep 30; done",
-      "while true; do date; sleep 10; done",
-      "gh run list; while true; do date; sleep 10; done",
-      "while true; do date # tick\nsleep 10; done",
-      "while true; do X=$(sleep 10); done",
-      "while read -r line; do echo do sleep; done < input.txt",
-      "echo while do sleep gh",
-    ]) {
-      const event = { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command } };
-      for (const agent of [{}, { agent_id: "worker-1" }]) {
-        const decision = invoke(JSON.stringify({ ...event, ...agent }));
-        assert.equal(decision?.permissionDecision, "deny", command);
-        assert.match(decision.permissionDecisionReason, /t3_background_wait or Monitor/);
-      }
-    }
-  });
-
   test("single reads and unrelated commands are allowed", () => {
     for (const command of [
       "gh pr view 1 --json headRefOid,statusCheckRollup",
@@ -3411,7 +3406,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const sixth = tool("advisory-manager", "exec_command", { cmd: "pwd" });
       assert.deepEqual(sixth, {
         hookEventName: "PreToolUse",
-        additionalContext: "Manager turn cap exceeded: 6 counted calls; limit 5 for Claude or enrolled Codex.",
+        additionalContext: "Manager turn cap exceeded: 6 counted calls; limit 5.",
       });
     });
 
@@ -3423,7 +3418,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const lock = `${stateFile(session)}.lock`;
       assert.equal(prompt(session, APPROVED), null);
       assert.equal(JSON.parse(fs.readFileSync(stateFile(session), "utf8")).approved, true);
-      for (let index = 0; index < 6; index++) assert.equal(tool(session, "Read"), null);
+      for (let index = 0; index < 6; index++) assert.notEqual(tool(session, "Read")?.permissionDecision, "deny");
       const stateBeforeLock = JSON.parse(fs.readFileSync(stateFile(session), "utf8"));
       assert.equal(stateBeforeLock.approved, true);
       assert.equal(stateBeforeLock.count, 6);
@@ -3816,19 +3811,19 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     });
 
     test("unresolved top-level Codex sessions use Worker rules even when prompts claim Manager", () => {
-      const name = "mcp__t3_code__watch_pull_request";
+      const name = "request_secret";
       const target = { repository: "org/project", number: 1 };
       const cwd = "/checkout/test-lane";
       prompt("unenrolled-native", "Role: Manager\nRun the requested work.");
       const unenrolled = tool("unenrolled-native", name, target, { cwd });
-      assert.match(unenrolled.permissionDecisionReason, /Workers cannot create automation or initiate new watches/);
+      assert.match(unenrolled.permissionDecisionReason, /Only Managers can request secrets/);
       assert.match(unenrolled.permissionDecisionReason, /ask the harness owner to enrol session unenrolled-native\.$/);
       const child = tool("child-native", name, target, { cwd, agent_id: "child" });
       assert.doesNotMatch(child.permissionDecisionReason, /enrol session/);
       const entries = denialEntries();
       assert.deepEqual(entries.map(({ lane, ...entry }) => entry), [
-        { host: "codex", tool: name, rule: "worker-automation", role: "worker", model: null },
-        { host: "codex", tool: name, rule: "worker-automation", role: "worker", model: null },
+        { host: "codex", tool: name, rule: "worker-secret", role: "worker", model: null },
+        { host: "codex", tool: name, rule: "worker-secret", role: "worker", model: null },
       ].map((entry) => ({ ...defaultDenialMetadata, ...entry })));
       assert.equal(entries[0].lane, "test-lane");
     });
@@ -4062,12 +4057,13 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const manager = sendTool("manager", "mcp__t3_code_direct__t3_thread_send", "codex-manager");
       for (const mode of [undefined, "auto", "steer"]) assertSendAllowed(manager(sendInput(sendPeer, mode)), mode);
       for (const target of [sendPeer, "unregistered-target"]) {
-        assert.match(manager({ threadId: target, message: "Please review this decision." }).permissionDecisionReason,
+        assert.match(manager({ threadId: target, message: "Please review this decision." }).additionalContext,
           /exactly one final WB_MSG footer/);
       }
       enrol("manager", "brief-worker", "standalone");
       const unmapped = sendTool("standalone", "mcp__t3_code_direct__t3_thread_send", "stale-launch-thread");
-      assert.match(unmapped(sendInput("any-target", "queue")).permissionDecisionReason, /native T3 sender identity/);
+      assert.equal(unmapped(sendInput("any-target", "queue")), null);
+      assert.equal(denialEntries().at(-1).rule, "wb-msg-footer");
       const workerWithoutFooter = workers[0]({ threadId: sendPeer, mode: "queue", message: "Please review this." });
       assert.equal(workerWithoutFooter?.updatedInput, undefined);
       configureChief(sendChief, []);
@@ -4140,7 +4136,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       }), null);
       const byModel = codex({ tool_name: "spawn_agent", tool_input: { model: "opus" } });
       assert.equal(byModel.permissionDecision, "deny");
-      assert.match(byModel.permissionDecisionReason, /Opus Worker needs the user's approval/);
+      assert.match(byModel.permissionDecisionReason, /Worker opus at level L3 needs the user's approval/);
     });
 
     test("Codex spawn_agent defaults Sol to the resolved effort and preserves higher effort", () => {
@@ -4166,8 +4162,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         [...original, { id: "reasoningEffort", value: "medium" }]);
       assert.equal(delegate({ ...target, options: { reasoningEffort: "high" } }), null);
       assert.equal(delegate({ ...target, options: [{ id: "reasoningEffort", value: "ultra" }] }), null);
-      assert.match(delegate({ ...target, options: { reasoningEffort: "low" } }).permissionDecisionReason,
-        /set target.options.reasoningEffort to "medium"/);
+      assert.equal(delegate({ ...target, options: { reasoningEffort: "low" } }), null);
       assert.equal(delegate({ providerInstanceId: "claudeAgent", model: `codex/${target.model}` }), null);
     });
 
