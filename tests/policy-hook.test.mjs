@@ -2231,11 +2231,10 @@ Array.prototype.find = function (...args) {
       assert.equal(output.permissionDecision, undefined);
       assert.equal(output.updatedInput.task, "Role: Worker\nReview the change.");
     };
-    const log = path.join(stateHome, "agent-workbench", "denials");
     assertAllowed(undefined);
-    assert.equal(fs.existsSync(log), false);
+    assert.deepEqual(policyEntries(stateHome).map(({ event_kind }) => event_kind), ["invocation"]);
     assertAllowed(directory);
-    assert.equal(fs.existsSync(log), false);
+    assert.deepEqual(policyEntries(stateHome).map(({ event_kind }) => event_kind), ["invocation", "invocation"]);
 
     for (const source of ["version: 1\nrules: not-a-sequence\n",
       "version: 1\nrules: [{id: unknown-rule, decide: deny}]\n"]) {
@@ -2251,8 +2250,7 @@ Array.prototype.find = function (...args) {
     fs.symlinkSync(renamed, path.dirname(modern), "junction");
     assertAllowed(repository);
 
-    const audit = fs.readdirSync(log).flatMap((name) =>
-      fs.readFileSync(path.join(log, name), "utf8").trim().split("\n").map((line) => JSON.parse(line)));
+    const audit = policyEntries(stateHome);
     assert.deepEqual(audit.filter(({ event_kind }) => event_kind === "rule").map((entry) => [entry.decision, entry.warning, entry.file]), [
       ["repository-warning", "invalid", ".awb.yml"], ["repository-warning", "invalid", ".awb.yml"],
       ["repository-warning", "invalid", "config.yml"], ["repository-warning", "invalid", "config.yml"],
