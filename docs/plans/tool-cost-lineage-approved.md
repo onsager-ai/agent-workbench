@@ -4,6 +4,8 @@ Decision 3929 approved tracking an additional objective alongside existing AWB g
 
 AWB owns harness IDs and the baseline. Semon owns verified joins. Ostrom owns work and goal IDs and the decision receipt.
 
+Under decision 3929, AWB and Semon agree on a stable, documented v0.3.4 format for metadata that AWB emits for every hook and rule event. It includes the harness and session, tool and namespace, lane, policy revision, and T3 environment, thread, and run IDs where known. The native tool call ID and the hook invocation ID are separate fields. The format explicitly marks missing identifiers and excludes content.
+
 ## Release and measurement schedule
 
 All times are UTC. Dates are in 2026 unless specified.
@@ -11,13 +13,13 @@ All times are UTC. Dates are in 2026 unless specified.
 | Time | Requirement |
 | --- | --- |
 | December 19, 12:00 | Freeze the v0.3.4 artifact and matcher manifest by release SHA and per-harness digest. |
-| December 20, 12:00 | Verify the contract on the frozen artifact and complete the joint synthetic case. |
+| December 20, 12:00 | Fleet completes an isolated upgrade to the frozen release SHA, verifies it, rolls back, and upgrades again to the same SHA. Verify the contract on the frozen artifact and complete the joint synthetic case. |
 | December 20, 18:00 | AWB completes the seven-day baseline before activation, using Semon and native metadata under the frozen scope. The baseline covers December 13, 12:00 through December 20, 12:00 and is currently unmeasured. |
-| December 20, 23:00 | Target rollout to all three hosts. |
+| December 20, 23:00 | Fleet has the frozen v0.3.4 release active on all three hosts. |
 | December 21, 00:00 to December 28, 00:00 | Measure the fixed cohort, inclusive at the start and exclusive at the end. A rollout delay leaves this window fixed. |
 | January 19, 2027, 23:00 | Complete independent joint reproduction and record the decision. |
 
-Rehearse in isolation before rollout. Obtain Chief of Staff approval before releasing and separate Chief of Staff approval before rolling out.
+Keep the rehearsal isolated from the baseline and complete both before activation. Obtain Chief of Staff approval before releasing and separate Chief of Staff approval before rolling out.
 
 ## Key results
 
