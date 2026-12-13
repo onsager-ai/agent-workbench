@@ -116,7 +116,7 @@ const WB_MSG_KINDS = new Map([
 ]);
 const WB_MSG_ID = /^[A-Za-z0-9_:-]{1,8}:[1-9]\d{0,15}$/;
 const DEFERRED_T3_CALL = /^mcp__t3[-_]code(?:_direct)?__tool_call$/;
-// Deferred names come from tool input. Only record routes AWB recognizes by name.
+// Deferred names come from tool input. Only allowlisted routes may supply names or browser fields to audit logs.
 // Browser enforcement still covers the preview namespace, including future tools.
 const AUDITED_T3_ROUTES = new Set([
   "delegate_task", "t3_thread_list", "t3_thread_read", "t3_thread_send", "t3_thread_launch", "t3_thread_configure",
@@ -417,6 +417,7 @@ function explicitSendEnvironment(input) {
 }
 
 function deferredCall(tool, args, agy) {
+  // A returned descriptor identifies the T3 wrapper even when no route name is usable.
   const name = (call) => typeof call?.name === "string" ? call.name.trim() : undefined;
   if (agy && tool === "call_mcp_tool" && args.ServerName === "t3-code") {
     const target = typeof args.ToolName === "string" ? args.ToolName.trim() : undefined;
@@ -3413,10 +3414,10 @@ async function main() {
     const outerTool = event.tool_name;
     const outerArgs = "tool_input" in event ? event.tool_input : {};
     const deferred = deferredCall(outerTool, inputObject(outerArgs), agy);
+    audit.context.t3Wrapper = Boolean(deferred);
     const routed = typeof deferred?.name === "string" && /^[a-z][a-z0-9_]+$/.test(deferred.name)
       ? deferred : undefined;
     const auditedRoute = AUDITED_T3_ROUTES.has(routed?.name);
-    audit.context.routed = auditedRoute;
     const tool = routed ? `mcp__t3_code__${routed.name}` : outerTool;
     const args = routed ? routed.input : outerArgs;
     const emitRoutedUpdate = (input, overwrite) => {

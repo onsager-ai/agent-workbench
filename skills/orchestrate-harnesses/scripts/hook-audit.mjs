@@ -13,8 +13,8 @@ const identifier = (value, pattern = /^[A-Za-z0-9_.:-]{1,128}$/) =>
     !/[\r\n]/.test(value) && !credentialPrefix.test(value) ? value : null;
 const toolName = (value) => identifier(value, /^[A-Za-z0-9_-]{1,128}$/);
 
-function namespace(tool, routed) {
-  if (routed || /^mcp_t3-code_/.test(tool)) return "t3_code";
+function namespace(tool, t3Wrapper) {
+  if (t3Wrapper || /^mcp_t3-code_/.test(tool)) return "t3_code";
   const server = /^mcp__([A-Za-z0-9_-]+?)__/.exec(tool)?.[1];
   if (["t3-code", "t3_code", "t3-code-direct", "t3_code_direct"].includes(server)) return "t3_code";
   if (server) return toolName(server);
@@ -81,7 +81,7 @@ export function createHookAudit(host, append, { policyRevision = () => null, t3E
     const environment = thread ? identifier(t3Environment()) : null;
     const laneId = environment && nativeT3?.threadId && thread ? identifier(context.laneId) : null;
     const revision = policyRevision();
-    const toolNamespace = namespace(tool, context.routed);
+    const toolNamespace = namespace(tool, context.t3Wrapper);
     const native = source("hook_stdin", "native");
     const t3Projection = source("t3_provider_projection", nativeT3?.ambiguous ? "ambiguous" : "verified", "v2");
     return {

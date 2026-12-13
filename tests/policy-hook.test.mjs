@@ -3294,6 +3294,30 @@ Array.prototype.find = function (...args) {
     return result.stdout ? JSON.parse(result.stdout) : null;
   };
 
+  test("Antigravity audit attributes T3 wrappers independently of the nested route", () => {
+    const stateHome = path.join(directory, "antigravity-namespace-state");
+    const env = { AGENT_WORKBENCH_STATE_HOME: stateHome, T3CODE_THREAD_ID: "" };
+    const native = "mcp_t3-code_t3_environment_links";
+    const wrapper = "call_mcp_tool";
+    const input = { locator: "antigravity-argument-sentinel" };
+    const direct = { ToolName: "t3_environment_links", Arguments: input };
+    for (const [name, args] of [
+      [native, input],
+      [wrapper, { ServerName: "t3-code", ...direct }],
+      [wrapper, { ServerName: "t3-code", ToolName: "tool_call",
+        Arguments: { name: "unknown_antigravity_route_sentinel", arguments: input } }],
+      [wrapper, { ServerName: "foreign-server", ...direct }],
+    ]) {
+      assert.deepEqual(antigravity({ name, args }, env), { decision: "allow" });
+    }
+    const invocations = policyEntries(stateHome, "invocations");
+    assert.deepEqual(invocations.map(({ tool, tool_namespace }) => [tool, tool_namespace]), [
+      [native, "t3_code"], [wrapper, "t3_code"], [wrapper, "t3_code"], [wrapper, null],
+    ]);
+    assert.doesNotMatch(JSON.stringify([...invocations, ...policyEntries(stateHome)]),
+      /unknown_antigravity_route_sentinel|antigravity-argument-sentinel|foreign-server/);
+  });
+
   describe("Antigravity T3 roles", () => {
     const manager = "thread-top-level";
     const child = "thread:delegated-task:child";
@@ -4171,6 +4195,13 @@ process.stdout.write("[]");
       const granted = { lastUserInput: `${APPROVED}\n${BROWSER_TASK}` };
       assert.match(antigravity(open, env).reason, /needs a Browser task grant/);
       assert.deepEqual(antigravity(open, env, granted), { decision: "allow" });
+      const browserAudit = path.join(directory, "state", "agent-workbench", "browser-audit.jsonl");
+      const before = fs.readFileSync(browserAudit, "utf8");
+      assert.deepEqual(antigravity({ name: "call_mcp_tool", args: {
+        ServerName: "t3-code", ToolName: "preview_unknown_antigravity_route_sentinel",
+        Arguments: { locator: "antigravity-browser-field-sentinel" },
+      } }, env, granted), { decision: "allow" });
+      assert.equal(fs.readFileSync(browserAudit, "utf8"), before);
       assert.match(antigravity(call("preview_evaluate"), env, granted).reason, /Script evaluation is blocked/);
       assert.match(antigravity(call("preview_open"), env, { lastUserInput: "Next task." }).reason, /needs a Browser task grant/);
     });
