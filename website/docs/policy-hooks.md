@@ -35,7 +35,7 @@ The hook appends rule records, including required failover audits, to `agent-wor
 
 ### `awb-hook/v1` schema
 
-Every hook execution writes one `invocation` row, including a clean pre-tool allow. It also writes a `rule` row for each distinct fired advisory rule and group, the first hard block, and any repository diagnostics or required exception audit. The hook appends rule rows before appending the invocation row from the same execution. Concurrent executions can interleave. Match records across the files by `invocation_id`. CLI commands that print hook registration are outside these streams.
+Every hook execution writes one `invocation` row, including a clean pre-tool allow. It also writes `rule` rows for fired advisories, the first hard block, repository diagnostics, approval uses, and required exception audits. The hook appends rule rows before appending the invocation row from the same execution. Concurrent executions can interleave. Match records across the files by `invocation_id`. CLI commands that print hook registration are outside these streams.
 
 | Required field | Type and meaning |
 | --- | --- |
@@ -51,7 +51,7 @@ Every hook execution writes one `invocation` row, including a clean pre-tool all
 | `hook_event` | `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`, or `null`. Antigravity and Copilot use `PreToolUse`. |
 | `rule` | Stable rule ID, or `null` for invocation rows and repository configuration diagnostics. |
 | `group` | `hard`, `monitored`, or `default` on rule rows. `null` on invocation rows. |
-| `outcome` | Rule pairs are `hard/block`, `monitored/warn`, and `default/override`. Invocation outcomes are `allow`, `block`, `ask`, `observed` (a non-pre-tool hook event), `error`, or `unknown`. An `allow` records the AWB decision at this hook. The native tool can still require permission, fail, or never execute. |
+| `outcome` | Rule pairs are `hard/block`, `monitored/warn`, `default/override`, and `hard/override` for approvals used at hard gates. Invocation outcomes are `allow`, `block`, `ask`, `observed` (a non-pre-tool hook event), `error`, or `unknown`. An `allow` records the AWB decision at this hook. The native tool can still require permission, fail, or never execute. |
 | `origin_id` | Registered ingest origin ID or `null`. The hook currently emits `null`. An ingest service may supply an ID after verifying its registered source binding. |
 | `harness_session_id`, `turn_id`, `call_id`, `parent_call_id` | Native IDs, each a string or `null`. The table below lists the exact input fields. |
 | `t3_environment_id`, `t3_thread_id`, `t3_run_id` | T3 IDs, each a string or `null`. Check provenance before using any of them to join records. This producer has no call-to-run binding and emits `t3_run_id: null`. |
@@ -61,7 +61,8 @@ Every hook execution writes one `invocation` row, including a clean pre-tool all
 | Optional legacy fields | When present |
 | --- | --- |
 | `role`, `model` | Hard blocks include `role` (`manager`, `worker`, or `unknown`) and a recognized model string or `null`. |
-| `decision` | `would-deny` on advisories, `repository-warning` on repository diagnostics, and `exception-used` on the required failover audit. |
+| `decision` | `would-deny` on advisories, `repository-warning` on repository diagnostics, `exception-used` on the required failover audit, and `approval-used` on approval uses. |
+| `decision_ref` | Normalized citation on an `approval-used` row. `null` means the reference is unavailable. |
 | `origin`, `scope` | Categorical policy layer and scope. Repository observations can use `origin: "repository"` or `"user"` and `scope: "repository"`. Failover uses `origin: "user"`, `scope: "host"`. |
 | `warning`, `file` | A repository configuration diagnostic code and `.awb.yml`, `config.yml`, or `null`. |
 | `event`, `count`, `limit`, `mode`, `approved`, `scope` | Manager cap advisories retain `event: "manager_turn_cap_exceeded"`, integer count and limit, `mode: "advisory"`, boolean approval, and `scope: "turn"`. |
@@ -96,7 +97,7 @@ On retry or resume, each execution gets a new `invocation_id`. The native IDs fo
 
 The streams carry metadata only. The hook accepts bounded identifiers from explicit fields, rejects raw paths, whitespace, and common credential shapes in IDs, and writes no prompts, command text, tool arguments, message bodies, reasons, or credentials. It adds no per-invocation subprocess or network work. An interrupted hook or failed audit write can leave missing rows. Retained CI compares a synthetic fixture with real hook output.
 
-`awb status` reads up to 9 MiB per daily file in `denials` and counts `rule` rows with `outcome: "block"` and legacy hard denials. It skips advisories, repository diagnostics, exception uses, and any older invocation rows in those files. Readers should tolerate older rows without a schema or lineage fields.
+`awb status` reads up to 9 MiB per daily file in `denials` and counts `rule` rows with `outcome: "block"` and legacy hard denials. It skips advisories, repository diagnostics, approval and exception uses, and any older invocation rows in those files. Readers should tolerate older rows without a schema or lineage fields.
 
 | Group | Built-in rule IDs |
 | --- | --- |
@@ -105,6 +106,18 @@ The streams carry metadata only. The hook accepts bounded identifiers from expli
 | Default | `protected-branch`, `github-api-shape`, `delegation-model`, `delegation-tier`, `delegation-isolation`, `worker-effort`, `thread-launch`, `schedule`, `browser-manager`, `manager-edit`, `manager-shell-write`, `manager-share-path`, `model-override`, `native-subagent`, `pr-watch-target`, `pr-watch-status`, `worker-automation`, `chief-inbox`, `chief-routing`, `chief-routing-failover`, `wb-msg-footer`, `ostrom-checkpoint`, `thread-observation` |
 
 A configured direct inbox failover records `decision: "exception-used"` after the queue check and a successful footer rewrite, before emitting the rewritten tool input. If that write fails, the hook blocks the send under `chief-routing-failover`. Other writes are best-effort.
+
+#### Approval uses
+
+Filter `awb-hook/v1` rule rows on `decision: "approval-used"`. The row shares `time`, `lane`, `lane_id`, `invocation_id`, and normal lineage with the invocation. Its `time` is the tool hook's UTC timestamp. Manager work approvals use `manager-edit` or `manager-shell-write` in the `default` group when the approval suppresses the corresponding advisory, and `browser-grant` in the `hard` group when a private browser action uses the approved turn's grant. A wrapped browser action with an unrecognized route records the outer tool name and omits the nested route and its arguments from logs.
+
+`l3-approval` in the `hard` group records an approval accepted by the tier or reserved-model gate. The hook uses the brief for the individual dispatch, launch, or batch entry, including recognized direct and wrapped T3 calls and shell-parsed `codex exec` briefs. A call blocked by a later check produces no approval-use rows. When Codex supplies conflicting `cmd` and `command` fields, an L3 use is recorded only when both fields use the same normalized reference for the rule. A Manager shell-write use requires both fields to qualify for the shell-write advisory. Copilot's Git-only hook has no approval-use gates.
+
+A single accepted approval line can cite `decision:123`, `decision 123`, `decision #123`, a T3 message receipt in the form `<thread-suffix>:<message-number>`, or a T3 v2 thread link with two UUIDs. The thread suffix has eight hex digits. The decimal part of a decision or receipt has 1–16 digits and starts with a nonzero digit. A citation may stand alone or appear in an angle-bracket or Markdown link. The hook emits lowercase `decision:123`, `<thread-suffix>:<message-number>`, or `t3-thread:<environment UUID>:<thread UUID>` respectively, and also accepts those normalized forms. A thread-level reference identifies the cited thread. The hook has no message binding or citation verification. Unsupported, ambiguous, or missing citations, including URLs with queries or fragments and legacy turn state without a reference, yield `decision_ref: null`.
+
+Manager turn state in `manager-turns/*.json` records `approved: true` for an accepted `Manager work approval:` line. It stores `approved_at` as an ISO 8601 UTC timestamp when the hook records that line and `approval_ref` as the normalized citation or `null`. Claude and Codex record receipt on prompt submission. Antigravity records receipt when a tool hook first sees the prompt for its run and prompt identity. These fields stay fixed on work-count updates and Codex steers within the same native turn. A new turn resets them and includes them only when its prompt contains an approval line. Raw approval text is discarded. Turn-cap advisories can report `approved`. Approval-use rows use `decision_ref` and the tool hook's `time`.
+
+Each allowed hook execution emits at most one row per `(invocation_id, rule, decision_ref)`, including one per rule when the reference is unavailable. Repeated uses of the same reference in a shell command or batch therefore count once for that rule in that invocation. Keep retries as separate invocations and use the verified native call key above when measuring distinct native calls. These rows measure AWB's pre-tool policy decision. Tool execution and success require separate evidence.
 
 ## Harness and platform coverage {#coverage}
 
