@@ -3411,17 +3411,80 @@ process.stdout.write(${JSON.stringify(stdout)});
 
     f.write(codex, configuration(codex_compact_tokens));
     assert.equal(JSON.parse(f.run("status").stdout).native_settings.codex[key], "applied");
-    f.run("install");
+    assert.match(f.run("install").stdout, /^Adopted managed codex setting "model_auto_compact_token_limit"$/m);
     assert.equal(read(codex).toString(), configuration(codex_compact_tokens));
     assert.equal(f.stateJson().native.codex[key], codex_compact_tokens);
     assert.equal(f.json(claude).autoCompactWindow, max_tokens);
     assert.match(f.run("install").stdout, /no-op/);
 
     f.write(f.overridePath, JSON.stringify({ policy: { context: { max_tokens, codex_compact_tokens: null, codex_window } } }));
-    f.run("install");
+    assert.doesNotMatch(f.run("install").stdout, /Adopted managed/);
     assert.equal(read(codex).toString(), configuration(max_tokens));
     assert.equal(f.stateJson().native.codex[key], max_tokens);
     assert.equal(f.json(claude).autoCompactWindow, max_tokens);
+  });
+
+  test("install reports each adopted context setting once after publishing ownership", () => {
+    const f = new Fixture();
+    const claude = path.join(f.home, ".claude/settings.json");
+    const codex = path.join(f.home, ".codex/config.toml");
+    const hooks = path.join(f.home, ".codex/hooks.json");
+    f.installOrchestration();
+    const setContext = (context) => f.write(f.userConfig, JSON.stringify({ policy: { context } }));
+    setContext({ max_tokens: 300000, codex_window: 700000, gateway_window: 800000, manager_window: 200000 });
+    f.run("install");
+    const oldState = f.stateJson().native;
+    setContext({ max_tokens: 310000, codex_window: 710000, gateway_window: 810000, manager_window: 210000 });
+    const settings = f.json(claude);
+    settings.autoCompactWindow = 310000;
+    settings.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = "810000";
+    settings.modelSettings["claude-opus-5-5"].autoCompactWindow = 210000;
+    const claudeBytes = JSON.stringify(settings);
+    const codexText = "model_auto_compact_token_limit = 300000\nmodel_context_window = 710000 # manual edit\n";
+    f.write(claude, claudeBytes);
+    f.write(codex, codexText);
+
+    const notes = ({ stdout, stderr }) => (stdout + stderr).split(/\r?\n/).filter((line) => line.startsWith("Adopted managed "));
+    const status = f.run("status");
+    assert.equal(JSON.parse(status.stdout).native_settings.codex.model_context_window, "applied");
+    assert.deepEqual(notes(status), []);
+    assert.deepEqual(f.stateJson().native, oldState);
+
+    const hooksBytes = read(hooks);
+    f.write(hooks, "{invalid");
+    const failed = f.run("install", [], false);
+    assert.match(failed.stderr, /invalid Codex hooks configuration/);
+    assert.deepEqual(notes(failed), []);
+    assert.deepEqual(f.stateJson().native, oldState);
+    assert.equal(read(claude).toString(), claudeBytes);
+    assert.equal(read(codex).toString(), codexText);
+    f.write(hooks, hooksBytes);
+
+    assert.deepEqual(notes(f.run("install")), [
+      'Adopted managed claude setting "CLAUDE_CODE_MAX_CONTEXT_TOKENS"',
+      'Adopted managed claude setting "autoCompactWindow"',
+      'Adopted managed claude setting "modelSettings.claude-opus-5-5.autoCompactWindow"',
+      'Adopted managed codex setting "model_context_window"',
+    ]);
+    assert.equal(read(claude).toString(), claudeBytes);
+    assert.equal(read(codex).toString(), codexText.replace("300000", "310000"));
+    assert.deepEqual(f.stateJson().native, {
+      claude: { CLAUDE_CODE_MAX_CONTEXT_TOKENS: "810000", autoCompactWindow: 310000,
+        "modelSettings.claude-opus-5-5.autoCompactWindow": 210000 },
+      codex: { model_auto_compact_token_limit: 310000, model_context_window: 710000 },
+    });
+    const repeated = f.run("install");
+    assert.match(repeated.stdout, /no-op/);
+    assert.deepEqual(notes(repeated), []);
+
+    setContext({ max_tokens: 310000, codex_window: 720000 });
+    f.write(codex, read(codex).toString().replace("710000", "720000"));
+    assert.deepEqual(notes(f.run("uninstall")), []);
+    assert.equal(read(codex).toString(), "model_context_window = 720000 # manual edit\n");
+    const uninstalled = f.json(claude);
+    assert.equal(uninstalled.autoCompactWindow, undefined);
+    assert.equal(uninstalled.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, undefined);
+    assert.equal(uninstalled.modelSettings["claude-opus-5-5"].autoCompactWindow, undefined);
   });
 
   test("native preexisting values and invalid files", () => {
@@ -3443,7 +3506,7 @@ process.stdout.write(${JSON.stringify(stdout)});
       f.installOrchestration({ policy: { context: { manager_window: 200000 } } });
       const file = path.join(f.home, kind === "claude" ? ".claude/settings.json" : ".codex/config.toml");
       f.write(file, data);
-      f.run("install", [], succeeds);
+      assert.doesNotMatch(f.run("install", [], succeeds).stdout, /Adopted managed/);
       if (succeeds) {
         f.run("uninstall");
         if (kind === "claude") {

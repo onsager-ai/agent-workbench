@@ -120,6 +120,8 @@ In the user file, `version` is `3` when supplied. Each entry of `profiles` can s
 
 Context settings use the merged base policy because native settings apply across directories. Compaction shortens conversation history in the same session. Native context and request limits still apply.
 
+If a manual edit to a managed native context setting exactly matches the new policy target, a successful `awb install` updates the ownership record and prints one note naming the setting. Other manual edits to managed context settings cause a conflict. Uninstall removes only values that still match the ownership record.
+
 ## Advanced policy {#team-policy}
 
 These settings are for teams using T3 with AWB's policy hooks. See [hook coverage](./policy-hooks.md#coverage) for installation and trust requirements.

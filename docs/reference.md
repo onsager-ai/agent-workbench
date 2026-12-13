@@ -523,6 +523,8 @@ Generated agents let a Claude Manager dispatch a tier by `subagent_type`. A tier
 
 Setup applies the configured Claude context settings and applies Codex context settings when the Codex config directory exists. The first upgrade from v0.2.65 with owned Codex hooks preserves the existing Codex config. Setup never writes Codex hook trust. Provider routing and personal text outside the managed block stay as configured. Restart running sessions to pick up changes. The compaction target is advisory.
 
+If you edited a managed native context setting and its current value exactly matches the new policy target, a successful install updates the ownership record and prints one note naming the setting. Other edits to owned context settings cause a conflict. Uninstall removes only values that still match the ownership record.
+
 The optional `policy.stop_classifier` workers setting enables model classification for the Stop hook's prose-question check. Set `{url, model}` to use it; while enabled, every turn's final assistant message is sent to that URL, so use the local Magpie gateway. A confident yes blocks for AskUserQuestion; a confident no passes, and uncertain or failed requests use the existing question-mark check. It is off by default.
 
 ### `awb decide`

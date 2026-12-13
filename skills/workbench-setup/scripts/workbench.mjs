@@ -1870,6 +1870,7 @@ export class Setup {
     const plans = new Map();
     const record = {};
     const report = {};
+    const adoptionNotes = [];
     for (const kind of ["claude", "codex"]) {
       if (kind === "codex" && preserveCodex) {
         if (has(owned, kind)) record[kind] = owned[kind];
@@ -1898,10 +1899,9 @@ export class Setup {
         const exists = has(current, key);
         const value = current[key];
         const expected = has(old, key) ? old[key] : wanted[key];
-        // A Codex limit already set to the new policy only needs its ownership record updated.
-        const codexLimitMatchesTarget = kind === "codex" && key === "model_auto_compact_token_limit"
-          && has(wanted, key) && value === wanted[key];
-        const conflict = exists && value !== expected && !codexLimitMatchesTarget;
+        const edited = exists && value !== expected;
+        const adopt = edited && has(old, key) && has(wanted, key) && value === wanted[key];
+        const conflict = edited && !adopt;
         report[kind][key] = conflict ? "conflict" : exists ? "applied" : "missing";
         if (status) continue;
         if (conflict) {
@@ -1912,6 +1912,7 @@ export class Setup {
           // An identical user-set window already works and remains user-owned.
           if (kind === "claude" && claudeWindow(key) && exists && !has(old, key)) continue;
           entries[key] = wanted[key];
+          if (adopt) adoptionNotes.push(`Adopted managed ${kind} setting ${JSON.stringify(key)}`);
           if (!exists || value !== wanted[key]) changes[key] = wanted[key];
         } else if (exists && has(old, key)) {
           changes[key] = null;
@@ -1923,7 +1924,7 @@ export class Setup {
           ["file", this.nativeEdit(kind, data, changes), 0o600]);
       }
     }
-    return [plans, record, report];
+    return [plans, record, report, adoptionNotes];
   }
 
   // Own complete entries, never a matcher or another hook's command.
@@ -2508,7 +2509,7 @@ export class Setup {
     });
   }
 
-  install({ skipWorkspace, fromSetup = false, rulesReference } = {}) {
+  install({ workspace, fromSetup = false, rulesReference } = {}) {
     this.preflight({ config: false });
     let changed = false;
     let desired;
@@ -2517,7 +2518,7 @@ export class Setup {
     let workersAside;
     let preserveCodex;
     let dependencyWarnings;
-    this.withLock(() => {
+    const adoptionNotes = this.withLock(() => {
       const migration = planConfigMigration({ home: this.home, directory: this.configDirectory, override: this.override,
         user: readUserConfig(this.configDirectory, this.home) });
       this.userConfig = migration.user;
@@ -2591,7 +2592,7 @@ export class Setup {
           agySeparator = false;
         }
       }
-      const [nativePlans, nativeRecord] = this.nativePlans(state, this.contextValues(), { preserveCodex });
+      const [nativePlans, nativeRecord, , notes] = this.nativePlans(state, this.contextValues(), { preserveCodex });
       const [hookRecord] = this.hookPlans(state, nativePlans);
       let codexHookRecord = state?.codex_hooks ?? [];
       let codexTrustRecord = state?.codex_trust ?? [];
@@ -2776,6 +2777,7 @@ export class Setup {
         statePlan[1] = Buffer.from(dumps(record, { indent: 2, sortKeys: true }) + "\n");
         changed = atomic(this.statePath, statePlan[1]) || changed;
       });
+      return notes;
     });
     if (workersAside) console.log(`Regenerated resolved Worker configuration and saved the previous file to ${workersAside}`);
     console.log(changed ? "installed" : "no-op: already installed");
@@ -2790,11 +2792,13 @@ export class Setup {
       console.log(`Run ${collision ? command : name} trust (or /hooks in Codex once) to trust awb's Codex hooks.`);
     }
     if (this.isRealHome && !onPath) this.printPathHint(name);
-    refreshAntigravityWorkspaces(this, { skipWorkspace });
+    refreshAntigravityWorkspaces(this, { skipWorkspace: workspace });
     if (fromSetup) this.status({ internalSetup: true });
     if (preserveCodex || (fromSetup && needsTrust)) {
       console.log("Open /hooks in Codex to review awb's hook registrations.");
     }
+    if (workspace !== undefined) antigravityWorkspace(workspace, this);
+    for (const note of adoptionNotes) console.log(note);
     return command;
   }
 
@@ -3547,10 +3551,9 @@ export async function main(argv = process.argv.slice(2)) {
     else if (args.command === "trust") setup.trust();
     else if (args.command === "install") {
       const rulesReference = args.workspace === undefined ? await setup.readRulesReference() : null;
-      setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup, rulesReference });
+      setup.install({ workspace: args.workspace, fromSetup: args.fromSetup, rulesReference });
     }
     else setup[args.command]();
-    if (args.workspace !== undefined) antigravityWorkspace(args.workspace, setup);
     return 0;
   } catch (error) {
     const prefix = args.command === "lanes" ? "awb lanes" : "awb";
