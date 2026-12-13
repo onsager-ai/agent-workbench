@@ -635,8 +635,9 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
 
   const readOnlyDenial = /Read-only Workers cannot edit files/;
   const shellReads = ["git status --short", "git show HEAD", "git log -1", "cat notes.md", "grep text notes.md", "gh pr view 1"];
-  const shellWrites = ["touch notes.md", "git commit -m change", "echo change > notes.md",
-    "rm.exe notes.md", "mv.exe old.md new.md", "cp.exe old.md new.md", "npm.exe install", "gh.exe api repos/o/r"];
+  const shellWrites = ["touch notes.md", "git commit -m change", "git fetch", "echo change > notes.md",
+    "rm.exe notes.md", "mv.exe old.md new.md", "cp.exe old.md new.md", "npm.exe install", "gh.exe api repos/o/r",
+    "truncate -s 0 notes.md", "printf note; truncate -s 0 notes.md", "sh -c 'truncate -s 0 notes.md'"];
   const goalCommand = "ostrom-goal set lane --statement 'Use ; && | $(literal) as text' --metric count --target 1 " +
     "--plan '{\n  \"goal\":\"read\"\n}'";
   const ostromBookkeepingCommands = [
@@ -2079,6 +2080,33 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }
   });
 
+  test("compound shell calls enforce approval and sandbox on each Codex invocation", () => {
+    const shell = (command) => bashDecision(command, directory);
+    const approval = "L3 approval: https://example.test/approval";
+    for (const command of [
+      "printf ok; codex exec --model=claude-opus-5-5 'Review.'",
+      "codex e -m gpt-6-luna 'Inspect.' && codex exec -mclaude-opus-5-5 'Review.'",
+      "codex exec -mclaude-opus-5-5 'Review.' && codex e -m gpt-6-luna 'Inspect.'",
+      "sh -c \"codex exec -cmodel=claude-opus-5-5 Review.\"",
+      `codex exec -m gpt-6-luna '${approval}'\ncodex exec -m claude-opus-5-5 'Review.'`,
+    ]) {
+      assert.match(shell(command)?.permissionDecisionReason, /needs the user's approval/, command);
+      assert.equal(denialEntries().at(-1).rule, "l3-approval");
+    }
+    for (const command of [
+      "printf ok | codex exec -s=danger-full-access -m gpt-6-luna 'Review.'",
+      "codex exec -m gpt-6-luna 'Inspect.'; codex exec -sdanger-full-access -m gpt-6-luna 'Review.'",
+      "sh -c 'codex --yolo exec -m gpt-6-luna Review.'",
+    ]) {
+      assert.match(shell(command)?.permissionDecisionReason, /Codex exec sandbox policy/, command);
+      assert.equal(denialEntries().at(-1).rule, "worker-sandbox");
+    }
+    assert.equal(shell(`printf ok; codex exec -m claude-opus-5-5 '${approval}'`), null);
+    assert.equal(shell("printf ok; codex exec -m gpt-6-luna 'Review.'"), null);
+    assert.equal(shell("printf '%s' 'codex exec --yolo -m claude-opus-5-5'"), null);
+    assert.equal(shell("cat <<'EXAMPLE'\ncodex exec --yolo -m claude-opus-5-5\nEXAMPLE"), null);
+  });
+
   test("codex exec resolves the Worker ladder from the declared working directory", () => {
     const restricted = path.join(directory, "restricted");
     fs.mkdirSync(restricted);
@@ -2093,6 +2121,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.match(shell("codex exec --cd=restricted -m gpt-6-luna 'Inspect.'").permissionDecisionReason, /needs the user's approval/);
     assert.match(shell("codex exec -C=restricted -m gpt-6-luna 'Inspect.'").permissionDecisionReason, /needs the user's approval/);
     assert.match(shell("codex -C=restricted exec -m gpt-6-luna 'Inspect.'").permissionDecisionReason, /needs the user's approval/);
+    assert.match(shell("cd restricted; codex exec -m gpt-6-luna 'Inspect.'").permissionDecisionReason, /needs the user's approval/);
   });
 
   test("opus model requires approval", () => {
@@ -2237,11 +2266,14 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const push = "git push origin HEAD:main";
     const localBranch = "git switch main";
     const config = "echo private-argument-fixture > .agents/hooks.json";
+    const codex = "codex exec -m gpt-6-luna 'Inspect.'";
     for (const [segments, hardRule, advice] of [
       [[localBranch, polling, push], "protected-branch-push", "protected-branch"],
       [[push, polling, localBranch], "protected-branch-push", "protected-branch"],
       [[polling, push, config], "protected-config-write"],
       [[config, push, polling], "protected-config-write"],
+      [[push, polling, codex], "protected-branch-push"],
+      [[polling, codex, push], "protected-branch-push"],
     ]) {
       const offset = denialEntries().length;
       const result = bashDecision(segments.join(" && "), directory);
@@ -2314,6 +2346,18 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     ]);
   });
 
+  test("a polling parser failure leaves Git history and credential safeguards active", () => {
+    const prefix = "TAG=$(printf note # ( is a comment\n)\n";
+    for (const [command, rule] of [
+      ["git push origin HEAD:main", "protected-branch-push"],
+      ["gh api repos/org/repo --jq 'env'", "github-jq-secret"],
+    ]) {
+      assert.equal(bashDecision(prefix + command, directory)?.permissionDecision, "deny");
+      assert.deepEqual(denialEntries().slice(-2).map((entry) => entry.rule), ["policy-error", rule]);
+    }
+    assert.match(bashDecision(prefix + "git status", directory)?.additionalContext, /Could not evaluate/);
+  });
+
   test("routine sleep loops and artifact downloads rely on native permissions", () => {
     assertAllowed("while true; do sleep 1; done", directory);
     assertAllowed("gh run download 27", directory);
@@ -2333,6 +2377,33 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.ok(denialEntries().some(({ rule, group }) => rule === "l3-approval" && group === "hard"));
   });
 
+  test("T3 launches and each batch thread enforce approval on the effective model", () => {
+    const parent = "parent-with-reserved-model";
+    const env = { ...t3Env(parent), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    mapT3Sessions(env.T3CODE_HOME, parent, { relationshipToParent: null }, [], "claudeAgent", null, {
+      modelSelection: { model: "claude-opus-5-5" },
+    });
+    const routine = "example/routine-model";
+    const approval = "L3 approval: https://example.test/approval";
+    const call = (name, tool_input, thread = parent) => invoke(JSON.stringify({
+      session_id: "thread-model-parent", tool_name: `mcp__t3_code_direct__${name}`, tool_input, model: routine, cwd: directory,
+    }), { ...env, T3CODE_THREAD_ID: thread });
+    const launch = { title: "Review", message: "Review the design." };
+    assert.match(call("t3_thread_launch", launch)?.permissionDecisionReason, /needs the user's approval/);
+    assert.match(call("t3_thread_launch", { ...launch, model: routine, prompt: approval })?.permissionDecisionReason, /needs the user's approval/);
+    assert.equal(call("t3_thread_launch", { ...launch, message: approval }), null);
+    assert.equal(call("t3_thread_launch", { ...launch, modelSelection: { model: routine } }), null);
+    assert.match(call("t3_thread_launch", launch, "unmapped")?.permissionDecisionReason, /verify the effective T3 model/);
+
+    const first = { target: { model: routine }, prompt: approval };
+    const second = { target: { projectId: "project" }, prompt: "Review this independently." };
+    assert.match(call("create_threads", { threads: [first, second], prompt: approval })?.permissionDecisionReason, /needs the user's approval/);
+    assert.equal(call("create_threads", { threads: [first, { ...second, prompt: approval }] }), null);
+    assert.match(call("t3_thread_configure", { modelSelection: { model: "claude-opus-5-5" }, message: approval })
+      ?.permissionDecisionReason, /needs the user's approval/);
+    assert.equal(call("t3_thread_configure", {}), null);
+  });
+
   test("an unavailable bundle reports routine dispatch and blocks protected dispatch", () => {
     fs.unlinkSync(workers);
     const call = (args) => browserCall("bundle-missing", "mcp__t3_code__delegate_task", {
@@ -2346,6 +2417,27 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.deepEqual(denialEntries().map(({ rule, outcome }) => [rule, outcome]), [
       ["worker-config-unavailable", "warn"], ["worker-config", "block"],
     ]);
+  });
+
+  test("invalid dispatch policy cannot bypass safety checks", () => {
+    const call = (name, args) => browserCall("bad-dispatch-policy", name, args, { cwd: directory });
+    for (const entry of [null, { level: "L3", tiers: null }, { level: "L3", tiers: ["unknown-tier"] }]) {
+      bundle.profiles.codex.ladder[2] = entry;
+      fs.writeFileSync(workers, JSON.stringify(bundle));
+      for (const [tool, input] of [
+        ["mcp__t3_code__delegate_task", { task: "Inspect.", target: { model: "example/model" }, runtimeMode: "full-access" }],
+        ["mcp__t3_code__t3_thread_launch", { title: "Inspect", modelSelection: { model: "claude-opus-5-5" } }],
+        ["spawn_agent", { message: "Inspect.", model: "claude-opus-5-5" }],
+        ["Bash", { command: "codex exec -m claude-opus-5-5 'Inspect.'" }],
+      ]) {
+        assert.equal(call(tool, input)?.permissionDecision, "deny", tool);
+        assert.deepEqual(denialEntries().slice(-2).map(({ rule }) => rule), ["policy-error", "worker-config"]);
+      }
+      assert.equal(call("Read", { file_path: "notes.md" }), null);
+    }
+    const command = "git push origin HEAD:main && codex exec -m gpt-6-luna 'Inspect.'";
+    assert.match(call("Bash", { command })?.permissionDecisionReason, /task branch/);
+    assert.deepEqual(denialEntries().slice(-2).map(({ rule }) => rule), ["policy-error", "protected-branch-push"]);
   });
 
   test("path-qualified Git reports local defaults even when Git is off PATH", async (t) => {
@@ -2639,6 +2731,18 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       } finally {
         db.close();
       }
+    });
+
+    test("an Antigravity question requires a known T3 thread", () => {
+      const db = openBackgroundWorkDatabase();
+      db.close();
+      for (const T3CODE_THREAD_ID of ["", "unmapped-thread"]) {
+        const result = antigravity({ name: "ask_question" }, { ...env, T3CODE_THREAD_ID }, { conversationId: manager });
+        assert.equal(result.decision, "deny");
+        assert.match(result.reason, /Could not verify/);
+        assert.equal(denialEntries().at(-1).rule, "antigravity-ask-question");
+      }
+      assert.deepEqual(antigravity({ name: "ask_question" }, env), { decision: "allow" });
     });
 
     test("a short SQLite lock does not hide an enrolled Manager", async () => {
@@ -3056,6 +3160,17 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       for (const command of shellWrites) assert.match(workerCall(child, shell(command)).reason, readOnlyDenial);
       for (const command of shellReads) assert.deepEqual(workerCall(child, shell(command)), { decision: "allow" }, command);
       assert.deepEqual(workerCall(writer, shell(shellWrites[0])), { decision: "allow" });
+    });
+
+    test("Antigravity native child calls require independently verifiable scope", () => {
+      for (const name of ["invoke_subagent", "define_subagent", "swarm", "run_workflow"]) {
+        for (const thread of [manager, writer]) {
+          const result = antigravity({ name }, { ...env, T3CODE_THREAD_ID: thread });
+          assert.equal(result.decision, "deny", name);
+          assert.match(result.reason, /verify the model or permissions/);
+          assert.equal(denialEntries().at(-1).rule, "worker-config");
+        }
+      }
     });
 
     test("read-only Antigravity Workers cannot run unparseable shell commands", () => {

@@ -135,7 +135,7 @@ export async function t3Thread(id, { sessionDriver } = {}) {
 }
 
 export async function t3HasActiveBackgroundWork(threadId) {
-  if (!threadId) return false;
+  if (!threadId) return undefined;
   try {
     const db = await openT3State();
     if (!db) return undefined;
@@ -144,10 +144,10 @@ export async function t3HasActiveBackgroundWork(threadId) {
       // The thread-read summary can omit pending work during an active run.
       // Use the payload state because older T3 v2 databases lack the derived delivery-state column.
       // A claim reserves a notice. It can still steer unless it already started the running turn.
-      return db.prepare(`
+      const row = db.prepare(`
         SELECT EXISTS (
           SELECT 1 FROM orchestration_v2_projection_subagents AS task
-          WHERE task.thread_id = ? AND task.origin = 'app_owned'
+          WHERE task.thread_id = caller.thread_id AND task.origin = 'app_owned'
             AND json_extract(task.payload_json, '$.completionWake') = 'always'
             AND (
               task.status IN ('pending', 'starting', 'running', 'waiting')
@@ -173,15 +173,15 @@ export async function t3HasActiveBackgroundWork(threadId) {
               )
             )
         ) OR EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_threads AS thread,
-            json_each(thread.payload_json, '$.pullRequests') AS link
-          WHERE thread.thread_id = ?
-            AND json_type(link.value, '$.watch') = 'object'
+          SELECT 1 FROM json_each(caller.payload_json, '$.pullRequests') AS link
+          WHERE json_type(link.value, '$.watch') = 'object'
             AND json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
             AND json_extract(link.value, '$.snapshot.state') IS NOT 'merged'
             AND json_extract(link.value, '$.snapshot.state') IS NOT 'closed'
         ) AS active
-      `).get(threadId, threadId).active === 1;
+        FROM orchestration_v2_projection_threads AS caller WHERE caller.thread_id = ?
+      `).get(threadId);
+      return row && row.active === 1;
     } finally {
       db.close();
     }
