@@ -81,31 +81,51 @@ export async function t3Thread(id, { sessionDriver } = {}) {
     const db = await openT3State();
     if (!db) return undefined;
     try {
-      const hasRuns = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
-        .get("orchestration_v2_projection_runs");
-      const activeRun = hasRuns ? `(SELECT min(run_id) FROM orchestration_v2_projection_runs
-        WHERE thread_id = orchestration_v2_projection_threads.thread_id
-          AND status = 'running'
-        HAVING count(*) = 1)` : "NULL";
-      const lookup = db.prepare(`
-        SELECT thread_id AS threadId,
-               ${activeRun} AS activeRunId,
-               json_type(payload_json, '$.lineage') AS lineage,
-               json_type(payload_json, '$.lineage.relationshipToParent') AS relationshipType,
-               json_extract(payload_json, '$.lineage.relationshipToParent') AS relationship,
-               json_extract(payload_json, '$.lineage.parentThreadId') AS parentThreadId,
-               json_extract(payload_json, '$.providerInstanceId') AS providerInstanceId,
-               json_extract(payload_json, '$.modelSelection.model') AS model
-        FROM orchestration_v2_projection_threads
-        WHERE thread_id = ${sessionDriver ? `(
-          SELECT min(thread_id) FROM orchestration_v2_projection_provider_threads
+      db.exec("BEGIN");
+      let threadId = id;
+      if (sessionDriver) {
+        const mapping = db.prepare(`
+          SELECT min(thread_id) AS threadId, count(DISTINCT thread_id) AS matchCount
+          FROM orchestration_v2_projection_provider_threads
           WHERE driver = ? AND owner_node_id IS NULL
             AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ?
-          HAVING count(DISTINCT thread_id) = 1
-        )` : "?"}
-        LIMIT 1
-      `);
-      return sessionDriver ? lookup.get(sessionDriver, id) : lookup.get(id);
+        `).get(sessionDriver, id);
+        if (!mapping || mapping.matchCount === 0) return undefined;
+        if (mapping.matchCount > 1) return { ambiguous: true };
+        threadId = mapping.threadId;
+      }
+
+      let row;
+      try {
+        const hasRuns = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+          .get("orchestration_v2_projection_runs");
+        const activeRun = hasRuns ? `(SELECT min(run_id) FROM orchestration_v2_projection_runs
+          WHERE thread_id = thread.thread_id
+            AND status = 'running'
+          HAVING count(*) = 1)` : "NULL";
+        const lookup = db.prepare(`
+          SELECT thread.thread_id AS threadId,
+                 1 AS matchCount,
+                 ${activeRun} AS activeRunId,
+                 json_type(thread.payload_json, '$.lineage') AS lineage,
+                 json_type(thread.payload_json, '$.lineage.relationshipToParent') AS relationshipType,
+                 json_extract(thread.payload_json, '$.lineage.relationshipToParent') AS relationship,
+                 json_extract(thread.payload_json, '$.lineage.parentThreadId') AS parentThreadId,
+                 json_extract(thread.payload_json, '$.providerInstanceId') AS providerInstanceId,
+                 json_extract(thread.payload_json, '$.modelSelection.model') AS model
+          FROM orchestration_v2_projection_threads AS thread
+          WHERE thread.thread_id = ?
+          LIMIT 1
+        `);
+        row = lookup.get(threadId);
+      } catch {
+        // Once a native session is mapped, a broken projection must not make
+        // that enrolled legacy session look standalone.
+        return sessionDriver ? { unresolved: true } : undefined;
+      }
+      if (!row) return sessionDriver ? { unresolved: true } : undefined;
+      if (!row.threadId) return sessionDriver ? { unresolved: true } : undefined;
+      return row;
     } finally {
       db.close();
     }

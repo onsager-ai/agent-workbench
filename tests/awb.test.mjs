@@ -639,7 +639,7 @@ test("setup skips personal refresh on invalid lock JSON and reports the install 
   assert.equal(setup.status, 1, setup.stderr);
   assert.deepEqual(skillsCalls(f.home).map(([command]) => command), ["add"]);
   assert.match(setup.stderr, /^awb: skipping personal skill refresh because the native skills lock is unreadable or invalid$/m);
-  assert.match(setup.stderr, /^awb: unknown keys in defaults: unknown/m);
+  assert.match(setup.stderr, /^awb: .*unknown keys in defaults: unknown/m);
 });
 
 test("skills failure stops setup and preserves its exit code", (t) => {

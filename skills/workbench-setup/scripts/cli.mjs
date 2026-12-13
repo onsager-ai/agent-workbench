@@ -69,11 +69,14 @@ export function inspect(target, home, { link = false, directory = false } = {}) 
   if (!directory && info.isFile() && info.size > LIMIT) throw new Conflict(`file too large for bounded inspection: ${target}; reduce its size below 10 MiB and retry`);
 }
 
+export const warnLegacyConfig = (file) => console.warn(`warning: reading legacy configuration at ${file}`);
+
 export function readOperatorConfig(home) {
   home = path.resolve(home);
   const file = operatorConfigPath(home);
   inspect(file, home);
   if (!present(file)) return {};
+  warnLegacyConfig(file);
   let config;
   try {
     config = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -81,11 +84,11 @@ export function readOperatorConfig(home) {
     throw new Conflict(`cannot read operator.json as JSON: ${file}`);
   }
   if (!config || typeof config !== "object" || Array.isArray(config)) {
-    throw new Conflict("operator.json must contain a JSON object");
+    throw new Conflict(`${file}: operator.json must contain a JSON object`);
   }
   if (config.personalSkill !== undefined &&
       (typeof config.personalSkill !== "string" || !/^[a-z0-9][a-z0-9-]*$/.test(config.personalSkill))) {
-    throw new Conflict("operator.json personalSkill must be a lowercase skill name");
+    throw new Conflict(`${file}: operator.json personalSkill must be a lowercase skill name`);
   }
   if (Object.hasOwn(config, "thermalHosts")) {
     throw new Conflict(`move thermalHosts from ${file} to policy.one_shot_thermal_hosts in workers.yml, then refresh with awb install`);

@@ -3,7 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { inspect, readOperatorConfig, workbenchStateDir } from "./cli.mjs";
+import { inspect, operatorConfigPath, readOperatorConfig, workbenchStateDir } from "./cli.mjs";
+import { legacyConfigAvailable } from "./config-source.mjs";
 import { isRunOnceHelp, runOnceHelp } from "./ops.mjs";
 
 const JOB_ID = /^[a-z][a-z0-9-]{0,63}$/;
@@ -90,7 +91,7 @@ export async function runOnce(id, home, { launch = spawnSync, host = shortHost()
   let job;
   let thermalRequired;
   try {
-    readOperatorConfig(home);
+    if (legacyConfigAvailable(home, operatorConfigPath(home))) readOperatorConfig(home);
     const workers = path.join(workbenchStateDir(home), "workers.json");
     inspect(workers, home);
     const authorized = await authorizedOneShot(workers, id, { host });
@@ -141,7 +142,7 @@ function runInCgroup(encoded, home, thermalPhase) {
   delete env.THERMAL_SETTLE_SECONDS;
   // Repeat the expiry and cgroup checks after the thermal gate's admission wait.
   if (thermalPhase === "--after-thermal") {
-    readOperatorConfig(home);
+    if (legacyConfigAvailable(home, operatorConfigPath(home))) readOperatorConfig(home);
     claimJob(home, job.id);
   }
   const argv = thermalPhase === "--thermal"

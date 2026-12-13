@@ -76,6 +76,15 @@ function installedCli(tmp, tarball, env) {
   assert.match(run(process.execPath, [entry, "--home", home, "triage", "report"], {
     ...options, env: { ...env, AGENT_WORKBENCH_STATE_HOME: path.join(home, ".local", "state") },
   }), /No drop candidates/);
+  const authored = path.join(home, ".awb", "config.yml");
+  fs.mkdirSync(path.dirname(authored));
+  fs.writeFileSync(authored, "version: 3\ndecide: {endpoint: 'https://api.example.invalid/', model: example-model}\n");
+  const decision = spawnSync(process.execPath, [entry, "--home", home, "decide"], {
+    ...options, encoding: "utf8", input: '{"state":"example","question":"Choose"}',
+  });
+  assert.equal(decision.status, 1, decision.stderr);
+  assert.match(decision.stderr, /could not open decision key/);
+  fs.rmSync(path.dirname(authored), { recursive: true });
   return { entry, home, project };
 }
 
@@ -167,7 +176,7 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
 
   const toolName = "mcp__t3_code_direct__t3_thread_send";
   const send = (hooks, matcher, threadId) => call(hooks.PreToolUse.find((entry) => entry.matcher === matcher).hooks[0], {
-    hook_event_name: "PreToolUse", tool_name: toolName,
+    hook_event_name: "PreToolUse", agent_id: "intake-smoke-worker", tool_name: toolName,
     tool_input: { threadId, environmentId: coordinator.environment, mode: "queue", message: "Update.\n\n-- WB_MSG kind=status" },
   });
   const installedSends = [[claude, ".*"], [codex, `^${toolName}$`]];
@@ -179,6 +188,20 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
   fs.renameSync(evaluator, evaluator + ".missing");
   for (const [hooks, matcher] of installedSends) {
     assert.equal(JSON.parse(send(hooks, matcher, coordinator.thread)).hookSpecificOutput.permissionDecisionReason, legacyReason);
+    assert.equal(send(hooks, matcher, "unrelated-thread").trim(), "");
+  }
+
+  const chiefEvaluator = path.join(path.dirname(evaluator), "chief-routing.mjs");
+  fs.renameSync(chiefEvaluator, chiefEvaluator + ".missing");
+  for (const [hooks, matcher] of installedSends) {
+    assert.equal(JSON.parse(send(hooks, matcher, chief.thread)).hookSpecificOutput.permissionDecisionReason, legacyReason);
+  }
+  compiled.base.routing = { ...compiled.base.routing, chief: { allowed_senders: [coordinator] } };
+  fs.writeFileSync(workers, JSON.stringify(compiled));
+  for (const [hooks, matcher] of installedSends) {
+    const result = JSON.parse(send(hooks, matcher, chief.thread)).hookSpecificOutput;
+    assert.equal(result.permissionDecision, "deny");
+    assert.match(result.permissionDecisionReason, /Could not load or validate installed Chief PM routing/);
     assert.equal(send(hooks, matcher, "unrelated-thread").trim(), "");
   }
 }
@@ -380,11 +403,19 @@ if (check === "tests") {
       const output = npm("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", directory], { env });
       const [tarball] = JSON.parse(output);
       const files = tarball.files.map((item) => item.path).sort();
+      const yamlVendor = "skills/workbench-setup/vendor/yaml";
+      const vendorFiles = fs.readdirSync(yamlVendor, { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) => path.join(entry.parentPath, entry.name).split(path.sep).join("/"));
       const expected = [
+        ...vendorFiles,
         "LICENSE", "README.md", "README.zh-CN.md", "bin/awb.mjs", "bin/prune.mjs", "package.json",
+        "skills/workbench-setup/scripts/chief-routing.mjs",
         "skills/workbench-setup/scripts/cli.mjs",
         "skills/workbench-setup/scripts/escalate.mjs",
         "skills/workbench-setup/scripts/decide.mjs",
+        "skills/workbench-setup/scripts/config-source.mjs",
+        "skills/workbench-setup/scripts/repository-config.mjs",
         "skills/workbench-setup/scripts/prompt-triage.mjs",
         "skills/workbench-setup/scripts/share.mjs",
         "skills/workbench-setup/scripts/prune.mjs",

@@ -1,10 +1,6 @@
-import { loadRepositoryConfigV04, RepositoryConfigError } from "./repository-config.mjs";
+import { loadRepositoryLayer } from "./shared-config.mjs";
 
 const decisions = new Map([["allow", 0], ["ask", 1], ["deny", 2]]);
-
-function fail(origin, message) {
-  throw new RepositoryConfigError(origin.file, message, { position: { line: origin.line, col: origin.column } });
-}
 
 function requireUserLayer(userLayer) {
   if (!userLayer || typeof userLayer !== "object" || !Array.isArray(userLayer.rules) || !userLayer.policy ||
@@ -25,9 +21,9 @@ function requireUserLayer(userLayer) {
 function userOrigin(value) { return value?.origin ?? null; }
 
 /** Resolve repository overrides over an explicit user policy layer. */
-export function resolveRepositoryPolicy(repositoryRoot, userLayer) {
+export function resolveRepositoryPolicy(repositoryRoot, userLayer, options) {
   const ruleIndexes = requireUserLayer(userLayer);
-  const loaded = loadRepositoryConfigV04(repositoryRoot);
+  const loaded = loadRepositoryLayer(repositoryRoot, { ...userLayer.policy, rules: userLayer.rules }, options);
   const rules = userLayer.rules.map((rule) => {
     const resolved = { ...rule, decide: rule.decide, origin: userOrigin(rule), reason: "user layer" };
     delete resolved.effective;
@@ -39,13 +35,9 @@ export function resolveRepositoryPolicy(repositoryRoot, userLayer) {
   delete policy.shadowed;
   if (!loaded) return { rules, policy };
 
-  for (const { id, decide, idOrigin, origin } of loaded.config.rules) {
+  for (const { rule: { id, decide }, origin } of loaded.overrides) {
     const index = ruleIndexes.get(id);
-    if (index === undefined) fail(idOrigin, "unknown rule id");
     const userRule = userLayer.rules[index];
-    if (decisions.get(decide) < decisions.get(userRule.decide)) {
-      fail(origin, "decision weaker than the upstream rule");
-    }
     if (decide === userRule.decide) continue;
     rules[index] = {
       ...rules[index], decide, origin,
@@ -54,12 +46,14 @@ export function resolveRepositoryPolicy(repositoryRoot, userLayer) {
     };
   }
 
-  const retry = loaded.config.policy?.max_auto_rework;
+  for (const { rule, idOrigin: origin } of loaded.additions) {
+    rules.push({ ...rule, origin });
+  }
+
+  const retry = loaded.policy.max_auto_rework;
   if (retry !== undefined) {
-    const { origin } = loaded.config.policy;
+    const { policyOrigin: origin } = loaded;
     const userRetry = userLayer.policy.max_auto_rework;
-    if (userRetry === undefined) fail(origin, "repository retry override requires an explicit user retry limit");
-    if (retry > userRetry) fail(origin, "max_auto_rework cannot exceed the explicit user retry limit");
     if (retry < userRetry) {
       Object.assign(policy, {
         max_auto_rework: retry, origin,
@@ -67,6 +61,9 @@ export function resolveRepositoryPolicy(repositoryRoot, userLayer) {
         shadowed: { max_auto_rework: userRetry, origin: userOrigin(userLayer.policy) },
       });
     }
+  }
+  if (loaded.policy.thread_limits) {
+    policy.thread_limits = { ...policy.thread_limits, ...loaded.policy.thread_limits };
   }
   return { rules, policy };
 }

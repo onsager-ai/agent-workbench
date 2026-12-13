@@ -175,15 +175,19 @@ export function composeRules(layers = {}) {
   for (const { layer, rules, locations } of entries) {
     for (const [index, rule] of rules.entries()) {
       const previous = effective.get(rule.id);
-      if (layer === "repository" && !previous) throw new TypeError(`unknown repository rule ID ${rule.id}`);
+      if (layer === "repository" && !previous) {
+        throw new TypeError(`unknown repository rule ID ${rule.id}`, { cause: { layer, index, code: "unknown-id" } });
+      }
       if (previous) {
         const inherited = previous.rule;
         if (layer === "personal" && (rule.action !== inherited.action ||
             !equivalentConditions(rule.when, inherited.when))) {
-          throw new TypeError(`personal rule ${rule.id} must preserve its action and conditions`);
+          throw new TypeError(`personal rule ${rule.id} must preserve its action and conditions`,
+            { cause: { layer, index, code: "changed-match" } });
         }
         if (strictness.get(rule.decide) < strictness.get(inherited.decide)) {
-          throw new TypeError(`${layer} rule ${rule.id} cannot weaken ${inherited.decide} to ${rule.decide}`);
+          throw new TypeError(`${layer} rule ${rule.id} cannot weaken ${inherited.decide} to ${rule.decide}`,
+            { cause: { layer, index, code: "weaker-decision" } });
         }
         if (rule.decide === inherited.decide) continue;
       }

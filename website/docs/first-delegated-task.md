@@ -3,11 +3,9 @@ title: First delegated task
 description: Delegate a small repository change and review the Worker’s diff and checks.
 ---
 
-import {AgentPrompt, EndpointBar, Step, Steps} from '@site/src/components/DocsBlocks';
+import {AgentPrompt, Step, Steps} from '@site/src/components/DocsBlocks';
 
 Start with a small change whose diff you can inspect at a glance. Open a new Claude Code or Codex session in a repository you can edit, with its native subagent tools available.
-
-<EndpointBar />
 
 ## First-task prompt {#prompt}
 
