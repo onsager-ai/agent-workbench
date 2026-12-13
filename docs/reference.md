@@ -343,6 +343,8 @@ When migrating an existing configuration, update the tier keys, ladder entries, 
 
 Setup reads the base `policy.context` from `workers.yml`. Claude Code uses `max_tokens` for its shared compaction window for Managers too. `manager_window` is null by default; set it to give models in `manager_models`, which defaults to `[claude-opus-5-5]`, their own window. Per-model settings require Claude Code v2.1.288 or later. A Worker using a Manager model shares that window, and install and status warn about the overlap.
 
+Set `codex_compact_tokens` to a positive integer to override the Codex compaction limit. It defaults to null, so Codex uses `max_tokens` when it is unset. Set `codex_window` to configure the Codex context window separately.
+
 When `manager_window` is set, for a Codex Manager pass `-c model_auto_compact_token_limit=<manager_window>` in the harness launch arguments, for example in T3 Code's Codex provider launch arguments. Workers launched with `codex exec` keep the shared limit. At the configured native threshold, the harness compacts in place in the same thread and the Manager takes no action. The Infra `lane-freshness` job is the sole idle `/compact` sender and follows the [Manager sync eligibility rules](../skills/orchestrate-harnesses/references/manager-sync.md#idle-compaction). Explicit manual owner commands remain available. Existing configured thresholds and restart behavior are unchanged.
 
 ## Local GitHub Copilot CLI preview
@@ -520,6 +522,8 @@ The exact public markers are `<!-- BEGIN agent-workbench -->` and `<!-- END agen
 Generated agents let a Claude Manager dispatch a tier by `subagent_type`. A tier with no `provider` is generated if it has `harness: claude` or a non-null `claude_route`. Setup generates the union across profiles. The shipped configuration generates `haiku`, `haiku-review`, `sonnet`, `sonnet-review`, and `opus`. A Claude Manager uses `codex exec` for Codex tiers whose routes are null. Gateway prefixes are installation-specific. Set `profiles.codex.tiers.luna.claude_route: <your-gateway>/gpt-6-luna` and `policy.context.gateway_window` in your partial override to generate that route. Rerun `awb install` after editing the override. Setup tracks generated files by hash and refuses to overwrite a foreign or edited file. `uninstall` removes only unmodified owned files.
 
 Setup applies the configured Claude context settings and applies Codex context settings when the Codex config directory exists. The first upgrade from v0.2.65 with owned Codex hooks preserves the existing Codex config. Setup never writes Codex hook trust. Provider routing and personal text outside the managed block stay as configured. Restart running sessions to pick up changes. The compaction target is advisory.
+
+If you edited a managed native context setting and its current value exactly matches the new policy target, a successful install updates the ownership record and prints one note naming the setting. Other edits to owned context settings cause a conflict. Uninstall removes only values that still match the ownership record.
 
 The optional `policy.stop_classifier` workers setting enables model classification for the Stop hook's prose-question check. Set `{url, model}` to use it; while enabled, every turn's final assistant message is sent to that URL, so use the local Magpie gateway. A confident yes blocks for AskUserQuestion; a confident no passes, and uncertain or failed requests use the existing question-mark check. It is off by default.
 
