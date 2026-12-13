@@ -3079,15 +3079,21 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.write(f.codexHooksPath, JSON.stringify(file));
     f.write(path.join(f.state, "state.json"), JSON.stringify(state));
 
-    const setup = new Setup(f.home);
-    setup.confirmCodexTrust = () => true;
-    quiet(() => setup.trust());
+    f.run("trust");
     f.run("install");
 
     assert.deepEqual(f.json(f.codexHooksPath).hooks.PreToolUse, [...existing, appended]);
     const { codex_trust: trust } = JSON.parse(f.run("status").stdout);
     for (const { matcher } of existing) assert.equal(trust[matcher], "trusted", matcher);
     assert.equal(trust[codexEnvironmentMatcher], "untrusted");
+    const config = path.join(f.home, ".codex/config.toml");
+    const configBefore = read(config);
+    const recordsBefore = f.stateJson().codex_trust;
+    assert.equal(f.run("trust").stdout.trim(), "Codex hooks trusted");
+    assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("trusted"));
+    assert.deepEqual(f.stateJson().codex_trust.slice(0, -1), recordsBefore);
+    assert.equal(f.stateJson().codex_trust.length, recordsBefore.length + 1);
+    assert.deepEqual(read(config).subarray(0, configBefore.length), configBefore);
   });
 
   test("codex hooks are skipped without a codex directory or orchestration", () => {
@@ -3179,35 +3185,19 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.equal(codexHookHash("Stop", "x", { command: "c", timeout: 30 }), codexHookHash("Stop", null, { command: "c", timeout: 30 }));
   });
 
-  const quiet = (action) => {
-    const log = console.log;
-    const lines = [];
-    console.log = (...items) => lines.push(items.join(" "));
-    try {
-      action();
-    } finally {
-      console.log = log;
-    }
-    return lines;
-  };
-
-  test("codex trust is written with consent, tracked and removed on uninstall", () => {
+  test("explicit noninteractive Codex trust is tracked, idempotent and removed on uninstall", () => {
     const f = new Fixture();
     f.installOrchestration();
     const config = path.join(f.home, ".codex/config.toml");
     const original = Buffer.from('model = "x"\n[projects."/tmp"]\ntrust_level = "trusted"');
     f.write(config, original);
-    const setup = new Setup(f.home);
-    setup.confirmCodexTrust = () => true;
-    quiet(() => setup.install());
+    f.run("install");
     const hooks = f.json(f.codexHooksPath).hooks;
     const handler = hooks.PreToolUse[1].hooks[0];
     const key = `${f.codexHooksPath}:pre_tool_use:1:0`;
     assert.ok(!read(config).toString("utf8").includes("hooks.state"));
     assert.equal(f.stateJson().codex_trust.length, 0);
-    const trustSetup = new Setup(f.home);
-    trustSetup.confirmCodexTrust = () => true;
-    quiet(() => trustSetup.trust());
+    assert.equal(f.run("trust").stdout.trim(), "Codex hooks trusted");
     const toml = read(config).toString("utf8");
     assert.ok(toml.includes(`[hooks.state.${JSON.stringify(key)}]\ntrusted_hash = "${codexHookHash("PreToolUse", "Bash", handler)}"\n`));
     assert.ok(toml.includes(JSON.stringify(`${f.codexHooksPath}:stop:0:0`)));
@@ -3219,77 +3209,24 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.ok(!readable.stdout.includes("Codex hook trust:"));
     const verbose = spawnSync(process.execPath, [f.script, "--home", f.home, "status", "--verbose"], { encoding: "utf8" });
     assert.ok(verbose.stdout.split("\n").includes(`ok  Codex hook trust: ${CODEX_LABELS.length}/${CODEX_LABELS.length} trusted`));
-    // A second install neither prompts nor changes anything.
     const before = f.snapshot();
-    const second = new Setup(f.home);
-    second.confirmCodexTrust = () => assert.fail("must not prompt");
-    quiet(() => second.trust());
+    assert.equal(f.run("trust").stdout.trim(), "Codex hooks already trusted");
     assert.deepEqual(f.snapshot(), before);
     f.run("uninstall");
     assert.deepEqual(read(config), original);
-  });
-
-  const hasPythonPty = process.platform !== "win32" && spawnSync("python3", ["--version"]).status === 0;
-  test("codex trust prompt reads the answer from a real terminal", { skip: !hasPythonPty && "Python PTY unavailable" }, () => {
-    const f = new Fixture();
-    f.installOrchestration();
-    f.run("install");
-    const command = [process.execPath, f.script, "--home", f.home, "trust"];
-    const runner = [
-      "import os, pty, re, select, sys",
-      "pid, fd = pty.fork()",
-      "if pid == 0: os.execvpe(sys.argv[2], sys.argv[2:], os.environ)",
-      "output, answered, status = bytearray(), False, None",
-      "prompt = re.compile(rb\"Trust awb's Codex hooks now\\? \\[y/N\\]\")",
-      "while True:",
-      "    ready, _, _ = select.select([fd], [], [], 0.1)",
-      "    if ready:",
-      "        try: chunk = os.read(fd, 4096)",
-      "        except OSError: break",
-      "        if not chunk: break",
-      "        output.extend(chunk)",
-      "        if not answered and prompt.search(output): os.write(fd, sys.argv[1].encode()); answered = True",
-      "    if not ready:",
-      "        finished, child_status = os.waitpid(pid, os.WNOHANG)",
-      "        if finished: status = child_status; break",
-      "sys.stdout.buffer.write(output)",
-      "if status is None: _, status = os.waitpid(pid, 0)",
-      "sys.exit(os.waitstatus_to_exitcode(status))",
-    ].join("\n");
-    const result = spawnSync("python3", ["-c", runner, "y\n", ...command], {
-      encoding: "utf8", timeout: 10_000, env: { ...process.env, XDG_CONFIG_HOME: "" },
-    });
-    const stdout = result.stdout ?? "";
-    const stderr = result.stderr ?? "";
-    assert.equal(result.status, 0, stdout + stderr);
-    const prompt = /Trust awb's Codex hooks now\? \[y\/N\]/;
-    assert.match(stdout, prompt);
-    assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length);
-    assert.equal(JSON.parse(f.run("status").stdout).codex_trust.Bash, "trusted");
   });
 
   test("install leaves Codex hooks untrusted until trust is run", () => {
     const f = new Fixture();
     f.installOrchestration();
     const installed = f.run("install");
-    assert.equal(installed.stdout.match(/^Run awb trust \(or \/hooks in Codex once\) to trust awb's Codex hooks\.$/gm)?.length, 1);
-    assert.deepEqual(f.stateJson().codex_trust, []);
-    const result = f.run("trust");
-    assert.match(result.stdout, /Run \/hooks in Codex once to trust awb's Codex hooks\./);
-    assert.deepEqual(f.stateJson().codex_trust, []);
-  });
-
-  test("codex trust is skipped without a terminal and reported untrusted", () => {
-    const f = new Fixture();
-    f.installOrchestration();
-    const result = f.run("install");
-    assert.match(result.stdout, /Run awb trust \(or \/hooks in Codex once\)/);
+    assert.equal(installed.stdout.match(/^Run awb trust to trust awb's Codex hooks\.$/gm)?.length, 1);
     assert.ok(!exists(path.join(f.home, ".codex/config.toml")) || !read(path.join(f.home, ".codex/config.toml")).includes("hooks.state"));
     assert.deepEqual(f.stateJson().codex_trust, []);
     assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("untrusted"));
     const readable = spawnSync(process.execPath, [f.script, "--home", f.home, "status"], { encoding: "utf8" });
     const trustLines = readable.stdout.split("\n").filter((line) => line.includes("Codex hook trust:"));
-    assert.deepEqual(trustLines, [`action needed  Codex hook trust: ${CODEX_LABELS.length} hooks are untrusted; run awb trust or review with /hooks in Codex`]);
+    assert.deepEqual(trustLines, [`action needed  Codex hook trust: ${CODEX_LABELS.length} hooks are untrusted; run awb trust`]);
   });
 
   test("fresh home gets Claude compaction settings during the first install", () => {
@@ -3302,28 +3239,86 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.equal(JSON.parse(f.run("status").stdout).native_settings.claude.autoCompactWindow, "applied");
   });
 
-  test("codex trust leaves foreign and edited tables alone", () => {
+  test("codex trust preserves foreign registrations and native trust, and uninstall keeps edited tables", () => {
     const f = new Fixture();
     f.installOrchestration();
     const config = path.join(f.home, ".codex/config.toml");
-    const foreignKey = `${f.codexHooksPath}:pre_tool_use:0:0`;
-    f.write(config, `[hooks.state.${JSON.stringify(foreignKey)}]\ntrusted_hash = "sha256:foreign"\n`);
-    const setup = new Setup(f.home);
-    quiet(() => setup.install());
-    const trustSetup = new Setup(f.home);
-    trustSetup.confirmCodexTrust = () => true;
-    const lines = quiet(() => trustSetup.trust());
-    assert.ok(lines.some((line) => line.includes("foreign") && line.includes(foreignKey)));
-    assert.equal(JSON.parse(f.run("status").stdout).codex_trust["Agent|spawn_agent"], "modified");
-    assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length - 1);
-    // Edit one owned table: uninstall keeps it and removes the rest.
-    const edited = read(config).toString("utf8").replace(/(pre_tool_use:1:0"\]\ntrusted_hash = ")sha256:[0-9a-f]+/, "$1sha256:edited");
+    const foreign = { matcher: "Bash", hooks: [codexHandler(f)] };
+    f.write(f.codexHooksPath, JSON.stringify({ hooks: { PreToolUse: [foreign] } }));
+    const foreignKey = codexHookKey(f.codexHooksPath, "PreToolUse", 0);
+    const table = (key, hash) => `[hooks.state.${JSON.stringify(key)}]\ntrusted_hash = ${JSON.stringify(hash)}\n`;
+    const foreignTrust = table(foreignKey, "sha256:foreign");
+    const nativeKey = codexHookKey(f.codexHooksPath, "PreToolUse", 1);
+    const nativeTrust = table(nativeKey, codexHookHash("PreToolUse", "Agent|spawn_agent", codexHandler(f)));
+    f.write(config, foreignTrust + "\n" + nativeTrust);
+    f.run("install");
+    const original = read(config);
+    f.run("trust");
+    assert.deepEqual(read(config).subarray(0, original.length), original);
+    assert.equal(JSON.parse(f.run("status").stdout).codex_trust["Agent|spawn_agent"], "trusted");
+    assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length - 2);
+    assert.equal(f.stateJson().codex_trust.some(({ key }) => [foreignKey, nativeKey].includes(key)), false);
+    // Add an enablement preference without changing the recorded hash.
+    const edited = read(config).toString("utf8").replace(/(pre_tool_use:2:0"\]\ntrusted_hash = "sha256:[0-9a-f]+"\n)/, "$1enabled = false\n");
     fs.writeFileSync(config, edited);
     f.run("uninstall");
     const left = read(config).toString("utf8");
-    assert.ok(left.includes("sha256:foreign"));
-    assert.ok(left.includes("sha256:edited"));
+    assert.ok(left.includes(foreignTrust));
+    assert.ok(left.includes(nativeTrust));
+    assert.match(left, /pre_tool_use:2:0"\]\ntrusted_hash = "sha256:[0-9a-f]+"\nenabled = false/);
     assert.ok(!left.includes("stop:0:0"));
+    assert.deepEqual(f.json(f.codexHooksPath).hooks.PreToolUse, [foreign]);
+  });
+
+  test("codex trust fails atomically on conflicting state or missing, modified or duplicated hooks", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const config = path.join(f.home, ".codex/config.toml");
+    const stateFile = path.join(f.state, "state.json");
+    const originalConfig = read(config);
+    const originalHooks = read(f.codexHooksPath);
+    const originalState = read(stateFile);
+    const key = codexHookKey(f.codexHooksPath, "PreToolUse", 1);
+    function failsWithoutChanges(message, detail) {
+      const before = f.snapshot();
+      const result = f.run("trust", [], false);
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, message);
+      assert.ok(result.stderr.includes(detail));
+      assert.deepEqual(f.snapshot(), before);
+    }
+    for (const conflictKey of [key, ` ${key} `]) {
+      f.write(config, Buffer.concat([originalConfig, Buffer.from(`\n[hooks.state.${JSON.stringify(conflictKey)}]\ntrusted_hash = "sha256:foreign"\n`)]));
+      failsWithoutChanges(/foreign or changed Codex trust/, key);
+    }
+    f.write(config, Buffer.concat([originalConfig, Buffer.from(`\n[hooks.state.${JSON.stringify(key)}]\nenabled = false\n`)]));
+    failsWithoutChanges(/foreign or changed Codex trust/, key);
+    f.write(config, Buffer.concat([originalConfig, Buffer.from("\n[hooks]\nstate = {}\n")]));
+    failsWithoutChanges(/cannot append Codex trust/, config);
+    fs.unlinkSync(config);
+    failsWithoutChanges(/Codex config is missing/, config);
+    f.write(config, originalConfig);
+    f.write(f.codexHooksPath, JSON.stringify({ ...JSON.parse(originalHooks), note: "invalid in Codex" }));
+    failsWithoutChanges(/invalid Codex hook field/, '"note"');
+    for (const [edit, message] of [
+      [(list) => list.splice(1, 1), /missing or changed/],
+      [(list) => { list[1].hooks[0].timeout += 1; }, /missing or changed/],
+      [(list) => list.push(list[1]), /duplicated/],
+    ]) {
+      const hooks = JSON.parse(originalHooks);
+      edit(hooks.hooks.PreToolUse);
+      f.write(f.codexHooksPath, JSON.stringify(hooks));
+      failsWithoutChanges(message, "Bash");
+    }
+    const hooks = JSON.parse(originalHooks);
+    const state = JSON.parse(originalState);
+    hooks.hooks.PreToolUse[1].hooks[0].command = "foreign-hook";
+    state.codex_hooks[1] = hooks.hooks.PreToolUse[1];
+    f.write(f.codexHooksPath, JSON.stringify(hooks));
+    f.write(stateFile, JSON.stringify(state));
+    failsWithoutChanges(/unexpected handler/, key);
   });
 
   test("null settings sections are reported as invalid configuration", () => {

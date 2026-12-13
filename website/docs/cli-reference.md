@@ -16,7 +16,7 @@ Use `awb --help` for the command list and `awb help COMMAND` for command-specifi
 | `awb update` | Refreshes installed skills and reapplies setup. |
 | `awb status [--json] [--verbose]` | Reports managed setup, hooks, and Codex trust. |
 | `awb lanes [--cwd PATH] [--json]` | Lists open pull requests and local worktrees. |
-| `awb trust` | Reviews Codex hooks and asks before recording trust for managed entries. |
+| `awb trust` | Records trust for AWB-installed Codex hooks without a prompt. |
 | `awb uninstall` | Removes managed setup and preserves user-authored content. |
 | `awb workers [--cwd PATH]` | Shows the effective Worker configuration. |
 | `awb prune [--repo PATH] [--json]` | Reports eligible local worktrees and branches. Add `--apply` to remove them. |
@@ -35,7 +35,7 @@ Place `--home <path>` before the command to select a home directory. The npm lau
 
 `awb status --json` includes `installed_release`, `available_release`, the legacy `installed_version` and `available_version` fields, `codex_hooks`, and `codex_trust`. Older setup state may report `installed_release: null`.
 
-Review and approve Codex hooks yourself using `/hooks` or run `awb trust` explicitly. Use `/hooks` for a custom Codex home.
+Run `awb trust` to approve AWB-installed hooks in the default Codex home. The command exits with status `1` and identifies the conflict if it cannot safely trust all of them.
 
 ## Exit codes and Linux thermal operations {#exit-codes}
 

@@ -16,7 +16,7 @@ import {Step, Steps} from '@site/src/components/DocsBlocks';
 | `awb update` | 更新现有技能并重新应用配置。 |
 | `awb status [--json] [--verbose]` | 查看配置、钩子和 Codex 钩子信任状态。 |
 | `awb lanes [--cwd PATH] [--json]` | 列出打开的拉取请求和本地 worktree。 |
-| `awb trust` | 查看 Codex 钩子，确认后记录对受管理钩子的信任。 |
+| `awb trust` | 为 AWB 安装的 Codex 钩子写入信任记录，无需再次确认。 |
 | `awb uninstall` | 移除 AWB 管理的配置，保留你自己的内容。 |
 | `awb workers [--cwd PATH]` | 查看实际生效的 Worker 配置。 |
 | `awb prune [--repo PATH] [--json]` | 列出可清理的本地 worktree 和分支。加上 `--apply` 才会删除。 |
@@ -35,7 +35,7 @@ import {Step, Steps} from '@site/src/components/DocsBlocks';
 
 `awb status --json` 包含 `installed_release`、`available_release`、旧版字段 `installed_version` 和 `available_version`，以及 `codex_hooks` 和 `codex_trust`。旧配置可能返回 `installed_release: null`。
 
-请亲自用 Codex 的 `/hooks` 查看并批准钩子，或自己执行 `awb trust`。如果使用自定义 Codex 主目录，请用 `/hooks`。
+运行 `awb trust`，信任 Codex 默认主目录下由 AWB 安装的钩子。如果有冲突，命令会指出具体条目并以状态码 `1` 退出。
 
 ## 退出码与 Linux 温度管理 {#exit-codes}
 

@@ -21,7 +21,7 @@ Commands:
   update     Update installed skills and setup
   status     Show setup status
   lanes      Show open PRs and local worktrees
-  trust      Review and trust Codex hooks
+  trust      Trust installed Codex policy hooks
   uninstall  Remove managed setup
   workers    Show effective Worker configuration
   prune      Remove local worktrees and branches with merged PRs
