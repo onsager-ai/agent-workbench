@@ -2270,6 +2270,7 @@ process.exitCode = ${exit};
       { time: new Date(now - 60 * 60 * 1000).toISOString(), host: "claude", rule: "protect-main", config: "private config" },
       { time: new Date(now - 60 * 1000).toISOString(), host: "codex", rule: "waived-rule", decision: "exception-used", origin: "user", scope: "host" },
       { time: new Date(now - 60 * 1000).toISOString(), host: "codex", rule: "observed-rule", decision: "would-deny", origin: "repository", scope: "repository" },
+      { time: new Date(now - 60 * 1000).toISOString(), host: "claude", rule: "delegation-tier", decision: "would-deny", group: "default", outcome: "override" },
       { time: new Date(now - 60 * 1000).toISOString(), host: "codex", decision: "repository-warning", scope: "repository", warning: "legacy path" },
       { time: new Date(now - 25 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "too-old" },
       { time: new Date(now + 60 * 1000).toISOString(), host: "codex", rule: "future" },
@@ -2293,7 +2294,7 @@ process.exitCode = ${exit};
     assert.match(verbose.stdout, /lane lane-one: 1 denial/);
     assert.match(verbose.stdout, /lane lane-two: 1 denial/);
     assert.match(verbose.stdout, /unlabeled lane: 1 denial/);
-    assert.doesNotMatch(verbose.stdout, /too-old|future|waived-rule|observed-rule|private reason|private transcript|private config|call_example|1\.2\.3/);
+    assert.doesNotMatch(verbose.stdout, /too-old|future|waived-rule|observed-rule|delegation-tier|private reason|private transcript|private config|call_example|1\.2\.3/);
     const json = JSON.parse(f.run("status", [], true, { AGENT_WORKBENCH_STATE_HOME: stateRoot }).stdout);
     assert.equal(Object.hasOwn(json, "recent_denials"), false);
   });

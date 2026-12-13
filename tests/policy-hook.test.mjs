@@ -224,6 +224,65 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assertSendAllowed(sendTool(sendInput(target, "queue")), "queue");
   }
 
+  test("Chief failover is recorded only for a stamped send that passes the queue check", () => {
+    const manager = "failover-manager";
+    const worker = "failover-worker";
+    const env = { ...t3Env(manager), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, [], "claudeAgent");
+    mapT3Sessions(env.T3CODE_HOME, worker, { relationshipToParent: "subagent", parentThreadId: manager }, [], "claudeAgent");
+    configureChief(sendChief, [manager], { coordinator: { environment: "env-2", thread: "coordinator-thread" } });
+    bundle.base.routing = { chief: { allowed_senders: [] }, failover: { audit: true } };
+    fs.writeFileSync(workers, JSON.stringify(bundle));
+
+    const cwd = path.join(directory, "checkout");
+    fs.mkdirSync(cwd);
+    const message = "AWB Chief failover: private-reason-fixture\nPrivate message body.\n\n-- WB_MSG kind=alert re=none";
+    const sendFailover = (thread, mode, stateHome) => invoke(JSON.stringify({
+      session_id: thread, tool_name: "mcp__t3_code__t3_thread_send", cwd,
+      ...(thread === worker && { agent_id: "native-worker" }),
+      tool_input: { threadId: sendChief.thread, mode, message },
+    }), { ...env, T3CODE_THREAD_ID: thread, AGENT_WORKBENCH_STATE_HOME: stateHome });
+    const blocked = sendFailover(worker, "steer");
+    assert.equal(blocked.permissionDecision, "deny");
+    assert.equal(blocked.updatedInput, undefined);
+    assert.deepEqual(denialEntries().map(({ rule, decision, outcome }) => [rule, decision, outcome]), [
+      ["worker-send-mode", undefined, "block"],
+    ]);
+    assert.equal(fs.existsSync(counterPath(worker)), false);
+
+    for (const [thread, mode] of [[worker, "queue"], [manager, "steer"]]) {
+      const offset = denialEntries().length;
+      const result = sendFailover(thread, mode);
+      assertSendAllowed(result, "queue");
+      assert.ok(result.updatedInput.message.includes(`from=env-1/${thread} `));
+      assert.deepEqual(denialEntries().slice(offset), [{
+        host: "claude", machine: os.hostname(), lane: "checkout", rule: "chief-routing-failover",
+        group: "default", outcome: "override", decision: "exception-used", origin: "user", scope: "host",
+      }]);
+    }
+
+    const counter = counterPath(manager);
+    fs.writeFileSync(counter, "invalid counter");
+    const offset = denialEntries().length;
+    const queueOnly = sendFailover(manager, "steer");
+    assert.equal(queueOnly.permissionDecision, undefined);
+    assert.equal(queueOnly.updatedInput.mode, "queue");
+    assert.equal(queueOnly.updatedInput.message, message);
+    assert.deepEqual(denialEntries().slice(offset).map(({ rule, decision, outcome }) => [rule, decision, outcome]), [
+      ["policy-error", "would-deny", "warn"],
+      ["wb-msg-footer", "would-deny", "override"],
+    ]);
+    fs.writeFileSync(counter, "1");
+
+    const unwritableState = path.join(directory, "unwritable-state");
+    fs.mkdirSync(path.join(unwritableState, "agent-workbench"), { recursive: true });
+    fs.writeFileSync(path.join(unwritableState, "agent-workbench", "denials"), "fixture");
+    const auditFailed = sendFailover(manager, "steer", unwritableState);
+    assert.equal(auditFailed.permissionDecision, "deny");
+    assert.match(auditFailed.permissionDecisionReason, /Could not record the Chief PM failover audit event/);
+    assert.equal(auditFailed.updatedInput, undefined);
+  });
+
   for (const [host, prefix] of [
     ["claude", "mcp__t3-code__"], ["codex", "mcp__t3_code__"], ["antigravity", "mcp_t3-code_"],
   ]) {
@@ -1853,10 +1912,16 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     for (const model of ["other-model", "example-model", "catalog/example-model[1m]"]) {
       assert.equal(delegate({ ...target, model }).permissionDecision, undefined);
     }
+    assert.equal(delegate({ ...target, providerInstanceId: "unknown-provider" }).permissionDecision, undefined);
     const denied = delegate(target, { isolation: "worktree" });
     assert.equal(denied.permissionDecision, "deny");
-    assert.equal(denialEntries().at(-1).rule, "reviewer-isolation");
-    assert.ok(denialEntries().some(({ rule, outcome }) => rule === "delegation-tier" && outcome === "override"));
+    assert.equal(delegate({ ...target, model: "claude-opus-5-5" }).permissionDecision, "deny");
+    assert.deepEqual(denialEntries().map(({ rule, group, outcome, decision }) => [rule, group, outcome, decision]), [
+      ...Array.from({ length: 4 }, () => ["delegation-tier", "default", "override", "would-deny"]),
+      ["reviewer-isolation", "hard", "block", undefined],
+      ["delegation-tier", "default", "override", "would-deny"],
+      ["l3-approval", "hard", "block", undefined],
+    ]);
   });
 
   test("delegate_task leaves isolation to T3 for a legacy tier", () => {
@@ -2165,11 +2230,38 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     for (const command of ["git checkout main -- path", "git switch -c topic origin/main", "git push -u origin HEAD"]) {
       assertAllowed(command, feature);
     }
-    const mixed = bashDecision("git switch main && gh pr checks -w && git push origin HEAD:main", feature);
-    assert.equal(mixed.permissionDecision, "deny");
-    assert.deepEqual(denialEntries().slice(-3).map(({ rule, group, outcome }) => [rule, group, outcome]), [
-      ["github-polling", "monitored", "warn"], ["protected-branch", "default", "override"],
-      ["protected-branch-push", "hard", "block"],
+  });
+
+  test("compound shell calls record independent advice in either order and keep one hard denial", () => {
+    const polling = "gh pr checks -w";
+    const push = "git push origin HEAD:main";
+    const localBranch = "git switch main";
+    const config = "echo private-argument-fixture > .agents/hooks.json";
+    for (const [segments, hardRule, advice] of [
+      [[localBranch, polling, push], "protected-branch-push", "protected-branch"],
+      [[push, polling, localBranch], "protected-branch-push", "protected-branch"],
+      [[polling, push, config], "protected-config-write"],
+      [[config, push, polling], "protected-config-write"],
+    ]) {
+      const offset = denialEntries().length;
+      const result = bashDecision(segments.join(" && "), directory);
+      assert.equal(result.permissionDecision, "deny");
+      assert.equal(result.updatedInput, undefined);
+      const events = denialEntries().slice(offset);
+      assert.deepEqual(events.map(({ rule, group, outcome, decision }) => [rule, group, outcome, decision]), [
+        ["github-polling", "monitored", "warn", "would-deny"],
+        ...(advice ? [[advice, "default", "override", "would-deny"]] : []),
+        [hardRule, "hard", "block", undefined],
+      ]);
+      assert.doesNotMatch(JSON.stringify(events), /private-argument-fixture|hooks\.json|HEAD:main|gh pr checks/);
+    }
+  });
+
+  test("a later shell parsing error preserves a matched protected push denial", () => {
+    const result = bashDecision(`git push origin HEAD:main && bash -c "echo '"`, directory);
+    assert.equal(result.permissionDecision, "deny");
+    assert.deepEqual(denialEntries().map(({ rule, outcome }) => [rule, outcome]), [
+      ["policy-error", "warn"], ["protected-branch-push", "block"],
     ]);
   });
 

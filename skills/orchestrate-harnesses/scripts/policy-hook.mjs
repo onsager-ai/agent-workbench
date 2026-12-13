@@ -786,64 +786,76 @@ function currentBranch(directory) {
 const GIT_PUSH_OPTIONS_WITH_VALUE = new Set(["--repo", "--receive-pack", "--exec", "--push-option", "-o"]);
 const protectedRef = (ref) => PROTECTED_BRANCHES.has(ref?.replace(/^refs\/heads\//, ""));
 
-function protectedBranchGit(command, event, nativeWindows, observe) {
-  let cwd = event.cwd || process.cwd();
-  for (const words of shellCommands(command, nativeWindows)) {
-    const afterCd = afterCdPrefix(words);
-    const statement = commandWords(afterCd);
-    const here = afterCd === words ? cwd : path.resolve(cwd, words[1]);
-    const [program, dir] = statement;
-    if (program === "cd" && dir) cwd = path.resolve(here, dir);
-    const body = literalShellBody(statement);
-    if (body) {
-      const violation = protectedBranchGit(body, { ...event, cwd: here }, false, observe);
-      if (violation) return violation;
-    }
-    const [argv, gitCwd] = gitCommand(statement);
-    if (!argv?.length) continue;
-    const [operation, ...args] = argv;
-    const directory = resolveGitContext({ ...event, cwd: here }, gitCwd);
-    if (operation === "push") {
-      const operands = [];
-      let repoOption = false;
-      let options = true;
-      for (let index = 0; index < args.length; index++) {
-        const arg = args[index];
-        if (options && arg === "--") options = false;
-        else if (options && arg.startsWith("-")) {
-          if (/^--(?:force(?:-with-lease|-if-includes)?|mirror)(?:=|$)|^-(?!-)[a-zA-Z]*f/i.test(arg)) {
-            return ["Remote history rewrites require the repository's authorization path.", RULE.forcePush];
-          }
-          if (/^--(?:all|branches|prune)(?:=|$)/.test(arg)) return [PROTECTED_PUSH_REASON, RULE.protectedPush];
-          if (/^--repo(?:=|$)/.test(arg)) repoOption = true;
-          if (GIT_PUSH_OPTIONS_WITH_VALUE.has(arg)) index++;
-        } else operands.push(arg);
-      }
-      const refs = operands.slice(repoOption ? 0 : 1);
-      if (refs.some((ref) => ref.startsWith("+"))) {
+function protectedPush(args, directory) {
+  const operands = [];
+  let repoOption = false;
+  let options = true;
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (options && arg === "--") options = false;
+    else if (options && arg.startsWith("-")) {
+      if (/^--(?:force(?:-with-lease|-if-includes)?|mirror)(?:=|$)|^-(?!-)[a-zA-Z]*f/i.test(arg)) {
         return ["Remote history rewrites require the repository's authorization path.", RULE.forcePush];
       }
-      if (refs.some((ref) => ref === ":" || ref.includes("*") || ref.split(":").some(protectedRef)) ||
-          ((!refs.length || refs.some((ref) => ref === "HEAD" || ref === "@")) && protectedRef(currentBranch(directory)))) {
-        return [PROTECTED_PUSH_REASON, RULE.protectedPush];
-      }
-      continue;
-    }
-    if ((operation === "reset" && (args.includes("--hard") || protectedRef(currentBranch(directory)))) ||
-        (["checkout", "switch"].includes(operation) && args.some((arg, index) =>
-          ["-B", "-C", "--force-create"].includes(arg) && protectedRef(args[index + 1]))) ||
-        (operation === "worktree" && args[0] === "add" && args.some((arg, index) =>
-          arg === "-B" && protectedRef(args[index + 1])))) {
-      return ["This Git operation could discard work or rewrite protected history.", RULE.protectedReset];
-    }
-    const switching = ["checkout", "switch"].includes(operation) && !args.some((arg) => ["-b", "-c", "--create", "--"].includes(arg));
-    const worktree = operation === "worktree" && args[0] === "add" && !args.includes("-b");
-    const writingLocal = ["commit", "merge", "rebase", "cherry-pick", "revert", "am"].includes(operation);
-    if ((switching && protectedRef(args.at(-1))) || (worktree && protectedRef(args.at(-1))) ||
-        (writingLocal && protectedRef(currentBranch(directory)))) {
-      observe(RULE.protectedBranch, "default", PROTECTED_BRANCH_REASON);
-    }
+      if (/^--(?:all|branches|prune)(?:=|$)/.test(arg)) return [PROTECTED_PUSH_REASON, RULE.protectedPush];
+      if (/^--repo(?:=|$)/.test(arg)) repoOption = true;
+      if (GIT_PUSH_OPTIONS_WITH_VALUE.has(arg)) index++;
+    } else operands.push(arg);
   }
+  const refs = operands.slice(repoOption ? 0 : 1);
+  if (refs.some((ref) => ref.startsWith("+"))) {
+    return ["Remote history rewrites require the repository's authorization path.", RULE.forcePush];
+  }
+  if (refs.some((ref) => ref === ":" || ref.includes("*") || ref.split(":").some(protectedRef)) ||
+      ((!refs.length || refs.some((ref) => ref === "HEAD" || ref === "@")) && protectedRef(currentBranch(directory)))) {
+    return [PROTECTED_PUSH_REASON, RULE.protectedPush];
+  }
+}
+
+function protectedBranchGit(command, event, nativeWindows, observe) {
+  let cwd = event.cwd || process.cwd();
+  let violation;
+  try {
+    for (const words of shellCommands(command, nativeWindows)) {
+      const afterCd = afterCdPrefix(words);
+      const statement = commandWords(afterCd);
+      const here = afterCd === words ? cwd : path.resolve(cwd, words[1]);
+      const [program, dir] = statement;
+      if (program === "cd" && dir) cwd = path.resolve(here, dir);
+      const body = literalShellBody(statement);
+      if (body) {
+        const nested = protectedBranchGit(body, { ...event, cwd: here }, false, observe);
+        violation ??= nested;
+      }
+      const [argv, gitCwd] = gitCommand(statement);
+      if (!argv?.length) continue;
+      const [operation, ...args] = argv;
+      const directory = resolveGitContext({ ...event, cwd: here }, gitCwd);
+      if (operation === "push") {
+        violation ??= protectedPush(args, directory);
+        continue;
+      }
+      if ((operation === "reset" && (args.includes("--hard") || protectedRef(currentBranch(directory)))) ||
+          (["checkout", "switch"].includes(operation) && args.some((arg, index) =>
+            ["-B", "-C", "--force-create"].includes(arg) && protectedRef(args[index + 1]))) ||
+          (operation === "worktree" && args[0] === "add" && args.some((arg, index) =>
+            arg === "-B" && protectedRef(args[index + 1])))) {
+        violation ??= ["This Git operation could discard work or rewrite protected history.", RULE.protectedReset];
+        continue;
+      }
+      const switching = ["checkout", "switch"].includes(operation) && !args.some((arg) => ["-b", "-c", "--create", "--"].includes(arg));
+      const worktree = operation === "worktree" && args[0] === "add" && !args.includes("-b");
+      const writingLocal = ["commit", "merge", "rebase", "cherry-pick", "revert", "am"].includes(operation);
+      if ((switching && protectedRef(args.at(-1))) || (worktree && protectedRef(args.at(-1))) ||
+          (writingLocal && protectedRef(currentBranch(directory)))) {
+        observe(RULE.protectedBranch, "default", PROTECTED_BRANCH_REASON);
+      }
+    }
+  } catch (error) {
+    if (!violation) throw error;
+    observe(RULE.policyError, "monitored", "Could not evaluate part of the AWB policy.");
+  }
+  return violation;
 }
 
 function lastAssistantText(event) {
@@ -1016,7 +1028,9 @@ function l3Approval(config, model, names, brief, { launch = false, threadId, pro
   return [];
 }
 
-function workerDispatch(file, event, { model, named, providerTier, brief, role, isolation, codexExec, protectedCall }, observe) {
+function workerDispatch(file, event, {
+  model, named, providerTier, brief, role, isolation, codexExec, protectedCall, tierMismatchObserved,
+}, observe) {
   const config = workerProfile(file, event);
   const inherited = typeof model !== "string" || !model.trim() || /^(?:default|inherit|auto)(?:\[1m\])?$/i.test(model);
   const definition = config?.tiers[named];
@@ -1047,7 +1061,7 @@ function workerDispatch(file, event, { model, named, providerTier, brief, role, 
     return ["deny", `Read-only Worker ${selected} does not allow ${isolation ?? codexExec?.sandbox ?? "unspecified"} isolation; use shared or the read-only sandbox.`, RULE.reviewerIsolation];
   }
   if (isolation && tier?.isolation && !tier.isolation.includes(isolation)) observe(RULE.delegationIsolation, "default");
-  if (config && (!selected || (named && !installed))) observe(RULE.delegationTier, "default");
+  if (!tierMismatchObserved && config && (!selected || (named && !installed))) observe(RULE.delegationTier, "default");
   if (codexExec && preferredCodexEffort(tier, codexExec.effort, false).override) {
     observe(RULE.workerEffort, "default");
   }
@@ -1076,7 +1090,8 @@ function checkDelegation(workers, event, input, { stampRole, codex, agy, assigne
     else observe(RULE.delegationModel, "default", T3_MODEL);
   }
   const { name, tier, denial } = delegateTier(workers, event, target, agy);
-  if (denial && denial !== CONFIG_MISSING) observe(RULE.delegationTier, "default");
+  const tierMismatch = Boolean(denial && denial !== CONFIG_MISSING);
+  if (tierMismatch) observe(RULE.delegationTier, "default");
   const readOnly = tier?.access === "read-only";
   const isolation = tier?.isolation ?? (readOnly ? ["shared"] : ["shared", "worktree"]);
   const requestedIsolation = input.isolation ?? "shared";
@@ -1084,6 +1099,7 @@ function checkDelegation(workers, event, input, { stampRole, codex, agy, assigne
   const protectedCall = assignedReadOnly || ["full-access", "auto-accept-edits", "auto"].includes(input.runtimeMode);
   const [decision, reason, rule] = workerDispatch(workers, event, {
     model: target.model, providerTier: tier?.provider ? name : undefined, brief: input.task, protectedCall,
+    tierMismatchObserved: tierMismatch,
   }, observe);
   if (decision) return { decision, reason, rule };
   if ((readOnly && (requestedIsolation !== "shared" || !isolation.includes(requestedIsolation) ||
@@ -2424,23 +2440,24 @@ function someShellCommand(command, nativeWindows, match) {
 }
 
 function classifyBash(command, event, nativeWindows, observe) {
-  const ostrom = ostromConnectReason(command, nativeWindows);
-  if (ostrom) return [ostrom, RULE.ostromConnect];
+  let violation;
   try {
+    const ostrom = ostromConnectReason(command, nativeWindows);
+    if (ostrom) violation = [ostrom, RULE.ostromConnect];
     const polling = pollsGithub(command, nativeWindows);
     if (polling) observe(RULE.polling, "monitored", polling);
     if (GITHUB_API_PREFIX.test(command) && !readOnlyGithubApi(command, nativeWindows)) {
       observe(RULE.githubApiShape, "default");
     }
     const branch = protectedBranchGit(command, event, nativeWindows, observe);
-    if (branch) return branch;
-    if (someShellCommand(command, nativeWindows, githubJqAccess)) {
-      return ["GitHub API filters cannot read the shell environment or local jq inputs.", RULE.githubJqSecret];
+    violation ??= branch;
+    if (!violation && someShellCommand(command, nativeWindows, githubJqAccess)) {
+      violation = ["GitHub API filters cannot read the shell environment or local jq inputs.", RULE.githubJqSecret];
     }
   } catch {
     observe(RULE.policyError, "monitored", "Could not evaluate part of the AWB policy.");
   }
-  return [];
+  return violation;
 }
 
 function emit(value) {
@@ -2831,30 +2848,26 @@ async function main() {
           .some((file) => matches(file, callCwd, true))
           : commands.some((value) => shellWritesProtectedPath(value, callCwd, matches, nativeWindowsShell, true));
     };
-    if (writesProtectedPath("exceptions")) {
-      emitPreToolUse("deny", EXCEPTION_WRITE_REASON, RULE.exceptionState);
-      return;
-    }
-    if (writesProtectedPath("jobs")) {
-      emitPreToolUse("deny", "Agent tools cannot change the installed one-shot job policy, registry, or claims.", RULE.oneShotState);
-      return;
-    }
-    if (writesProtectedPath("config")) {
-      emitPreToolUse("deny", "Agent tools cannot change installed credentials, grants, or trusted harness configuration.", RULE.protectedConfig);
-      return;
+    if (writesProtectedPath("exceptions")) [decision, reason, rule] = ["deny", EXCEPTION_WRITE_REASON, RULE.exceptionState];
+    else if (writesProtectedPath("jobs")) {
+      [decision, reason, rule] = ["deny", "Agent tools cannot change the installed one-shot job policy, registry, or claims.", RULE.oneShotState];
+    } else if (writesProtectedPath("config")) {
+      [decision, reason, rule] = ["deny", "Agent tools cannot change installed credentials, grants, or trusted harness configuration.", RULE.protectedConfig];
     }
     for (const value of commands) {
-      [reason, rule] = classifyBash(value, shellEvent, nativeWindowsShell, observe);
-      if (reason) {
-        emitPreToolUse("deny", reason, rule);
-        return;
+      const violation = classifyBash(value, shellEvent, nativeWindowsShell, observe);
+      // Continue collecting shell advisories while keeping the first blocking decision.
+      if (decision) continue;
+      if (violation) {
+        [decision, reason, rule] = ["deny", ...violation];
+        continue;
       }
       const call = value === shellCommand ? codexCall : readCodexExecCommand(value, nativeWindowsShell);
       [decision, reason, rule] = codexExecDispatch(call, workers, shellEvent, observe);
-      if (decision) {
-        emitPreToolUse(decision, reason, rule);
-        return;
-      }
+    }
+    if (decision) {
+      emitPreToolUse(decision, reason, rule);
+      return;
     }
     const normalizedTool = typeof tool === "string" ? tool.replaceAll("-", "_") : tool;
     const canonicalTool = codex && typeof normalizedTool === "string"
@@ -3040,17 +3053,16 @@ async function main() {
       const footerIssue = enrolledSend && enrolledFooterDenial(parsed);
       if (footerIssue) observe(RULE.wbMsgFooter, "default", footerIssue);
       if (footerIssue && parsed) parsed = undefined;
+      let auditFailover = false;
       if (toChief && routing && ["chief", "failover"].some((key) =>
         Object.hasOwn(routing, key) && !Array.isArray(routing[key]))) {
         try {
           const { validateChiefRouting, chiefFailoverReason } = await import("../../workbench-setup/scripts/chief-routing.mjs");
           const { senders, audit } = validateChiefRouting(routing);
           if (!senders.some((address) => targetsInbox(address, caller?.threadId, identity?.[0]))) {
-            const failover = audit && chiefFailoverReason(input.message) &&
+            auditFailover = audit && Boolean(chiefFailoverReason(input.message)) &&
               ["decision-request", "blocked", "alert"].includes(parsed?.fields.kind);
-            if (failover) {
-              observe(RULE.chiefFailover, "default", undefined, { decision: "exception-used", origin: "user", scope: "host" });
-            } else observe(RULE.chiefRouting, "default");
+            if (!auditFailover) observe(RULE.chiefRouting, "default");
           }
         } catch {
           observe(RULE.policyError, "monitored");
@@ -3076,19 +3088,20 @@ async function main() {
       const shouldQueue = queueInbox && validSendMode(input.mode) && input.mode !== "queue";
       const defaultRequest = Boolean(!sendingWorker && managerTarget && !footerIssue);
       const needsStamp = Boolean(parsed || defaultRequest);
+      let stamped;
       let updated;
       if (!wrappedSend || validWrappedSend) {
         const sendInput = shouldQueue ? { ...input, mode: "queue" } : input;
         if (needsStamp) {
           try {
-            updated = stampFooter(sendInput, workers ? path.dirname(workers) : null, sender,
+            stamped = stampFooter(sendInput, workers ? path.dirname(workers) : null, sender,
               { parsed, eta, defaultRequest, enrolled: enrolledSend });
           } catch {
             observe(RULE.policyError, "monitored");
           }
-          if (!updated) observe(RULE.wbMsgFooter, "default");
+          if (!stamped) observe(RULE.wbMsgFooter, "default");
         }
-        if (!updated && shouldQueue) updated = sendInput;
+        updated = stamped || (shouldQueue ? sendInput : undefined);
       } else if (shouldQueue) {
         updated = { ...input, mode: "queue" };
       }
@@ -3108,6 +3121,17 @@ async function main() {
           } catch {
             observe(RULE.policyError, "monitored");
           }
+        }
+      }
+      if (auditFailover && stamped && (!queueInbox || stamped.mode === "queue")) {
+        try {
+          appendPolicyEvent({
+            ...outcomeMetadata(logCwd, RULE.chiefFailover, "default", "override"),
+            host, decision: "exception-used", origin: "user", scope: "host",
+          });
+        } catch {
+          emitPreToolUse("deny", "Could not record the Chief PM failover audit event. Send through the Coordinator.", RULE.chiefFailover);
+          return;
         }
       }
       if (updated) {

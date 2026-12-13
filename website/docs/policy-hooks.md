@@ -41,7 +41,9 @@ Records may also carry existing tool, role, model, call ID, version, or counter 
 | Monitored | `github-polling`, `worker-config-unavailable`, `thread-launch-authority`, `schedule-authority`, `manager-work-limit`, `inherited-model`, `worker-persistent-automation`, `unknown-automation`, `policy-error`, `node-runtime` |
 | Default | `protected-branch`, `github-api-shape`, `delegation-model`, `delegation-tier`, `delegation-isolation`, `worker-effort`, `thread-launch`, `schedule`, `browser-manager`, `manager-edit`, `manager-shell-write`, `manager-share-path`, `model-override`, `native-subagent`, `pr-watch-target`, `pr-watch-status`, `worker-automation`, `chief-inbox`, `chief-routing`, `chief-routing-failover`, `wb-msg-footer`, `ostrom-checkpoint`, `thread-observation` |
 
-When a configured direct inbox failover is recorded, its default event keeps the legacy `decision: "exception-used"` marker. Repository dry-run records can use repository-defined rule IDs.
+A configured direct inbox failover records `decision: "exception-used"` after the queue check and a successful footer rewrite. If the audit write fails, the hook blocks the send under `chief-routing-failover`.
+
+Repository dry-run outcomes can use repository-defined rule IDs. Repository configuration diagnostics still use legacy `decision: "repository-warning"` records with a warning code and, when available, the file basename. Auditors should accept these rows without `rule`, `group`, or `outcome` fields. `awb status` excludes them from denial counts.
 
 ## Harness and platform coverage {#coverage}
 
