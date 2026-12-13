@@ -12,7 +12,7 @@ For `codex exec`, put `-m <model>` or `--model=<model>` before the positional br
 
 For read-only review or research with Luna or Sol, select `-s read-only`. On Linux, Codex's kernel sandbox gives the Worker's shell processes read-only mounts and disables their network access. The three `--disable` flags below turn off apps and connectors, plugins, and automatic skill MCP installation while preserving provider settings and hook trust in the user config. Give the Worker pre-fetched Git refs or paste the PR diff in the brief.
 
-User-configured `[mcp_servers.<name>]` in `~/.codex/config.toml` can run outside the shell sandbox. Disable each enabled server with `-c mcp_servers.<name>.enabled=false` or turn it off in the config. For a name containing a literal dot, turn it off in the config because Codex splits CLI override keys at dots. The Manager exemption checks override syntax. Check which servers are enabled before dispatching.
+Configured `[mcp_servers.<name>]` servers can run outside the shell sandbox. Managers disable each enabled server with `-c mcp_servers.<name>.enabled=false` or turn it off in the config. For a name containing a literal dot, turn it off in the config because Codex splits CLI override keys at dots. The Antigravity hook blocks read-only Workers from launching Codex through the shell because it cannot verify that the launch disables MCP. Ask the Manager to dispatch a read-only reviewer.
 
 ~~~sh
 timeout 60 codex exec -m gpt-6-luna -s read-only --disable apps --disable plugins --disable skill_mcp_dependency_install 'Review the diff between origin/main and HEAD.'
@@ -23,7 +23,7 @@ Return findings with file and line references.
 EOF
 ~~~
 
-Use a single-quoted positional brief or a terminal heredoc with a single-quoted delimiter and `-` as the prompt argument. The quoted delimiter keeps shell syntax in the brief literal. A verified invocation counts toward the per-turn limit of eight calls for Antigravity Managers and five for Claude and Codex Managers. It can include a literal leading `cd <dir> &&`, `timeout <duration>`, or `-C <dir>`. Bare `codex` and `timeout` resolve through the Manager's `PATH`. Custom and relative executable paths fall outside the exemption.
+Use a single-quoted positional brief or a terminal heredoc with a single-quoted delimiter and `-` as the prompt argument. The quoted delimiter keeps shell syntax in the brief literal. Each invocation counts toward the per-turn limit of eight calls for Antigravity Managers and five for Claude and Codex Managers. It can include a literal leading `cd <dir> &&`, `timeout <duration>`, or `-C <dir>`. Bare `codex` and `timeout` resolve through the Manager's `PATH`. Custom and relative executable paths fall outside the exemption.
 
 The Manager exemption requires `codex exec` with zero flags before `exec` and explicit `-s read-only` plus all three `--disable` flags after it. The exemption accepts `-c` or `--config` for a valid `model_reasoning_effort` or a server's literal `enabled=false` override. Shell expansions, additional commands, output redirects, and `-o <file>` fall outside the exemption.
 

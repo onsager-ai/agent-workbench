@@ -1,29 +1,117 @@
 ---
 title: Policy hook rules
-description: Look up protected actions, Worker approval, and hook coverage across harnesses.
+description: Look up protected actions, policy warnings, defaults, and hook coverage across harnesses.
 ---
 
-Use this reference to find which actions AWB checks and when a user must approve work. The checks apply when the harness sends a matching event to an installed hook.
+The policy hook checks supported tool calls before execution. Protected actions can be refused. Monitored rules can warn and keep the call in the harness's normal permission flow. Defaults offer guidance, supply values where supported, and record overrides. A call can record an advisory and still fail a separate protected check.
 
 ## Tool checks and approval {#tool-checks}
 
 | Check | Behavior |
 | --- | --- |
-| Protected branches | Blocks recognized shell commands that check out, commit to, or push local `main` or `master`. Work on a task branch. |
-| GitHub polling | Blocks recognized polling such as GitHub CLI watch calls, `while` or `until` loops with `sleep`, and `for` loops with both `sleep` and `gh`. |
-| Worker model and isolation | Checks the active [Worker ladder](./workers-config.md#default-tiers), required model selection, and tier isolation. T3 provider tiers use the configured provider instance and exact model. Read-only Workers are blocked from recognized edits and shell writes. |
-| Approval-gated dispatch | L3 and other approval-required tiers need task-specific approval. For a denied dispatch, obtain approval and cite it on its own line in the brief as `L3 approval: <link to the approval>`. |
-| Manager work | Claude Managers and enrolled Codex Managers have a five-call limit; Antigravity Managers have an eight-call limit. The installed Workbench Personal `workers.yml` can set `policy.manager_turn_cap_mode` to `block` (default) or `advisory`. Advisory allows overages and adds a warning to hook context for Claude and Codex or the Antigravity hook reason, while logging each overage in the existing daily policy event log at `~/.local/state/agent-workbench/denials/`. `Manager work approval:` suppresses the warning but not counting or logging. The separate edit and state-change gate remains active. |
-| T3 observation | Bounds thread lists and reads using `policy.thread_limits`. Lists need `settled: false` or a nonempty `statuses` filter. Broad lists need `titleContains` or `statuses`, and subagent lists need `projectId`. Reads require `limit`. |
-| Final questions | The Stop hook can send a reply back when it ends in a question the user should answer through the harness's question interface. |
+| Git and trusted files | Local branch selection is a default. The hook blocks recognized protected pushes, force pushes, destructive resets, and writes to installed policy, hook configuration, grant state, or credentials. Forge branch protections and native permissions cover operations outside recognizable hook inputs. |
+| Reviewer scope and approval | Native reviewer settings govern file, tool, and network access. The hook keeps its covered edit, shell, and dispatch checks active, including isolation checks for read-only roles. L3 and configured approval-required tiers still need task-specific approval. Cite it in the brief with `L3 approval: <link to the approval>`. |
+| Private data and continuity | Scoped secret prompts, environment links, private browser profiles and grants, share credentials and destinations, and registered one-shot job admission retain their safeguards. Worker sends that could cancel a Manager's pending question require queue mode. The Antigravity question guard applies while affected background work is active. |
+| Usage and workload | GitHub wait patterns and Manager turn counts can warn. The advisory count is five work calls for Claude and enrolled Codex Managers and eight for Antigravity Managers. Model inheritance, persistent automation, and schedule and launch usage produce monitoring signals. Use actual usage for cost and capacity decisions. |
+| Routine work | Edits, shell writes, model/provider and effort preferences, T3 read bounds, routing, and footer format are defaults. Routine Manager work needs only the harness's own permissions. T3 validates its tool inputs. The Stop hook can remind a Manager to keep a WB_MSG footer in a send. |
 
-The hooks classify supported tools and common shell patterns. Use the harness's native permissions and isolation for sandboxing. [Troubleshoot a denial](./troubleshooting.md#denials)
+The shell checks recognize common command forms. Use native sandboxing, reviewed tool permissions, and forge protections for commands and tools outside the hook's coverage. [Troubleshoot a denial](./troubleshooting.md#denials)
+
+For POSIX heredocs, the hook treats recognized `cat`, Codex, and `gh pr create --body-file -` input as data and checks scripts fed to shell interpreters. It also checks substitutions in unquoted heredocs and commands after the closing delimiter. Git checks use local metadata. An earlier command that can change the working directory, refs, or tracking configuration can leave a later push or reset unresolved. A named fetch with the conventional remote-tracking refspec preserves the checked-out branch check for `git reset --mixed HEAD`. For a push, an explicit remote and destination can resolve the ambiguity when the hook can still verify the remote configuration.
+
+The hook checks each recognized Codex invocation in a shell call and each thread in a T3 batch. Approval for a protected model belongs in that invocation's brief or that thread's prompt. When a T3 launch inherits its model, the hook checks the caller's recorded model.
+
+An eligible Worker can request a fresh incognito tab for a public URL. Later preview calls require a verified browser assignment because implicit tab selection can fall back to another session's tab. An enrolled Manager can browse within the session's native permissions, subject to the private-profile checks.
+
+## Registered job admission {#job-admission}
+
+On a host with jobs registered in `policy.one_shot_jobs`, the hook can block a recognized direct `systemd-run` call. An eligible T3 Worker can run an unexpired job registered for that host and parent thread using a standalone foreground `agent-workbench ops run-once <job-id>` call. The runner uses the registered command, applies its CPU quota and timeout, and applies thermal checks on hosts configured for them.
+
+Follow your team's host placement and resource rules independently. Before heavy work near a live service or a bulk transfer between hosts, check the network path, including any shared relays, and which services could be affected. Use host and network controls for general shell and transfer limits. The hook checks only the job and tool calls it recognizes.
+
+## Policy event records {#event-records}
+
+The hook appends rule records, including required failover audits, to `agent-workbench/denials/YYYY-MM-DD.jsonl`. It appends invocation records to the sibling `agent-workbench/invocations/YYYY-MM-DD.jsonl`. Both files contain JSON Lines and use the UTC date in `time`. The state root comes from `AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`.
+
+### `awb-hook/v1` schema
+
+Every hook execution writes one `invocation` row, including a clean pre-tool allow. It also writes a `rule` row for each distinct fired advisory rule and group, the first hard block, and any repository diagnostics or required exception audit. The hook appends rule rows before appending the invocation row from the same execution. Concurrent executions can interleave. Match records across the files by `invocation_id`. CLI commands that print hook registration are outside these streams.
+
+| Required field | Type and meaning |
+| --- | --- |
+| `schema`, `event_kind` | Strings. Schema is `awb-hook/v1`. Kind is `invocation` or `rule`. |
+| `invocation_id` | Random UUID v4 generated once per execution and shared by its rows. |
+| `time` | UTC ISO 8601 timestamp with millisecond precision, captured once per execution. |
+| `host`, `harness` | Strings from the hook registration. Both use `claude`, `codex`, `antigravity`, `copilot`, or `unknown`. `host` is the legacy name. |
+| `machine` | Local OS hostname or `null` if invalid. |
+| `lane` | Legacy workspace label derived from the event working directory's basename, lowercased and normalized, up to 64 characters, or `null`. |
+| `lane_id` | Verified roster lane ID or `null`. AWB reuses an already loaded roster and requires an exact active owner match on the environment and natively mapped top-level T3 thread. |
+| `tool`, `tool_namespace` | Native hook tool name and namespace, each a string or `null`. Hard blocks use the legacy `unknown` tool when the native name is unavailable. Manager cap records use the effective name for recognized routes and the native wrapper for other deferred calls. Namespace is `native`, the server segment of `mcp__<server>__<tool>`, or `t3_code` for recognized T3 aliases and wrappers. Unrecognized MCP forms can have a null namespace. |
+| `awb_version` | Installed AWB release string, or `null` if the setup CLI is unavailable. |
+| `hook_event` | `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`, or `null`. Antigravity and Copilot use `PreToolUse`. |
+| `rule` | Stable rule ID, or `null` for invocation rows and repository configuration diagnostics. |
+| `group` | `hard`, `monitored`, or `default` on rule rows. `null` on invocation rows. |
+| `outcome` | Rule pairs are `hard/block`, `monitored/warn`, and `default/override`. Invocation outcomes are `allow`, `block`, `ask`, `observed` (a non-pre-tool hook event), `error`, or `unknown`. An `allow` records the AWB decision at this hook. The native tool can still require permission, fail, or never execute. |
+| `origin_id` | Registered ingest origin ID or `null`. The hook currently emits `null`. An ingest service may supply an ID after verifying its registered source binding. |
+| `harness_session_id`, `turn_id`, `call_id`, `parent_call_id` | Native IDs, each a string or `null`. The table below lists the exact input fields. |
+| `t3_environment_id`, `t3_thread_id`, `t3_run_id` | T3 IDs, each a string or `null`. Check provenance before using any of them to join records. This producer has no call-to-run binding and emits `t3_run_id: null`. |
+| `policy_revision` | Lowercase hex SHA-256 of the exact compiled `workers.json` bytes read for policy evaluation. It is `null` when those bytes were unused, unavailable, or could not be parsed as an object. It describes the compiled bundle, including whitespace. |
+| `provenance` | Object with a source record for each link listed below. |
+
+| Optional legacy fields | When present |
+| --- | --- |
+| `role`, `model` | Hard rules include `role` (`manager`, `worker`, or `unknown`) and a recognized model string or `null`. |
+| `decision` | `would-deny` on advisories, `repository-warning` on repository diagnostics, and `exception-used` on the required failover audit. |
+| `origin`, `scope` | Categorical policy layer and scope. Repository observations can use `origin: "repository"` or `"user"` and `scope: "repository"`. Failover uses `origin: "user"`, `scope: "host"`. |
+| `warning`, `file` | A repository configuration diagnostic code and `.awb.yml`, `config.yml`, or `null`. |
+| `event`, `count`, `limit`, `mode`, `approved`, `scope` | Manager cap advisories retain `event: "manager_turn_cap_exceeded"`, integer count and limit, `mode: "advisory"`, boolean approval, and `scope: "turn"`. |
+
+#### Native mapping and provenance
+
+| Harness or envelope | `harness_session_id` | `turn_id` | `call_id` | `parent_call_id` |
+| --- | --- | --- | --- | --- |
+| Claude Code | `session_id` | `null` | `tool_use_id` on tool events | `null` |
+| Codex CLI | `session_id` | `turn_id` | `tool_use_id` on tool events | `parent_tool_use_id` on tool events |
+| Antigravity | `conversationId` from the original hook envelope | `null` | `toolCall.id` | `null` |
+| Copilot CLI | `sessionId` in GitHub format, `session_id` in Claude-compatible format | `null` | `null` | `null` |
+
+Every source record has `source_kind` and `source_revision` (each a string or `null`) and a string `linkage_status` from `native`, `verified`, `ambient_hint`, `ambiguous`, or `unavailable`. Missing links use null source fields and `unavailable`. Conflicting native T3 mappings use a null thread ID and `ambiguous`.
+
+| Link | Source kind, revision, and status when available |
+| --- | --- |
+| `invocation_id`, `harness` | `hook_runtime` and `hook_registration`, respectively, at `awb-hook/v1`, `verified`. |
+| `harness_session_id`, `turn_id`, `call_id`, `parent_call_id` | `hook_stdin`, `awb-hook/v1` (AWB's mapping revision), `native`. A missing field stays null. |
+| `t3_thread_id` | `t3_provider_projection`, `v2`, `verified` for a unique native-session mapping. The Codex adapter reuses its provider lookup. The Claude adapter reuses provider lookups already performed by policy and skips native-agent envelopes that can share a parent session. Otherwise a valid `T3CODE_THREAD_ID` is `t3_environment_variable`, null revision, `ambient_hint`. An ambiguous or unresolved native mapping suppresses the ambient thread. |
+| `t3_environment_id` | `t3_environment_file`, null revision. `verified` when paired with a uniquely mapped native thread and `ambient_hint` when paired with an ambient thread. |
+| `lane`, `lane_id` | `workspace_label`, `awb-hook/v1`, `ambient_hint` for the workspace. `roster_snapshot`, decimal roster generation as a string, `verified` for the exact roster owner. |
+| `tool_namespace` | `hook_tool_adapter`, `awb-hook/v1`, `native`. This classifies the hook's tool name or recognized T3 wrapper. |
+| `policy_revision` | `compiled_workers`, the same SHA-256 as `policy_revision`, `verified`. |
+| `origin_id`, `t3_run_id` | Null source fields and `unavailable` in producer rows. |
+
+The Antigravity adapter may use a T3 thread or a prompt-derived key internally for policy state. Only the original Antigravity conversation ID can populate the native session field. AWB emits neither a prompt-derived turn ID nor a T3 run inferred from a running thread. Claude prompt IDs and T3 parent thread IDs have different meanings from native turn IDs and parent call IDs. Recipient addresses from tool arguments never supply caller lineage.
+
+#### Local audit and joins
+
+On retry or resume, each execution gets a new `invocation_id`. The native IDs follow the harness envelope and can repeat across retries and across pre- and post-tool events. Preserve nulls. Deduplicate native calls with a verified `(origin_id, harness, harness_session_id, call_id)` key, keeping a separate record of each hook invocation. T3 thread and run keys need their environment namespace. Use only verified native or ingest links for joins. Count metered cost once at the inference record and link calls, invocations, and rules to it. AWB emits no costs or timestamp-based joins.
+
+The streams carry metadata only. The hook accepts bounded identifiers from explicit fields, rejects raw paths, whitespace, and common credential shapes in IDs, and writes no prompts, command text, tool arguments, message bodies, reasons, or credentials. It adds no per-invocation subprocess or network work. An interrupted hook or failed audit write can leave missing rows. Retained CI compares a synthetic fixture with real hook output.
+
+`awb status` reads up to 9 MiB per daily file in `denials` and counts `rule` rows with `outcome: "block"` and legacy hard denials. It skips advisories, repository diagnostics, exception uses, and any older invocation rows in those files. Readers should tolerate older rows without a schema or lineage fields.
+
+| Group | Built-in rule IDs |
+| --- | --- |
+| Hard | `protected-branch-push`, `protected-branch-reset`, `force-push`, `protected-config-write`, `github-jq-secret`, `reviewer-isolation`, `l3-approval`, `worker-config`, `worker-sandbox`, `share-safety`, `manager-turn-grant`, `read-only-worker`, `worker-secret`, `worker-environment-link`, `one-shot-job`, `one-shot-state`, `host-job-admission`, `exception-state`, `worker-send-mode`, `antigravity-ask-question`, `ostrom-connect`, `browser-profile`, `browser-grant`, `browser-evaluate`, `browser-tab`, `browser-url`, `browser-profile-switch`, `browser-state` |
+| Monitored | `github-polling`, `worker-config-unavailable`, `thread-launch-authority`, `schedule-authority`, `manager-work-limit`, `inherited-model`, `worker-persistent-automation`, `unknown-automation`, `policy-error`, `node-runtime` |
+| Default | `protected-branch`, `github-api-shape`, `delegation-model`, `delegation-tier`, `delegation-isolation`, `worker-effort`, `thread-launch`, `schedule`, `browser-manager`, `manager-edit`, `manager-shell-write`, `manager-share-path`, `model-override`, `native-subagent`, `pr-watch-target`, `pr-watch-status`, `worker-automation`, `chief-inbox`, `chief-routing`, `chief-routing-failover`, `wb-msg-footer`, `ostrom-checkpoint`, `thread-observation` |
+
+A configured direct inbox failover records `decision: "exception-used"` after the queue check and a successful footer rewrite, before emitting the rewritten tool input. If that write fails, the hook blocks the send under `chief-routing-failover`. Other writes are best-effort.
 
 ## Harness and platform coverage {#coverage}
 
-- **Claude Code** registers a broad `PreToolUse` hook, a `Stop` hook, and selected post-tool checks. Claude can present native approval prompts for supported hook requests. For an approval-gated Worker dispatch, AWB checks the approval citation in the brief. Named Worker agents use their generated model configuration, and AWB rejects a separate model override for those agents.
-- **Codex CLI** needs a supported version and [trusted hooks](./troubleshooting.md#codex-trust). Its PreToolUse registration lists specific tools, including shell commands, `apply_patch`, `spawn_agent`, and covered T3 calls. When a hook requests `ask`, the Codex adapter returns a denial and asks for human approval before retrying. Manager-specific restrictions apply to enrolled Codex sessions.
-- **Antigravity CLI** needs an opted-in workspace hook. Install it with `awb install --antigravity --workspace PATH` and select the hook in Antigravity. The adapter applies covered shell and T3 checks and denies native subagent or workflow tools that bypass the Worker ladder.
-- **Windows** Claude Code runs the Node hook in exec form. Codex uses Windows PowerShell for its hook command. Unapproved Managers and read-only Workers can use a limited set of literal shell reads. Use native read tools for compound or unrecognized commands. Manage private files through your Windows user profile's access controls.
+- **Claude Code** registers a broad PreToolUse hook, turn setup, a footer reminder at Stop, and selected post-tool checks.
+- **Codex CLI** needs [trusted hooks](./troubleshooting.md#codex-trust). Its PreToolUse matchers cover shell commands, patches, spawning agents, and the registered T3 tools, including wrapped calls. The adapter denies a protected action if it cannot establish the required approval.
+- **Antigravity CLI** needs the opt-in workspace hook. The adapter applies covered shell, native tool and T3 checks, and returns safe argument changes through `overwrite`.
+- **Copilot CLI** offers opt-in protection for recognized shell Git operations. Malformed hook envelopes remain protocol errors.
+- **Windows** uses PowerShell for supported shell events. A read-only Worker can use a limited group of recognized reads. The share CLI requires POSIX file permissions.
 
 For repository policy experiments and decision provenance, use [the rule dry run](./repository-config.md#dry-run).

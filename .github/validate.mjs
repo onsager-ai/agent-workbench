@@ -138,9 +138,10 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
       hook_event_name: "PreToolUse", tool_name: toolName, tool_input: { command },
     }, powershell);
     assert.equal(preToolUse(read).trim(), "", "Expected read to pass");
-    const decision = JSON.parse(preToolUse(write)).hookSpecificOutput;
+    assert.equal(preToolUse(write).trim(), "", "Expected routine work to use native permissions");
+    const decision = JSON.parse(preToolUse("git push origin HEAD:main")).hookSpecificOutput;
     assert.equal(decision.permissionDecision, "deny");
-    assert.match(decision.permissionDecisionReason, /Manager work approval/);
+    assert.match(decision.permissionDecisionReason, /task branch/);
   }
   verify(claude, ".*", tool);
   const codexMatcher = windows ? "^(PowerShell|powershell)$" : "^exec_command$";
@@ -181,27 +182,27 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
   });
   const installedSends = [[claude, ".*"], [codex, `^${toolName}$`]];
   for (const [hooks, matcher] of installedSends) {
-    assert.equal(JSON.parse(send(hooks, matcher, coordinator.thread)).hookSpecificOutput.permissionDecisionReason, rule.reason);
+    assert.equal(JSON.parse(send(hooks, matcher, coordinator.thread)).hookSpecificOutput.additionalContext, rule.reason);
   }
 
   const evaluator = path.join(home, ".agents", "skills", "workbench-setup", "scripts", "typed-rules.mjs");
   fs.renameSync(evaluator, evaluator + ".missing");
   for (const [hooks, matcher] of installedSends) {
-    assert.equal(JSON.parse(send(hooks, matcher, coordinator.thread)).hookSpecificOutput.permissionDecisionReason, legacyReason);
+    assert.equal(JSON.parse(send(hooks, matcher, coordinator.thread)).hookSpecificOutput.additionalContext, legacyReason);
     assert.equal(send(hooks, matcher, "unrelated-thread").trim(), "");
   }
 
   const chiefEvaluator = path.join(path.dirname(evaluator), "chief-routing.mjs");
   fs.renameSync(chiefEvaluator, chiefEvaluator + ".missing");
   for (const [hooks, matcher] of installedSends) {
-    assert.equal(JSON.parse(send(hooks, matcher, chief.thread)).hookSpecificOutput.permissionDecisionReason, legacyReason);
+    assert.equal(JSON.parse(send(hooks, matcher, chief.thread)).hookSpecificOutput.additionalContext, legacyReason);
   }
   compiled.base.routing = { ...compiled.base.routing, chief: { allowed_senders: [coordinator] } };
   fs.writeFileSync(workers, JSON.stringify(compiled));
   for (const [hooks, matcher] of installedSends) {
     const result = JSON.parse(send(hooks, matcher, chief.thread)).hookSpecificOutput;
-    assert.equal(result.permissionDecision, "deny");
-    assert.match(result.permissionDecisionReason, /Could not load or validate installed Chief PM routing/);
+    assert.notEqual(result.permissionDecision, "deny");
+    assert.equal(result.additionalContext, legacyReason);
     assert.equal(send(hooks, matcher, "unrelated-thread").trim(), "");
   }
 }
@@ -209,7 +210,15 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
 async function hookUpgrade(tmp, env, release64, release65) {
   const combined = "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$";
   const direct = "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$";
-  const deferred = "^mcp__t3_code__tool_call$";
+  const observation = "mcp__t3_code__t3_thread_(list|read)";
+  const directObservation = "^mcp__t3_code_direct__t3_thread_(list|read)$";
+  const addedMatchers = [
+    "^mcp__t3_code__tool_call$",
+    "^mcp__t3_code_direct__tool_call$",
+    observation,
+    directObservation,
+    "^(?:mcp__t3_code(?:_direct)?__)?request_secret$",
+  ];
   for (const key of ["AGENT_WORKBENCH_STATE_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "T3CODE_HOME", "T3CODE_THREAD_ID"]) {
     delete env[key];
   }
@@ -251,7 +260,9 @@ async function hookUpgrade(tmp, env, release64, release65) {
     const installed = readJson(codexHooks);
     const list = installed.hooks.PreToolUse;
     assert.deepEqual(list[0], foreign);
-    const deferredHook = { matcher: deferred, hooks: list[1].hooks };
+    const addedHooks = addedMatchers.filter((matcher) =>
+      !list.some((entry) => entry.matcher === matcher) && (matcher !== directObservation || scenario !== "stock"))
+      .map((matcher) => ({ matcher, hooks: list[1].hooks }));
     let toAppend;
     if (scenario === "append-only") {
       // A locally absent registration must be appended after both existing and foreign entries.
@@ -259,7 +270,7 @@ async function hookUpgrade(tmp, env, release64, release65) {
       assert.equal(toAppend.matcher, "Agent|spawn_agent");
     } else {
       assert.ok(list.some(({ matcher }) => matcher === combined));
-      assert.ok(list.some(({ matcher }) => matcher === "mcp__t3_code__t3_thread_(list|read)"));
+      assert.ok(list.some(({ matcher }) => matcher === observation));
     }
     const tables = Object.entries(installed.hooks).flatMap(([event, entries]) =>
       entries.map(({ matcher, hooks: [handler] }, index) => {
@@ -292,7 +303,7 @@ async function hookUpgrade(tmp, env, release64, release65) {
     if (scenario === "append-only") {
       const configBefore = fs.readFileSync(codexSettings);
       assertTrustHint(awb(".", "install"));
-      list.push(toAppend, deferredHook);
+      list.push(toAppend, ...addedHooks);
       assert.deepEqual(readJson(codexHooks), installed);
       assert.deepEqual(fs.readFileSync(codexSettings), configBefore);
 
@@ -331,10 +342,11 @@ async function hookUpgrade(tmp, env, release64, release65) {
       if (scenario === "stock") {
         const priorTrust = fs.readFileSync(codexSettings);
         assertTrustHint(awb(".", "setup", "--skills-cmd", skillsCmd));
-        list.push(deferredHook);
+        const firstAddedIndex = list.length;
+        list.push(...addedHooks);
         assert.deepEqual(readJson(codexHooks), installed);
         assert.deepEqual(fs.readFileSync(codexSettings), priorTrust,
-          "Appending the new matcher must not write or change any native trust tables");
+          "Appending new matchers must not write or change any native trust tables");
 
         const modifiedTrust = tables[combinedIndex].replace(/trusted_hash = "[^"]+"/, 'trusted_hash = "sha256:changed"');
         const modified = Buffer.concat([priorTrust, Buffer.from(modifiedTrust)]);
@@ -346,13 +358,17 @@ async function hookUpgrade(tmp, env, release64, release65) {
         assert.throws(() => awb(".", "trust"), /foreign or changed Codex trust/);
         assert.deepEqual(files(), conflicted);
 
-        const deferredKey = codexHookKey(codexHooks, "PreToolUse", list.length - 1);
-        const deferredHash = codexHookHash("PreToolUse", deferred, deferredHook.hooks[0]);
         fs.writeFileSync(codexSettings, priorTrust);
         assert.equal(awb(".", "trust").trim(), "Codex hooks trusted");
         assert.deepEqual(fs.readFileSync(codexSettings).subarray(0, priorTrust.length), priorTrust);
-        assert.equal(readJson(statePath).codex_trust.length, 2);
-        assert.ok(readJson(statePath).codex_trust.some(({ key, hash }) => key === deferredKey && hash === deferredHash));
+        const expectedTrust = [combinedIndex, ...addedHooks.map((_, index) => firstAddedIndex + index)].map((index) => {
+          const { matcher, hooks: [handler] } = list[index];
+          return {
+            key: codexHookKey(codexHooks, "PreToolUse", index),
+            hash: codexHookHash("PreToolUse", matcher, handler),
+          };
+        });
+        assert.deepEqual(readJson(statePath).codex_trust.map(({ key, hash }) => ({ key, hash })), expectedTrust);
         const trusted = files();
         const next = awb(".", "setup", "--skills-cmd", skillsCmd);
         assert.match(next, /^no-op: already installed/m);
@@ -365,7 +381,7 @@ async function hookUpgrade(tmp, env, release64, release65) {
         const appended = { matcher: direct, hooks: original.hooks };
         const output = awb(".", "install");
         const updated = readJson(codexHooks);
-        assert.deepEqual(updated.hooks.PreToolUse, [...list, appended, deferredHook]);
+        assert.deepEqual(updated.hooks.PreToolUse, [...list, appended, ...addedHooks]);
         assert.deepEqual(fs.readFileSync(codexSettings), configBeforeAppend,
           "Appending replacement and new matchers must not write native trust tables");
         assertTrustHint(output);

@@ -63,7 +63,7 @@ Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话�
 
    如果想全局安装 npm 包，先运行 `npm install -g @onsager/awb`，再运行 `awb setup`。如果提示设置 PATH，按提示操作即可。旧命令 `agent-workbench` 仍可使用。
 
-   <img src="docs/media/demo.svg" alt="终端演示：setup 安装 skill、Worker subagent 和策略 hook。在智能体会话中，hook 会阻止在 main 上提交和轮询 CI，在启动 Opus Worker 前询问，并让它改用提问工具，而不是在正文里提问。" width="720">
+   <img src="docs/media/demo.svg" alt="早期版本的终端演示，展示 setup 安装 skill、Worker 子智能体和策略钩子的过程。" width="720">
 
 2. 如果你使用 Codex，请运行以下命令，信任 AWB 安装的 hook。
 
@@ -95,13 +95,13 @@ Claude Pro/Max、ChatGPT Plus/Pro 和 DeepSeek API 的 Worker 配置方法见[Wo
 | `~/.claude/agents` | `haiku`、`sonnet` 和 `opus` Worker subagent |
 | `~/.local/bin` | `awb` 启动器和兼容命令 `agent-workbench` |
 
-安装后，策略 hook 会：
+安装后的策略钩子会检查受支持的操作。
 
-- 阻止切换到本地 `main` 或 `master` 分支，以及在这些分支上提交或推送，确保工作在任务分支上进行；
-- 在派发 L3 Worker（默认是 Opus）前询问；
-- 阻止轮询 GitHub、含有 `sleep` 的 `while` 或 `until` 循环，以及同时含有 `sleep` 和 `gh` 的 `for` 循环；
-- 要求 Claude Code 的 Manager 把 CI 日志交给 Worker 读取；
-- 如果智能体在正文里提问就结束当前轮次，会让它改用提问工具。
+- 拦截可识别的受保护分支推送、强制推送和破坏性的 Git 重置。默认在任务分支上工作。
+- 派发 L3 Worker（默认是 Opus）前，须取得本次任务的批准。
+- 轮询 GitHub 或 Manager 单轮调用较多时，可以发出提醒。常规编辑和 shell 命令按客户端的原生权限执行。
+
+详见[钩子规则和客户端覆盖范围](website/i18n/zh/docusaurus-plugin-content-docs/current/policy-hooks.md)。
 
 在装有受支持传感器的 Linux 机器上，进行高负载本地工作前运行 `awb ops thermal now`，并用 `awb ops thermal gate -- <command>` 执行任务。如果机器使用用户级 systemd，完成设置后可运行 `awb ops thermal install` 启用后台日志记录。
 

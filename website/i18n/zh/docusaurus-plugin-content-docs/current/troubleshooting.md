@@ -1,6 +1,6 @@
 ---
 title: 故障排查
-description: 查看安装状态、检查 Codex 钩子信任，并处理常见的策略拒绝。
+description: 查看安装状态、检查 Codex 钩子信任，并排查策略事件。
 ---
 
 先用 `awb status` 查看安装配置和钩子信任状态。如果某项操作被拦截，再按钩子的拒绝原因处理。
@@ -41,19 +41,22 @@ Codex CLI 0.141 及以上版本可以运行 AWB 钩子。默认 Codex 配置目�
 
 规则试算和记录委派观察结果的钩子都读取 Git 工作树根目录下的 `.awb/config.yml`。在一个版本的过渡期内，如果只有旧文件 `.awb.yml`，或者两个文件的设置一致，AWB 都会发出警告。设置不同就视为冲突，AWB 会拒绝加载这一层仓库配置。请在 `.awb/config.yml` 中保留正确的设置，并提交删除旧文件的变更。具体步骤见[仓库配置迁移](./repository-config.md#runtime)。
 
-试算会在终端输出详细的诊断信息。钩子会在本地拒绝日志中写入 `repository-warning` 事件，其中包含警告代码，以及能确定时的配置文件名。警告代码有 `legacy-only`、`equivalent`、`conflict`、`invalid` 和 `timeout`。如果 Git 在十秒内未能找到工作树根目录，`awb rules test` 会提示已跳过仓库配置层。钩子警告不影响工具调用的决定，也不会计入拒绝次数。
+试算会在终端输出详细的诊断信息。钩子会在本地策略日志中写入 `repository-warning` 事件，其中包含警告代码，以及能确定时的配置文件名。警告代码有 `legacy-only`、`equivalent`、`conflict`、`invalid` 和 `timeout`。如果 Git 在十秒内未能找到工作树根目录，`awb rules test` 会提示已跳过仓库配置层。钩子警告不影响工具调用的决定，也不会计入拒绝次数。
+
+## 查看提醒和默认做法
+
+`github-polling` 和 `manager-work-limit` 属于监控提醒。查一次 CI 状态后，可用客户端的 PR 监听工具，或等 CI 通知。Manager 的常规编辑和 shell 写入按客户端的原生权限执行。偏离默认做法时，钩子可以留下记录。
 
 ## 处理常见拒绝 {#denials}
 
-先读钩子返回的原始提示。AWB 还会按 UTC 日期在状态根目录下的 `agent-workbench/denials/YYYY-MM-DD.jsonl` 记录拒绝事件。状态根目录依次取 `AGENT_WORKBENCH_STATE_HOME`、`XDG_STATE_HOME`、`~/.local/state`。通过记录中的 `rule` 字段定位检查项。
+先读钩子返回的原始提示。AWB 按 UTC 日期在状态根目录下的 `agent-workbench/denials/YYYY-MM-DD.jsonl` 记录规则结果。状态根目录依次取 `AGENT_WORKBENCH_STATE_HOME`、`XDG_STATE_HOME`、`~/.local/state`。新记录中的 `group: hard` 和 `outcome: block` 表示调用被拦截，用 `rule` 字段定位检查项。同一次调用可以同时留下提醒和拦截记录。对于旧记录，`awb status` 仍会把 `decision` 为 `would-deny`、`repository-warning` 和 `exception-used` 的记录排除在拒绝统计之外。[策略事件记录](./policy-hooks.md#event-records)
 
 | 拒绝规则 | 怎么继续 |
 | --- | --- |
-| `protected-branch` | 基于 `origin/main` 或仓库的远端默认分支创建任务分支，在任务分支上工作。通过经过批准的合并流程集成改动。 |
-| `github-polling` 或 `sleep-loop` | 单次查询状态。有 PR 监听工具时使用该工具，也可以等 CI 发出正常通知。 |
-| `manager-work-limit`、`manager-edit`、`manager-shell-write` 或 `codex-shell-approval` | 把工作委派给可写的 Worker。如果需要由 Manager 直接处理，先取得批准再重试。 |
-| `dispatch-approval` | 选择适合任务的已配置档位，或取得批准后按钩子提示在任务说明中引用批准记录。 |
-| `inherited-model`、`model-override` 或 `worker-config` | 用 `awb workers --cwd PATH` 核对当前档案。具名 Claude Worker 使用已安装的档位定义，Codex 和 T3 委派时显式指定配置中的模型。如果生成的代理文件或编译后的配置缺失或过期，运行 `awb install`。 |
-| `read-only-worker` 或 `delegation-isolation` | 用共享工作区模式委派给只读 Worker，让它在回复中报告发现。需要修改文件时，另行委派给可写 Worker。 |
+| `protected-branch-push`、`protected-branch-reset` 或 `force-push` | 基于 `origin/main` 或仓库的远端默认分支创建任务分支。按仓库授权的流程集成改动或重写历史。 |
+| `l3-approval` | 选择适合任务的已配置档位。如果所选档位需要审批，先取得本次任务的批准，再在任务说明中写入 `L3 approval: <link to the approval>`。 |
+| `worker-config` | 用 `awb workers --cwd PATH` 核对当前配置。如果编译后的配置或生成的代理文件缺失或过期，运行 `awb install`。 |
+| `read-only-worker` 或 `reviewer-isolation` | 用共享工作区模式委派给只读 Worker，让它在回复中报告发现。需要修改文件时，另行委派给可写 Worker。 |
+| `one-shot-job` 或 `host-job-admission` | 核对任务登记、执行主机、有效期和父线程。由符合条件的 T3 Worker 单独在前台调用运行器。见[已登记任务的准入规则](./policy-hooks.md#job-admission)。 |
 
 各客户端的工具覆盖范围见[策略钩子参考](./policy-hooks.md)。

@@ -36,7 +36,7 @@ If T3 tools are unavailable, use native session messaging where supported and th
 
 ## Manager delegation gate
 
-Claude Code's hook limits Manager turns to deciding and delegating; Codex Managers follow this rule from the docs only because the hook cannot enforce it there. Running sessions keep the old hook until they restart. The owner can type `Manager work approval: <link>` in any Manager thread to unblock it.
+The hook records Manager work-count overages as advisories. Routine edits and shell operations follow native permissions. Private browser grants still use the current approved turn.
 
 ## Publish and notify
 

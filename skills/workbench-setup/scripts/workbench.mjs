@@ -78,11 +78,14 @@ const claudeHookKey = (event, matcher) => matcher === undefined ? event : `${eve
 const windows = process.platform === "win32";
 const CODEX_DIRECT_DELEGATION_MATCHER = "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$";
 const CODEX_265_COMBINED_MATCHER = "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$";
+const CODEX_DIRECT_OBSERVATION_MATCHER = "^mcp__t3_code_direct__t3_thread_(list|read)$";
 const CODEX_HOOK_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegate_task", "mcp__t3_code__t3_thread_send", "mcp__t3_code__t3_thread_launch", "mcp__t3_code__t3_thread_configure", "mcp__t3_code__schedule_task", "mcp__t3_code__create_threads", "mcp__t3_code__watch_pull_request", "mcp__t3_code__preview_.*", "mcp__t3_code__t3_preview_.*", "mcp__t3_code_direct__(preview_|t3_preview_).*", "^apply_patch$",
   CODEX_DIRECT_DELEGATION_MATCHER,
   "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$", "^mcp__t3_code__tool_call$",
+  "^mcp__t3_code_direct__tool_call$", "mcp__t3_code__t3_thread_(list|read)", CODEX_DIRECT_OBSERVATION_MATCHER,
+  "^(?:mcp__t3_code(?:_direct)?__)?request_secret$",
   ...(windows ? ["^(PowerShell|powershell)$"] : []), "^mcp__t3_code(?:_direct)?__t3_environment_(?:un)?link$"];
-const CODEX_HOOK_LEGACY_MATCHERS = new Set(["Read|Grep|Glob", "mcp__t3_code__t3_thread_(list|read)", CODEX_265_COMBINED_MATCHER]);
+const CODEX_HOOK_LEGACY_MATCHERS = new Set(["Read|Grep|Glob", CODEX_265_COMBINED_MATCHER]);
 
 function semverParts(value) {
   const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(value);
@@ -314,7 +317,9 @@ function recentDenialSummary(now = Date.now()) {
       const time = typeof entry?.time === "string" ? Date.parse(entry.time) : NaN;
       if (!Number.isFinite(time)) { incomplete = true; continue; }
       if (time < cutoff || time > now) continue;
+      if (entry?.schema === "awb-hook/v1" && (entry.event_kind !== "rule" || entry.outcome !== "block")) continue;
       if (["would-deny", "repository-warning", "exception-used"].includes(entry?.decision)) continue;
+      if (["warn", "override"].includes(entry?.outcome)) continue;
       if (!isDict(entry) || typeof entry.rule !== "string" || !entry.rule.trim() || typeof entry.host !== "string" || !entry.host.trim()) {
         incomplete = true;
         continue;
@@ -2261,7 +2266,8 @@ export class Setup {
       }
       if (!status) {
         for (const entry of desired) {
-          if (entry.matcher === CODEX_DIRECT_DELEGATION_MATCHER && installedMatchers.has(CODEX_265_COMBINED_MATCHER)) continue;
+          if (installedMatchers.has(CODEX_265_COMBINED_MATCHER) &&
+              [CODEX_DIRECT_DELEGATION_MATCHER, CODEX_DIRECT_OBSERVATION_MATCHER].includes(entry.matcher)) continue;
           if (installedMatchers.has(entry.matcher) || contains(updated, entry)) continue;
           const ownership = event === "UserPromptSubmit" ? { ...entry, event } : entry;
           if (!contains(previous, ownership)) record.push(ownership);
@@ -3594,13 +3600,14 @@ const ANTIGRAVITY_WORKSPACE_TOOLS = "write_file|edit_file|create_file|delete_fil
   `schedule|manage_task|manage_subagents|${ANTIGRAVITY_MANAGER_TOOLS}`;
 const ANTIGRAVITY_ENVIRONMENT_TOOLS = "(?:mcp_t3-code_)?t3_environment_(?:un)?link";
 const ANTIGRAVITY_WORKSPACE_AND_T3_TOOLS = `${ANTIGRAVITY_WORKSPACE_TOOLS}|${ANTIGRAVITY_ENVIRONMENT_TOOLS}|t3_thread_send`;
-const ANTIGRAVITY_MATCHER = `^(${ANTIGRAVITY_WORKSPACE_AND_T3_TOOLS}|ask_question|mcp_t3-code_tool_call|call_mcp_tool)$`;
+const ANTIGRAVITY_MATCHER = `^(${ANTIGRAVITY_WORKSPACE_AND_T3_TOOLS}|ask_question|(?:mcp_t3-code_)?request_secret|mcp_t3-code_tool_call|call_mcp_tool)$`;
 const OWNED_ANTIGRAVITY_MATCHERS = new Set([
   "run_command", LEGACY_ANTIGRAVITY_MATCHER, LEGACY_ANTIGRAVITY_MANAGER_MATCHER,
   `^(${ANTIGRAVITY_WORKSPACE_TOOLS})$`,
   `^(${ANTIGRAVITY_WORKSPACE_TOOLS}|${ANTIGRAVITY_ENVIRONMENT_TOOLS})$`,
   `^(${ANTIGRAVITY_WORKSPACE_AND_T3_TOOLS})$`,
   `^(${ANTIGRAVITY_WORKSPACE_AND_T3_TOOLS}|ask_question)$`,
+  `^(${ANTIGRAVITY_WORKSPACE_AND_T3_TOOLS}|ask_question|mcp_t3-code_tool_call|call_mcp_tool)$`,
   ANTIGRAVITY_MATCHER,
 ]);
 

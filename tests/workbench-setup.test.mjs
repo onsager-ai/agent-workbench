@@ -273,7 +273,8 @@ describe("workbench setup", () => {
   const environmentLinkAntigravityMatcher = `${previousAntigravityMatcher.slice(0, -2)}|(?:mcp_t3-code_)?t3_environment_(?:un)?link)$`;
   const sendAntigravityMatcher = `${environmentLinkAntigravityMatcher.slice(0, -2)}|t3_thread_send)$`;
   const askAntigravityMatcher = `${sendAntigravityMatcher.slice(0, -2)}|ask_question)$`;
-  const antigravityMatcher = `${askAntigravityMatcher.slice(0, -2)}|mcp_t3-code_tool_call|call_mcp_tool)$`;
+  const deferredAntigravityMatcher = `${askAntigravityMatcher.slice(0, -2)}|mcp_t3-code_tool_call|call_mcp_tool)$`;
+  const antigravityMatcher = `${askAntigravityMatcher.slice(0, -2)}|(?:mcp_t3-code_)?request_secret|mcp_t3-code_tool_call|call_mcp_tool)$`;
   const antigravityGroup = (f) => ({ enabled: true, PreToolUse: [{ matcher: antigravityMatcher, hooks: [{ type: "command",
     command: [path.resolve(process.execPath), path.resolve(f.hook), "--host", "antigravity", "--workers", path.join(f.state, "workers.json")].map(shellQuote).join(" "),
   }] }] });
@@ -290,7 +291,7 @@ describe("workbench setup", () => {
     const expectedGroup = antigravityGroup(f);
     const matcher = new RegExp(f.json(hooksFile)["agent-workbench"].PreToolUse[0].matcher);
     for (const tool of ["run_command", "mcp_t3-code_delegate_task", "mcp_t3-code_t3_thread_send", "mcp_t3-code_t3_thread_list", "mcp_t3-code_t3_thread_read", "t3_thread_send", "ask_question",
-      "mcp_t3-code_tool_call", "call_mcp_tool",
+      "mcp_t3-code_tool_call", "call_mcp_tool", "request_secret", "mcp_t3-code_request_secret",
       "write_to_file", "replace_file_content", "multi_replace_file_content", "generate_image", "view_file", "list_dir", "find_by_name", "grep_search",
       "read_url_content", "mcp_t3-code_t3_thread_launch", "mcp_t3-code_t3_thread_configure", "mcp_t3-code_create_threads",
       "mcp_t3-code_schedule_task", "mcp_t3-code_watch_pull_request", "mcp_t3-code_preview_open", "mcp_t3-code_t3_preview_close",
@@ -322,7 +323,7 @@ describe("workbench setup", () => {
   });
 
   for (const matcher of ["run_command", legacyAntigravityMatcher, managerAntigravityMatcher, previousAntigravityMatcher,
-    environmentLinkAntigravityMatcher, sendAntigravityMatcher, askAntigravityMatcher]) {
+    environmentLinkAntigravityMatcher, sendAntigravityMatcher, askAntigravityMatcher, deferredAntigravityMatcher]) {
     test(`explicit install upgrades an unchanged owned Antigravity hook with matcher ${matcher}`, () => {
       const f = new Fixture();
       const workspace = path.join(f.temporary, "workspace");
@@ -2316,7 +2317,13 @@ process.exitCode = ${exit};
       { time: new Date(now - 60 * 60 * 1000).toISOString(), host: "claude", rule: "protect-main", config: "private config" },
       { time: new Date(now - 60 * 1000).toISOString(), host: "codex", rule: "waived-rule", decision: "exception-used", origin: "user", scope: "host" },
       { time: new Date(now - 60 * 1000).toISOString(), host: "codex", rule: "observed-rule", decision: "would-deny", origin: "repository", scope: "repository" },
+      { time: new Date(now - 60 * 1000).toISOString(), host: "claude", rule: "delegation-tier", decision: "would-deny", group: "default", outcome: "override" },
       { time: new Date(now - 60 * 1000).toISOString(), host: "codex", decision: "repository-warning", scope: "repository", warning: "legacy path" },
+      { time: new Date(now - 60 * 1000).toISOString(), host: "codex", schema: "awb-hook/v1", event_kind: "invocation", outcome: "allow", rule: null },
+      { time: new Date(now - 60 * 1000).toISOString(), host: "codex", schema: "awb-hook/v1", event_kind: "invocation", outcome: "block", rule: null },
+      { time: new Date(now - 60 * 1000).toISOString(), host: "codex", schema: "awb-hook/v1", event_kind: "rule", outcome: "warn", rule: "new-warning" },
+      { time: new Date(now - 60 * 1000).toISOString(), host: "codex", schema: "awb-hook/v1", event_kind: "rule", outcome: "override", rule: "new-override" },
+      { time: new Date(now - 60 * 1000).toISOString(), host: "codex", schema: "awb-hook/v1", event_kind: "rule", outcome: "block", rule: "new-block" },
       { time: new Date(now - 25 * 60 * 60 * 1000).toISOString(), host: "codex", rule: "too-old" },
       { time: new Date(now + 60 * 1000).toISOString(), host: "codex", rule: "future" },
     ];
@@ -2330,7 +2337,7 @@ process.exitCode = ${exit};
     const env = { ...process.env, XDG_CONFIG_HOME: "", AGENT_WORKBENCH_STATE_HOME: stateRoot };
     const textStatus = spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status"], { encoding: "utf8", env });
     assert.equal(textStatus.status, 0, textStatus.stdout + textStatus.stderr);
-    assert.match(textStatus.stdout, /Recent policy denials \(past 24h\): 3/);
+    assert.match(textStatus.stdout, /Recent policy denials \(past 24h\): 4$/m);
     assert.doesNotMatch(textStatus.stdout, /protect-main:/);
     assert.doesNotMatch(textStatus.stdout, /too-old|future|private reason|private transcript|private config/);
     const verbose = spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status", "--verbose"], { encoding: "utf8", env });
@@ -2338,10 +2345,48 @@ process.exitCode = ${exit};
     assert.match(verbose.stdout, /protect-main: 3 \(denials; harnesses: claude, codex\)/);
     assert.match(verbose.stdout, /lane lane-one: 1 denial/);
     assert.match(verbose.stdout, /lane lane-two: 1 denial/);
-    assert.match(verbose.stdout, /unlabeled lane: 1 denial/);
-    assert.doesNotMatch(verbose.stdout, /too-old|future|waived-rule|observed-rule|private reason|private transcript|private config|call_example|1\.2\.3/);
+    assert.match(verbose.stdout, /new-block: 1 \(denial; harnesses: codex\)/);
+    assert.match(verbose.stdout, /unlabeled lane: 2 denials/);
+    assert.doesNotMatch(verbose.stdout, /too-old|future|waived-rule|observed-rule|delegation-tier|new-warning|new-override|private reason|private transcript|private config|call_example|1\.2\.3/);
     const json = JSON.parse(f.run("status", [], true, { AGENT_WORKBENCH_STATE_HOME: stateRoot }).stdout);
     assert.equal(Object.hasOwn(json, "recent_denials"), false);
+  });
+
+  test("status keeps a same-day legacy denial visible alongside more than 9 MiB of clean invocation rows", () => {
+    const f = new Fixture();
+    f.run("install");
+    const stateRoot = path.join(f.temporary, "state-root");
+    const state = path.join(stateRoot, "agent-workbench");
+    const env = { ...process.env, XDG_CONFIG_HOME: "", AGENT_WORKBENCH_STATE_HOME: stateRoot };
+    const hook = spawnSync(f.nodeExecutable, [path.join(ORCHESTRATION, "scripts/policy-hook.mjs"), "--host", "copilot"], {
+      input: JSON.stringify({ toolName: "bash", toolArgs: { command: "git status" }, cwd: f.temporary }),
+      encoding: "utf8", env,
+    });
+    assert.equal(hook.status, 0, hook.stderr);
+    assert.equal(hook.stdout, "");
+    const invocations = path.join(state, "invocations");
+    const [name] = fs.readdirSync(invocations);
+    const file = path.join(invocations, name);
+    const clean = fs.readFileSync(file, "utf8");
+    const invocation = JSON.parse(clean);
+    assert.equal(invocation.schema, "awb-hook/v1");
+    assert.equal(invocation.event_kind, "invocation");
+    assert.equal(invocation.outcome, "allow");
+    assert.equal(name, `${invocation.time.slice(0, 10)}.jsonl`);
+    const denials = path.join(state, "denials", name);
+    assert.equal(fs.existsSync(denials), false);
+    f.write(denials, JSON.stringify({ time: invocation.time, host: "claude", rule: "legacy-block" }) + "\n");
+
+    const limit = 9 * 1024 * 1024;
+    const copies = Math.ceil(limit / Buffer.byteLength(clean));
+    fs.appendFileSync(file, Array.from({ length: copies }, (_, index) => JSON.stringify({
+      ...invocation, invocation_id: `00000000-0000-4000-8000-${index.toString(16).padStart(12, "0")}`,
+    }) + "\n").join(""));
+    assert.ok(fs.statSync(file).size > limit);
+    const status = spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status", "--verbose"], { encoding: "utf8", env });
+    assert.equal(status.status, 0, status.stdout + status.stderr);
+    assert.match(status.stdout, /^Recent policy denials \(past 24h\): 1$/m);
+    assert.match(status.stdout, /legacy-block: 1 \(denial; harnesses: claude\)/);
   });
 
   test("status distinguishes missing, malformed, and unreadable denial logs", () => {
@@ -3040,7 +3085,9 @@ process.stdout.write(${JSON.stringify(stdout)});
   const codexEnvironmentMatcher = "^mcp__t3_code(?:_direct)?__t3_environment_(?:un)?link$";
   const CODEX_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegate_task", "mcp__t3_code__t3_thread_send", "mcp__t3_code__t3_thread_launch", "mcp__t3_code__t3_thread_configure", "mcp__t3_code__schedule_task", "mcp__t3_code__create_threads", "mcp__t3_code__watch_pull_request", "mcp__t3_code__preview_.*", "mcp__t3_code__t3_preview_.*", "mcp__t3_code_direct__(preview_|t3_preview_).*", "^apply_patch$",
     "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$",
-    "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$", "^mcp__t3_code__tool_call$"];
+    "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$", "^mcp__t3_code__tool_call$",
+    "^mcp__t3_code_direct__tool_call$", "mcp__t3_code__t3_thread_(list|read)", "^mcp__t3_code_direct__t3_thread_(list|read)$",
+    "^(?:mcp__t3_code(?:_direct)?__)?request_secret$"];
   if (windows) CODEX_MATCHERS.push("^(PowerShell|powershell)$");
   CODEX_MATCHERS.push(codexEnvironmentMatcher);
   const CODEX_LABELS = [...CODEX_MATCHERS, "Stop", "UserPromptSubmit"];
@@ -3081,13 +3128,14 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("install");
     const matchers = f.json(f.codexHooksPath).hooks.PreToolUse.map(({ matcher }) => new RegExp(matcher));
     for (const name of ["Bash", "exec_command", "apply_patch", ...(windows ? ["PowerShell", "powershell"] : []), "mcp__t3_code_direct__preview_open",
-      "mcp__t3_code_direct__t3_preview_list", "mcp__t3_code__tool_call", ...["delegate_task", "t3_thread_launch", "t3_thread_configure",
-        "create_threads", "schedule_task", "watch_pull_request", "t3_thread_send", "t3_environment_link", "t3_environment_unlink"]
+      "mcp__t3_code_direct__t3_preview_list", "request_secret", ...["delegate_task", "t3_thread_launch", "t3_thread_configure",
+        "create_threads", "schedule_task", "watch_pull_request", "t3_thread_send", "t3_environment_link", "t3_environment_unlink",
+        "tool_call", "t3_thread_list", "t3_thread_read", "request_secret"]
         .flatMap((tool) => [`mcp__t3_code__${tool}`, `mcp__t3_code_direct__${tool}`])]) {
       assert.equal(matchers.filter((matcher) => matcher.test(name)).length, 1, name);
     }
     for (const name of ["mcp__t3_code__t3_environment_links", "mcp__t3_code_direct__t3_environment_links",
-      "mcp__t3_code_direct__tool_call", "mcp__other__tool_call"]) {
+      "mcp__other__tool_call"]) {
       assert.equal(matchers.filter((matcher) => matcher.test(name)).length, 0, name);
     }
   });
@@ -3098,7 +3146,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("install");
     const hooks = f.json(f.codexHooksPath);
     const state = f.stateJson();
-    const retired = { matcher: "mcp__t3_code__t3_thread_(list|read)", hooks: [codexHandler(f)] };
+    const retired = { matcher: "Read|Grep|Glob", hooks: [codexHandler(f)] };
     hooks.hooks.PreToolUse.push(retired);
     state.codex_hooks.splice(CODEX_MATCHERS.length, 0, retired);
     for (const entry of [hooks.hooks.PreToolUse[0], hooks.hooks.Stop[0], hooks.hooks.UserPromptSubmit[0],

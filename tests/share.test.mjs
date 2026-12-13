@@ -49,6 +49,67 @@ test("GET presign matches the published Amazon S3 SigV4 example", () => {
     "X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404");
 });
 
+test("the transfer boundary refuses credential uploads and protected destinations", posix, async (t) => {
+  const f = fixture(t);
+  const alias = path.join(f.home, "upload.bin");
+  fs.linkSync(f.config, alias);
+  for (const source of [f.config, alias]) {
+    assert.equal(await f.run(["put", source]), 1);
+    assert.match(f.error(), /credential file/);
+  }
+  const trusted = path.join(f.home, ".local", "state", "agent-workbench");
+  fs.mkdirSync(trusted, { recursive: true });
+  const link = path.join(f.home, "transfer");
+  fs.symlinkSync(trusted, link);
+  for (const directory of [trusted, link]) {
+    const destination = path.join(directory, "workers.json");
+    assert.equal(await f.run(["get", id, "--out", destination], async () =>
+      new Response(payload, { headers: { [metadata]: hash(payload) } })), 1);
+    assert.match(f.error(), /trusted configuration or state/);
+    assert.equal(fs.existsSync(destination), false);
+  }
+});
+
+test("share refuses a symlinked SSH tree and workspace hook destinations", posix, async (t) => {
+  const f = fixture(t);
+  const ssh = path.join(f.home, ".ssh");
+  const credentialRoot = path.join(f.home, "credentials");
+  fs.mkdirSync(credentialRoot);
+  fs.symlinkSync(credentialRoot, ssh);
+  fs.writeFileSync(path.join(credentialRoot, "key"), payload);
+  for (const directory of [ssh, credentialRoot]) {
+    assert.equal(await f.run(["put", path.join(directory, "key")]), 1);
+    assert.match(f.error(), /credential file/);
+  }
+
+  const workspace = path.join(f.home, "workspace");
+  const hookDirectory = path.join(f.home, "workspace-hooks");
+  fs.mkdirSync(hookDirectory);
+  fs.mkdirSync(path.join(workspace, ".claude", "agents"), { recursive: true });
+  fs.symlinkSync(hookDirectory, path.join(workspace, ".agents"));
+  const cwd = process.cwd();
+  process.chdir(workspace);
+  try {
+    const fetch = () => new Response(payload, { headers: { [metadata]: hash(payload) } });
+    const protectedDestinations = [".agents/hooks.json", path.join(hookDirectory, "hooks.json"),
+      ".claude/settings.json", ".claude/settings.local.json", ".claude/agents/new.md", path.join(credentialRoot, "new")];
+    if (process.platform === "darwin") {
+      protectedDestinations.push(".agents/Hooks.JSON", path.join(hookDirectory, "HOOKS.json"), ".claude/Settings.Local.JSON");
+    }
+    for (const destination of protectedDestinations) {
+      assert.equal(await f.run(["get", id, "--out", destination], fetch), 1, destination);
+      assert.match(f.error(), /trusted configuration or state/);
+      assert.equal(fs.existsSync(destination), false);
+    }
+    for (const name of ["notes.md", "hooks.json.notes"]) {
+      assert.equal(await f.run(["get", id, "--out", path.join(".agents", name)], fetch), 0, f.error());
+      assert.deepEqual(fs.readFileSync(path.join(hookDirectory, name)), payload);
+    }
+  } finally {
+    process.chdir(cwd);
+  }
+});
+
 function verifySignature(canonical, signature) {
   const scope = "20261203/auto/s3/aws4_request";
   const key = scope.split("/").reduce((key, value) => createHmac("sha256", key).update(value).digest(),

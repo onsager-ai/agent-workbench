@@ -35,10 +35,13 @@ const shortHost = () => os.hostname().split(".")[0];
 const unitName = (id) => `awb-once-${id}.service`;
 
 // Both the hook and CLI use the deployed policy and T3's observed child lineage.
-export async function authorizedOneShot(file, id, { host = shortHost(), now = Date.now() } = {}) {
+export async function authorizedOneShot(file, id, {
+  host = shortHost(), now = Date.now(), readWorkers = () => JSON.parse(fs.readFileSync(file, "utf8")),
+} = {}) {
   if (process.platform !== "linux" || !exactText(id, JOB_ID) || !file) return undefined;
   try {
-    const policy = JSON.parse(fs.readFileSync(file, "utf8")).base.policy;
+    const bundle = readWorkers();
+    const policy = bundle.base.policy;
     const registry = policy.one_shot_jobs;
     const entries = registry?.filter((job) => job.id === id);
     if (entries?.length !== 1) return undefined;
@@ -47,7 +50,7 @@ export async function authorizedOneShot(file, id, { host = shortHost(), now = Da
     const { t3Thread, t3WorkerTier } = await import("../../orchestrate-harnesses/scripts/worker-context.mjs");
     const row = await t3Thread(process.env.T3CODE_THREAD_ID?.trim());
     if (row?.relationship !== "subagent" || row.parentThreadId !== job.parent_thread) return undefined;
-    const tier = t3WorkerTier(file, { cwd: job.cwd }, row);
+    const tier = t3WorkerTier(() => bundle, { cwd: job.cwd }, row);
     return tier && tier.access !== "read-only" ? { job, thermalHosts: policy.one_shot_thermal_hosts } : undefined;
   } catch {
     return undefined;

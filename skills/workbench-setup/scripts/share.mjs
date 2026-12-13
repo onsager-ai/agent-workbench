@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { constants, lstatSync, realpathSync } from "node:fs";
-import { link, lstat, mkdir, mkdtemp, open, realpath, rm } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, open, realpath, rm, stat as statPath } from "node:fs/promises";
 import path from "node:path";
 
 const MAX_BYTES = 50_000_000;
@@ -60,7 +60,7 @@ async function readConfig(home) {
           !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket) || !/^[a-zA-Z0-9]+$/.test(accessKeyId)) {
         throw new Error();
       }
-      return { origin: new URL(endpoint).origin, bucket, accessKeyId, secretAccessKey };
+      return { origin: new URL(endpoint).origin, bucket, accessKeyId, secretAccessKey, stat };
     } finally {
       await file.close();
     }
@@ -157,7 +157,7 @@ async function readContents(stream) {
   return Buffer.concat(chunks, size);
 }
 
-async function readUpload(filename) {
+async function readUpload(filename, home, configStat) {
   try {
     const resolved = path.resolve(filename);
     const parent = await realpath(path.dirname(resolved));
@@ -166,6 +166,23 @@ async function readUpload(filename) {
     try {
       const stat = await file.stat();
       if (!stat.isFile()) throw new Error();
+      const source = path.join(parent, path.basename(resolved));
+      const credentials = [configStat];
+      for (const candidate of [
+        path.join(process.env.CODEX_HOME || path.join(home, ".codex"), "auth.json"),
+        path.join(process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude"), ".credentials.json"),
+        path.join(process.env.GH_CONFIG_DIR || path.join(home, ".config", "gh"), "hosts.yml"),
+        path.join(home, ".aws", "credentials"),
+      ]) {
+        const entry = await statPath(candidate).catch(() => undefined);
+        if (entry) credentials.push(entry);
+      }
+      const ssh = path.join(home, ".ssh");
+      const sshRoot = await realpath(ssh).catch(() => ssh);
+      if (credentials.some((entry) => stat.dev === entry.dev && stat.ino === entry.ino) ||
+          resolved.startsWith(ssh + path.sep) || source.startsWith(sshRoot + path.sep)) {
+        throw new ShareError("upload source is a credential file");
+      }
       if (stat.size > MAX_BYTES) throw new ShareError("file exceeds the 50,000,000-byte limit");
       return await readContents(file.createReadStream({ autoClose: false, end: MAX_BYTES }));
     } finally {
@@ -191,10 +208,44 @@ async function request(fetch, url, options) {
   return response;
 }
 
-async function saveDownload(filename, content) {
+function isTrustedDestination(filename, trusted) {
+  // A missing protected basename cannot be canonicalized by realpath on macOS.
+  if (process.platform === "darwin") {
+    filename = filename.normalize("NFC").toLowerCase();
+    trusted = trusted.normalize("NFC").toLowerCase();
+  }
+  return filename === trusted || filename.startsWith(trusted + path.sep);
+}
+
+async function saveDownload(filename, content, home, explicit) {
   let directory;
   try {
     const parent = await realpath(path.dirname(filename));
+    const target = path.join(parent, path.basename(filename));
+    if (explicit) {
+      const workspace = process.cwd();
+      const configRoot = process.env.XDG_CONFIG_HOME || path.join(home, ".config");
+      const stateRoot = process.env.AGENT_WORKBENCH_STATE_HOME || process.env.XDG_STATE_HOME || path.join(home, ".local", "state");
+      const trustRoots = [
+        path.join(home, ".agents"), path.join(home, ".ssh"), path.join(home, ".aws"),
+        path.join(home, ".config", "agent-workbench"), path.join(configRoot, "agent-workbench"),
+        path.join(home, ".local", "state", "agent-workbench"), path.join(stateRoot, "agent-workbench"),
+        process.env.CODEX_HOME || path.join(home, ".codex"),
+        process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude"),
+        path.join(process.env.T3CODE_HOME || path.join(home, ".t3"), "userdata"),
+        path.join(workspace, ".agents", "hooks.json"), path.join(workspace, ".claude", "settings.json"),
+        path.join(workspace, ".claude", "settings.local.json"), path.join(workspace, ".claude", "agents"),
+      ];
+      for (const trusted of trustRoots) {
+        const resolved = await realpath(trusted).catch(async () => {
+          const directory = path.dirname(trusted);
+          return path.join(await realpath(directory).catch(() => directory), path.basename(trusted));
+        });
+        if (isTrustedDestination(filename, trusted) || isTrustedDestination(target, resolved)) {
+          throw new ShareError("download destination is trusted configuration or state");
+        }
+      }
+    }
     directory = await mkdtemp(path.join(parent, ".awb-share-"));
     const temporary = path.join(directory, "download");
     const file = await open(temporary, "wx", 0o600);
@@ -205,8 +256,9 @@ async function saveDownload(filename, content) {
       await file.close();
     }
     // A hard link publishes the complete file and fails if anything occupies the destination.
-    await link(temporary, path.join(parent, path.basename(filename)));
-  } catch {
+    await link(temporary, target);
+  } catch (error) {
+    if (error instanceof ShareError) throw error;
     throw new ShareError("could not create download at an unoccupied path in an existing directory");
   } finally {
     if (directory) await rm(directory, { recursive: true, force: true }).catch(() => {});
@@ -229,7 +281,7 @@ export async function runShare(args, home, { fetch = globalThis.fetch, now = () 
     if (!constants.O_NOFOLLOW || !process.geteuid) throw new ShareError("share requires POSIX file permissions");
     const config = await readConfig(home);
     if (operation === "put") {
-      const body = await readUpload(source);
+      const body = await readUpload(source, home, config.stat);
       const sha256sum = sha256(body);
       const id = randomUUID();
       const pathname = `/${config.bucket}/${id}`;
@@ -259,7 +311,7 @@ export async function runShare(args, home, { fetch = globalThis.fetch, now = () 
         await mkdir(root, { recursive: true, mode: 0o700 });
         shareDownloadRoot(home);
       }
-      await saveDownload(filename, body);
+      await saveDownload(filename, body, home, destination !== undefined);
       console.log(JSON.stringify({ id, path: filename, sha256: sha256sum, size: body.length }));
     }
     return 0;
