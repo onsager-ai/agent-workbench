@@ -114,6 +114,7 @@ awb install
 | `policy.context.max_tokens` | `300000`。Claude Code 和 Codex 的默认上下文压缩目标。 |
 | `policy.context.gateway_window` | `null`。可为 Claude Code 网关模型设置预期上下文窗口，取网关公布的值。 |
 | `policy.context.codex_window` | `null`。可设置 Codex 的 `model_context_window`。 |
+| `policy.context.codex_compact_tokens` | `null`。可用正整数设置 Codex 的 `model_auto_compact_token_limit`。未设置时，Codex 使用 `max_tokens`。 |
 | `policy.context.manager_window` | `null` 时使用共享目标。设置后，用于 `policy.context.manager_models` 中的 Claude 模型，该列表默认是 `[claude-opus-5-5]`。如需给 Codex Manager 单独设置目标，在启动时传入 `-c model_auto_compact_token_limit=<tokens>`。 |
 | `policy.context.worker_window` | `null`。如需设置，至少为 `100000`。只给生成的 Claude 子代理设置压缩窗口，实际窗口仍受模型原生上限约束。 |
 

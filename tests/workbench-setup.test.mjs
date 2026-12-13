@@ -3390,6 +3390,40 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(read(codex), original);
   });
 
+  test("Codex compaction override reconciles a matching live limit and preserves other edits", () => {
+    const f = new Fixture();
+    const max_tokens = 310000;
+    const codex_compact_tokens = 370000;
+    const codex_window = 700000;
+    const key = "model_auto_compact_token_limit";
+    const configuration = (limit) => `${key} = ${limit} # compaction\nmodel_context_window = ${codex_window}\n`;
+    const claude = path.join(f.home, ".claude/settings.json");
+    const codex = path.join(f.home, ".codex/config.toml");
+    f.installOrchestration({ policy: { context: { max_tokens } } });
+    f.run("install");
+    assert.equal(f.stateJson().native.codex[key], max_tokens);
+
+    f.write(f.overridePath, JSON.stringify({ policy: { context: { max_tokens, codex_compact_tokens, codex_window } } }));
+    f.write(codex, configuration(375000));
+    assert.match(f.run("install", [], false).stderr, /edited codex setting: model_auto_compact_token_limit/);
+    assert.equal(read(codex).toString(), configuration(375000));
+    assert.equal(f.stateJson().native.codex[key], max_tokens);
+
+    f.write(codex, configuration(codex_compact_tokens));
+    assert.equal(JSON.parse(f.run("status").stdout).native_settings.codex[key], "applied");
+    f.run("install");
+    assert.equal(read(codex).toString(), configuration(codex_compact_tokens));
+    assert.equal(f.stateJson().native.codex[key], codex_compact_tokens);
+    assert.equal(f.json(claude).autoCompactWindow, max_tokens);
+    assert.match(f.run("install").stdout, /no-op/);
+
+    f.write(f.overridePath, JSON.stringify({ policy: { context: { max_tokens, codex_compact_tokens: null, codex_window } } }));
+    f.run("install");
+    assert.equal(read(codex).toString(), configuration(max_tokens));
+    assert.equal(f.stateJson().native.codex[key], max_tokens);
+    assert.equal(f.json(claude).autoCompactWindow, max_tokens);
+  });
+
   test("native preexisting values and invalid files", () => {
     const cases = [
       ["claude", '{"autoCompactWindow":300000}', true],
@@ -3627,6 +3661,7 @@ profile: selected
       "version: 1", "roles: {}", "sol_weekly_brake_percent: 100", "tiers: []",
       "defaults: {timeout_s: false}", "policy: {context: {oops: 1}}",
       "policy: {context: {manager_window: 100000.0}}", "policy: {context: {manager_window: -1}}",
+      "policy: {context: {codex_compact_tokens: 370000.0}}", "policy: {context: {codex_compact_tokens: 0}}",
       "policy: {context: {worker_window: 99999}}", "policy: {context: {worker_window: -1}}",
       "policy: {context: {worker_window: 1.5}}", 'policy: {context: {worker_window: "100000"}}',
       "policy: {context: {manager_models: opus}}", "policy: {context: {manager_models: [opus, 5]}}",

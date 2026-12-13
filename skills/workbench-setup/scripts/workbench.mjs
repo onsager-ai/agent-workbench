@@ -129,7 +129,7 @@ export { Conflict, shellSplit };
 
 const powershellQuote = (word) => "'" + word.replaceAll("'", "''") + "'";
 
-const CONTEXT_INTEGER_KEYS = ["max_tokens", "gateway_window", "codex_window", "manager_window", "worker_window"];
+const CONTEXT_INTEGER_KEYS = ["max_tokens", "gateway_window", "codex_window", "codex_compact_tokens", "manager_window", "worker_window"];
 const INTEGER_KEYS = new Set(["version", "timeout_s", "max_auto_rework", "everyMs", "cpu_quota_percent", ...CONTEXT_INTEGER_KEYS]);
 
 class WorkerYamlIntegerError extends Error {}
@@ -1763,8 +1763,10 @@ export class Setup {
   contextValues(bundle = this.workersBundle()) {
     if (bundle === null) return null;
     const context = bundle.base.policy.context;
-    const target = context.max_tokens;
-    const values = { claude: { autoCompactWindow: target }, codex: { model_auto_compact_token_limit: target } };
+    const values = {
+      claude: { autoCompactWindow: context.max_tokens },
+      codex: { model_auto_compact_token_limit: context.codex_compact_tokens ?? context.max_tokens },
+    };
     if (context.manager_window != null) {
       for (const model of context.manager_models) {
         values.claude[`${MODEL_SETTINGS_PREFIX}${model}${AUTO_COMPACT_SUFFIX}`] = context.manager_window;
@@ -1896,7 +1898,10 @@ export class Setup {
         const exists = has(current, key);
         const value = current[key];
         const expected = has(old, key) ? old[key] : wanted[key];
-        const conflict = exists && value !== expected;
+        // A Codex limit already set to the new policy only needs its ownership record updated.
+        const codexLimitMatchesTarget = kind === "codex" && key === "model_auto_compact_token_limit"
+          && has(wanted, key) && value === wanted[key];
+        const conflict = exists && value !== expected && !codexLimitMatchesTarget;
         report[kind][key] = conflict ? "conflict" : exists ? "applied" : "missing";
         if (status) continue;
         if (conflict) {

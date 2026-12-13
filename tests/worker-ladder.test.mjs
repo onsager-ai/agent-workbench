@@ -103,6 +103,7 @@ describe("worker configuration", () => {
       (c) => { c.ladder[1].level = "L1"; },
       (c) => { c.ladder[0].approval = "optional"; },
       (c) => { c.policy.context.max_tokens = 0; },
+      (c) => { c.policy.context.codex_compact_tokens = "370000"; },
       (c) => { c.policy.max_auto_rework = -1; },
       (c) => { c.policy.stop_classifier = { url: "ftp://localhost", model: "x" }; },
       (c) => { c.policy.stop_classifier = { url: "http://localhost", model: "" }; },
