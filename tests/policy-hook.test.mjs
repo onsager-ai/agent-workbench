@@ -8,10 +8,11 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, beforeEach, describe, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 
 import { windows, writeNodeTool } from "./fixtures/executables.mjs";
+import { ROSTER_SHADOW_MAX_BYTES, ROSTER_SHADOW_STOP_BYTES } from "../skills/orchestrate-harnesses/scripts/roster-identity.mjs";
 import { rosterStatus } from "../skills/workbench-setup/scripts/roster-sync.mjs";
 import { warnRepositoryDiscoveryTimeout } from "../skills/workbench-setup/scripts/shared-config.mjs";
 import { RELEASE, workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
@@ -154,8 +155,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.equal(shell("awb share put staged.txt", staging, "share-worker"), null);
   });
 
-  const invokeStopAsync = (event) => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [HOOK, "--workers", workers]);
+  const invokeHookAsync = (event, { env, args = ["--workers", workers] } = {}) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [HOOK, ...args], { env });
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
@@ -253,7 +254,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         rosterLane("worker", worker, host),
       ]));
       const log = path.join(root, "roster-shadow.jsonl");
-      const call = (actor, deferred, kind, nativeWorker = false) => {
+      const call = (actor, deferred, kind, nativeWorker = false, extraEnv = {}) => {
         const args = { threadId: chief, environmentId: "env-1", mode: "auto", message: `Example.\n\n-- WB_MSG kind=${kind} re=none` };
         const operation = deferred ? "tool_call" : "t3_thread_send";
         const input = deferred ? { name: "t3_thread_send", arguments: args } : args;
@@ -261,7 +262,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           hook_event_name: "PreToolUse", tool_name: `mcp__t3_code__${operation}`, tool_input: input,
           session_id: actor === manager ? "manager-session" : "worker-session", ...(nativeWorker && { agent_id: "worker" }),
         };
-        const result = run(JSON.stringify(event), { env: { ...env, T3CODE_THREAD_ID: actor }, args: ["--workers", workers, "--host", host] });
+        const result = run(JSON.stringify(event), { env: { ...env, T3CODE_THREAD_ID: actor, ...extraEnv },
+          args: ["--workers", workers, "--host", host] });
         const { decision, reason, hookSpecificOutput } = JSON.parse(result.stdout);
         assert.equal(decision ?? hookSpecificOutput.permissionDecision, "deny");
         return reason ?? hookSpecificOutput.permissionDecisionReason;
@@ -269,6 +271,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
 
       const legacyReason = call(manager, false, "plan");
       assert.match(legacyReason, /^Chief PM requires a final WB_MSG footer/);
+      const legacyWorkerReason = call(worker, true, "status");
+      assert.match(legacyWorkerReason, /Retry with mode: "queue"/);
       assert.equal(fs.existsSync(log), false);
 
       writeRosterMode(root, "roster");
@@ -276,6 +280,40 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.equal(fs.existsSync(log), false);
 
       writeRosterMode(root, "shadow");
+      fs.mkdirSync(log);
+      assert.equal(call(manager, true, "plan"), legacyReason, "a log open failure preserves the first live denial");
+      assert.equal(call(worker, true, "status"), legacyWorkerReason);
+      fs.rmdirSync(log);
+
+      if (host === "claude" && !windows) {
+        const target = path.join(directory, "shadow-link-target.jsonl");
+        fs.writeFileSync(target, "preserve this file\n");
+        fs.symlinkSync(target, log);
+        assert.equal(call(manager, true, "plan"), legacyReason);
+        assert.equal(fs.readFileSync(target, "utf8"), "preserve this file\n");
+        fs.unlinkSync(log);
+      }
+
+      if (host === "antigravity") {
+        const fault = path.join(directory, "shadow-fault.mjs");
+        fs.writeFileSync(fault, `const find = Array.prototype.find;
+let rosterFinds = 0;
+Array.prototype.find = function (...args) {
+  if (this[0]?.id === "chief" && this[0]?.role === "chief_pm" &&
+      ++rosterFinds === Number(process.env.AWB_TEST_SHADOW_THROW_ON)) throw new Error("injected roster lookup error");
+  return find.apply(this, args);
+};\n`);
+        const failOnLookup = (lookup) => call(manager, true, "plan", false, {
+          NODE_OPTIONS: `${env.NODE_OPTIONS} --import=${pathToFileURL(fault).href}`,
+          AWB_TEST_SHADOW_THROW_ON: String(lookup),
+        });
+        assert.equal(failOnLookup(1), legacyReason, "an exception in caller shadow evaluation preserves the first live denial");
+        assert.equal(fs.existsSync(log), false);
+        assert.equal(failOnLookup(2), legacyReason, "an exception in Chief shadow evaluation preserves the first live denial");
+        assert.deepEqual(shadowRows(root).map(({ field }) => field), ["caller_role"]);
+        fs.unlinkSync(log);
+      }
+
       assert.equal(call(manager, true, "plan"), legacyReason);
       const [caller, admission] = shadowRows(root);
       assert.deepEqual([caller.field, caller.lane, caller.agreement, caller.legacy, caller.roster, caller.live],
@@ -283,10 +321,19 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.deepEqual([admission.field, admission.lane, admission.agreement, admission.legacy, admission.roster, admission.live],
         ["chief_footer", "chief", false, false, true, false]);
       for (const marked of host === "antigravity" ? [false] : [false, true]) {
-        assert.match(call(worker, true, "status", marked), /Retry with mode: "queue"/);
+        assert.equal(call(worker, true, "status", marked), legacyWorkerReason);
         assert.equal(shadowRows(root).at(-1).roster, false, "a roster match cannot promote a T3 child");
       }
       assert.doesNotMatch(fs.readFileSync(log, "utf8"), /Example\.|WB_MSG/);
+
+      const validRoster = fs.readFileSync(roster);
+      fs.writeFileSync(roster, '{"schema":"ostrom-roster/v1","lanes":null}');
+      const observations = shadowRows(root).length;
+      assert.equal(call(manager, true, "plan"), legacyReason, "an unusable roster preserves the first live denial");
+      assert.equal(call(worker, true, "status"), legacyWorkerReason);
+      assert.deepEqual(shadowRows(root).slice(observations).map(({ field, unavailable }) => [field, unavailable]),
+        [["caller_role", true], ["chief_footer", true], ["caller_role", true]]);
+      fs.writeFileSync(roster, validRoster);
 
       const bytes = fs.readFileSync(log);
       writeRosterMode(root, "legacy");
@@ -295,6 +342,36 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.ok(fs.existsSync(roster));
     });
   }
+
+  test("concurrent shadow appends preserve earlier rows and stop at the cap", async () => {
+    const home = path.join(directory, "cap-home");
+    const stateHome = path.join(home, ".local", "state");
+    const root = path.join(stateHome, "agent-workbench");
+    writeRosterMode(root, "shadow");
+    const log = path.join(root, "roster-shadow.jsonl");
+    const prior = Buffer.alloc(ROSTER_SHADOW_STOP_BYTES - 1, " ");
+    prior.write(JSON.stringify({ field: "caller_role", lane: "earlier", generation: 1, unavailable: false, agreement: true }));
+    prior[prior.length - 1] = 10;
+    fs.writeFileSync(log, prior);
+    const env = { ...t3Env(), AGENT_WORKBENCH_STATE_HOME: stateHome, CLAUDE_CONFIG_DIR: path.join(directory, "claude") };
+    const event = { hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: log }, session_id: "example-session" };
+    const options = { env, args: ["--workers", workers, "--host", "claude"] };
+    const outcomes = await Promise.all([1, 2, 3].map(() => invokeHookAsync(event, options)));
+    assert.deepEqual(outcomes, [null, null, null]);
+
+    const shadow = rosterStatus(home).roster_shadow;
+    const { coverage } = shadow;
+    assert.equal(coverage.state, "partial");
+    assert.equal(coverage.capped, true);
+    assert.equal(coverage.writer_locked, false);
+    assert.ok(coverage.file_bytes <= ROSTER_SHADOW_MAX_BYTES);
+    assert.equal(coverage.to_byte, coverage.file_bytes);
+    assert.equal(coverage.invalid_rows, 0);
+    assert.equal(shadow.by_field.caller_role.agreements, 1);
+    assert.equal(shadow.by_field.caller_role.unavailable, 1);
+    assert.deepEqual(fs.readFileSync(log).subarray(0, prior.length), prior);
+    if (!windows) assert.equal(fs.statSync(log).mode & 0o777, 0o600);
+  });
 
   test("Claude shadow resolves native child lineage ahead of the ambient Manager thread", () => {
     const manager = "example-manager";
@@ -3682,7 +3759,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       bundle.profile = null;
       bundle.base.policy.stop_classifier = { url, model: "typesafe/jev-latest" };
       fs.writeFileSync(workers, JSON.stringify(bundle));
-      const invoke = async (message) => invokeStopAsync({ hook_event_name: "Stop", last_assistant_message: message });
+      const invoke = async (message) => invokeHookAsync({ hook_event_name: "Stop", last_assistant_message: message });
       assert.equal((await invoke("Actual ask.")).decision, "block");
       assert.equal(await invoke("Just a report?"), null);
       assert.equal(await invoke(reportedDecisions), null);

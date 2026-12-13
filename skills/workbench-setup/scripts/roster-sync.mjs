@@ -1,9 +1,9 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { inspect, isExecutable, LIMIT, npmBatchShimTarget, whichAll } from "./cli.mjs";
+import { inspect, isExecutable, npmBatchShimTarget, whichAll } from "./cli.mjs";
 import { compareRosterSnapshots, decodeRosterSnapshot, readBoundedRosterState, readIdentityMode as readSharedIdentityMode,
-  rosterStateDirectory as sharedRosterStateDirectory } from "../../orchestrate-harnesses/scripts/roster-identity.mjs";
+  rosterStateDirectory as sharedRosterStateDirectory, ROSTER_SHADOW_MAX_BYTES, ROSTER_SHADOW_STOP_BYTES } from "../../orchestrate-harnesses/scripts/roster-identity.mjs";
 
 const MAX_BYTES = 40 * 1024;
 const stateRoot = (home) => sharedRosterStateDirectory(home, process.env);
@@ -187,9 +187,11 @@ function shadowStatus(file) {
   const counts = () => ({ agreements: 0, disagreements: 0, unavailable: 0 });
   const grouped = () => ({ ...counts(), by_lane_generation: {} });
   const result = { ...grouped(), by_field: { caller_role: grouped(), chief_footer: grouped(), unclassified: grouped() },
-    coverage: { state: "missing", file_bytes: 0, from_byte: 0, to_byte: 0, invalid_rows: 0 } };
+    coverage: { state: "missing", file_bytes: 0, from_byte: 0, to_byte: 0, invalid_rows: 0, capped: false, writer_locked: false } };
   const coverage = result.coverage;
   try {
+    if (!fs.lstatSync(path.dirname(file)).isDirectory()) throw new Error("shadow state must be a directory");
+    coverage.writer_locked = Boolean(fs.lstatSync(`${file}.lock`, { throwIfNoEntry: false }));
     if (!fs.lstatSync(file).isFile()) throw new Error("shadow log must be a regular file");
     const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
     const fd = fs.openSync(file, O_RDONLY | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0));
@@ -197,7 +199,8 @@ function shadowStatus(file) {
       const info = fs.fstatSync(fd);
       if (!info.isFile()) throw new Error("shadow log must be a regular file");
       coverage.file_bytes = info.size;
-      const start = Math.max(0, info.size - LIMIT);
+      coverage.capped = info.size >= ROSTER_SHADOW_STOP_BYTES;
+      const start = Math.max(0, info.size - ROSTER_SHADOW_MAX_BYTES);
       const bytes = Buffer.alloc(info.size - start);
       const length = fs.readSync(fd, bytes, 0, bytes.length, start);
       if (length !== bytes.length) throw new Error("shadow log changed while reading");
@@ -223,12 +226,15 @@ function shadowStatus(file) {
           (totals.by_lane_generation[key] ??= counts())[outcome] += 1;
         }
       }
-      coverage.state = start || end !== length || coverage.invalid_rows ? "partial" : "complete";
+      coverage.state = coverage.capped || coverage.writer_locked || start || end !== length || coverage.invalid_rows
+        ? "partial" : "complete";
     } finally { fs.closeSync(fd); }
   } catch (error) {
     if (error.code !== "ENOENT") {
       coverage.state = "error";
       result.error = error.message;
+    } else if (coverage.writer_locked) {
+      coverage.state = "partial";
     }
   }
   return result;

@@ -2973,8 +2973,10 @@ export class Setup {
         else if (coverage.state !== "missing") {
           const bytes = coverage.state === "partial" ?
             `; examined bytes [${coverage.from_byte}, ${coverage.to_byte}) of ${coverage.file_bytes}, ${coverage.invalid_rows} invalid rows skipped` : "";
+          const capped = coverage.capped ? "; size cap reached, collection stopped" : "";
+          const locked = coverage.writer_locked ? "; writer lock present" : "";
           add(coverage.state === "partial" ? "partial" : "ok", "Roster shadow evidence",
-            `${agreements} agreements, ${disagreements} disagreements, ${unavailable} unavailable${bytes}`);
+            `${agreements} agreements, ${disagreements} disagreements, ${unavailable} unavailable${bytes}${capped}${locked}`);
         }
       } else if (!internalSetup) add("optional", "roster", "orchestration not installed");
       if (windows) add(report.codex_instructions === "applied" ? "ok" : "action needed", "Codex instructions",

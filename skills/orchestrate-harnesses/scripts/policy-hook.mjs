@@ -9,7 +9,8 @@ import { isDeepStrictEqual } from "node:util";
 import { denialLane, denialModel } from "./denial-metadata.mjs";
 import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
-import { decodeRosterSnapshot, readBoundedRosterState, readIdentityMode } from "./roster-identity.mjs";
+import { decodeRosterSnapshot, readBoundedRosterState, readIdentityMode,
+  ROSTER_SHADOW_MAX_ROW_BYTES, ROSTER_SHADOW_STOP_BYTES } from "./roster-identity.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
@@ -1793,17 +1794,32 @@ function recordShadowIdentity(stateDirectory, field, snapshot, lane, legacy, ros
   const row = { at: new Date().toISOString(), field, lane: lane?.id ?? "unmatched",
     generation: snapshot?.generation ?? null, unavailable: !snapshot,
     agreement: Boolean(snapshot) && legacy === roster, legacy, roster: snapshot ? roster : null, live };
-  try {
-    fs.mkdirSync(stateDirectory, { recursive: true, mode: 0o700 });
-    const fd = openAuditFile(path.join(stateDirectory, "roster-shadow.jsonl"), fs.constants.O_NONBLOCK ?? 0);
+  const bytes = Buffer.from(JSON.stringify(row) + "\n");
+  if (bytes.length > ROSTER_SHADOW_MAX_ROW_BYTES) throw new Error("shadow record exceeds the row limit");
+  fs.mkdirSync(stateDirectory, { recursive: true, mode: 0o700 });
+  if (!fs.lstatSync(stateDirectory).isDirectory()) throw new Error("shadow state must be a directory");
+  const file = path.join(stateDirectory, "roster-shadow.jsonl");
+  // Serialize the size check and append across hook processes. A short wait keeps this
+  // best-effort; status exposes a leftover lock if a writer was interrupted.
+  const lock = `${file}.lock`;
+  for (let attempt = 0; ; attempt += 1) {
     try {
-      if (!fs.fstatSync(fd).isFile()) return;
-      fs.fchmodSync(fd, 0o600);
-      fs.writeSync(fd, JSON.stringify(row) + "\n");
-    } finally { fs.closeSync(fd); }
-  } catch {
-    // Evidence collection must leave the hook decision untouched.
+      fs.mkdirSync(lock, { mode: 0o700 });
+      break;
+    } catch (error) {
+      if (error.code !== "EEXIST" || attempt === 10) throw error;
+      sleep(5);
+    }
   }
+  try {
+    const fd = openAuditFile(file, fs.constants.O_NONBLOCK ?? 0);
+    try {
+      const info = fs.fstatSync(fd);
+      if (!info.isFile()) return;
+      if (!windows) fs.fchmodSync(fd, 0o600);
+      if (info.size < ROSTER_SHADOW_STOP_BYTES) fs.writeSync(fd, bytes);
+    } finally { fs.closeSync(fd); }
+  } finally { fs.rmdirSync(lock); }
 }
 
 async function readOnlyWorker(workers, event, agy, agyManager, workerThread) {
@@ -2832,20 +2848,25 @@ async function main() {
     // takes the Worker path; prompt text and partial native role markers cannot grant Manager status.
     const workerContext = (agy && !agyManager) || codexWorker || managerState.worker ||
       Boolean(event.agent_id) || (codex && (event.agent_type != null || !codexManager));
-    const stateDirectory = policyStateDirectory();
-    const shadow = shadowRoster(stateDirectory);
-    let rosterManager = false;
-    if (shadow) {
-      const nativeWorker = event.agent_id != null || event.agent_type != null;
-      let rosterThread;
-      if (shadow.snapshot && !nativeWorker) {
-        rosterThread = agy ? agyThread : codex ? codexThread :
-          (await t3Thread(event.session_id, { sessionDriver: "claudeAgent" })) ?? await t3Thread(thread);
+    let shadow;
+    try {
+      const stateDirectory = policyStateDirectory();
+      const roster = shadowRoster(stateDirectory);
+      if (roster) {
+        const nativeWorker = event.agent_id != null || event.agent_type != null;
+        let rosterThread;
+        if (roster.snapshot && !nativeWorker) {
+          rosterThread = agy ? agyThread : codex ? codexThread :
+            (await t3Thread(event.session_id, { sessionDriver: "claudeAgent" })) ?? await t3Thread(thread);
+        }
+        const owner = rosterOwner(roster.snapshot, t3Identity()?.[0], rosterThread);
+        const rosterManager = Boolean(owner) && !managerState.worker;
+        shadow = { stateDirectory, snapshot: roster.snapshot, rosterManager };
+        const legacyManager = mainLoop && !workerContext;
+        recordShadowIdentity(stateDirectory, "caller_role", roster.snapshot, owner, legacyManager, rosterManager, legacyManager);
       }
-      const owner = rosterOwner(shadow.snapshot, t3Identity()?.[0], rosterThread);
-      rosterManager = Boolean(owner) && !managerState.worker;
-      const legacyManager = mainLoop && !workerContext;
-      recordShadowIdentity(stateDirectory, "caller_role", shadow.snapshot, owner, legacyManager, rosterManager, legacyManager);
+    } catch {
+      // Shadow comparison and recording are best-effort; continue through the live rules.
     }
     if (!agy) role = workerContext ? "worker" : mainLoop ? "manager" : "unknown";
     const observationTool = typeof tool === "string" ? tool.replaceAll("-", "_") : "";
@@ -3214,9 +3235,8 @@ async function main() {
       let intakeRules;
       let chief;
       let toChief = false;
-      let rosterChief;
-      let rosterTargetsChief = false;
-      let rosterChiefQueue = false;
+      let environment;
+      let coordinator;
       let auditFailover = false;
       let managerInboxResult = false;
       let resultCheckpointRoute;
@@ -3234,7 +3254,7 @@ async function main() {
         const { policy = {}, routing } = readInboxConfig(workers);
         intakeRules = policy.rules;
         chief = policy.chief_pm;
-        const environment = explicitSendEnvironment(input) || identity?.[0];
+        environment = explicitSendEnvironment(input) || identity?.[0];
         toChief = targetsInbox(chief, target, environment);
         const couldTargetChief = toChief || (!environment && chief?.thread === target);
         if (couldTargetChief && routing && ["chief", "failover"].some((key) =>
@@ -3279,14 +3299,9 @@ async function main() {
             return;
           }
         }
-        const coordinator = policy.inbox_intake?.coordinator;
+        coordinator = policy.inbox_intake?.coordinator;
         const toInbox = Boolean(coordinator && targetsInbox(coordinator, target, environment));
         queueInbox = Boolean(coordinator && (toChief || toInbox));
-        if (shadow) {
-          rosterChief = shadow.snapshot?.lanes.find((lane) => lane.state === "active" && lane.role === "chief_pm");
-          rosterTargetsChief = rosterChief?.thread === target && rosterChief?.env === environment;
-          rosterChiefQueue = Boolean(coordinator);
-        }
         if (sendingWorker && target && input.mode !== "queue" &&
             (queueInbox || isManagerSendTarget(workers, event, input, target, caller))) {
           role = "worker";
@@ -3323,13 +3338,21 @@ async function main() {
         emitPreToolUse("deny", routineDenial.reason, routineDenial.id);
         return;
       }
-      if (shadow && (toChief || rosterTargetsChief)) {
-        const legacyAdmission = !toChief || !mainLoop || workerContext || Boolean(chiefInboxAdmits(chief, parsed, eta, !queueInbox));
-        const rosterAdmission = !rosterTargetsChief || !rosterManager ||
-          Boolean(chiefInboxAdmits(rosterChief, parsed, eta, !rosterChiefQueue, rosterChief.previous_threads));
-        // Main's result checkpoint route can skip the live Chief footer correlation check.
-        recordShadowIdentity(stateDirectory, "chief_footer", shadow.snapshot, rosterChief, legacyAdmission, rosterAdmission,
-          legacyAdmission || managerInboxResult);
+      if (shadow && nativeSend) {
+        try {
+          const rosterChief = shadow.snapshot?.lanes.find((lane) => lane.state === "active" && lane.role === "chief_pm");
+          const rosterTargetsChief = rosterChief && rosterChief.thread === target && rosterChief.env === environment;
+          if (toChief || rosterTargetsChief) {
+            const legacyAdmission = !toChief || !mainLoop || workerContext || Boolean(chiefInboxAdmits(chief, parsed, eta, !queueInbox));
+            const rosterAdmission = !rosterTargetsChief || !shadow.rosterManager ||
+              Boolean(chiefInboxAdmits(rosterChief, parsed, eta, !coordinator, rosterChief.previous_threads));
+            // The result checkpoint route can skip the live Chief footer correlation check.
+            recordShadowIdentity(shadow.stateDirectory, "chief_footer", shadow.snapshot, rosterChief, legacyAdmission, rosterAdmission,
+              legacyAdmission || managerInboxResult);
+          }
+        } catch {
+          // Shadow comparison and recording are best-effort; continue through the live rules.
+        }
       }
       if (mainLoop && !workerContext && toChief && !managerInboxResult && !chiefInboxAdmits(chief, parsed, eta, !queueInbox)) {
         const replyKinds = queueInbox ? "or kind=result with re in Chief PM's WB_MSG ID format." :

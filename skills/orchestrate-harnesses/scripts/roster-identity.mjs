@@ -2,6 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+export const ROSTER_SHADOW_MAX_BYTES = 10 * 1024 * 1024;
+export const ROSTER_SHADOW_MAX_ROW_BYTES = 512;
+// Leave space for one whole record. The file size doubles as the persistent cap signal.
+export const ROSTER_SHADOW_STOP_BYTES = ROSTER_SHADOW_MAX_BYTES - ROSTER_SHADOW_MAX_ROW_BYTES;
+
 export function rosterStateDirectory(home = os.homedir(), env = process.env, { requireAbsoluteOverride = false } = {}) {
   const override = env.AGENT_WORKBENCH_STATE_HOME || env.XDG_STATE_HOME;
   const base = override || path.join(home, ".local", "state");

@@ -146,13 +146,21 @@ test("shadow status counts complete recent rows by field and reports skipped evi
 
   const shadow = rosterStatus(home).roster_shadow;
   assert.deepEqual(shadow.coverage, { state: "partial", file_bytes: fs.statSync(file).size,
-    from_byte: limit + 1, to_byte: limit + 1 + Buffer.byteLength(recent), invalid_rows: 1 });
+    from_byte: limit + 1, to_byte: limit + 1 + Buffer.byteLength(recent), invalid_rows: 1, capped: true, writer_locked: false });
   assert.deepEqual(shadow.by_lane_generation["example@1"], { agreements: 2, disagreements: 1, unavailable: 0 });
   assert.equal(shadow.by_field.caller_role.agreements, 1);
   assert.equal(shadow.by_field.chief_footer.disagreements, 1);
   assert.equal(shadow.by_field.chief_footer.by_lane_generation["unmatched@null"].unavailable, 1);
   assert.equal(shadow.by_field.unclassified.agreements, 1);
   assert.equal(shadow.unavailable, 1);
+}));
+
+test("a shadow writer lock reports partial coverage even before the first row", () => fixture((home) => {
+  fs.mkdirSync(path.join(home, ".local/state/agent-workbench/roster-shadow.jsonl.lock"), { recursive: true });
+  const { coverage } = rosterStatus(home).roster_shadow;
+  assert.equal(coverage.state, "partial");
+  assert.equal(coverage.writer_locked, true);
+  assert.equal(coverage.capped, false);
 }));
 
 test("failed projection publication restores the last good roster and enrolment", () => fixture((home) => {
