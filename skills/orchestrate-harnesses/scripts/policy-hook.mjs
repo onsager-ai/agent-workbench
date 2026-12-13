@@ -3533,7 +3533,7 @@ async function main() {
         isOstromBookkeeping(command, checkpoint, windowsBookkeepingShell, powerShell);
       const standaloneProgram = nativeWindowsShell ? WINDOWS_STANDALONE.exec(command)?.[1].toLowerCase()
         : isShell ? STANDALONE_SHELL.exec(command)?.[1] : undefined;
-      const githubRead = isShell && isOneShotGithubRead(command, windows || nativeWindowsShell, useDefaultShell);
+      const githubRead = shellTool && isOneShotGithubRead(command, windows || nativeWindowsShell, useDefaultShell);
       const shellWrite = shellTool && !codexReview && !codexHelp && !literalHelp && (nativeWindowsShell
         ? !WINDOWS_READS.has(standaloneProgram) && !isReadOnlyWorkbenchCommand(command, nativeWindowsShell) &&
           !((GITHUB_API_PREFIX.test(command) || /^[ \t]*gh[ \t]+(?:pr|issue|run)[ \t]/.test(command)) && githubRead)

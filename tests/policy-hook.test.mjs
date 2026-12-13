@@ -4663,10 +4663,16 @@ process.stdout.write("[]");
           assert.match(shell(command).permissionDecisionReason, readOnlyDenial);
           assert.equal(shell(command, { ...reader, agent_type: "writer" }), null, command);
         }
-        for (const command of shellReads) {
+        for (const command of [...shellReads, githubApiReads[0]]) {
           if (windows && name === "exec_command" && command.startsWith("git ")) {
             assert.match(shell(command).permissionDecisionReason, readOnlyDenial, command);
           } else assert.equal(shell(command), null, command);
+        }
+        if (windows && name === "exec_command") {
+          for (const command of ["gh pr view 1 --web", "gh pr checks 1 --watch", "gh pr view 1 > notes.md",
+            "gh api 'repos/o/r/issues?per_page=1&state=open'"]) {
+            assert.match(shell(command)?.permissionDecisionReason, readOnlyDenial, command);
+          }
         }
       }
     });
@@ -4794,6 +4800,19 @@ process.stdout.write("[]");
       assertLegacyFields(approvalEntries(), [
         { rule: "manager-shell-write", tool: "exec_command", decision_ref: "decision:106" },
       ]);
+    });
+
+    test("Codex records a Manager approval use for git status in native Windows shells", () => {
+      const session = "approved-git-status";
+      enrol(session);
+      prompt(session, "Manager work approval: decision:107");
+      assert.equal(tool(session, "exec_command", { cmd: "git status" }), null);
+      assert.equal(tool(session, "PowerShell", { command: "git status" }), null);
+      const nativeWindowsTools = windows ? ["exec_command", "PowerShell"] : ["PowerShell"];
+      assertLegacyFields(approvalEntries(), nativeWindowsTools.map((tool) => ({
+        rule: "manager-shell-write", group: "default", outcome: "override", tool,
+        decision_ref: "decision:107", turn_id: turns.get(session),
+      })));
     });
 
     test("Codex thread enrolment follows native session restarts", () => {
@@ -5161,7 +5180,7 @@ process.stdout.write("[]");
       assert.equal(original.botProfile, BOT);
       prompt(session, "Delegated task completed.", turn);
       assert.equal(patch(session), null);
-      assert.equal(tool(session, "exec_command", { cmd: "git status" }), null);
+      assert.equal(tool(session, "exec_command", { cmd: "pwd" }), null);
       assert.equal(tool(session, open, bot), null);
 
       prompt(session, "Manager work approval: decision:56\nBrowser task: bot-other https://example.test/task", turn);
