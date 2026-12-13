@@ -1,6 +1,6 @@
 ---
 title: Install and verify
-description: Install Agent Workbench 0.3.2, verify hook status, and roll back the managed setup.
+description: Install Agent Workbench 0.3.3, verify hook status, and roll back the managed setup.
 ---
 
 import Tabs from '@theme/Tabs';
@@ -18,10 +18,10 @@ Check Node.js 22.20+, Git, and that Claude Code or Codex CLI is installed and si
 Before setup, tell me what changes in my home directory and which tools get hooks. Wait for my approval, then run:
 
 ```sh
-npx @onsager/awb@0.3.2 setup
+npx @onsager/awb@0.3.3 setup
 ```
 
-Verify the npm launcher with npx @onsager/awb@0.3.2 --version. Use awb status --verbose to check setup and the relevant hooks. Ask me to review and approve Codex hooks with /hooks or explicitly run awb trust myself. Use /hooks with a custom Codex home. Never auto-approve or bypass trust. Open a new session.
+Verify the npm launcher with npx @onsager/awb@0.3.3 --version. Use awb status --verbose to check setup and the relevant hooks. Ask me to review and approve Codex hooks with /hooks or explicitly run awb trust myself. Use /hooks with a custom Codex home. Never auto-approve or bypass trust. Open a new session.
 
 If I request rollback, follow the guide’s rollback steps in order. Remove only the five named public AWB skills.
 
@@ -37,20 +37,20 @@ If I request rollback, follow the guide’s rollback steps in order. Remove only
 Setup downloads skills, adds shared work rules in your home directory, and registers hooks for installed tools. Your existing instructions stay in place. If you use Codex, open `/hooks` yourself to review and approve the hooks.
 :::
 
-## Install v0.3.2 {#install}
+## Install v0.3.3 {#install}
 
 <Tabs>
 <TabItem value="npx" label="One-shot (npx)">
 
 ```sh
-npx @onsager/awb@0.3.2 setup
+npx @onsager/awb@0.3.3 setup
 ```
 
 </TabItem>
 <TabItem value="npm" label="Global (npm)">
 
 ```sh
-npm install -g @onsager/awb@0.3.2
+npm install -g @onsager/awb@0.3.3
 awb setup
 ```
 
@@ -68,7 +68,7 @@ This copies the skills. Run `awb install` later if you already have the launcher
 </TabItem>
 </Tabs>
 
-`@0.3.2` pins the npm launcher. Both `setup` and skills-only installation fetch skills from the GitHub repository’s default ref.
+`@0.3.3` pins the npm launcher. Both `setup` and skills-only installation fetch skills from the GitHub repository’s default ref.
 
 ## User configuration {#user-config}
 

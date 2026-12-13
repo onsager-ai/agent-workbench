@@ -10,13 +10,13 @@ Update AWB's skills and managed setup, or remove the installation while keeping 
 If you installed the launcher globally with npm, update the package first. Then use `awb update` to refresh AWB's installed skills through the native Skills CLI and reapply setup.
 
 ```sh
-npm install -g @onsager/awb@0.3.2
+npm install -g @onsager/awb@0.3.3
 awb update
 awb --version
 awb status
 ```
 
-With an npx setup, you can run `npx @onsager/awb@0.3.2 setup` again to fetch AWB's public skills and apply setup. The npm pin selects the launcher version. Setup fetches the public skills from the repository's default ref, while `awb update` uses the installed Skills lock's sources and refs.
+With an npx setup, you can run `npx @onsager/awb@0.3.3 setup` again to fetch AWB's public skills and apply setup. The npm pin selects the launcher version. Setup fetches the public skills from the repository's default ref, while `awb update` uses the installed Skills lock's sources and refs.
 
 If you already refreshed the skills yourself or changed a local Worker override, run `awb install` to apply the files on disk. Reopen your coding session and [review Codex hook trust](./troubleshooting.md#codex-trust) if needed.
 
