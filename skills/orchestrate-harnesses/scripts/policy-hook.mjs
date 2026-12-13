@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import { runFixedCommand, whichAll } from "../../workbench-setup/scripts/cli.mjs";
 import { denialLane, denialModel } from "./denial-metadata.mjs";
 import { expandHome, protectedPolicyPaths } from "./protected-paths.mjs";
 import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
@@ -1449,6 +1450,7 @@ function codexFlags(args) {
   let unsafeSandbox = false;
   let clean = true;
   const disabled = [];
+  const serverOverrides = [];
   let uncertain = false;
   let info = false;
   let index = 0;
@@ -1484,7 +1486,8 @@ function codexFlags(args) {
         } else {
           if (keyPart === "sandbox_mode") unsafeSandbox ||= !CODEX_SANDBOXES.has(setting);
           if (keyPart === "model") configModel = setting;
-          clean &&= CODEX_DISABLE_MCP_SERVER.test(raw);
+          if (CODEX_DISABLE_MCP_SERVER.test(raw)) serverOverrides.push(raw);
+          else clean = false;
         }
       } else if (flag === "--disable" && CODEX_MCP_FEATURES.includes(value)) {
         disabled.push(value);
@@ -1492,7 +1495,7 @@ function codexFlags(args) {
     }
   }
   return { model, configModel, cwd, sandbox, sandboxConflict, effort, unsafeSandbox,
-    clean, disabled, uncertain, info, rest: args.slice(index) };
+    clean, disabled, serverOverrides, uncertain, info, rest: args.slice(index) };
 }
 
 function readCodexExec(tokens) {
@@ -1523,7 +1526,8 @@ function readCodexExec(tokens) {
   const sandboxConflict = root.sandboxConflict || child.sandboxConflict ||
     (root.sandbox !== undefined && child.sandbox !== undefined && root.sandbox !== child.sandbox);
   return { model: child.model ?? root.model ?? child.configModel ?? root.configModel, brief: prompt[0], cliCwd: child.cwd ?? root.cwd,
-    shellCwd: cdPrefix ? words[1] : undefined, info: root.info || child.info,
+    shellCwd: cdPrefix ? words[1] : undefined, info: root.info || child.info, executable,
+    serverOverrides: child.serverOverrides,
     sandbox, effort: child.effort ?? root.effort,
     unsafeSandbox: root.unsafeSandbox || child.unsafeSandbox || sandboxConflict,
     clean: direct && args[0] === "exec" && mcpFeaturesDisabled && child.clean && (!cdPrefix || !words[1].startsWith("-")),
@@ -1592,13 +1596,16 @@ function readCodexExecCalls(command, nativeWindows, cwd) {
   const leadingCall = readCodexExecCommand(command, nativeWindows);
   if (leadingCall === null) return { calls: [] };
   if (leadingCall && !leadingCall.uncertain) {
-    const { shellHeader, shellSuffix, ...call } = leadingCall;
-    call.shellCwd = codexDirectory(cwd, call.shellCwd);
+    const { shellHeader, shellSuffix, shellCwd: cd, ...call } = leadingCall;
+    call.shellCwd = (shellHeader || call.clean) && cd ? path.resolve(cwd, cd) : codexDirectory(cwd, cd);
+    if (cd && process.env.CDPATH && !path.isAbsolute(cd) && !/^\.{1,2}(?:[\\/]|$)/.test(cd)) call.clean = false;
     if (shellHeader) {
       // Keep the text after the actual delimiter in the shell and dispatch checks.
-      if (!shellSuffix) return { calls: [call], shellCommand: shellHeader };
+      const header = { command: shellHeader, cwd };
+      if (!shellSuffix) return { calls: [call], shellChecks: [header] };
       const tail = readCodexExecCalls(shellSuffix, nativeWindows, call.shellCwd);
-      return { calls: [call, ...tail.calls], shellCommand: `${shellHeader}\n${tail.shellCommand ?? shellSuffix}` };
+      return { calls: [call, ...tail.calls],
+        shellChecks: [header, ...(tail.shellChecks ?? [{ command: shellSuffix, cwd: call.shellCwd }])] };
     }
     return { calls: [call] };
   }
@@ -1622,6 +1629,33 @@ function readCodexExecCalls(command, nativeWindows, cwd) {
     if (call) calls.push({ ...call, shellCwd: here, clean: false });
   }
   return { calls: calls.length ? calls : leadingCall ? [leadingCall] : [] };
+}
+
+function codexMcpDisabled(call) {
+  try {
+    const shellCwd = fs.realpathSync.native(call.shellCwd);
+    const cwd = call.cliCwd === undefined ? shellCwd : fs.realpathSync.native(resolveGitContext({ cwd: shellCwd }, call.cliCwd));
+    const executable = path.isAbsolute(call.executable) ? call.executable
+      : whichAll(call.executable.toLowerCase().replace(/\.exe$/, ""), shellCwd)[0];
+    if (!executable) return false;
+    const env = { ...process.env };
+    if (env.CODEX_HOME && !path.isAbsolute(env.CODEX_HOME)) {
+      env.CODEX_HOME = fs.realpathSync.native(resolveGitContext({ cwd: shellCwd }, env.CODEX_HOME));
+    }
+    // Use Codex's config loader, including project and managed layers. The OAuth
+    // setting suppresses HTTP auth discovery for this listing only.
+    const args = ["mcp", "list", "--json", "-c", "mcp_oauth_credentials_store=disabled",
+      ...CODEX_MCP_FEATURES.flatMap((feature) => ["--disable", feature]),
+      ...call.serverOverrides.flatMap((override) => ["-c", override])];
+    const result = runFixedCommand(executable, args, { cwd, env, encoding: "utf8", timeout: 3_000,
+      maxBuffer: 256 * 1024, stdio: ["ignore", "pipe", "ignore"] });
+    if (result.error || result.status !== 0) return false;
+    const servers = JSON.parse(result.stdout);
+    return Array.isArray(servers) && servers.every((server) =>
+      typeof server?.name === "string" && server.name.length > 0 && server.enabled === false);
+  } catch {
+    return false;
+  }
 }
 
 function codexExecDispatch(call, workers, event, observe) {
@@ -2695,11 +2729,19 @@ function githubJqAccess(words) {
   });
 }
 
-function someShellCommand(command, nativeWindows, match) {
-  return shellCommands(command, nativeWindows).some((words) => {
+function someShellCommand(command, nativeWindows, match, onParseError) {
+  let commands;
+  try {
+    commands = shellCommands(command, nativeWindows);
+  } catch (error) {
+    if (!onParseError) throw error;
+    onParseError();
+    return false;
+  }
+  return commands.some((words) => {
     const statement = commandWords(afterCdPrefix(words));
     const body = literalShellBody(statement);
-    return match(statement) || (body && someShellCommand(body, false, match));
+    return match(statement) || (body && someShellCommand(body, false, match, onParseError));
   });
 }
 
@@ -2728,7 +2770,7 @@ function classifyBash(command, event, nativeWindows, observe) {
     evaluationFailed = true;
   }
   try {
-    if (!violation && someShellCommand(command, nativeWindows, githubJqAccess)) {
+    if (!violation && someShellCommand(command, nativeWindows, githubJqAccess, () => { evaluationFailed = true; })) {
       violation = ["GitHub API filters cannot read the shell environment or local jq inputs.", RULE.githubJqSecret];
     }
   } catch {
@@ -3032,10 +3074,14 @@ async function main() {
     const parsedCommands = rawCommands.map((value) => readCodexExecCalls(value, nativeWindowsShell, callCwd));
     const codexCalls = parsedCommands.flatMap(({ calls }) => calls);
     const codexCall = codexCalls[0];
-    const cleanCodexReview = codexCalls.length === 1 && codexCall.clean && !codexCall.unsafeSandbox && !codexCall.uncertain &&
-      codexCall.sandbox === "read-only" && codexCall.brief?.trim();
-    const commands = githubDefaultShell
-      ? rawCommands.map((value, index) => parsedCommands[index].shellCommand ?? value) : rawCommands;
+    const codexReview = githubDefaultShell && codexCalls.length === 1 && codexCall.clean && !codexCall.unsafeSandbox &&
+      !codexCall.uncertain && !codexCall.info && codexCall.sandbox === "read-only" && codexCall.brief?.trim();
+    const unverifiedCodexMcp = agy && codexReview && !codexMcpDisabled(codexCall);
+    const cleanCodexReview = codexReview && !unverifiedCodexMcp;
+    const checksByCommand = rawCommands.map((command, index) =>
+      (githubDefaultShell && parsedCommands[index].shellChecks) || [{ command, cwd: callCwd }]);
+    const commands = checksByCommand.map((checks) => checks.map(({ command }) => command).join("\n"));
+    const shellChecks = checksByCommand.flat();
     const literalHelp = shellTool && githubDefaultShell &&
       (CHECKPOINT_ADD_HELP.test(shellCommand) || SHARE_TRANSFER_HELP.test(shellCommand));
     const checkpoint = shellTool && (CHECKPOINT_READ.test(shellCommand) || (defaultPosix
@@ -3125,19 +3171,21 @@ async function main() {
         ? patchPaths(typeof args === "string" ? args : shellInput.command)?.some((file) => matches(file, callCwd))
         : isEdit ? [shellInput.file_path, shellInput.notebook_path, shellInput.TargetFile, shellInput.Path, shellInput.path]
           .some((file) => matches(file, callCwd, true))
-          : commands.some((value) => shellWritesProtectedPath(value, callCwd, matches, nativeWindowsShell, true));
+          : shellChecks.some(({ command, cwd }) => shellWritesProtectedPath(command, cwd, matches, nativeWindowsShell, true));
     };
     if ((isEdit || agyStateWrite || isPatch || shellWrite || conflictingCommands || (codexCall && !cleanCodexReview)) &&
         await assignedReadOnly()) {
-      [decision, reason, rule] = ["deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker];
+      [decision, reason, rule] = ["deny", unverifiedCodexMcp
+        ? `${READ_ONLY_WRITE_REASON} Verify that all MCP servers are disabled for this Codex invocation.`
+        : READ_ONLY_WRITE_REASON, RULE.readOnlyWorker];
     } else if (writesProtectedPath("exceptions")) [decision, reason, rule] = ["deny", EXCEPTION_WRITE_REASON, RULE.exceptionState];
     else if (writesProtectedPath("jobs")) {
       [decision, reason, rule] = ["deny", "Agent tools cannot change the installed one-shot job policy, registry, or claims.", RULE.oneShotState];
     } else if (writesProtectedPath("config")) {
       [decision, reason, rule] = ["deny", "Agent tools cannot change installed credentials, grants, or trusted harness configuration.", RULE.protectedConfig];
     }
-    for (const value of commands) {
-      const violation = classifyBash(value, shellEvent, nativeWindowsShell, observe);
+    for (const { command, cwd } of shellChecks) {
+      const violation = classifyBash(command, { ...event, cwd }, nativeWindowsShell, observe);
       // Continue collecting shell advisories while keeping the first blocking decision.
       if (!decision && violation) [decision, reason, rule] = ["deny", ...violation];
     }

@@ -114,25 +114,25 @@ export function isExecutable(candidate) {
   }
 }
 
-export function whichAll(name) {
+export function whichAll(name, cwd = process.cwd()) {
   const candidates = [];
   const extensions = windows ? (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(path.delimiter).filter(Boolean) : [""];
   for (const raw of (process.env.PATH ?? "").split(path.delimiter)) {
     const directory = windows ? raw.replace(/^"(.*)"$/, "$1") : raw;
     for (const extension of extensions) {
-      const candidate = path.resolve(directory || ".", name + extension.toLowerCase());
+      const candidate = path.resolve(cwd, directory || ".", name + extension.toLowerCase());
       if (isExecutable(candidate)) candidates.push(candidate);
     }
   }
   return candidates;
 }
 
-// Callers use fixed arguments for gh and magpie, which can have Windows batch shims.
+// Callers use fixed arguments for programs that can have Windows batch shims.
 export function runFixedCommand(command, args, options) {
   if (windows && /\.(?:cmd|bat)$/i.test(command)) {
     return spawnSync(process.env.ComSpec ?? "cmd.exe", ["/d", "/v:off", "/s", "/c",
       '""%AWB_COMMAND_EXECUTABLE%" ' + args.join(" ") + '"'], {
-      ...options, windowsVerbatimArguments: true, env: { ...process.env, AWB_COMMAND_EXECUTABLE: command },
+      ...options, windowsVerbatimArguments: true, env: { ...(options?.env ?? process.env), AWB_COMMAND_EXECUTABLE: command },
     });
   }
   return spawnSync(command, args, options);

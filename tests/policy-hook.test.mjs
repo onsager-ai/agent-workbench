@@ -443,8 +443,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   const BROWSER_TASK = `Browser task: ${BOT} https://example.test/task`;
   const disableCodexMcpFeatures = "--disable apps --disable plugins --disable skill_mcp_dependency_install";
   const readOnlyCodexCommands = [
-    `codex exec -m gpt-6-luna -s read-only ${disableCodexMcpFeatures} -c mcp_servers.sample_one.enabled=false 'Review > and git push in the patch.'`,
-    `cd . && timeout 60 /usr/local/bin/codex exec -C . --model=gpt-6.2-sol --sandbox=read-only ${disableCodexMcpFeatures} -c model_reasoning_effort=medium --config=mcp_servers.sample-two.enabled=false 'Review.'`,
+    `codex exec -m gpt-6-luna -s read-only ${disableCodexMcpFeatures} 'Review > and git push in the patch.'`,
+    `cd shell && timeout 60 codex exec -C ../review --model=gpt-6.2-sol --sandbox=read-only ${disableCodexMcpFeatures} -c model_reasoning_effort=medium --config=mcp_servers.sample-two.enabled=false 'Review.'`,
     `codex exec -m gpt-6-luna -s=read-only ${disableCodexMcpFeatures} - <<'BRIEF'\nrm sample; git push > example\ngit push origin HEAD:main\n$(literal)\nBRIEF\n`,
   ];
 
@@ -2119,6 +2119,20 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.equal(denialEntries().at(-1).rule, "protected-branch-push");
   });
 
+  test("trailing Git checks use the shell's directory after a quoted Codex review", () => {
+    const main = makeGitRepo(path.join(directory, "main"), "main");
+    const feature = makeGitRepo(path.join(directory, "feature"), "feature");
+    const review = `codex exec -m gpt-6-luna -s read-only ${disableCodexMcpFeatures} - <<'BRIEF'\n` +
+      "Inspect the example.\ngit reset --mixed main\n$(literal)\nBRIEF\n";
+    const fromFeature = `cd ../main && ${review.replace("codex exec", "codex exec -C ../feature")}`;
+    const fromMain = `cd ../feature && ${review.replace("codex exec", "codex exec -C ../main")}`;
+    assertAllowed(fromFeature, feature);
+    assertAllowed(fromMain, main);
+    assertProtected(`${fromFeature}git reset --mixed main`, feature);
+    assert.equal(denialEntries().at(-1).rule, "protected-branch-reset");
+    assertAllowed(`${fromMain}git reset --mixed main`, main);
+  });
+
   test("codex exec resolves the Worker ladder from the declared working directory", () => {
     const restricted = path.join(directory, "restricted");
     fs.mkdirSync(restricted);
@@ -2310,6 +2324,21 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       assert.equal(result.permissionDecision, "deny");
       assert.deepEqual(denialEntries().slice(offset).map(({ rule, outcome }) => [rule, outcome]), [
         ["policy-error", "warn"], ["protected-branch-push", "block"],
+      ]);
+    }
+  });
+
+  test("a malformed nested shell leaves sibling jq credential checks active", () => {
+    const malformed = `bash -c "echo '"`;
+    const credentials = "gh api repos/org/repo --jq 'env'";
+    const polling = "gh pr checks -w";
+    for (const segments of [[malformed, credentials], [credentials, malformed]]) {
+      const offset = denialEntries().length;
+      const result = bashDecision([polling, ...segments].join("; "), directory);
+      assert.equal(result.permissionDecision, "deny");
+      assert.match(result.permissionDecisionReason, /shell environment/);
+      assert.deepEqual(denialEntries().slice(offset).map(({ rule, outcome }) => [rule, outcome]), [
+        ["github-polling", "warn"], ["policy-error", "warn"], ["github-jq-secret", "block"],
       ]);
     }
   });
@@ -3300,14 +3329,64 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     });
 
     test("read-only Antigravity Workers require a verified native Codex sandbox", () => {
-      const readOnly = { ...env, T3CODE_THREAD_ID: child };
-      const run = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine } }, readOnly);
+      const configHome = path.join(directory, "codex-home");
+      fs.mkdirSync(configHome);
+      writeNodeTool(directory, "codex", `
+if (JSON.stringify(process.argv.slice(2, 5)) !== JSON.stringify(["mcp", "list", "--json"])) process.exit(1);
+if (process.env.CODEX_HOME !== ${JSON.stringify(configHome)}) process.exit(2);
+const scoped = process.cwd() === ${JSON.stringify(directory)};
+process.stdout.write(JSON.stringify(scoped ? [] : [{ name: "extra", enabled: true }]));
+`);
+      const readOnly = { ...env, T3CODE_THREAD_ID: child, CODEX_HOME: configHome,
+        PATH: directory + path.delimiter + process.env.PATH };
+      const run = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine, Cwd: directory } }, readOnly);
       assert.deepEqual(run("git status"), { decision: "allow" });
       assert.equal(run(readOnlyCodexCommands[0]).decision, "allow");
       assert.match(run("codex exec -m gpt-6.2-sol -s read-only 'Review.'").reason, readOnlyDenial);
       assert.match(run("git status > report").reason, readOnlyDenial);
       assert.equal(run(readOnlyCodexCommands[2]).decision, "allow");
       assert.match(run("codex exec 'Review.'").reason, readOnlyDenial);
+    });
+
+    test("read-only Antigravity Codex reviews use effective MCP config and literal server overrides", () => {
+      const shellCwd = path.join(directory, "shell");
+      const reviewCwd = path.join(directory, "review");
+      const home = path.join(shellCwd, "config");
+      fs.mkdirSync(home, { recursive: true });
+      fs.mkdirSync(reviewCwd);
+      writeNodeTool(directory, "codex", `
+import fs from "node:fs";
+import path from "node:path";
+const args = process.argv.slice(2);
+if (args.slice(0, 5).join(" ") !== "mcp list --json -c mcp_oauth_credentials_store=disabled") process.exit(1);
+if (args.slice(5, 11).join(" ") !== ${JSON.stringify(disableCodexMcpFeatures)}) process.exit(2);
+if (process.env.CODEX_HOME !== ${JSON.stringify(home)}) process.exit(3);
+const config = JSON.parse(fs.readFileSync(path.join(process.cwd(), "servers.json"), "utf8"));
+if (!Array.isArray(config)) {
+  process.stdout.write(config.stdout);
+  process.exitCode = config.status;
+} else {
+  const servers = config.map(({ name, enabled }) => ({ name, enabled: enabled && !args.includes("mcp_servers." + name + ".enabled=false") }));
+  process.stdout.write(JSON.stringify(servers));
+}
+`);
+      const readOnly = { ...env, T3CODE_THREAD_ID: child, CODEX_HOME: "config",
+        PATH: directory + path.delimiter + process.env.PATH };
+      const run = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine, Cwd: directory } }, readOnly);
+      const review = readOnlyCodexCommands[1];
+      const configure = (where, result) => fs.writeFileSync(path.join(where, "servers.json"), JSON.stringify(result));
+      configure(shellCwd, [{ name: "shell-only", enabled: true }]);
+      configure(reviewCwd, [{ name: "sample-two", enabled: true }, { name: "disabled", enabled: false }]);
+      assert.deepEqual(run(review), { decision: "allow" });
+      assert.match(run(review.replace(" --config=mcp_servers.sample-two.enabled=false", "")).reason, /all MCP servers/);
+      assert.match(run(review.replace("sample-two", "unrelated")).reason, /all MCP servers/);
+      assert.match(run(review.replace("-C ../review", "-C .")).reason, /all MCP servers/);
+      for (const result of [{ stdout: "[]", status: 1 }, { stdout: "invalid", status: 0 },
+        { stdout: '{"name":"unexpected"}', status: 0 }, { stdout: '[{"name":"unknown"}]', status: 0 }]) {
+        configure(reviewCwd, result);
+        assert.match(run(review).reason, /all MCP servers/, result.stdout);
+        assert.equal(denialEntries().at(-1).rule, "read-only-worker");
+      }
     });
 
     test("T3-delegated Claude and Codex sessions can resolve tier without native subagent fields", () => {

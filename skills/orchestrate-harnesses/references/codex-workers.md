@@ -12,7 +12,7 @@ For `codex exec`, put `-m <model>` or `--model=<model>` before the positional br
 
 For read-only review or research with Luna or Sol, select `-s read-only`. On Linux, Codex's kernel sandbox gives the Worker's shell processes read-only mounts and disables their network access. The three `--disable` flags below turn off apps and connectors, plugins, and automatic skill MCP installation while preserving provider settings and hook trust in the user config. Give the Worker pre-fetched Git refs or paste the PR diff in the brief.
 
-User-configured `[mcp_servers.<name>]` in `~/.codex/config.toml` can run outside the shell sandbox. Disable each enabled server with `-c mcp_servers.<name>.enabled=false` or turn it off in the config. For a name containing a literal dot, turn it off in the config because Codex splits CLI override keys at dots. The Manager exemption checks override syntax. Check which servers are enabled before dispatching.
+Configured `[mcp_servers.<name>]` servers can run outside the shell sandbox. Disable each enabled server with `-c mcp_servers.<name>.enabled=false` or turn it off in the config. For a name containing a literal dot, turn it off in the config because Codex splits CLI override keys at dots. Antigravity uses `codex mcp list --json` with the effective working directory, Codex home, feature disables and server overrides. A read-only Antigravity Worker can launch the reviewer only when Codex reports every configured server disabled. The built-in `--ignore-user-config` flag skips the user config while project and managed config can still supply servers.
 
 ~~~sh
 timeout 60 codex exec -m gpt-6-luna -s read-only --disable apps --disable plugins --disable skill_mcp_dependency_install 'Review the diff between origin/main and HEAD.'
