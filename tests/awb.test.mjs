@@ -73,10 +73,24 @@ function localBin(home, command) {
   return path.join(home, ".local", "bin", launcherName(command));
 }
 
-function gitOnlyPath(dir) {
+function pruneFixtureEnv(f) {
+  // Git overrides can redirect fixture commands to a different repository or index.
+  const inherited = Object.fromEntries(Object.entries(f.env).filter(([name]) => !/^GIT_/i.test(name)));
+  return {
+    ...inherited,
+    HOME: f.home,
+    USERPROFILE: f.home,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: path.join(f.home, ".gitconfig"),
+    // Keep discovery inside the fixture even if the temp directory is inside a checkout.
+    GIT_CEILING_DIRECTORIES: path.dirname(f.dir),
+  };
+}
+
+function gitOnlyPath(dir, env = process.env) {
   const gitExecutable = windows
-    ? spawnSync("where.exe", ["git.exe"], { encoding: "utf8" })
-    : spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" });
+    ? spawnSync("where.exe", ["git.exe"], { encoding: "utf8", env })
+    : spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8", env });
   assert.equal(gitExecutable.status, 0, gitExecutable.stderr);
   const gitPath = gitExecutable.stdout.trim().split(/\r?\n/)[0];
   if (windows) return path.dirname(gitPath);
@@ -163,11 +177,35 @@ test("prune cleans merged branches and removes worktrees only when process use c
   const fakeBin = path.join(f.dir, "bin");
   fs.mkdirSync(repo);
   fs.mkdirSync(fakeBin);
-  const git = (...args) => {
-    const result = spawnSync("git", args, { cwd: repo, encoding: "utf8" });
+  // All supplied paths stay inside the disposable fixture even if filtering regresses.
+  const outside = path.join(f.dir, "redirected");
+  Object.assign(f.env, {
+    GIT_DIR: path.join(outside, ".git"),
+    GIT_COMMON_DIR: path.join(outside, "common"),
+    GIT_WORK_TREE: outside,
+    GIT_INDEX_FILE: path.join(outside, "index"),
+    GIT_OBJECT_DIRECTORY: path.join(outside, "objects"),
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(outside, "alternates"),
+    GIT_EXEC_PATH: path.join(outside, "exec"),
+    GIT_CONFIG_GLOBAL: path.join(outside, "gitconfig"),
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "core.bare",
+    GIT_CONFIG_VALUE_0: "true",
+    gIt_Future_Override: outside,
+  });
+  const env = pruneFixtureEnv(f);
+  assert.deepEqual(Object.fromEntries(Object.entries(env).filter(([name]) => /^GIT_/i.test(name))), {
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: path.join(f.home, ".gitconfig"),
+    GIT_CEILING_DIRECTORIES: path.dirname(f.dir),
+  });
+  env.PATH = [fakeBin, env.PATH].join(path.delimiter);
+  const gitIn = (cwd, ...args) => {
+    const result = spawnSync("git", args, { cwd, encoding: "utf8", env });
     assert.equal(result.status, 0, result.stderr);
     return result.stdout.trim();
   };
+  const git = (...args) => gitIn(repo, ...args);
   git("init", "-b", "main");
   git("config", "user.name", "Test");
   git("config", "user.email", "test@example.com");
@@ -176,12 +214,11 @@ test("prune cleans merged branches and removes worktrees only when process use c
   git("remote", "add", "origin", "https://github.com/example/prune-fixture.git");
   git("worktree", "add", "-b", "merged-task-tree", tree);
   fs.writeFileSync(path.join(tree, "work"), "work\n");
-  spawnSync("git", ["add", "work"], { cwd: tree });
-  spawnSync("git", ["commit", "-m", "work"], { cwd: tree });
-  const mergedTip = spawnSync("git", ["rev-parse", "HEAD"], { cwd: tree, encoding: "utf8" }).stdout.trim();
+  gitIn(tree, "add", "work");
+  gitIn(tree, "commit", "-m", "work");
+  const mergedTip = gitIn(tree, "rev-parse", "HEAD");
   git("branch", "empty-leftover");
   git("update-ref", "refs/remotes/origin/main", "main");
-  const env = { ...process.env, PATH: [fakeBin, process.env.PATH].join(path.delimiter), HOME: f.home, USERPROFILE: f.home };
   writeNodeTool(fakeBin, "gh", 'console.log("[]");\n');
   const empty = spawnSync(process.execPath, [cli, "prune", "--repo", repo, "--json"], { encoding: "utf8", env, cwd: repo });
   assert.equal(empty.status, 0, empty.stderr);
@@ -196,7 +233,9 @@ test("prune cleans merged branches and removes worktrees only when process use c
   writeNodeTool(fakeBin, "gh", 'console.log(' + JSON.stringify(JSON.stringify(prs)) + ');\n');
   const dry = spawnSync(process.execPath, [cli, "prune", "--repo", repo, "--json"], { encoding: "utf8", env, cwd: repo });
   assert.equal(dry.status, 0, dry.stderr);
-  const setup = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], f.env);
+  const setup = spawnSync(process.execPath, [cli, "--home", f.home, "--skills-cmd", f.skillsCmd, "setup"], {
+    cwd: f.dir, encoding: "utf8", env,
+  });
   assert.equal(setup.status, 0, setup.stderr);
   const localDry = runLauncher(localBin(f.home, "awb"), ["prune", "--repo", repo, "--json"], { encoding: "utf8", env, cwd: repo });
   assert.equal(localDry.status, 0, localDry.stderr);
@@ -215,9 +254,9 @@ test("prune cleans merged branches and removes worktrees only when process use c
   assert.equal(apply.status, 0, apply.stderr);
   assert.match(apply.stdout, /^Applied\n/);
   assert.equal(fs.existsSync(tree), !canCheckCwd);
-  assert.notEqual(spawnSync("git", ["show-ref", "--verify", "refs/heads/empty-leftover"], { cwd: repo }).status, 0);
-  const mergedBranch = spawnSync("git", ["show-ref", "--verify", "refs/heads/merged-task-tree"], { cwd: repo });
-  assert.equal(mergedBranch.status === 0, !canCheckCwd);
+  const refs = git("for-each-ref", "--format=%(refname:short)", "refs/heads").split(/\r?\n/);
+  assert.equal(refs.includes("empty-leftover"), false);
+  assert.equal(refs.includes("merged-task-tree"), !canCheckCwd);
 });
 
 const lookupFailure = "gh pr list failed. Check the GitHub remote and run gh auth status.";
@@ -248,8 +287,7 @@ for (const [failure, diagnostic, invalidRows] of [
     const fakeBin = path.join(f.dir, "bin");
     fs.mkdirSync(repo);
     fs.mkdirSync(fakeBin);
-    const env = { ...f.env, HOME: f.home, USERPROFILE: f.home, GIT_CONFIG_NOSYSTEM: "1",
-      GIT_CONFIG_GLOBAL: path.join(f.home, ".gitconfig") };
+    const env = pruneFixtureEnv(f);
     const git = (...args) => {
       const result = spawnSync("git", args, { cwd: repo, encoding: "utf8", env });
       assert.equal(result.status, 0, result.stderr);
@@ -286,7 +324,7 @@ for (const [failure, diagnostic, invalidRows] of [
     assert.equal(task.action, process.platform === "linux" ? "worktree" : "skip");
 
     if (failure === "no remote") git("remote", "remove", "origin");
-    if (failure === "missing gh") pruneEnv.PATH = gitOnlyPath(f.dir);
+    if (failure === "missing gh") pruneEnv.PATH = gitOnlyPath(f.dir, env);
     if (failure === "failed PR lookup") {
       writeNodeTool(fakeBin, "gh", mergedLookup +
         'console.error("https://example:fixture-token@github.com/example/prune-fixture.git"); process.exitCode = 1;\n');
