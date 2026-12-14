@@ -324,6 +324,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     mapT3Sessions(chiefEnv.T3CODE_HOME, coordinator.thread, topLevel, ["coordinator-session"], "codex");
     mapT3Sessions(chiefEnv.T3CODE_HOME, reviewer, { relationshipToParent: "subagent", parentThreadId: chief.thread },
       ["reviewer-session"], "codex", null, { modelSelection: { model: "example-review-model" } });
+    mapT3Sessions(chiefEnv.T3CODE_HOME, worker, { relationshipToParent: "subagent", parentThreadId: staff },
+      ["worker-session"], "codex");
 
     configureChief(chief, [manager, staff], {
       coordinator, chief_exceptions_until: new Date(Date.now() + 3_600_000).toISOString().replace(/\.\d{3}Z$/, "Z"),
@@ -392,14 +394,21 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           "decision", request.input.clientRequestId) });
       assert.match(approval.input.message, /from=env-1\/example-coordinator kind=decision /);
       assert.ok(approval.input.message.endsWith(`re=${request.input.clientRequestId}`));
-      const local = send(manager, "manager-session", { threadId: coordinator.thread, message: message("Check the draft.", "request") });
-      assert.equal(local.input.mode, "queue");
+      const staffCompletion = send(staff, "staff-session", { ...address(coordinator),
+        message: message("Artifact reviewed.", "result", approval.input.clientRequestId) }, chiefEnv);
+      assert.equal(staffCompletion.input.mode, "queue");
+      assert.ok(staffCompletion.input.message.endsWith(`re=${approval.input.clientRequestId}`));
+      const local = send(coordinator.thread, "coordinator-session", { threadId: manager, mode: "steer",
+        message: message("Check the draft.", "request") });
+      assert.equal(local.input.mode, "steer");
       const completion = { ...address(chief), mode: "queue", message: message("Independent review completed.", deferred ? "review" : "result") };
       const handBack = send(reviewer, "reviewer-session", completion, chiefEnv);
       assert.equal(handBack.decision, "allow");
       assert.match(handBack.input.message, /from=env-2\/example-reviewer kind=(review|result) /);
       assert.equal(send(reviewer, "reviewer-session", { ...completion, mode: "steer" }, chiefEnv).decision, "deny");
       assert.equal(send(worker, "worker-session", completion).decision, "deny");
+      assert.equal(send(worker, "worker-session", completion, chiefEnv).decision, "deny");
+      assert.equal(send(reviewer, "worker-session", completion, chiefEnv).decision, "deny");
       assert.equal(send(worker, "worker-session", { ...completion, threadId: manager, environmentId: coordinator.environment }).decision, "allow");
     }
 
