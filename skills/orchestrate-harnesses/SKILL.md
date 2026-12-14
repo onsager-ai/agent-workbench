@@ -53,6 +53,8 @@ The account shares a 5,000-call-per-hour GitHub REST quota across sessions. For 
 
 Carry delivery authority from actual user sources into each brief. By default the branch Worker commits, pushes, opens the PR, fixes CI, and reports the verified remote branch and SHA. The Manager makes one exact-head verification before merging when authorized. A local result or Worker claim is insufficient. Report failed pushes and exact unpushed state. WIP handover requires push authority; pause/cancel does not authorize more work. Merge, deployment, and publication remain separate actions.
 
+For worktree and branch cleanup, follow the [preview and per-target checks](references/manager.md#worker-lifecycle). Inspect ignored files before using Git to remove each verified worktree individually.
+
 ## Safety and context
 
 Use existing native permissions and explicit user authorization. A brief's scope does not prove OS confinement. Read-only work must use supported read-only permissions. Do not widen permissions, disable hooks/trust checks, change credentials, or create an isolation layer to work around failure. A worktree can preserve unrelated work but is not a sandbox.

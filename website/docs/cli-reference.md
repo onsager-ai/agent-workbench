@@ -33,9 +33,9 @@ Place `--home <path>` before the command to select a home directory. The npm lau
 
 ## Cleanup scope {#cleanup-scope}
 
-`awb prune --repo PATH` previews candidates. `awb prune --repo PATH --apply` queries PRs and recalculates which branches and worktrees are eligible across the repository. On Linux it can also prune stale worktree registrations. Bulk apply can affect items absent from the preview and requires separate authorization for the full operation.
+`awb prune --repo PATH` previews candidates. Bulk `--apply` queries PRs again and recalculates eligibility across the repository. It can delete newly eligible worktrees or branches that were absent from the preview and never reviewed. On Linux it can also prune stale worktree registrations.
 
-For exact-scope cleanup, including routine post-merge cleanup, preview first. For each target, verify merge or remote delivery, check current use and references, review tracked changes and untracked and ignored local files, and confirm that removal is safe and authorized. Use Git operations that name each verified worktree or branch individually. Keep cleanup manual.
+For any worktree or branch cleanup, including after a merge or across the repository, preview first. Review each affected path, including tracked changes and untracked and ignored files. Verify delivery, current use, references, and that each target can be safely removed within the authorized scope. Use Git operations that name each verified worktree or branch individually.
 
 ## Status and trust {#status-and-trust}
 

@@ -19,7 +19,6 @@ Agent Workbench covers user and machine instructions and Manager/Worker scope, d
 ## Platform-specific limits
 
 - `awb ops thermal` requires Linux hardware sensor interfaces in sysfs (such as `/sys/class/hwmon`), `flock`, and `setsid`. The optional logger uses user systemd. `awb ops run-once` requires a Linux systemd user manager with an enforced cgroup v2 CPU quota. On other platforms, run the underlying work in CI or on an authorized Linux host.
-- Bulk prune can remove eligible branches without worktrees on any OS. Bulk worktree removal requires Linux `/proc` to check whether a process is using the directory. When the check is unavailable, Workbench skips worktrees. See the [checks for individually removing worktrees](../skills/host-ops/references/disk.md#choose-what-to-reclaim).
 - `codex exec -s read-only` uses Linux kernel isolation (including Landlock) for read-only filesystem access and no network. Codex uses Seatbelt on macOS and its native Windows sandbox on Windows. Run Codex on Linux or in WSL when you need the Linux kernel guarantees.
 - On Windows, Claude Code hooks launch Node directly using exec form. Codex runs the same policy through Windows PowerShell, whether its hook runner is PowerShell or `cmd.exe`. For read-only Workers, the hook allows a limited set of literal reads. Routine Manager commands follow native permissions. Use native read tools for other read operations.
 
@@ -592,9 +591,9 @@ awb --version
 awb prune --repo PATH
 ```
 
-The preview includes eligible local worktrees and branches from merged PRs, plus PR-less branches without a worktree or commits beyond the remote default branch. `awb prune --repo PATH --apply` queries PRs again and recalculates which branches and worktrees are eligible across the repository. On Linux it can also prune stale worktree registrations. Bulk apply can affect items absent from the preview and requires separate authorization covering the full repository-wide operation.
+The preview includes eligible local worktrees and branches from merged PRs, plus PR-less branches without a worktree or commits beyond the remote default branch. Bulk `--apply` queries PRs again and recalculates eligibility across the repository. It can delete newly eligible branches on any OS and newly eligible worktrees when Linux `/proc` is available, even if those targets were absent from the preview. On Linux it can also prune stale worktree registrations.
 
-For exact-scope cleanup, including routine post-merge cleanup, start with the preview and verify delivery, current use, tracked, untracked and ignored local files, removal safety, and authorization for each target. Then use Git operations that name only the verified worktree or local branch. Keep cleanup manual. [Worktree cleanup checks](../skills/host-ops/references/disk.md#choose-what-to-reclaim)
+For any worktree or branch cleanup, including routine post-merge cleanup and repository-wide requests, start with the preview. Review each affected path, including tracked changes and untracked and ignored files, and verify delivery, current use, removal safety, and authorization for each target. Then use Git operations that name each verified worktree or local branch individually. [Worktree cleanup checks](../skills/host-ops/references/disk.md#choose-what-to-reclaim)
 
 `lanes` makes one `gh pr list` call for up to 100 of your open PRs. It shows the check rollup for each head without required-check metadata. The displayed age is the time since the PR was last updated. Worktrees match same-repository PRs by branch name and count commits ahead of the matching `origin` branch, or `origin/HEAD` when there is no remote branch. Worktrees still appear if GitHub is unavailable. Semon ASI will supply Worker state and session stats.
 

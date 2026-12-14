@@ -25,7 +25,7 @@ A lane is a conversational grouping, not another controller or persistent queue.
 
 Continue useful work already covered by the user's request. For delegated work, use native subagent tools for same-harness Workers and, when its tools are available, T3 Code for Manager coordination across harnesses or machines; otherwise use supported native messaging and the user for handover; return defects or changed requirements in an updated brief. Check actual revisions and required evidence before reporting delivery. Preserve explicit user holds and use prompt-for-decisions only for a genuinely unresolved user choice after preparing the concrete evidence; reuse existing authorization and settled answers.
 
-For routine post-merge cleanup, verify the merge and delivery, then preview with the trusted installed `awb prune --repo PATH` (or its `agent-workbench` alias). Keep cleanup manual. Check active use, ignored local files, safety and authority for each target, then use Git operations that name only the verified worktree or branch. [Worktree cleanup checks](../host-ops/references/disk.md#choose-what-to-reclaim)
+For worktree or branch cleanup, including after a merge, preview with the trusted installed `awb prune --repo PATH` (or its `agent-workbench` alias). Verify delivery, current use, tracked changes, untracked and ignored files, and authorization for each target, even when cleanup is authorized across the repository. Use Git operations that name each verified worktree or branch individually. [Worktree cleanup checks](../host-ops/references/disk.md#choose-what-to-reclaim)
 
 When a stuck trigger from orchestrate-harnesses fires, revisit the design or scope with the user instead of dispatching another fix round.
 

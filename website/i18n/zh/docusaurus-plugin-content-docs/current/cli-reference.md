@@ -33,9 +33,9 @@ import {Step, Steps} from '@site/src/components/DocsBlocks';
 
 ## 清理范围 {#cleanup-scope}
 
-`awb prune --repo PATH` 用于预览待清理项。`awb prune --repo PATH --apply` 会重新查询 PR，并重新判断整个仓库中哪些分支和 worktree 符合清理条件。在 Linux 上，也可能清理失效的 worktree 注册记录。批量清理可能影响未出现在预览中的项目，因此需要针对整个操作另行取得授权。
+`awb prune --repo PATH` 用于预览待清理项。批量执行 `--apply` 会重新查询 PR，并重新判断整个仓库里哪些分支和 worktree 符合清理条件。它可能删除预览后才符合条件、尚未检查的 worktree 或分支。在 Linux 上，还可能清理失效的 worktree 注册记录。
 
-如果只清理指定项目（包括 PR 合并后的常规清理），先预览。逐项确认合并或远端交付状态，检查是否仍在使用或被引用，查看已跟踪文件的改动、未跟踪文件和被 Git 忽略的本地文件，并确认可以安全删除且已获授权。使用明确指定单个 worktree 或分支的 Git 命令逐项处理。清理应手动执行。
+清理 worktree 或分支前先预览，包括 PR 合并后的常规清理和整个仓库范围内的清理。逐一检查受影响的路径，包括已跟踪文件的改动、未跟踪文件和被 Git 忽略的文件。逐项确认远端交付情况、是否仍在使用或被引用，以及能否在授权范围内安全删除。每次用 Git 命令删除一个已核实的 worktree 或分支，并明确指定目标。
 
 ## 状态与钩子信任 {#status-and-trust}
 
