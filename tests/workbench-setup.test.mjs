@@ -274,7 +274,8 @@ describe("workbench setup", () => {
   const sendAntigravityMatcher = `${environmentLinkAntigravityMatcher.slice(0, -2)}|t3_thread_send)$`;
   const askAntigravityMatcher = `${sendAntigravityMatcher.slice(0, -2)}|ask_question)$`;
   const deferredAntigravityMatcher = `${askAntigravityMatcher.slice(0, -2)}|mcp_t3-code_tool_call|call_mcp_tool)$`;
-  const antigravityMatcher = `${askAntigravityMatcher.slice(0, -2)}|(?:mcp_t3-code_)?request_secret|mcp_t3-code_tool_call|call_mcp_tool)$`;
+  const secretAntigravityMatcher = `${askAntigravityMatcher.slice(0, -2)}|(?:mcp_t3-code_)?request_secret|mcp_t3-code_tool_call|call_mcp_tool)$`;
+  const antigravityMatcher = `${secretAntigravityMatcher.slice(0, -2)}|(?:mcp_t3-code_)?(?:t3_thread_send_attachments|t3_queue))$`;
   const antigravityGroup = (f) => ({ enabled: true, PreToolUse: [{ matcher: antigravityMatcher, hooks: [{ type: "command",
     command: [path.resolve(process.execPath), path.resolve(f.hook), "--host", "antigravity", "--workers", path.join(f.state, "workers.json")].map(shellQuote).join(" "),
   }] }] });
@@ -292,6 +293,7 @@ describe("workbench setup", () => {
     const matcher = new RegExp(f.json(hooksFile)["agent-workbench"].PreToolUse[0].matcher);
     for (const tool of ["run_command", "mcp_t3-code_delegate_task", "mcp_t3-code_t3_thread_send", "mcp_t3-code_t3_thread_list", "mcp_t3-code_t3_thread_read", "t3_thread_send", "ask_question",
       "mcp_t3-code_tool_call", "call_mcp_tool", "request_secret", "mcp_t3-code_request_secret",
+      "t3_thread_send_attachments", "mcp_t3-code_t3_thread_send_attachments", "t3_queue", "mcp_t3-code_t3_queue",
       "write_to_file", "replace_file_content", "multi_replace_file_content", "generate_image", "view_file", "list_dir", "find_by_name", "grep_search",
       "read_url_content", "mcp_t3-code_t3_thread_launch", "mcp_t3-code_t3_thread_configure", "mcp_t3-code_create_threads",
       "mcp_t3-code_schedule_task", "mcp_t3-code_watch_pull_request", "mcp_t3-code_preview_open", "mcp_t3-code_t3_preview_close",
@@ -323,7 +325,7 @@ describe("workbench setup", () => {
   });
 
   for (const matcher of ["run_command", legacyAntigravityMatcher, managerAntigravityMatcher, previousAntigravityMatcher,
-    environmentLinkAntigravityMatcher, sendAntigravityMatcher, askAntigravityMatcher, deferredAntigravityMatcher]) {
+    environmentLinkAntigravityMatcher, sendAntigravityMatcher, askAntigravityMatcher, deferredAntigravityMatcher, secretAntigravityMatcher]) {
     test(`explicit install upgrades an unchanged owned Antigravity hook with matcher ${matcher}`, () => {
       const f = new Fixture();
       const workspace = path.join(f.temporary, "workspace");
@@ -1903,6 +1905,12 @@ describe("workbench setup", () => {
     assert.equal(load({}).base.policy.inbox_intake, undefined);
     assert.equal(load({ policy: { inbox_intake: false } }).base.policy.inbox_intake, false);
     assert.deepEqual(load({ policy: { chief_pm: chief, inbox_intake: intake } }).base.policy.inbox_intake, intake);
+    const timedIntake = { ...intake, chief_exceptions_until: "2035-12-31T23:59:59Z" };
+    assert.deepEqual(load({ policy: { chief_pm: chief, inbox_intake: timedIntake } }).base.policy.inbox_intake, timedIntake);
+    for (const until of [true, "2035-02-29T00:00:00Z", "2035-12-31T23:59:59+00:00"]) {
+      assert.throws(() => load({ policy: { chief_pm: chief, inbox_intake: { ...intake, chief_exceptions_until: until } } }),
+        /chief_exceptions_until.*UTC time/);
+    }
     assert.throws(() => load({ policy: { inbox_intake: intake } }), /requires a policy.chief_pm address/);
     assert.throws(() => load({ policy: { chief_pm: chief, inbox_intake: { coordinator: chief } } }), /distinct/);
     assert.throws(() => load({ policy: { inbox_intake: true } }), /inbox_intake.*mapping/);
@@ -3092,6 +3100,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     "^(?:mcp__t3_code(?:_direct)?__)?request_secret$"];
   if (windows) CODEX_MATCHERS.push("^(PowerShell|powershell)$");
   CODEX_MATCHERS.push(codexEnvironmentMatcher);
+  CODEX_MATCHERS.push("^(?:mcp__t3_code_direct__t3_thread_send_attachments|mcp__t3_code(?:_direct)?__t3_queue)$");
   const CODEX_LABELS = [...CODEX_MATCHERS, "Stop", "UserPromptSubmit"];
   const codexStatuses = (status) => Object.fromEntries(CODEX_LABELS.map((label) => [label, status]));
 
@@ -3132,7 +3141,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     for (const name of ["Bash", "exec_command", "apply_patch", ...(windows ? ["PowerShell", "powershell"] : []), "mcp__t3_code_direct__preview_open",
       "mcp__t3_code_direct__t3_preview_list", "request_secret", ...["delegate_task", "t3_thread_launch", "t3_thread_configure",
         "create_threads", "schedule_task", "watch_pull_request", "t3_thread_send", "t3_environment_link", "t3_environment_unlink",
-        "tool_call", "t3_thread_list", "t3_thread_read", "request_secret"]
+        "tool_call", "t3_thread_list", "t3_thread_read", "t3_thread_send_attachments", "t3_queue", "request_secret"]
         .flatMap((tool) => [`mcp__t3_code__${tool}`, `mcp__t3_code_direct__${tool}`])]) {
       assert.equal(matchers.filter((matcher) => matcher.test(name)).length, 1, name);
     }

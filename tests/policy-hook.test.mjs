@@ -217,6 +217,86 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }
   }
 
+  for (const [host, prefix, driver] of [
+    ["claude", "mcp__t3-code__", "claudeAgent"],
+    ["codex", "mcp__t3_code_direct__", "codex"],
+    ["antigravity", "mcp_t3-code_", "antigravity"],
+  ]) {
+    test(`${host} limits Chief PM sends to authenticated owner-action exceptions during the configured window`, () => {
+      const chief = { environment: "env-1", thread: "example-chief" };
+      const coordinator = { environment: "env-1", thread: "example-coordinator" };
+      const manager = "example-manager";
+      const worker = "example-review-worker";
+      const env = { ...t3Env(), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+        AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
+      const state = path.join(env.AGENT_WORKBENCH_STATE_HOME, "agent-workbench");
+      fs.mkdirSync(state, { recursive: true });
+      mapT3Sessions(env.T3CODE_HOME, coordinator.thread, { relationshipToParent: null }, ["coordinator-session"], driver);
+      mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, ["manager-session", "scheduled-session"], driver);
+      mapT3Sessions(env.T3CODE_HOME, worker, { relationshipToParent: "subagent", parentThreadId: manager }, ["worker-session"], driver);
+      fs.writeFileSync(path.join(state, "codex-managers.json"), JSON.stringify({ threads: [coordinator.thread, manager] }));
+      fs.writeFileSync(path.join(state, "antigravity-managers.json"), JSON.stringify({ threads: [coordinator.thread, manager] }));
+
+      const configure = (chief_exceptions_until) => configureChief(chief, [manager], { coordinator, chief_exceptions_until });
+      const active = new Date(Date.now() + 3_600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+      const exception = `Owner action required: Select the deployment window.\n\n-- WB_MSG from=env-1/${coordinator.thread} kind=decision-request re=none`;
+      const sendInput = { threadId: chief.thread, mode: "queue", message: exception };
+      const call = (route, input, actor, session, transport) => {
+        const tool = transport === "direct" ? prefix + route : transport === "lazy" ? "call_mcp_tool" : prefix + "tool_call";
+        const args = transport === "direct" ? input : transport === "lazy"
+          ? { ServerName: "t3-code", ToolName: route, Arguments: input } : { name: route, arguments: input };
+        const payload = host === "antigravity" ? { toolCall: { name: tool, args }, conversationId: session } : {
+          hook_event_name: "PreToolUse", tool_name: tool, tool_input: args, session_id: session,
+        };
+        const result = run(JSON.stringify(payload), { env: { ...env, T3CODE_THREAD_ID: actor },
+          args: ["--workers", workers, "--host", host] });
+        const output = result.stdout ? JSON.parse(result.stdout) : {};
+        const change = output.overwrite ?? output.hookSpecificOutput?.updatedInput;
+        return {
+          decision: output.decision ?? output.hookSpecificOutput?.permissionDecision ?? "allow",
+          change: transport === "direct" ? change : transport === "lazy" ? change?.Arguments : change?.arguments,
+        };
+      };
+
+      configure(active);
+      for (const transport of ["direct", "deferred", ...(host === "antigravity" ? ["lazy"] : [])]) {
+        const send = (input, actor = coordinator.thread, session = "coordinator-session") =>
+          call("t3_thread_send", input, actor, session, transport);
+        const accepted = send({ ...sendInput, mode: "restart", message: exception.replace("from=env-1/", "from=forged-env/") });
+        assert.equal(accepted.decision, "allow");
+        assert.equal(accepted.change?.mode, "queue");
+        assert.match(accepted.change?.message, /-- WB_MSG from=env-1\/example-coordinator kind=decision-request /);
+        assert.equal(send(sendInput, manager, "manager-session").decision, "deny");
+        assert.equal(send(sendInput, manager, "scheduled-session").decision, "deny");
+        assert.equal(send(sendInput, worker, "worker-session").decision, "deny");
+        assert.equal(send(sendInput, coordinator.thread, "worker-session").decision, "deny");
+        assert.equal(send(sendInput, coordinator.thread, "missing-session").decision, "deny");
+        assert.equal(send({ ...sendInput, message: exception.replace("Owner action required:", "Urgent:") }).decision, "deny");
+        assert.equal(send({ ...sendInput, message: exception.replace("kind=decision-request", "kind=result") }).decision, "deny");
+        assert.equal(send({ ...sendInput, freshContext: true }).decision, "deny");
+        assert.equal(send({ ...sendInput, threadId: coordinator.thread }, manager, "manager-session").decision, "allow");
+        assert.equal(send({ ...sendInput, environmentId: "env-2" }, manager, "manager-session").decision, "allow");
+        const review = { ...sendInput, threadId: manager, message: "Independent review.\n\n-- WB_MSG kind=review re=none" };
+        assert.equal(send(review, worker, "worker-session").decision, "allow");
+        const attachment = { type: "file", id: "example-file", mimeType: "text/plain", name: "example.txt", sizeBytes: 8 };
+        assert.equal(call("t3_thread_send_attachments", { threadId: chief.thread, attachments: [attachment] },
+          manager, "manager-session", transport).decision, "deny");
+        for (const edit of [{ action: "edit", text: exception }, { action: "promote_to_steer", targetRunId: "example-run" }]) {
+          assert.equal(call("t3_queue", { threadId: chief.thread, queuedRunId: "example-queued-run", ...edit },
+            manager, "manager-session", transport).decision, "deny");
+        }
+        assert.equal(call("t3_queue", { threadId: chief.thread, action: "read" }, manager, "manager-session", transport).decision, "allow");
+      }
+      assert.ok(denialEntries(env.AGENT_WORKBENCH_STATE_HOME).some(({ rule, outcome }) =>
+        rule === "chief-owner-exception" && outcome === "block"));
+      for (const until of [false, "2000-01-01T00:00:00Z", undefined, active, false]) {
+        configure(until);
+        const result = call("t3_thread_send", sendInput, manager, "manager-session", "deferred");
+        assert.equal(result.decision, until === active ? "deny" : "allow");
+      }
+    });
+  }
+
   const rosterLane = (id, thread, harness, fields = {}) => ({ id, name: id, thread, harness, state: "active",
     role: "lane", host: "example-host", env: "env-1", previous_threads: [], paths: [], repos: [], ...fields });
   const rosterBytes = (lanes, generation = 1) => JSON.stringify({ schema: "ostrom-roster/v1", generation,
