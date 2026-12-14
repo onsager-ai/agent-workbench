@@ -19,7 +19,7 @@ import {Step, Steps} from '@site/src/components/DocsBlocks';
 | `awb trust` | 为 AWB 安装的 Codex 钩子写入信任记录，无需再次确认。 |
 | `awb uninstall` | 移除 AWB 管理的配置，保留你自己的内容。 |
 | `awb workers [--cwd PATH]` | 查看实际生效的 Worker 配置。 |
-| `awb prune [--repo PATH] [--json]` | 列出可清理的本地 worktree 和分支。清理前请检查被 Git 忽略的文件。`--apply` 会重新判断哪些目标可以删除。 |
+| `awb prune [--repo PATH] [--json]` | 列出可清理的本地 worktree 和分支。加上 `--apply` 才会删除。 |
 | `awb ops thermal` | 查看温度管理命令。`now` 读取温度，`gate` 在温度约束下执行命令，`status` 查看状态，`install` 和 `uninstall` 管理可选的日志记录器。 |
 | `awb ops run-once JOB` | 在启用了用户级 systemd 和 cgroup v2 CPU 配额的 Linux 上执行一次已配置的任务。 |
 | `awb rules test` | 试运行仓库策略规则。 |

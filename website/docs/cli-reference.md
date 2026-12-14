@@ -19,7 +19,7 @@ Use `awb --help` for the command list and `awb help COMMAND` for command-specifi
 | `awb trust` | Records trust for AWB-installed Codex hooks without a prompt. |
 | `awb uninstall` | Removes managed setup and preserves user-authored content. |
 | `awb workers [--cwd PATH]` | Shows the effective Worker configuration. |
-| `awb prune [--repo PATH] [--json]` | Reports eligible local worktrees and branches. Review ignored files before cleanup. `--apply` recalculates which targets to remove. |
+| `awb prune [--repo PATH] [--json]` | Reports eligible local worktrees and branches. Add `--apply` to remove them. |
 | `awb ops thermal` | Shows thermal operations. `now` checks temperature, `gate` runs a command under thermal limits, `status` reports status, and `install` or `uninstall` manages the optional logger. |
 | `awb ops run-once JOB` | Runs a configured operation once on Linux with user systemd and a cgroup v2 CPU quota. |
 | `awb rules test` | Evaluates repository policy rules as a dry run. |

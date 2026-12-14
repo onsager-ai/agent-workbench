@@ -591,7 +591,7 @@ awb --version
 # Report local worktrees/branches whose merged PRs qualify for cleanup, plus
 # PR-less branches with no commits beyond the default branch.
 awb prune [--repo PATH] [--json]
-# Review ignored files before cleanup. Apply recalculates eligible targets.
+# Remove eligible local worktrees and branches after reviewing the report.
 awb prune --apply
 ```
 
