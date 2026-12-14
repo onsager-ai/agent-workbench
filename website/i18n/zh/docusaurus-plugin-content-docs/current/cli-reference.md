@@ -19,7 +19,7 @@ import {Step, Steps} from '@site/src/components/DocsBlocks';
 | `awb trust` | 为 AWB 安装的 Codex 钩子写入信任记录，无需再次确认。 |
 | `awb uninstall` | 移除 AWB 管理的配置，保留你自己的内容。 |
 | `awb workers [--cwd PATH]` | 查看实际生效的 Worker 配置。 |
-| `awb prune [--repo PATH] [--json]` | 列出可清理的本地 worktree 和分支。加上 `--apply` 才会删除。 |
+| `awb prune --repo PATH [--json]` | 预览指定仓库中符合清理条件的本地 worktree 和分支。 |
 | `awb ops thermal` | 查看温度管理命令。`now` 读取温度，`gate` 在温度约束下执行命令，`status` 查看状态，`install` 和 `uninstall` 管理可选的日志记录器。 |
 | `awb ops run-once JOB` | 在启用了用户级 systemd 和 cgroup v2 CPU 配额的 Linux 上执行一次已配置的任务。 |
 | `awb rules test` | 试运行仓库策略规则。 |
@@ -30,6 +30,12 @@ import {Step, Steps} from '@site/src/components/DocsBlocks';
 | `awb version` 或 `awb --version` | 显示启动器版本。 |
 
 在子命令前加 `--home <path>` 可指定主目录。通过 npm 启动器执行 `setup` 时，可用 `--skills-cmd <command>` 指定技能管理命令。更新非默认主目录时，须在已安装的 Workbench 脚本（`workbench.mjs`）上显式指定该选项。
+
+## 清理范围 {#cleanup-scope}
+
+`awb prune --repo PATH` 用于预览待清理项。`awb prune --repo PATH --apply` 会重新查询 PR，并重新判断整个仓库中哪些分支和 worktree 符合清理条件。在 Linux 上，也可能清理失效的 worktree 注册记录。批量清理可能影响未出现在预览中的项目，因此需要针对整个操作另行取得授权。
+
+如果只清理指定项目（包括 PR 合并后的常规清理），先预览。逐项确认合并或远端交付状态，检查是否仍在使用或被引用，查看已跟踪文件的改动、未跟踪文件和被 Git 忽略的本地文件，并确认可以安全删除且已获授权。使用明确指定单个 worktree 或分支的 Git 命令逐项处理。清理应手动执行。
 
 ## 状态与钩子信任 {#status-and-trust}
 

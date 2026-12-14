@@ -57,7 +57,9 @@ Carry delivery authority from actual user sources into each brief. By default th
 
 Use existing native permissions and explicit user authorization. A brief's scope does not prove OS confinement. Read-only work must use supported read-only permissions. Do not widen permissions, disable hooks/trust checks, change credentials, or create an isolation layer to work around failure. A worktree can preserve unrelated work but is not a sandbox.
 
-Persistent schedules and hook changes are optional. Enable schedules within the authorized scope using the [automation policy](references/automations.md). Apply hook changes only within authorized setup or maintenance and leave trust approval to the user where the harness requires it. [Published skill assessment](https://skills.sh/onsager-ai/agent-workbench/orchestrate-harnesses/security/snyk)
+Persistent schedules and hook changes are optional. Enable schedules within the authorized scope using the [automation policy](references/automations.md). Apply hook changes only within authorized setup or maintenance and leave trust approval to the user where the harness requires it.
+
+The external findings reflect the scanner's snapshot. Reassessment of the current changes remains unverified. [Published skill assessment](https://skills.sh/onsager-ai/agent-workbench/orchestrate-harnesses/security/snyk)
 
 Context, budget, and timeout targets come from effective configuration and supported native controls. Apply only controls the harness supports; report unknown or unapplied values. Context compaction is advisory, not hard request-token enforcement. See [configuration and profiles](references/configuration.md) for configuration and native-control details.
 

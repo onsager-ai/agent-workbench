@@ -19,7 +19,7 @@ Use `awb --help` for the command list and `awb help COMMAND` for command-specifi
 | `awb trust` | Records trust for AWB-installed Codex hooks without a prompt. |
 | `awb uninstall` | Removes managed setup and preserves user-authored content. |
 | `awb workers [--cwd PATH]` | Shows the effective Worker configuration. |
-| `awb prune [--repo PATH] [--json]` | Reports eligible local worktrees and branches. Add `--apply` to remove them. |
+| `awb prune --repo PATH [--json]` | Previews eligible local worktrees and branches for the selected repository. |
 | `awb ops thermal` | Shows thermal operations. `now` checks temperature, `gate` runs a command under thermal limits, `status` reports status, and `install` or `uninstall` manages the optional logger. |
 | `awb ops run-once JOB` | Runs a configured operation once on Linux with user systemd and a cgroup v2 CPU quota. |
 | `awb rules test` | Evaluates repository policy rules as a dry run. |
@@ -30,6 +30,12 @@ Use `awb --help` for the command list and `awb help COMMAND` for command-specifi
 | `awb version` or `awb --version` | Prints the launcher version. |
 
 Place `--home <path>` before the command to select a home directory. The npm launcher accepts `--skills-cmd <command>` for `setup`. An alternate-home update requires that option on the installed Workbench script (`workbench.mjs`).
+
+## Cleanup scope {#cleanup-scope}
+
+`awb prune --repo PATH` previews candidates. `awb prune --repo PATH --apply` queries PRs and recalculates which branches and worktrees are eligible across the repository. On Linux it can also prune stale worktree registrations. Bulk apply can affect items absent from the preview and requires separate authorization for the full operation.
+
+For exact-scope cleanup, including routine post-merge cleanup, preview first. For each target, verify merge or remote delivery, check current use and references, review tracked changes and untracked and ignored local files, and confirm that removal is safe and authorized. Use Git operations that name each verified worktree or branch individually. Keep cleanup manual.
 
 ## Status and trust {#status-and-trust}
 

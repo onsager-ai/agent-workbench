@@ -9,4 +9,6 @@ description: Follow host resource limits for CPU-heavy local work and inspect or
 - When storage is filling up or the user asks about disk space, follow the [disk guidance](references/disk.md) to measure usage and reclaim disposable files within the authorized scope.
 - Carry applicable host and repository resource limits into delegations and resumes.
 
-Temperature checks and gates work without the optional background logger. Enable its persistent user systemd service only with the user's explicit opt-in. [Published skill assessment](https://skills.sh/onsager-ai/agent-workbench/host-ops/security/snyk)
+Temperature checks and gates work without the optional background logger. Enable its persistent user systemd service only with the user's explicit opt-in.
+
+The external findings reflect the scanner's snapshot. Reassessment of the current changes remains unverified. [Published skill assessment](https://skills.sh/onsager-ai/agent-workbench/host-ops/security/snyk)

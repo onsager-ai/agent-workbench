@@ -27,7 +27,7 @@ Run `awb trust` to approve AWB-installed Codex hooks and `awb status` to check s
 
 **See active work.** `awb lanes` shows your open PRs and local worktrees without changing either.
 
-**Cleanup after itself.** `awb prune` removes local worktrees and branches whose PRs merged, plus empty branches left by Workers.
+**Preview local cleanup.** `awb prune` reports cleanup candidates, including eligible worktrees and branches from merged PRs and branches without worktrees or additional commits. [Cleanup scope and checks](reference.md#setup-commands-and-behavior)
 
 **Easy to try and easy to undo.** Setup writes only to your home directory and keeps your own instructions and hooks. `awb uninstall` restores them.
 
