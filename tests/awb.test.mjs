@@ -73,17 +73,11 @@ function localBin(home, command) {
   return path.join(home, ".local", "bin", launcherName(command));
 }
 
-function pruneFixtureEnv(f, platform = process.platform) {
-  // Node uses the first lexicographic spelling when Windows child env keys differ only by case.
-  const isPath = (name) => name === "PATH" || (platform === "win32" && name.toUpperCase() === "PATH");
-  const pathKey = Object.keys(f.env).filter(isPath).sort()[0] ?? "PATH";
-  // Git overrides can redirect fixture commands to a different repository or index.
-  const inherited = Object.fromEntries(Object.entries(f.env).filter(([name]) => !isPath(name) && !/^GIT_/i.test(name)));
+function fixtureGitSettings(f) {
   return {
-    ...inherited,
-    PATH: f.env[pathKey],
     HOME: f.home,
     USERPROFILE: f.home,
+    GH_CONFIG_DIR: path.join(f.home, ".config", "gh"),
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: path.join(f.home, ".gitconfig"),
     // Keep discovery inside the fixture even if the temp directory is inside a checkout.
@@ -91,17 +85,53 @@ function pruneFixtureEnv(f, platform = process.platform) {
   };
 }
 
-function gitOnlyPath(dir, env = process.env) {
+function gitFixtureEnv(f, platform = process.platform) {
+  // Node uses the first lexicographic spelling when Windows child env keys differ only by case.
+  const isPath = (name) => name === "PATH" || (platform === "win32" && name.toUpperCase() === "PATH");
+  const pathKey = Object.keys(f.env).filter(isPath).sort()[0] ?? "PATH";
+  // Keep the fixture repositories and GitHub stubs free of inherited overrides and credentials.
+  const inherited = Object.fromEntries(Object.entries(f.env).filter(([name]) =>
+    !isPath(name) && !/^(GIT|GH|GITHUB)_/i.test(name) &&
+    !(platform === "win32" && name.toUpperCase() === "PATHEXT")));
+  return {
+    ...inherited,
+    ...fixtureGitSettings(f),
+    PATH: f.env[pathKey],
+    ...(platform === "win32" ? { PATHEXT: ".COM;.EXE;.BAT;.CMD" } : {}),
+  };
+}
+
+function ghFixtureEnvironments(f, env, stubBin) {
+  const options = { encoding: "utf8", cwd: f.dir, env };
   const gitExecutable = windows
-    ? spawnSync("where.exe", ["git.exe"], { encoding: "utf8", env })
-    : spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8", env });
+    ? spawnSync("where.exe", ["git.exe"], options)
+    : spawnSync("sh", ["-c", "command -v git"], options);
   assert.equal(gitExecutable.status, 0, gitExecutable.error?.code ?? gitExecutable.stderr);
   const gitPath = gitExecutable.stdout.trim().split(/\r?\n/)[0];
-  if (windows) return path.dirname(gitPath);
-  const gitOnly = path.join(dir, "git-only");
-  fs.mkdirSync(gitOnly);
-  fs.symlinkSync(gitPath, path.join(gitOnly, "git"));
-  return gitOnly;
+  assert.ok(path.isAbsolute(gitPath), "expected an absolute Git executable path");
+
+  // Keep the working Git shim next to the fake gh to exercise co-located tools.
+  const shim = writeNodeTool(stubBin, "git", `
+import { spawnSync } from "node:child_process";
+const result = spawnSync(${JSON.stringify(gitPath)}, process.argv.slice(2), { stdio: "inherit" });
+if (result.error) throw result.error;
+process.exitCode = result.status ?? 1;
+`);
+  if (!windows) fs.symlinkSync(process.execPath, path.join(stubBin, "node"));
+  const emptyBin = path.join(f.dir, "empty-bin");
+  fs.mkdirSync(emptyBin);
+  const isolated = {
+    ...fixtureGitSettings(f),
+    ...(windows ? {
+      NoDefaultCurrentDirectoryInExePath: "1",
+      ComSpec: path.join(process.env.SystemRoot, "System32", "cmd.exe"),
+      TEMP: f.dir,
+    } : {}),
+    // Lanes starts a second Node process, which also needs the Git preload.
+    NODE_OPTIONS: `--import=${new URL("./fixtures/git-preload.mjs", import.meta.url).href}`,
+    AWB_TEST_GIT_SCRIPT: windows ? path.join(stubBin, "git.mjs") : shim,
+  };
+  return { withGh: { ...isolated, PATH: stubBin }, withoutGh: { ...isolated, PATH: emptyBin } };
 }
 
 function installNpmBins(bin, { recentShim = false } = {}) {
@@ -173,9 +203,9 @@ test("prune validates literal Git branch names", () => {
   }
 });
 
-test("prune fixture preserves the inherited Windows path under one PATH key", () => {
+test("Git fixture preserves the inherited Windows path under one PATH key", () => {
   for (const env of [{ Path: "runner-path" }, { pAtH: "runner-path" }, { Path: "shadowed", PATH: "runner-path" }]) {
-    const fixtureEnv = pruneFixtureEnv({ env, dir: "fixture", home: "fixture/home" }, "win32");
+    const fixtureEnv = gitFixtureEnv({ env, dir: "fixture", home: "fixture/home" }, "win32");
     assert.deepEqual(Object.entries(fixtureEnv).filter(([name]) => /^PATH$/i.test(name)), [["PATH", "runner-path"]]);
   }
 });
@@ -204,7 +234,7 @@ test("prune cleans merged branches and removes worktrees only when process use c
     GIT_CONFIG_VALUE_0: "true",
     gIt_Future_Override: outside,
   });
-  const env = pruneFixtureEnv(f);
+  const env = gitFixtureEnv(f);
   assert.deepEqual(Object.fromEntries(Object.entries(env).filter(([name]) => /^GIT_/i.test(name))), {
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: path.join(f.home, ".gitconfig"),
@@ -298,7 +328,7 @@ for (const [failure, diagnostic, invalidRows] of [
     const fakeBin = path.join(f.dir, "bin");
     fs.mkdirSync(repo);
     fs.mkdirSync(fakeBin);
-    const env = pruneFixtureEnv(f);
+    const env = gitFixtureEnv(f);
     const git = (...args) => {
       const result = spawnSync("git", args, { cwd: repo, encoding: "utf8", env });
       assert.equal(result.status, 0, `git ${args[0]}: ${result.error?.code ?? result.stderr}`);
@@ -324,11 +354,14 @@ for (const [failure, diagnostic, invalidRows] of [
 
     const merged = [{ headRefName: "task", headRefOid: git("rev-parse", "refs/heads/task"), state: "MERGED" }];
     const mergedLookup = `console.log(${JSON.stringify(JSON.stringify(merged))});\n`;
-    const pruneEnv = { ...env, PATH: [fakeBin, env.PATH].join(path.delimiter) };
+    const ghFixture = failure === "missing gh" ? ghFixtureEnvironments(f, env, fakeBin) : null;
+    const ghLog = path.join(f.dir, "gh-calls");
+    let pruneEnv = ghFixture?.withGh ?? { ...env, PATH: [fakeBin, env.PATH].join(path.delimiter) };
     const runPrune = (...args) => spawnSync(process.execPath, [cli, "prune", "--repo", repo, ...args], {
       encoding: "utf8", env: pruneEnv, cwd: f.dir,
     });
-    writeNodeTool(fakeBin, "gh", mergedLookup);
+    const logGhCall = ghFixture ? `import fs from "node:fs";\nfs.appendFileSync(${JSON.stringify(ghLog)}, "called\\n");\n` : "";
+    writeNodeTool(fakeBin, "gh", logGhCall + mergedLookup);
     const eligible = runPrune("--json");
     assert.equal(eligible.status, 0, eligible.error?.code ?? eligible.stderr);
     const task = JSON.parse(eligible.stdout).find((row) => row.branch === "task");
@@ -338,7 +371,7 @@ for (const [failure, diagnostic, invalidRows] of [
     assert.equal(task.reason, canCheckCwd ? "merged PR and unchanged tip" : "in use unknown");
 
     if (failure === "no remote") git("remote", "remove", "origin");
-    if (failure === "missing gh") pruneEnv.PATH = gitOnlyPath(f.dir, env);
+    if (ghFixture) pruneEnv = ghFixture.withoutGh;
     if (failure === "failed PR lookup") {
       writeNodeTool(fakeBin, "gh", mergedLookup +
         'console.error("https://example:fixture-token@github.com/example/prune-fixture.git"); process.exitCode = 1;\n');
@@ -364,6 +397,7 @@ for (const [failure, diagnostic, invalidRows] of [
       assert.equal(fs.readFileSync(ignored, "utf8"), "ignored content\n");
       assert.equal(fs.readFileSync(untracked, "utf8"), "user content\n");
     }
+    if (ghFixture) assert.equal(fs.readFileSync(ghLog, "utf8"), "called\n");
   });
 }
 
@@ -372,7 +406,8 @@ test("lanes reports authored PR checks and local worktree status", (t) => {
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
   const setup = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], f.env);
   assert.equal(setup.status, 0, setup.stderr);
-  const outside = run(f.home, ["lanes", "--cwd", f.dir], f.env);
+  const gitEnv = gitFixtureEnv(f);
+  const outside = run(f.home, ["lanes", "--cwd", f.dir], gitEnv);
   assert.equal(outside.status, 1);
   assert.equal(outside.stderr, "awb lanes: not inside a Git repository; cd into a repo or pass --cwd <path>\n");
 
@@ -383,7 +418,7 @@ test("lanes reports authored PR checks and local worktree status", (t) => {
   const remote = path.join(f.dir, "origin.git");
   fs.mkdirSync(repo);
   const git = (cwd, ...args) => {
-    const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+    const result = spawnSync("git", args, { cwd, encoding: "utf8", env: gitEnv });
     assert.equal(result.status, 0, result.stderr);
     return result.stdout.trim();
   };
@@ -437,12 +472,12 @@ test("lanes reports authored PR checks and local worktree status", (t) => {
   writeNodeTool(fakeBin, "gh", `
 import fs from "node:fs";
 const args = process.argv.slice(2).join(" ");
-fs.appendFileSync(process.env.AWB_TEST_GH_LOG, process.cwd() + " " + args + "\\n");
+fs.appendFileSync(${JSON.stringify(ghLog)}, process.cwd() + " " + args + "\\n");
 if (args !== ${JSON.stringify(ghArgs)}) process.exit(2);
 if (process.env.AWB_TEST_GH_FAIL) process.exit(1);
 console.log(${JSON.stringify(JSON.stringify(prs))});
 `);
-  const env = { ...f.env, PATH: [fakeBin, process.env.PATH].join(path.delimiter), AWB_TEST_GH_LOG: ghLog };
+  const { withGh: env, withoutGh } = ghFixtureEnvironments(f, gitEnv, fakeBin);
   const ghCall = `${fs.realpathSync(repo)} ${ghArgs}\n`;
 
   const minimumAge = Math.max(0, Math.floor((Date.now() - Date.parse(updatedAt)) / 1000));
@@ -494,7 +529,7 @@ console.log(${JSON.stringify(JSON.stringify(prs))});
   assert.match(offline.note, /Check GitHub authentication/);
   assert.deepEqual(offline.pullRequests, []);
   assert.deepEqual(offline.worktrees, lanes.worktrees.map((row) => ({ ...row, openPr: null })));
-  const missing = run(f.home, ["lanes", "--cwd", repo, "--json"], { ...env, PATH: gitOnlyPath(f.dir) });
+  const missing = run(f.home, ["lanes", "--cwd", repo, "--json"], withoutGh);
   assert.equal(missing.status, 0, missing.stderr);
   assert.deepEqual(JSON.parse(missing.stdout), { ...offline, note: "PRs unavailable: gh is not installed." });
   assert.equal(fs.readFileSync(ghLog, "utf8"), ghCall.repeat(3));
