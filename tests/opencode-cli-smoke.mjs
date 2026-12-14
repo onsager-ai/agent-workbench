@@ -82,7 +82,7 @@ try {
   const options = { cwd, env, timeout: 90000, killSignal: "SIGKILL" };
   const manage = (...args) => execFileSync(process.execPath, [installer, ...args], options);
   const version = await run(cli, ["--version"], options);
-  assert.match(version.stdout, /\b2\.5\.1\b/);
+  assert.equal(version.stdout.trim(), "opencode v2.5.1");
 
   const plugins = () => run(cli, ["plugin", "list", "--standalone"], options);
   const turn = () => run(cli, ["run", "--standalone", "--auto", "--model", "fixture/fixture", "--title", "AWB fixture",
