@@ -30,6 +30,7 @@ const PROTECTED_BRANCH_REASON = "Prefer a task branch based on origin/main.";
 const PROTECTED_PUSH_REASON = "Push changes to a task branch and use the repository's merge process.";
 const PROTECTED_BRANCHES = new Set(["main", "master"]);
 const POLLING = "This command waits on GitHub and may consume API quota. Use the PR watcher when available.";
+const CHIEF_OWNER_EXCEPTION = "chief-owner-exception";
 const EXCEPTION_WRITE_REASON = "Agent tools cannot change the AWB exception configuration or claims.";
 const ONE_SHOT_CALL = /^[ \t]*agent-workbench[ \t]+ops[ \t]+run-once[ \t]+([a-z][a-z0-9-]{0,63})[ \t]*(?![\s\S])/;
 const ONE_SHOT_LAUNCHERS = new Set(["agent-workbench", "awb", "workbench.mjs", "workbench.py", "awb.mjs"]);
@@ -437,7 +438,7 @@ function validSendMode(mode) {
   return mode == null || ["auto", "queue", "steer", "restart"].includes(mode);
 }
 
-function validDeferredSend(input, enrolled) {
+function validSendInput(input, enrolled) {
   if (!isDict(input) || !Object.keys(input).every((key) => DEFERRED_SEND_FIELDS.has(key))) return false;
   const nonblank = (value) => typeof value === "string" && value.trim().length > 0;
   const { threadId, message, environmentId, mode, freshContext, outputSchema, clientRequestId } = input;
@@ -3294,6 +3295,7 @@ async function main() {
     }
     audit.capture(event);
     logModel = event.model;
+    const agySessionId = agy ? event.conversationId : undefined;
     const thread = process.env.T3CODE_THREAD_ID?.trim();
     audit.context.ambientThread = thread;
     let agyManager = false;
@@ -3669,6 +3671,60 @@ async function main() {
     const normalizedTool = typeof tool === "string" ? tool.replaceAll("-", "_") : tool;
     const canonicalTool = codex && typeof normalizedTool === "string"
       ? normalizedTool.replace(/^mcp__t3_code_direct__/, "mcp__t3_code__") : normalizedTool;
+    const nativeSend = /^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send$/.test(normalizedTool);
+    const attachmentSend = /^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send_attachments$/.test(normalizedTool);
+    const queueMutation = /^(?:mcp__t3_code(?:_direct)?__)?t3_queue$/.test(normalizedTool) &&
+      ["edit", "cancel", "reorder", "promote_to_steer"].includes(args?.action);
+    let protectedChiefSend = false;
+    if (nativeSend || attachmentSend || queueMutation) {
+      const { policy } = readBaseConfig(workers);
+      const until = policy?.inbox_intake?.chief_exceptions_until;
+      const chief = policy?.chief_pm;
+      const input = inputObject(args);
+      const explicitThread = typeof input.threadId === "string" ? input.threadId.trim() : "";
+      const target = explicitThread || (nativeSend ? undefined : thread);
+      const identity = t3Identity();
+      // Attachments are local. Any environmentId carried in the input has no bearing on their destination.
+      const environment = attachmentSend ? identity?.[0] : explicitSendEnvironment(input) || identity?.[0];
+      if (typeof until === "string" && Date.now() < Date.parse(until) &&
+          chief && target === chief.thread && (!environment || environment === chief.environment)) {
+        protectedEvaluation = CHIEF_OWNER_EXCEPTION;
+        if (attachmentSend) {
+          emitPreToolUse("deny", "Attachment sends to the Chief PM are paused during this window.", protectedEvaluation);
+          return;
+        }
+        const nativeSender = codex ? codexThread : agy
+          ? await t3Thread(agySessionId, { sessionDriver: "antigravity" })
+          : await claudeNativeThread();
+        const verifiedManager = mainLoop && !workerContext && topLevelT3Thread(nativeSender) &&
+          nativeSender.parentThreadId == null && nativeSender.threadId === thread;
+        if (queueMutation) {
+          if (!verifiedManager || !targetsInbox(chief, thread, identity?.[0])) {
+            emitPreToolUse("deny", "Only the authenticated Chief PM can change this queue during the window.", protectedEvaluation);
+            return;
+          }
+          protectedEvaluation = undefined;
+        } else {
+          const footer = readFooter(input.message, true);
+          const kind = footer?.fields.kind;
+          const coordinatorException = verifiedManager && targetsInbox(policy.inbox_intake.coordinator, thread, identity?.[0]) &&
+            typeof input.message === "string" && /^Owner action required:[ \t]+\S/.test(input.message) &&
+            ["decision-request", "blocked", "alert"].includes(kind);
+          // Native T3 lineage identifies a Worker's parent within the local environment.
+          const chiefWorkerCompletion = identity?.[0] === chief.environment && input.mode === "queue" &&
+            nativeSender?.relationship === "subagent" && nativeSender.parentThreadId === chief.thread &&
+            ["result", "review"].includes(kind);
+          if (!nativeSender || nativeSender.threadId !== thread ||
+              !validSendInput(input, true) || input.freshContext === true || input.outputSchema != null ||
+              enrolledFooterDenial(footer) || (!coordinatorException && !chiefWorkerCompletion)) {
+            emitPreToolUse("deny", "This window admits owner-action exceptions from the configured Coordinator and queued completions from the Chief PM's own T3 Workers.",
+              protectedEvaluation);
+            return;
+          }
+          protectedChiefSend = true;
+        }
+      }
+    }
     const isSecretRequest = /^(?:mcp__t3_code(?:_direct)?__)?request_secret$/.test(canonicalTool);
     const isEnvironmentLink = /^(?:mcp__t3_code(?:_direct)?__)?t3_environment_(?:un)?link$/.test(canonicalTool);
     const nativeAuthority = async () => mainLoop && !workerContext &&
@@ -3757,12 +3813,11 @@ async function main() {
         await assignedReadOnly()) [decision, reason, rule] = ["deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker];
     const workLimit = agy ? 8 : 5;
     const wrappedSend = routed?.name === "t3_thread_send" ? routed : undefined;
-    const nativeSend = /^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send$/.test(normalizedTool);
     const claudeCaller = nativeSend && host === "claude" ? await t3Thread(thread) : undefined;
     const claudeManagerSend = mainLoop && !workerContext && event.agent_id == null && event.agent_type == null &&
       topLevelT3Thread(claudeCaller);
     const enrolledSend = Boolean(nativeSend && (agyManager || codexManager || claudeManagerSend));
-    const validWrappedSend = wrappedSend && validDeferredSend(wrappedSend.input, enrolledSend);
+    const validWrappedSend = wrappedSend && validSendInput(wrappedSend.input, enrolledSend);
     if (!decision && mainLoop && !workerContext && currentTurn(managerState) && typeof tool === "string" &&
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" ? event.cwd : process.cwd(), host) &&
         !isScheduleTask && !validWrappedSend && !COUNT_EXEMPT.test(previewTool ?? (codex ? canonicalTool : tool)) &&
@@ -3939,6 +3994,10 @@ async function main() {
         updated = stamped || (shouldQueue ? sendInput : undefined);
       } else if (shouldQueue) {
         updated = { ...input, mode: "queue" };
+      }
+      if (protectedChiefSend && (!stamped || stamped.mode !== "queue")) {
+        emitPreToolUse("deny", "Could not stamp and queue the protected Chief PM send.", CHIEF_OWNER_EXCEPTION);
+        return;
       }
       if (updated?.message !== input.message && sender && target && !sendingWorker &&
           identity?.[1] === sender[1] && (input.environmentId === undefined || explicitSendEnvironment(input))) {

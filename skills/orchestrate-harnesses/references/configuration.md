@@ -84,6 +84,14 @@ PreToolUse hooks use the active Workbench profile for Worker defaults. Provide a
 
 A workbench-setup PostToolUse check compares the resolved Agent/Task route with the configured tier at async launch. For completed runs it also checks transcript models. It compares an alias against its `ANTHROPIC_DEFAULT_*_MODEL` target when the hook environment supplies one. With an unknown alias target, it reports the observed model without a mismatch warning.
 
+## Chief PM inbox exception window
+
+`policy.inbox_intake.chief_exceptions_until` accepts a UTC deadline in `YYYY-MM-DDTHH:MM:SSZ` form. Omit it or use `false` to keep ordinary inbox handling. Until the deadline, a covered text send to the configured Chief PM must be an owner-action exception from the configured Coordinator or a queued result or review from a T3 Worker whose verified parent is the Chief PM. The hook stamps and queues admitted text. It blocks attachment sends to the Chief PM using the local T3 environment. Queue reads remain available, and edits, cancellations, reorders, and promotions to steer require a verified top-level Chief PM session in its configured environment.
+
+These decisions apply to matching calls observed by installed, trusted AWB hooks. Unmanaged T3 clients and T3's internal delivery run under native T3 controls. In Antigravity, the hook can authenticate an exception or Chief PM queue mutation only when the event's conversation ID resolves to a unique native T3 session mapping that agrees with the ambient thread. The hook denies admission or mutation when the caller has only Manager enrolment and ambient thread metadata. The synthetic CI fixtures exercise the mapping check. Live Antigravity mapping availability remains unverified.
+
+For a synthetic rehearsal, invoke the hook directly with `--workers` pointing to a separate compiled policy copy and set `AGENT_WORKBENCH_STATE_HOME` for that invocation to a temporary directory. Use a fixture `T3CODE_HOME`, a synthetic recipient, and a synthetic hook event on stdin. Compare the hook's decision with the deadline active and disabled. This invokes the policy hook against the fixture. The installed policy, emergency routes, and T3 service stay outside the rehearsal.
+
 ## WB_MSG shadow attribution
 
 On supported POSIX hosts, the existing T3 send hook can add an Ed25519 signature to the stamped `WB_MSG` footer for observation. Signatures carry zero authority. Admission, routing, queue policy, and receipts operate independently of signing. Any unavailable config, key, or sender binding leaves the ordinary stamp intact.
