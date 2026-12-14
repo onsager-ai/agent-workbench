@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
@@ -84,41 +86,72 @@ try {
   const version = await run(cli, ["--version"], options);
   assert.equal(version.stdout.trim(), "opencode v2.5.1");
 
-  const plugins = () => run(cli, ["plugin", "list", "--standalone"], options);
-  const turn = () => run(cli, ["run", "--standalone", "--auto", "--model", "fixture/fixture", "--title", "AWB fixture",
-    "--format", "json", "Run the fixture tools."], options);
-  manage("install", "--reviewer");
-  // The pinned CLI can read the inventory before the standalone server publishes its first activation.
-  // Include built-ins to distinguish an empty inventory from one missing just the fixture plugin.
-  const listing = await run(cli, ["plugin", "list", "--standalone", "--builtin"], {
-    ...options,
-    env: { ...env, OPENCODE_PRINT_LOGS: "1", OPENCODE_LOG_LEVEL: "DEBUG" },
-  }).then(
-    ({ stdout, stderr }) => ({ stdout, stderr, succeeded: true }),
-    ({ stdout = "", stderr = "" }) => ({ stdout, stderr, succeeded: false }),
-  );
-  if (!listing.succeeded || !/^agent-workbench\.policy\s/m.test(listing.stdout)) {
-    const pluginFile = path.join(configDir, "plugins", "agent-workbench-policy.ts");
-    const lines = listing.stderr.split("\n");
-    const logged = (event, target) => lines.some((line) => line.includes(event) && line.includes(target));
-    // Report only fixed labels and booleans. OpenCode can include paths and causes in its logs.
-    assert.fail([
-      "OpenCode did not list the installed AWB policy plugin",
-      `command succeeded=${listing.succeeded}`,
-      `plugin file exists=${fs.existsSync(pluginFile)}`,
-      `built-in plugins listed=${/^opencode\./m.test(listing.stdout)}`,
-      `fixture source listed=${listing.stdout.includes(pluginFile)}`,
-      `module load started=${logged('msg="loading plugin"', pluginFile)}`,
-      `module load failed=${logged('message="failed to load plugin"', pluginFile)}`,
-      `plugin setup failed=${logged('message="failed to load plugin"', "plugin.id=agent-workbench.policy")}`,
-      `fixture config diagnostics=${logged('message="configuration normalization diagnostic"', configFile)}`,
-    ].join(", "));
+  const pluginFile = path.join(configDir, "plugins", "agent-workbench-policy.ts");
+  async function verifyTurn(policyInstalled) {
+    const privateEnv = { ...env, OPENCODE_PASSWORD: randomBytes(32).toString("hex") };
+    // Use the same stdio lease as --standalone, keeping this private server alive for both commands.
+    const serving = run(cli, ["serve", "--stdio", "--port", "0"], {
+      ...options,
+      env: { ...privateEnv, OPENCODE_PRINT_LOGS: "1", OPENCODE_LOG_LEVEL: "DEBUG" },
+      timeout: 3 * options.timeout,
+    });
+    const { child } = serving;
+    const stopped = serving.catch(({ stderr = "" }) => ({ stderr }));
+    const output = createInterface({ input: child.stdout });
+    try {
+      const ready = await Promise.race([
+        once(output, "line", { signal: AbortSignal.timeout(options.timeout) }).then(([line]) => line),
+        stopped.then(() => ""),
+      ]);
+      const address = /^\{"url":"(http:\/\/127\.0\.0\.1:\d+)"\}$/.exec(ready);
+      assert.ok(address, "OpenCode did not report its private loopback server URL");
+      const command = (args) => run(cli, args, { ...options, env: privateEnv })
+        .catch(() => assert.fail(`OpenCode ${args[0]} command failed`));
+      const { stdout } = await command(["run", "--server", address[1], "--auto", "--model", "fixture/fixture",
+        "--title", "AWB fixture", "--format", "json", "Run the fixture tools."]);
+      assert.equal(writeRequests, policyInstalled ? 1 : 2, "Expected the fixture to request the write once per turn");
+      if (policyInstalled) {
+        assert.ok(stdout.includes("Read-only Workers cannot edit"), "OpenCode did not report the AWB write denial");
+        assert.equal(fs.existsSync(probe), false, "The denied write created the probe");
+        assert.ok(stdout.includes(readContent), "OpenCode did not return the read probe");
+      } else {
+        assert.ok(fs.existsSync(probe) && fs.readFileSync(probe, "utf8").trimEnd() === writeContent,
+          "The same write did not produce the expected probe after uninstall");
+      }
+
+      // The completed tool turn exercises the hooks. A cold inventory can precede plugin activation.
+      const { stdout: listing } = await command(["plugin", "list", "--server", address[1], "--builtin"]);
+      assert.equal(/^agent-workbench\.policy\s/m.test(listing), policyInstalled, [
+        "Unexpected AWB policy plugin inventory after the tool turn",
+        `built-in plugins listed=${/^opencode\./m.test(listing)}`,
+        `fixture source listed=${listing.includes(pluginFile)}`,
+      ].join(", "));
+    } catch (error) {
+      child.stdin.destroy();
+      const { stderr } = await stopped;
+      const lines = stderr.split("\n");
+      const logged = (event, target) => lines.some((line) => line.includes(event) && line.includes(target));
+      // Report fixed labels and booleans. OpenCode can include paths and causes in its logs.
+      assert.fail([
+        error.name === "AssertionError" ? error.message : "OpenCode smoke command did not complete",
+        `plugin file exists=${fs.existsSync(pluginFile)}`,
+        `module load started=${logged('msg="loading plugin"', pluginFile)}`,
+        `module load failed=${logged('message="failed to load plugin"', pluginFile)}`,
+        `plugin setup failed=${logged('message="failed to load plugin"', "plugin.id=agent-workbench.policy")}`,
+        `fixture config diagnostics=${logged('message="configuration normalization diagnostic"', configFile)}`,
+      ].join(", "));
+    } finally {
+      output.close();
+      child.stdin.destroy();
+      await stopped;
+    }
   }
-  const blocked = await turn();
-  assert.equal(writeRequests, 1, blocked.stdout || blocked.stderr);
-  assert.match(blocked.stdout, /Read-only Workers cannot edit/);
-  assert.equal(fs.existsSync(probe), false);
-  assert.match(blocked.stdout, new RegExp(readContent));
+
+  manage("install", "--reviewer");
+  assert.ok(fs.existsSync(pluginFile), "AWB did not install the OpenCode policy file");
+  assert.ok(/^\/\/ Agent Workbench managed OpenCode plugin sha256=[a-f0-9]{64}\n/.test(fs.readFileSync(pluginFile, "utf8")),
+    "The installed OpenCode policy file is missing the AWB managed marker");
+  await verifyTurn(true);
 
   const invocations = path.join(state, "agent-workbench", "invocations");
   const log = fs.readdirSync(invocations).map((name) => fs.readFileSync(path.join(invocations, name), "utf8")).join("");
@@ -135,11 +168,9 @@ try {
   assert.ok(!log.includes(readContent) && !log.includes(writeContent));
 
   manage("uninstall");
+  assert.equal(fs.existsSync(pluginFile), false, "AWB left the OpenCode policy file installed");
   assert.equal(fs.readFileSync(configFile, "utf8"), contents);
-  assert.doesNotMatch((await plugins()).stdout, /agent-workbench\.policy/);
-  const unblocked = await turn();
-  assert.equal(writeRequests, 2, unblocked.stdout || unblocked.stderr);
-  assert.equal(fs.readFileSync(probe, "utf8").trimEnd(), writeContent);
+  await verifyTurn(false);
   console.log("OpenCode 2.5.1 loaded AWB, denied the write without side effects, returned the read and allowed the probe after opt-out.");
 } finally {
   server.closeAllConnections();
