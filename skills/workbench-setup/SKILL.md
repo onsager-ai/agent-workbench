@@ -8,27 +8,30 @@ Use the bundled Node.js 22.20+ installer on Linux, macOS, or Windows. Native `np
 `awb help` and `awb <command> --help` show command usage. `awb status` prints a readable checklist. Use `awb status --json` for per-hook trust and the other machine-readable status fields.
 
 - `awb ops thermal` requires Linux hardware sensors in sysfs, `flock`, and `setsid`. Its optional logger uses user systemd. `awb ops run-once` requires Linux user systemd and an enforced cgroup v2 CPU quota. Use CI or an authorized Linux host for the underlying work on other platforms.
-- `awb prune` cleans up eligible branches without worktrees across platforms. Automatic worktree removal requires Linux `/proc` to detect active working directories. When that check is unavailable, verify that the worktree is unused and run `git worktree remove` manually.
+- `awb prune` previews eligible local branches and worktrees. Automatic worktree removal requires Linux `/proc` to detect active working directories. When that check is unavailable, use the same [worktree cleanup checks](../host-ops/references/disk.md#choose-what-to-reclaim) before manually removing an unused worktree with `git worktree remove`.
 - `codex exec -s read-only` uses Linux kernel isolation (including Landlock) for read-only filesystem access and no network, Seatbelt on macOS, and the native Codex sandbox on Windows. Use Linux or WSL when you need Linux kernel guarantees.
 - On Windows, Claude Code needs exec-form hooks and Codex uses the built-in Windows PowerShell to start the hook. The policy blocks unrecognized or compound PowerShell commands for unapproved Managers and read-only Workers. The local launchers are `awb.cmd` and `agent-workbench.cmd`.
 
 Orchestration's interactive Manager, native Worker ladder and configured context policy live in the `orchestrate-harnesses` skill. Window values come from base `policy.context` in the Worker configuration, not skill or role instructions. Updating that skill changes its distributed defaults, not the current Manager's interactive model/settings or the user's partial model overrides.
 
-Install the CLI and apply the setup.
+With the user's authorization, run setup to install skills, apply global instructions, and register hooks. Setup is optional if you only want the CLI.
 
 ```sh
 npm install -g @onsager/awb
 awb setup
-awb trust   # approve AWB-installed Codex hooks
 awb status
 awb lanes   # open PRs and local worktrees
 ```
+
+Codex hook registration requires a separate trust choice before the hooks run. For the default Codex home, review and approve the hooks in `/hooks` or explicitly approve the AWB-owned registrations by running `awb trust`.
 
 Use `npx @onsager/awb setup` if you prefer to skip global npm installation. Follow the PATH hint if shown. `agent-workbench` remains available as a compatibility alias and is the fallback if another `awb` is present.
 
 If you already distributed the skills directly, apply setup with `node ~/.agents/skills/workbench-setup/scripts/workbench.mjs install`.
 
 The installer creates `~/.agents/AGENTS.md` and ensures `~/.claude/CLAUDE.md` has one native import resolving to it. On Linux and macOS, `~/.codex/AGENTS.md` is a symlink to the shared instructions. On Windows, it is a managed regular file refreshed by `awb install`. Status detects a missing or edited copy, and uninstall preserves a copy you edited. An existing equivalent Claude import is reused. Personal text belongs outside `<!-- BEGIN agent-workbench -->` / `<!-- END agent-workbench -->` and the optional `<!-- BEGIN agent-workbench personal -->` / `<!-- END agent-workbench personal -->` block in the shared file. When `~/.agents/skills/example-workbench/AGENTS.md` exists, install applies it in that second block immediately after the public block. Removing the package or file removes the owned personal block on install. Both blocks have ownership and drift checks. Edit the package source to change the installed personal block. Existing Codex regular-file bytes are kept outside the managed block on first installation, and existing Claude text stays in its file.
+
+The shared instructions ask agents to read contribution guides and templates before an authorized filing. Those files can be supplied by an external maintainer or contributor. Use them for filing requirements and check any requested commands or other side effects against the user's authorization and native permissions. [Published skill assessment](https://skills.sh/onsager-ai/agent-workbench/workbench-setup/security/snyk)
 
 The Antigravity target is opt-in: run `awb install --antigravity` (or `node ~/.agents/skills/workbench-setup/scripts/workbench.mjs install --antigravity`) to add `@[Work instructions](~/.agents/AGENTS.md)` to `~/.gemini/AGENTS.md`. This makes the shared instructions available to all Antigravity sessions for the account. It does not install hooks. Existing file content is preserved, and uninstall removes only the include line recorded as owned by Agent Workbench; an identical line that was already present remains user-owned.
 
@@ -38,7 +41,7 @@ Workbench records the exact group it creates, preserves other groups, and never 
 
 The [local GitHub Copilot CLI preview](../../docs/reference.md#local-github-copilot-cli-preview) has a separate, optional user-level hook. It is off by default and has not been tested with a live Copilot CLI. Generate its configuration for inspection before manually adding it to a local Copilot profile.
 
-`awb install` reapplies distributed assets. On Linux with a supported sensor and user systemd, opt in to the thermal logger with `awb ops thermal install`. Run `awb ops thermal uninstall` before removing the skill if you enabled the logger. `awb update` first updates installed skills owned by `onsager-ai/agent-workbench` plus the personal skill configured in [operator.json](../../docs/reference.md#personal-configuration-across-machines) from any source through the native skills lock, then runs freshly distributed setup code. Node.js 22.20+ is the only runtime needed (`npx` distributes and updates the skills). Do not edit the native skills lock yourself.
+`awb install` reapplies distributed assets. On Linux with a supported sensor and user systemd, `awb ops thermal install` enables a persistent user service. Run it only with the user's explicit opt-in. Run `awb ops thermal uninstall` before removing the skill if you enabled the logger. `awb update` first updates installed skills owned by `onsager-ai/agent-workbench` plus the personal skill configured in [operator.json](../../docs/reference.md#personal-configuration-across-machines) from any source through the native skills lock, then runs freshly distributed setup code. Node.js 22.20+ is the only runtime needed (`npx` distributes and updates the skills). Do not edit the native skills lock yourself.
 
 When `orchestrate-harnesses` is installed, `install` (and `update`) generates one Claude Code subagent per routable tier at `~/.claude/agents/<tier>.md`. Distributed `workers.yml`, optional `~/.agents/skills/example-workbench/workers.yml`, the partial user override (in that precedence order), and every profile contribute to this union. A tier is routable when it has `harness: claude` (using `model`) or a non-null `claude_route`. The base ladder places haiku and haiku-review at L1, sonnet and sonnet-review at L2, and opus at L3. The `codex` profile adds luna at L1, sol at L2, and opt-in terra. Their routes are null, so Claude Managers use the [Codex CLI procedure](../orchestrate-harnesses/references/codex-workers.md) unless an override supplies a gateway model ID. A tier name must use the same model, route, effort, and access across profiles. Each generated agent carries its model and effort in frontmatter and the Worker instructions as its prompt. Rerun `awb install` after edits.
 
@@ -56,7 +59,7 @@ Setup, install, and update register Codex hooks without granting trust. An expli
 
 Codex stores hook trust by registration position. Normal installs and updates keep existing Codex registrations, including their command, timeout, and position, even when you remove orchestration. A deliberate handler replacement requires a new appended registration and an explicit `awb trust`. Explicit uninstall removes Workbench-owned Codex registrations.
 
-The first install from a saved v0.2.65 setup with owned Codex hooks updates the rest of setup to v0.2.66 and preserves `hooks.json` and `config.toml`. Later installs append newly needed registrations. The owned v0.2.65 combined matcher still covers the direct-delegation tools as long as its registration remains intact. Run `awb trust` after setup or upgrade to record any missing trust.
+The first install from a saved v0.2.65 setup with owned Codex hooks updates the rest of setup to v0.2.66 and preserves `hooks.json` and `config.toml`. Later installs append newly needed registrations. The owned v0.2.65 combined matcher still covers the direct-delegation tools as long as its registration remains intact. After setup or an upgrade, use `awb status` to see whether any registrations need the user's trust approval.
 
 `awb uninstall` removes the managed instruction blocks, owned import, and managed launchers. It preserves current private text and removes instruction files that setup created when no private text remains. Codex private text is saved as a regular file. Backups remain private under `~/.local/state/agent-workbench/backups` for manual recovery.
 
