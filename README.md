@@ -54,6 +54,8 @@ See [platform-specific limits and fallbacks](docs/reference.md#platform-specific
 
 You’ll need Linux, macOS, or Windows, Node.js 22.20 or newer, Git, and Claude Code or Codex CLI already installed and signed in. For Codex hooks, use Codex CLI 0.141 or newer. On Windows, Codex hooks use the built-in Windows PowerShell, and Claude Code needs support for exec-form hooks.
 
+The setup, status, and trust commands use the default Codex home (`~/.codex`). If `CODEX_HOME` points elsewhere, keep that setting and use `/hooks` in that Codex session to review hooks already registered there.
+
 1. Install the skills and apply the shared setup.
 
    ```sh
@@ -68,15 +70,15 @@ You’ll need Linux, macOS, or Windows, Node.js 22.20 or newer, Git, and Claude 
    awb trust
    ```
 
-   Running `awb trust` is the approval. It works without a terminal and applies to AWB-managed hooks in the default Codex home.
+   Running `awb trust` approves the AWB-managed hooks in `~/.codex`. It works without a terminal.
 
 3. Check the setup.
 
    ```sh
-   awb status
+   awb status --verbose
    ```
 
-   Look for `setup: applied` and the hook status for your coding tool. For Codex, confirm the hooks show as `trusted`.
+   Look for `ok  Setup: v<version> is current`. In Claude Code, look for `ok  Claude hook UserPromptSubmit: applied` and the other `Claude hook` rows marked `applied`. For Codex, check that `Codex hook trust` reports all hooks as `trusted`. Plain `awb status` counts the `ok` rows and shows details for the remaining rows.
 
 4. Open a new Claude Code or Codex session in a Git repository with a small fix you can review. Try this prompt.
 

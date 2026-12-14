@@ -11,7 +11,7 @@ This is the AWB portion of the migration only. It covers roster sync, install an
 ## Current implementation points
 
 - `skills/workbench-setup/scripts/workbench.mjs`: `Setup.install()` compiles and atomically writes `workers.json`; `Setup.update()` refreshes distributed skills and then launches a fresh install process. Roster sync is an explicit operator command for this draft.
-- `bin/awb.mjs` and `skills/workbench-setup/scripts/workbench.mjs` dispatch `awb sync` and `awb mode` to the installed setup skill. `awb status` reports roster state when the orchestration skill is available.
+- `bin/awb.mjs` and `skills/workbench-setup/scripts/workbench.mjs` dispatch `awb sync` and `awb mode` to the installed setup skill. `awb status` shows roster diagnostics when it finds a saved mode, roster snapshot, sync record, or shadow evidence. `awb status --json` reports roster state whenever the orchestration skill is available.
 - `skills/orchestrate-harnesses/scripts/worker-context.mjs`: reads local T3 state and exposes `topLevelT3Thread()` and `t3WorkerTier()`. Use this local lineage evidence; the hook must never call the roster service.
 - `skills/orchestrate-harnesses/scripts/policy-hook.mjs` keeps live enrolment, routing, and the order of send checks. Its roster evaluation records caller role and Chief inbox footer comparisons.
 - `skills/workbench-setup/scripts/policy-resolver.mjs` and `typed-rules.mjs`: these resolve and evaluate policy rules. The roster supplies identity facts to the existing adapter; it does not introduce a second policy compiler or alter rule precedence.
@@ -77,7 +77,7 @@ Once the endpoint is live and the observation has been authorized, enable `shado
 
 The local evidence log stops accepting records just below 10 MiB, with room for the last whole record. It keeps the rows already collected, including any older log that exceeded the limit before the cap. Status reads up to the last 10 MiB. Its `roster_shadow.log_byte_coverage` reports the file size, the byte range examined, how many malformed rows it skipped, whether the log is capped, and whether a writer lock was present when checked. The state is `partial` for a cap, a writer lock, a bounded read that skips older bytes, an incomplete line, or a malformed row. The state is `complete` when status examines the whole log and encounters none of those conditions. A missing log or read failure is reported as `missing` or `error`, respectively.
 
-Status always reports the observation as `unverified` because it has no independent count of expected comparisons. A comparison exception, a lock retry that expires, or a failed append can leave no row. A complete byte read after the lock clears still leaves the observation unverified.
+Status reports the observation as `unverified` because it has no independent count of expected comparisons. The human-readable checklist shows the observation in shadow mode or when there is local shadow evidence. A comparison exception, a lock retry that expires, or a failed append can leave no row. A complete byte read after the lock clears still leaves the observation unverified.
 
 To start a new window after a cap, turn off shadow, let in-flight hooks finish, and archive the log. An interrupted writer can leave `roster-shadow.jsonl.lock` behind. After shadow is off and in-flight hooks have finished, remove the empty lock directory before resuming.
 

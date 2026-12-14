@@ -20,7 +20,7 @@ function installRosterDependencies(home) {
   fs.cpSync(ORCHESTRATION, path.join(home, ".agents/skills/orchestrate-harnesses"), { recursive: true });
 }
 
-test("public awb sync command passes exact ETag, preserves bytes, and reports failures", (t) => {
+test("public awb sync passes the exact ETag, preserves bytes, and reports roster health", (t) => {
   const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "awb-sync-cli-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const bin = path.join(home, "fixture & bin");
@@ -51,18 +51,42 @@ process.exit(code);
   installRosterDependencies(home);
   fs.mkdirSync(path.join(baseEnv.T3CODE_HOME, "userdata"), { recursive: true });
   fs.writeFileSync(path.join(baseEnv.T3CODE_HOME, "userdata/environment-id"), "env-local\n");
-  const run = (extra = {}) => spawnSync(process.execPath, [CLI, "--home", home, "sync"], { encoding: "utf8", env: { ...baseEnv, HOME: home, AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: "", ...extra } });
+  const run = (args, extra = {}) => spawnSync(process.execPath, [CLI, "--home", home, ...args], {
+    encoding: "utf8", env: { ...baseEnv, HOME: home, AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: "", ...extra },
+  });
+  const sync = (extra) => run(["sync"], extra);
+  const status = (...args) => {
+    const result = run(["status", ...args]);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return result.stdout;
+  };
+  const install = run(["install"]);
+  assert.equal(install.status, 0, install.stdout + install.stderr);
+  const failedFirstSync = sync({ AWB_TEST_EXIT: "1" });
+  assert.equal(failedFirstSync.status, 1, failedFirstSync.stderr);
+  const firstStatus = status();
+  assert.match(firstStatus, /^action needed  Lane roster: legacy \(default\); missing; last sync failed: .*run awb sync$/m);
+  assert.doesNotMatch(firstStatus, /Roster shadow observation/);
+
   const bytes = makeSnapshot();
-  const first = run({ AWB_TEST_BYTES: bytes.toString("base64") });
+  const first = sync({ AWB_TEST_BYTES: bytes.toString("base64") });
   assert.equal(first.status, 0, first.stderr);
   const state = path.join(home, ".local/state/agent-workbench");
   const roster = path.join(state, "roster.json");
+  const record = path.join(state, "roster-status.json");
   assert.deepEqual(fs.readFileSync(roster), bytes);
   assert.deepEqual(JSON.parse(fs.readFileSync(log, "utf8")), ["roster", "snapshot"]);
-  const unchanged = run({ AWB_TEST_EXIT: "3" });
+  const unchanged = sync({ AWB_TEST_EXIT: "3" });
   assert.equal(unchanged.status, 0, unchanged.stderr);
   assert.deepEqual(JSON.parse(fs.readFileSync(log, "utf8")), ["roster", "snapshot", "--if-none-match", '"ostrom-roster-v1-1"']);
-  const failure = run({ AWB_TEST_EXIT: "1" });
+  const syncedStatus = status("--verbose");
+  assert.match(syncedStatus, /^ok  Lane roster: legacy \(default\); valid, generation 1$/m);
+  assert.doesNotMatch(syncedStatus, /Roster shadow observation/);
+  const syncRecord = JSON.parse(fs.readFileSync(record, "utf8"));
+  fs.writeFileSync(record, JSON.stringify({ ...syncRecord, synced_at: "2000-01-01T00:00:00Z" }));
+  assert.match(status(), /^action needed  Lane roster: .*last successful sync is missing or older than 24 hours/m);
+
+  const failure = sync({ AWB_TEST_EXIT: "1" });
   assert.equal(failure.status, 1);
   assert.match(failure.stderr, /transport, timeout, HTTP, or size limit/);
   assert.deepEqual(fs.readFileSync(roster), bytes);
@@ -70,16 +94,17 @@ process.exit(code);
   fs.unlinkSync(log);
   fs.unlinkSync(roster);
   fs.mkdirSync(roster);
-  const invalidRoster = run();
+  const invalidRoster = sync();
   assert.equal(invalidRoster.status, 1);
   assert.match(invalidRoster.stderr, /snapshot is present but invalid/);
-  assert.match(JSON.parse(fs.readFileSync(path.join(state, "roster-status.json"), "utf8")).last_failure, /snapshot is present but invalid/);
+  assert.match(JSON.parse(fs.readFileSync(record, "utf8")).last_failure, /snapshot is present but invalid/);
+  assert.match(status(), /^action needed  Lane roster: .*restore a verified copy of the last accepted roster/m);
   assert.ok(!fs.existsSync(log));
   fs.rmdirSync(roster);
   fs.writeFileSync(roster, bytes);
   if (windows) {
     fs.writeFileSync(path.join(bin, "ostrom.cmd"), "@echo off\r\nexit /b 3\r\n");
-    const foreign = run();
+    const foreign = sync();
     assert.equal(foreign.status, 1);
     assert.match(foreign.stderr, /not a usable npm Node shim/);
   }

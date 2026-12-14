@@ -55,6 +55,8 @@ Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话�
 
 你需要 Linux、macOS 或 Windows、Node.js 22.20 或更高版本、Git，以及已安装并登录的 Claude Code 或 Codex CLI。
 
+安装、状态检查和信任命令使用默认的 Codex 主目录（`~/.codex`）。如果 `CODEX_HOME` 指向其他目录，请保留当前设置，在使用该目录的 Codex 会话里通过 `/hooks` 查看已注册的钩子。
+
 1. 安装 Agent Workbench 的技能和共享设置。
 
    ```sh
@@ -71,9 +73,17 @@ Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话�
    awb trust
    ```
 
-   运行命令即表示同意，无需终端确认。它只处理 Codex 默认主目录下由 AWB 管理的 hook。
+   运行 `awb trust` 即批准 `~/.codex` 下由 AWB 管理的钩子，无需终端确认。
 
-3. 运行 `awb status` 检查设置，再启动新的 Manager 会话。使用 harness 自带的 subagent 工具分配工作。设置和配置说明见[参考文档](docs/reference.md)。
+3. 检查设置。
+
+   ```sh
+   awb status --verbose
+   ```
+
+   确认输出里有 `ok  Setup: v<version> is current`。使用 Claude Code 时，检查 `ok  Claude hook UserPromptSubmit: applied`，以及其余 `Claude hook` 是否显示为 `applied`。使用 Codex 时，确认 `Codex hook trust` 显示所有钩子均为 `trusted`。直接运行 `awb status` 时，`ok` 项只显示总数，其余项会逐项列出。
+
+4. 启动新的 Manager 会话，使用 harness 自带的 subagent 工具分配工作。设置和配置说明见[参考文档](docs/reference.md)。
 
 运行 `awb lanes` 查看你发起且仍处于打开状态的 PR，以及本地 worktree。
 
