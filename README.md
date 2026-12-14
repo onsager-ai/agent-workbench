@@ -62,7 +62,12 @@ Use the default Codex home (`~/.codex`) for the steps below. If `CODEX_HOME` poi
    npx @onsager/awb setup
    ```
 
-   For a global npm install, run `npm install -g @onsager/awb` and then `awb setup`. If you already know another tool uses `awb`, run `agent-workbench setup`.
+   For a global npm install, run `npm install -g @onsager/awb`, then run `npm prefix -g` to find npm’s global prefix. Before running setup, verify which launcher your shell would run.
+
+   - On Linux or macOS, `command -v awb` should return `<prefix>/bin/awb`. Check `command -v agent-workbench` against `<prefix>/bin/agent-workbench` if `awb` is missing or points elsewhere.
+   - On Windows PowerShell, `(Get-Command awb).Path` should point to npm’s `awb` launcher (such as `awb.ps1` or `awb.cmd`) directly in `<prefix>`. If it’s missing or points elsewhere, check `(Get-Command agent-workbench).Path` for npm’s `agent-workbench` launcher in the same directory.
+
+   Run `awb setup` only if `awb` resolves to the expected launcher. If only `agent-workbench` matches, run `agent-workbench setup` and use `agent-workbench` for every later AWB command. If neither matches, skip both global commands and use `npx @onsager/awb setup` above.
 
    After either npx or global setup, follow any PATH hint and open a new shell before continuing. If setup warns that another tool uses `awb`, use `agent-workbench` in every later AWB command, including `agent-workbench trust` and `agent-workbench status --verbose`.
 

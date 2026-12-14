@@ -63,7 +63,12 @@ Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话�
    npx @onsager/awb setup
    ```
 
-   如果想全局安装 npm 包，先运行 `npm install -g @onsager/awb`，再运行 `awb setup`。如果已知有其他工具占用了 `awb`，请运行 `agent-workbench setup`。
+   如果想全局安装 npm 包，先运行 `npm install -g @onsager/awb`，再用 `npm prefix -g` 查看 npm 的全局安装前缀。运行 setup 前，先确认当前 shell 会调用哪个启动器。
+
+   - 在 Linux 或 macOS 上，`command -v awb` 应返回 `<prefix>/bin/awb`。如果找不到 `awb` 或路径不符，用 `command -v agent-workbench` 检查路径是否为 `<prefix>/bin/agent-workbench`。
+   - 在 Windows PowerShell 中，`(Get-Command awb).Path` 应指向 `<prefix>` 目录下 npm 安装的 `awb` 启动器（如 `awb.ps1` 或 `awb.cmd`）。如果找不到或路径不符，用 `(Get-Command agent-workbench).Path` 检查是否指向同一目录下 npm 安装的 `agent-workbench` 启动器。
+
+   只有路径匹配时才运行 `awb setup`。如果只有 `agent-workbench` 的路径匹配，就运行 `agent-workbench setup`，之后的 AWB 命令也都用 `agent-workbench`。如果两个路径都不匹配，跳过这两个全局命令，改用上面的 `npx @onsager/awb setup`。
 
    无论是通过 npx 还是全局安装运行 setup，看到 PATH 提示就按提示配置，再打开新终端继续。如果 setup 提示 `awb` 被其他工具占用，之后的所有 AWB 命令都用 `agent-workbench`，包括 `agent-workbench trust` 和 `agent-workbench status --verbose`。
 
