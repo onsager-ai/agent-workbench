@@ -297,6 +297,125 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     });
   }
 
+  test("Codex Chief PM window preserves cross-environment escalation, replies and Worker hand-backs", () => {
+    const coordinator = { environment: "env-1", thread: "example-coordinator" };
+    const chief = { environment: "env-2", thread: "example-chief" };
+    const manager = "example-manager";
+    const staff = "example-staff";
+    const worker = "example-worker";
+    const reviewer = "example-reviewer";
+    const env = { ...t3Env(), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+      AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
+    const chiefEnv = { ...env, T3CODE_HOME: path.join(directory, "t3-chief") };
+    const state = path.join(env.AGENT_WORKBENCH_STATE_HOME, "agent-workbench");
+    fs.mkdirSync(state, { recursive: true });
+    fs.mkdirSync(path.join(chiefEnv.T3CODE_HOME, "userdata"), { recursive: true });
+    fs.writeFileSync(path.join(chiefEnv.T3CODE_HOME, "userdata/environment-id"), chief.environment);
+    fs.writeFileSync(path.join(state, "codex-managers.json"),
+      JSON.stringify({ threads: [coordinator.thread, chief.thread, manager, staff] }));
+    const topLevel = { relationshipToParent: null };
+    mapT3Sessions(env.T3CODE_HOME, coordinator.thread, topLevel, ["coordinator-session"], "codex");
+    mapT3Sessions(env.T3CODE_HOME, manager, topLevel, ["manager-session"], "codex");
+    mapT3Sessions(env.T3CODE_HOME, worker, { relationshipToParent: "subagent", parentThreadId: manager },
+      ["worker-session"], "codex");
+    mapT3Sessions(chiefEnv.T3CODE_HOME, chief.thread, topLevel, ["chief-session"], "codex");
+    mapT3Sessions(chiefEnv.T3CODE_HOME, staff, topLevel, ["staff-session"], "codex");
+    // A matching native session and thread in the wrong environment has no exception.
+    mapT3Sessions(chiefEnv.T3CODE_HOME, coordinator.thread, topLevel, ["coordinator-session"], "codex");
+    mapT3Sessions(chiefEnv.T3CODE_HOME, reviewer, { relationshipToParent: "subagent", parentThreadId: chief.thread },
+      ["reviewer-session"], "codex", null, { modelSelection: { model: "example-review-model" } });
+
+    configureChief(chief, [manager, staff], {
+      coordinator, chief_exceptions_until: new Date(Date.now() + 3_600_000).toISOString().replace(/\.\d{3}Z$/, "Z"),
+    });
+    bundle.base.routing = { chief: { allowed_senders: [] }, failover: { audit: true } };
+    bundle.profiles.codex.tiers.reader = { harness: "codex", model: "example-review-model", access: "read-only" };
+    fs.writeFileSync(workers, JSON.stringify(bundle));
+    const cliState = path.join(directory, ".local", "state", "agent-workbench");
+    fs.mkdirSync(cliState, { recursive: true });
+    fs.copyFileSync(workers, path.join(cliState, "workers.json"));
+    const address = ({ thread, environment }) => ({ threadId: thread, environmentId: environment });
+    const message = (body, kind, re = "none") => `${body}\n\n-- WB_MSG kind=${kind} re=${re}`;
+    const envelope = (...flags) => {
+      const result = spawnSync(process.execPath, [path.join(ROOT, "bin/awb.mjs"), "escalate", "--home", directory,
+        "--json", "--lane", "example", "--kind", "blocker", "--summary", "Review the pinned artifact", ...flags],
+      { env: { ...chiefEnv, T3CODE_THREAD_ID: staff }, encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      const { target, message } = JSON.parse(result.stdout);
+      return { ...target, message };
+    };
+    const intake = envelope();
+    assert.deepEqual({ threadId: intake.threadId, environmentId: intake.environmentId }, address(coordinator));
+    const failover = envelope("--to", "chief", "--failover", "--reason", "Intake unavailable");
+    assert.deepEqual({ threadId: failover.threadId, environmentId: failover.environmentId }, address(chief));
+    const event = (thread, session, fields, source = env) => {
+      const result = run(JSON.stringify({ hook_event_name: "PreToolUse", session_id: session, cwd: directory,
+        ...fields }), { env: { ...source, T3CODE_THREAD_ID: thread }, args: ["--workers", workers, "--host", "codex"] });
+      return result.stdout ? JSON.parse(result.stdout).hookSpecificOutput ?? {} : {};
+    };
+    const exception = { ...address(chief), mode: "restart", message: message("Owner action required: Choose a release date.", "decision-request") };
+    const claimed = { ...exception, mode: "queue",
+      message: exception.message.replace("kind=", `from=${coordinator.environment}/${coordinator.thread} kind=`) };
+    const citation = sampleMessageRef(syntheticApprovalThreadSuffix, 1);
+    let approval;
+    for (const deferred of [false, true]) {
+      const send = (thread, session, input, source) => {
+        const result = event(thread, session, { tool_name: `mcp__t3_code_direct__${deferred ? "tool_call" : "t3_thread_send"}`,
+          tool_input: deferred ? { name: "t3_thread_send", arguments: input } : input }, source);
+        return { decision: result.permissionDecision, reason: result.permissionDecisionReason,
+          input: deferred ? result.updatedInput?.arguments : result.updatedInput };
+      };
+      const forwarded = send(coordinator.thread, "coordinator-session", exception);
+      assert.equal(forwarded.decision, "allow");
+      assert.equal(forwarded.input.mode, "queue");
+      assert.equal(forwarded.input.environmentId, chief.environment);
+      assert.match(forwarded.input.message, /from=env-1\/example-coordinator kind=decision-request /);
+      for (const denied of [
+        send(manager, "manager-session", claimed),
+        send(manager, "manager-session", { ...claimed, message: claimed.message.replace("Owner action required:", "Urgent:") }),
+        send(coordinator.thread, "manager-session", claimed),
+        send(coordinator.thread, "coordinator-session", claimed, chiefEnv),
+        send(staff, "staff-session", failover, chiefEnv),
+      ]) {
+        assert.equal(denied.decision, "deny");
+        assert.match(denied.reason, /configured Coordinator/);
+      }
+
+      const request = send(staff, "staff-session", intake, chiefEnv);
+      assert.equal(request.input.mode, "queue");
+      const reply = send(chief.thread, "chief-session", { ...address(coordinator),
+        message: message("Tuesday is approved.", "decision", forwarded.input.clientRequestId) }, chiefEnv);
+      assert.equal(reply.input.mode, "queue");
+      assert.ok(reply.input.message.endsWith(`re=${forwarded.input.clientRequestId}`));
+      approval = send(coordinator.thread, "coordinator-session", { threadId: staff, environmentId: chief.environment, mode: "queue",
+        message: message(`Manager work approval: ${citation}\nScope: Review the pinned artifact.`,
+          "decision", request.input.clientRequestId) });
+      assert.match(approval.input.message, /from=env-1\/example-coordinator kind=decision /);
+      assert.ok(approval.input.message.endsWith(`re=${request.input.clientRequestId}`));
+      const local = send(manager, "manager-session", { threadId: coordinator.thread, message: message("Check the draft.", "request") });
+      assert.equal(local.input.mode, "queue");
+      const completion = { ...address(chief), mode: "queue", message: message("Independent review completed.", deferred ? "review" : "result") };
+      const handBack = send(reviewer, "reviewer-session", completion, chiefEnv);
+      assert.equal(handBack.decision, "allow");
+      assert.match(handBack.input.message, /from=env-2\/example-reviewer kind=(review|result) /);
+      assert.equal(send(reviewer, "reviewer-session", { ...completion, mode: "steer" }, chiefEnv).decision, "deny");
+      assert.equal(send(worker, "worker-session", completion).decision, "deny");
+      assert.equal(send(worker, "worker-session", { ...completion, threadId: manager, environmentId: coordinator.environment }).decision, "allow");
+    }
+
+    // Simulate a new native turn consuming the delivered text. Approval receipts record the
+    // citation; the hook does not verify its operational scope or authenticate the inbound relay.
+    const turn_id = "staff-approval-turn";
+    event(staff, "staff-session", { hook_event_name: "UserPromptSubmit", turn_id, prompt: approval.input.message }, chiefEnv);
+    const patch = { tool_name: "apply_patch", tool_input: { command: "*** Begin Patch\n*** Add File: fixture.txt\n+fixture\n*** End Patch" } };
+    assert.notEqual(event(staff, "staff-session", { ...patch, turn_id }, chiefEnv).permissionDecision, "deny");
+    assert.ok(approvalEntries(env.AGENT_WORKBENCH_STATE_HOME).some(({ decision_ref }) => decision_ref === citation));
+    assert.match(event(staff, "staff-session", { tool_name: "mcp__t3_code_direct__t3_thread_launch", turn_id,
+      tool_input: { modelSelection: { model: "claude-opus-5-5" }, message: approval.input.message },
+    }, chiefEnv).permissionDecisionReason, /needs the user's approval/);
+    assert.match(event(reviewer, "reviewer-session", patch, chiefEnv).permissionDecisionReason, readOnlyDenial);
+  });
+
   const rosterLane = (id, thread, harness, fields = {}) => ({ id, name: id, thread, harness, state: "active",
     role: "lane", host: "example-host", env: "env-1", previous_threads: [], paths: [], repos: [], ...fields });
   const rosterBytes = (lanes, generation = 1) => JSON.stringify({ schema: "ostrom-roster/v1", generation,

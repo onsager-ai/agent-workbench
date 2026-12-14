@@ -3675,7 +3675,7 @@ async function main() {
     const attachmentSend = /^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send_attachments$/.test(normalizedTool);
     const editsQueue = /^(?:mcp__t3_code(?:_direct)?__)?t3_queue$/.test(normalizedTool) &&
       ["edit", "promote_to_steer"].includes(args?.action);
-    let chiefExceptionSend = false;
+    let protectedChiefSend = false;
     if (nativeSend || attachmentSend || editsQueue) {
       const { policy } = readBaseConfig(workers);
       const until = policy?.inbox_intake?.chief_exceptions_until;
@@ -3688,23 +3688,30 @@ async function main() {
         const identity = t3Identity();
         const environment = explicitSendEnvironment(input) || identity?.[0];
         if (!environment || environment === chief.environment) {
-          const coordinator = policy.inbox_intake.coordinator;
           let nativeSender;
-          if (nativeSend && mainLoop && !workerContext && targetsInbox(coordinator, thread, identity?.[0])) {
+          if (nativeSend) {
             if (codex) nativeSender = codexThread;
             else if (agy) nativeSender = await t3Thread(agySessionId, { sessionDriver: "antigravity" });
             else nativeSender = await claudeNativeThread();
           }
           const footer = readFooter(input.message, true);
-          if (!topLevelT3Thread(nativeSender) || nativeSender.parentThreadId != null || nativeSender.threadId !== thread ||
+          const kind = footer?.fields.kind;
+          const coordinatorException = mainLoop && !workerContext && topLevelT3Thread(nativeSender) &&
+            nativeSender.parentThreadId == null && targetsInbox(policy.inbox_intake.coordinator, thread, identity?.[0]) &&
+            typeof input.message === "string" && /^Owner action required:[ \t]+\S/.test(input.message) &&
+            ["decision-request", "blocked", "alert"].includes(kind);
+          // Native T3 lineage identifies a Worker's parent within the local environment.
+          const chiefWorkerCompletion = identity?.[0] === chief.environment && input.mode === "queue" &&
+            nativeSender?.relationship === "subagent" && nativeSender.parentThreadId === chief.thread &&
+            ["result", "review"].includes(kind);
+          if (!nativeSender || nativeSender.threadId !== thread ||
               !validSendInput(input, true) || input.freshContext === true || input.outputSchema != null ||
-              !/^Owner action required:[ \t]+\S/.test(input.message) ||
-              enrolledFooterDenial(footer) || !["decision-request", "blocked", "alert"].includes(footer.fields.kind)) {
-            emitPreToolUse("deny", "Only the configured Coordinator can send an owner-action exception to the Chief PM during this window.",
+              enrolledFooterDenial(footer) || (!coordinatorException && !chiefWorkerCompletion)) {
+            emitPreToolUse("deny", "This window admits owner-action exceptions from the configured Coordinator and queued completions from the Chief PM's own T3 Workers.",
               protectedEvaluation);
             return;
           }
-          chiefExceptionSend = true;
+          protectedChiefSend = true;
         } else protectedEvaluation = undefined;
       }
     }
@@ -3978,8 +3985,8 @@ async function main() {
       } else if (shouldQueue) {
         updated = { ...input, mode: "queue" };
       }
-      if (chiefExceptionSend && (!stamped || stamped.mode !== "queue")) {
-        emitPreToolUse("deny", "Could not stamp and queue the owner-action exception.", CHIEF_OWNER_EXCEPTION);
+      if (protectedChiefSend && (!stamped || stamped.mode !== "queue")) {
+        emitPreToolUse("deny", "Could not stamp and queue the protected Chief PM send.", CHIEF_OWNER_EXCEPTION);
         return;
       }
       if (updated?.message !== input.message && sender && target && !sendingWorker &&
