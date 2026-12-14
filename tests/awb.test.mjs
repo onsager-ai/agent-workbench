@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { validLiteralBranchName } from "../skills/workbench-setup/scripts/prune.mjs";
 import { launcherName, runLauncher, windows, writeNodeTool } from "./fixtures/executables.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -72,6 +73,67 @@ function localBin(home, command) {
   return path.join(home, ".local", "bin", launcherName(command));
 }
 
+function fixtureGitSettings(f) {
+  return {
+    HOME: f.home,
+    USERPROFILE: f.home,
+    GH_CONFIG_DIR: path.join(f.home, ".config", "gh"),
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: path.join(f.home, ".gitconfig"),
+    // Keep discovery inside the fixture even if the temp directory is inside a checkout.
+    GIT_CEILING_DIRECTORIES: path.dirname(f.dir),
+  };
+}
+
+function gitFixtureEnv(f, platform = process.platform) {
+  // Node uses the first lexicographic spelling when Windows child env keys differ only by case.
+  const isPath = (name) => name === "PATH" || (platform === "win32" && name.toUpperCase() === "PATH");
+  const pathKey = Object.keys(f.env).filter(isPath).sort()[0] ?? "PATH";
+  // Keep the fixture repositories and GitHub stubs free of inherited overrides and credentials.
+  const inherited = Object.fromEntries(Object.entries(f.env).filter(([name]) =>
+    !isPath(name) && !/^(GIT|GH|GITHUB)_/i.test(name) &&
+    !(platform === "win32" && name.toUpperCase() === "PATHEXT")));
+  return {
+    ...inherited,
+    ...fixtureGitSettings(f),
+    PATH: f.env[pathKey],
+    ...(platform === "win32" ? { PATHEXT: ".COM;.EXE;.BAT;.CMD" } : {}),
+  };
+}
+
+function ghFixtureEnvironments(f, env, stubBin) {
+  const options = { encoding: "utf8", cwd: f.dir, env };
+  const gitExecutable = windows
+    ? spawnSync("where.exe", ["git.exe"], options)
+    : spawnSync("sh", ["-c", "command -v git"], options);
+  assert.equal(gitExecutable.status, 0, gitExecutable.error?.code ?? gitExecutable.stderr);
+  const gitPath = gitExecutable.stdout.trim().split(/\r?\n/)[0];
+  assert.ok(path.isAbsolute(gitPath), "expected an absolute Git executable path");
+
+  // Keep the working Git shim next to the fake gh to exercise co-located tools.
+  const shim = writeNodeTool(stubBin, "git", `
+import { spawnSync } from "node:child_process";
+const result = spawnSync(${JSON.stringify(gitPath)}, process.argv.slice(2), { stdio: "inherit" });
+if (result.error) throw result.error;
+process.exitCode = result.status ?? 1;
+`);
+  if (!windows) fs.symlinkSync(process.execPath, path.join(stubBin, "node"));
+  const emptyBin = path.join(f.dir, "empty-bin");
+  fs.mkdirSync(emptyBin);
+  const isolated = {
+    ...fixtureGitSettings(f),
+    ...(windows ? {
+      NoDefaultCurrentDirectoryInExePath: "1",
+      ComSpec: path.join(process.env.SystemRoot, "System32", "cmd.exe"),
+      TEMP: f.dir,
+    } : {}),
+    // Lanes starts a second Node process, which also needs the Git preload.
+    NODE_OPTIONS: `--import=${new URL("./fixtures/git-preload.mjs", import.meta.url).href}`,
+    AWB_TEST_GIT_SCRIPT: windows ? path.join(stubBin, "git.mjs") : shim,
+  };
+  return { withGh: { ...isolated, PATH: stubBin }, withoutGh: { ...isolated, PATH: emptyBin } };
+}
+
 function installNpmBins(bin, { recentShim = false } = {}) {
   const packageBin = path.join(path.dirname(bin), "lib", "node_modules", "@onsager", "awb", "bin");
   fs.mkdirSync(packageBin, { recursive: true });
@@ -128,6 +190,26 @@ test("npm CLI exposes share and handles a missing configuration without installe
   assert.equal(fs.existsSync(path.join(f.home, ".agents")), false);
 });
 
+test("prune validates literal Git branch names", () => {
+  for (const name of ["task", "feature/合并/🚀", "release./-candidate", "task@review", "task]branch", "@", "team/HEAD"]) {
+    assert.equal(validLiteralBranchName(name), true, JSON.stringify(name));
+  }
+  for (const name of [
+    null, 42, "", "HEAD", "-task", "/task", "task/", "task//review", ".task", "task/.review",
+    "task.lock", "task.lock/review", "task.", "task..review", "@{-1}", "task@{upstream}",
+    ...Array.from("\0\t\n\r\x1b\x7f ~^:?*[\\\ud800", (character) => `task${character}branch`),
+  ]) {
+    assert.equal(validLiteralBranchName(name), false, JSON.stringify(name));
+  }
+});
+
+test("Git fixture preserves the inherited Windows path under one PATH key", () => {
+  for (const env of [{ Path: "runner-path" }, { pAtH: "runner-path" }, { Path: "shadowed", PATH: "runner-path" }]) {
+    const fixtureEnv = gitFixtureEnv({ env, dir: "fixture", home: "fixture/home" }, "win32");
+    assert.deepEqual(Object.entries(fixtureEnv).filter(([name]) => /^PATH$/i.test(name)), [["PATH", "runner-path"]]);
+  }
+});
+
 test("prune cleans merged branches and removes worktrees only when process use can be checked", (t) => {
   const f = fixture();
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
@@ -136,29 +218,65 @@ test("prune cleans merged branches and removes worktrees only when process use c
   const fakeBin = path.join(f.dir, "bin");
   fs.mkdirSync(repo);
   fs.mkdirSync(fakeBin);
-  const git = (...args) => {
-    const result = spawnSync("git", args, { cwd: repo, encoding: "utf8" });
-    assert.equal(result.status, 0, result.stderr);
+  // All supplied paths stay inside the disposable fixture even if filtering regresses.
+  const outside = path.join(f.dir, "redirected");
+  Object.assign(f.env, {
+    GIT_DIR: path.join(outside, ".git"),
+    GIT_COMMON_DIR: path.join(outside, "common"),
+    GIT_WORK_TREE: outside,
+    GIT_INDEX_FILE: path.join(outside, "index"),
+    GIT_OBJECT_DIRECTORY: path.join(outside, "objects"),
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(outside, "alternates"),
+    GIT_EXEC_PATH: path.join(outside, "exec"),
+    GIT_CONFIG_GLOBAL: path.join(outside, "gitconfig"),
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "core.bare",
+    GIT_CONFIG_VALUE_0: "true",
+    gIt_Future_Override: outside,
+  });
+  const env = gitFixtureEnv(f);
+  assert.deepEqual(Object.fromEntries(Object.entries(env).filter(([name]) => /^GIT_/i.test(name))), {
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: path.join(f.home, ".gitconfig"),
+    GIT_CEILING_DIRECTORIES: path.dirname(f.dir),
+  });
+  env.PATH = [fakeBin, env.PATH].join(path.delimiter);
+  const gitIn = (cwd, ...args) => {
+    const result = spawnSync("git", args, { cwd, encoding: "utf8", env });
+    assert.equal(result.status, 0, `git ${args[0]}: ${result.error?.code ?? result.stderr}`);
     return result.stdout.trim();
   };
+  const git = (...args) => gitIn(repo, ...args);
   git("init", "-b", "main");
   git("config", "user.name", "Test");
   git("config", "user.email", "test@example.com");
   fs.writeFileSync(path.join(repo, "base"), "base\n");
   git("add", "base"); git("commit", "-m", "base");
+  git("remote", "add", "origin", "https://github.com/example/prune-fixture.git");
   git("worktree", "add", "-b", "merged-task-tree", tree);
   fs.writeFileSync(path.join(tree, "work"), "work\n");
-  spawnSync("git", ["add", "work"], { cwd: tree });
-  spawnSync("git", ["commit", "-m", "work"], { cwd: tree });
-  const mergedTip = spawnSync("git", ["rev-parse", "HEAD"], { cwd: tree, encoding: "utf8" }).stdout.trim();
+  gitIn(tree, "add", "work");
+  gitIn(tree, "commit", "-m", "work");
+  const mergedTip = gitIn(tree, "rev-parse", "HEAD");
   git("branch", "empty-leftover");
   git("update-ref", "refs/remotes/origin/main", "main");
-  const merged = [{ headRefName: "merged-task-tree", headRefOid: mergedTip, state: "MERGED" }];
-  writeNodeTool(fakeBin, "gh", 'console.log(' + JSON.stringify(JSON.stringify(merged)) + ');\n');
-  const env = { ...process.env, PATH: [fakeBin, process.env.PATH].join(path.delimiter), HOME: f.home, USERPROFILE: f.home };
+  writeNodeTool(fakeBin, "gh", 'console.log("[]");\n');
+  const empty = spawnSync(process.execPath, [cli, "prune", "--repo", repo, "--json"], { encoding: "utf8", env, cwd: repo });
+  assert.equal(empty.status, 0, empty.stderr);
+  const emptyRows = JSON.parse(empty.stdout);
+  assert.equal(emptyRows.find((row) => row.branch === "empty-leftover").action, "branch");
+  assert.equal(emptyRows.find((row) => row.branch === "merged-task-tree").reason, "no PR");
+
+  const prs = [
+    { headRefName: "merged-task-tree", headRefOid: mergedTip, state: "MERGED" },
+    { headRefName: "feature/合并", headRefOid: mergedTip, state: "OPEN" },
+  ];
+  writeNodeTool(fakeBin, "gh", 'console.log(' + JSON.stringify(JSON.stringify(prs)) + ');\n');
   const dry = spawnSync(process.execPath, [cli, "prune", "--repo", repo, "--json"], { encoding: "utf8", env, cwd: repo });
   assert.equal(dry.status, 0, dry.stderr);
-  const setup = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], f.env);
+  const setup = spawnSync(process.execPath, [cli, "--home", f.home, "--skills-cmd", f.skillsCmd, "setup"], {
+    cwd: f.dir, encoding: "utf8", env,
+  });
   assert.equal(setup.status, 0, setup.stderr);
   const localDry = runLauncher(localBin(f.home, "awb"), ["prune", "--repo", repo, "--json"], { encoding: "utf8", env, cwd: repo });
   assert.equal(localDry.status, 0, localDry.stderr);
@@ -172,22 +290,124 @@ test("prune cleans merged branches and removes worktrees only when process use c
   assert.ok(JSON.parse(dry.stdout).some((row) => row.branch === "empty-leftover" && row.action === "branch"));
   const preview = spawnSync(process.execPath, [cli, "prune", "--repo", repo], { encoding: "utf8", env, cwd: repo });
   assert.equal(preview.status, 0, preview.stderr);
-  assert.match(preview.stdout, /^Dry run \(use --apply to remove eligible items\)/);
+  assert.match(preview.stdout, /^Dry run\. --apply recalculates targets\. Review ignored files before cleanup\./);
   const apply = spawnSync(process.execPath, [cli, "prune", "--repo", repo, "--apply"], { encoding: "utf8", env, cwd: repo });
   assert.equal(apply.status, 0, apply.stderr);
   assert.match(apply.stdout, /^Applied\n/);
   assert.equal(fs.existsSync(tree), !canCheckCwd);
-  assert.notEqual(spawnSync("git", ["show-ref", "--verify", "refs/heads/empty-leftover"], { cwd: repo }).status, 0);
-  const mergedBranch = spawnSync("git", ["show-ref", "--verify", "refs/heads/merged-task-tree"], { cwd: repo });
-  assert.equal(mergedBranch.status === 0, !canCheckCwd);
+  const refs = git("for-each-ref", "--format=%(refname:short)", "refs/heads").split(/\r?\n/);
+  assert.equal(refs.includes("empty-leftover"), false);
+  assert.equal(refs.includes("merged-task-tree"), !canCheckCwd);
 });
+
+const lookupFailure = "gh pr list failed. Check the GitHub remote and run gh auth status.";
+for (const [failure, diagnostic, invalidRows] of [
+  ["no remote", "No Git remote configured. Add a GitHub remote and retry."],
+  ["missing gh", "Install the GitHub CLI (gh), then run gh auth login and retry."],
+  ["failed PR lookup", lookupFailure],
+  ["malformed PR lookup stdout", lookupFailure],
+  ["non-list PR lookup stdout", lookupFailure],
+  ["an empty PR record", lookupFailure, () => [{}]],
+  ["a null PR record", lookupFailure, () => [null]],
+  ["an array PR record", lookupFailure, () => [[]]],
+  ["mixed valid and malformed PR records", lookupFailure, (pr) => [pr, { headRefName: "synthetic-sensitive-stdout" }]],
+  ["an empty PR branch", lookupFailure, (pr) => [{ ...pr, headRefName: "" }]],
+  ["mixed valid and invalid Git branches", lookupFailure, (pr) => [pr, { ...pr, headRefName: "task..branch" }]],
+  ["a NUL in the PR branch", lookupFailure, (pr) => [{ ...pr, headRefName: "task\0branch" }]],
+  ["an unknown PR state", lookupFailure, (pr) => [{ ...pr, state: "UNKNOWN" }]],
+  ["a lowercase PR state", lookupFailure, (pr) => [{ ...pr, state: "merged" }]],
+  ["an abbreviated PR head OID", lookupFailure, (pr) => [{ ...pr, headRefOid: pr.headRefOid.slice(0, 7) }]],
+  ["a non-hex PR head OID", lookupFailure, (pr) => [{ ...pr, headRefOid: "z".repeat(40) }]],
+  ["a PR head OID with trailing whitespace", lookupFailure, (pr) => [{ ...pr, headRefOid: `${pr.headRefOid}\n` }]],
+]) {
+  test(`prune stops before cleanup with ${failure}`, (t) => {
+    const f = fixture();
+    t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+    const repo = path.join(f.dir, "repo");
+    const tree = path.join(f.dir, "task tree");
+    const fakeBin = path.join(f.dir, "bin");
+    fs.mkdirSync(repo);
+    fs.mkdirSync(fakeBin);
+    const env = gitFixtureEnv(f);
+    const git = (...args) => {
+      const result = spawnSync("git", args, { cwd: repo, encoding: "utf8", env });
+      assert.equal(result.status, 0, `git ${args[0]}: ${result.error?.code ?? result.stderr}`);
+      return result.stdout.trim();
+    };
+    git("init", "-b", "main");
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.com");
+    fs.writeFileSync(path.join(repo, ".gitignore"), "cache.local\n");
+    fs.writeFileSync(path.join(repo, "tracked.txt"), "tracked content\n");
+    git("add", ".gitignore", "tracked.txt");
+    git("commit", "-m", "base");
+    git("remote", "add", "origin", "https://github.com/example/prune-fixture.git");
+    git("branch", "empty-leftover");
+    git("worktree", "add", "-b", "task", tree);
+    const tracked = path.join(tree, "tracked.txt");
+    const ignored = path.join(tree, "cache.local");
+    const untracked = path.join(repo, "notes.txt");
+    fs.writeFileSync(ignored, "ignored content\n");
+    fs.writeFileSync(untracked, "user content\n");
+    const branches = git("show-ref", "--heads");
+    const worktrees = git("worktree", "list", "--porcelain");
+
+    const merged = [{ headRefName: "task", headRefOid: git("rev-parse", "refs/heads/task"), state: "MERGED" }];
+    const mergedLookup = `console.log(${JSON.stringify(JSON.stringify(merged))});\n`;
+    const ghFixture = failure === "missing gh" ? ghFixtureEnvironments(f, env, fakeBin) : null;
+    const ghLog = path.join(f.dir, "gh-calls");
+    let pruneEnv = ghFixture?.withGh ?? { ...env, PATH: [fakeBin, env.PATH].join(path.delimiter) };
+    const runPrune = (...args) => spawnSync(process.execPath, [cli, "prune", "--repo", repo, ...args], {
+      encoding: "utf8", env: pruneEnv, cwd: f.dir,
+    });
+    const logGhCall = ghFixture ? `import fs from "node:fs";\nfs.appendFileSync(${JSON.stringify(ghLog)}, "called\\n");\n` : "";
+    writeNodeTool(fakeBin, "gh", logGhCall + mergedLookup);
+    const eligible = runPrune("--json");
+    assert.equal(eligible.status, 0, eligible.error?.code ?? eligible.stderr);
+    const task = JSON.parse(eligible.stdout).find((row) => row.branch === "task");
+    assert.ok(task, "prune preview omitted the task branch");
+    const canCheckCwd = process.platform === "linux";
+    assert.equal(task.action, canCheckCwd ? "worktree" : "skip");
+    assert.equal(task.reason, canCheckCwd ? "merged PR and unchanged tip" : "in use unknown");
+
+    if (failure === "no remote") git("remote", "remove", "origin");
+    if (ghFixture) pruneEnv = ghFixture.withoutGh;
+    if (failure === "failed PR lookup") {
+      writeNodeTool(fakeBin, "gh", mergedLookup +
+        'console.error("https://example:fixture-token@github.com/example/prune-fixture.git"); process.exitCode = 1;\n');
+    }
+    if (failure === "malformed PR lookup stdout") {
+      writeNodeTool(fakeBin, "gh", 'console.log("synthetic-sensitive-stdout");\n');
+    }
+    if (failure === "non-list PR lookup stdout") writeNodeTool(fakeBin, "gh", 'console.log("{}");\n');
+    if (invalidRows) {
+      const stdout = JSON.stringify(invalidRows(merged[0]));
+      writeNodeTool(fakeBin, "gh", `console.log(${JSON.stringify(stdout)});\n`);
+    }
+    // A stale tracking ref makes the leftover branch eligible if lookup failure is treated as an empty list.
+    git("update-ref", "refs/remotes/origin/main", "main");
+    for (const mode of [[], ["--apply"]]) {
+      const result = runPrune(...mode);
+      assert.equal(result.status, 1, result.stderr);
+      assert.equal(result.stdout, "");
+      assert.equal(result.stderr, `awb prune: ${diagnostic}\n`);
+      assert.equal(git("show-ref", "--heads"), branches);
+      assert.equal(git("worktree", "list", "--porcelain"), worktrees);
+      assert.equal(fs.readFileSync(tracked, "utf8"), "tracked content\n");
+      assert.equal(fs.readFileSync(ignored, "utf8"), "ignored content\n");
+      assert.equal(fs.readFileSync(untracked, "utf8"), "user content\n");
+    }
+    if (ghFixture) assert.equal(fs.readFileSync(ghLog, "utf8"), "called\n");
+  });
+}
 
 test("lanes reports authored PR checks and local worktree status", (t) => {
   const f = fixture();
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
   const setup = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], f.env);
   assert.equal(setup.status, 0, setup.stderr);
-  const outside = run(f.home, ["lanes", "--cwd", f.dir], f.env);
+  const gitEnv = gitFixtureEnv(f);
+  const outside = run(f.home, ["lanes", "--cwd", f.dir], gitEnv);
   assert.equal(outside.status, 1);
   assert.equal(outside.stderr, "awb lanes: not inside a Git repository; cd into a repo or pass --cwd <path>\n");
 
@@ -198,7 +418,7 @@ test("lanes reports authored PR checks and local worktree status", (t) => {
   const remote = path.join(f.dir, "origin.git");
   fs.mkdirSync(repo);
   const git = (cwd, ...args) => {
-    const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+    const result = spawnSync("git", args, { cwd, encoding: "utf8", env: gitEnv });
     assert.equal(result.status, 0, result.stderr);
     return result.stdout.trim();
   };
@@ -252,12 +472,12 @@ test("lanes reports authored PR checks and local worktree status", (t) => {
   writeNodeTool(fakeBin, "gh", `
 import fs from "node:fs";
 const args = process.argv.slice(2).join(" ");
-fs.appendFileSync(process.env.AWB_TEST_GH_LOG, process.cwd() + " " + args + "\\n");
+fs.appendFileSync(${JSON.stringify(ghLog)}, process.cwd() + " " + args + "\\n");
 if (args !== ${JSON.stringify(ghArgs)}) process.exit(2);
 if (process.env.AWB_TEST_GH_FAIL) process.exit(1);
 console.log(${JSON.stringify(JSON.stringify(prs))});
 `);
-  const env = { ...f.env, PATH: [fakeBin, process.env.PATH].join(path.delimiter), AWB_TEST_GH_LOG: ghLog };
+  const { withGh: env, withoutGh } = ghFixtureEnvironments(f, gitEnv, fakeBin);
   const ghCall = `${fs.realpathSync(repo)} ${ghArgs}\n`;
 
   const minimumAge = Math.max(0, Math.floor((Date.now() - Date.parse(updatedAt)) / 1000));
@@ -309,15 +529,7 @@ console.log(${JSON.stringify(JSON.stringify(prs))});
   assert.match(offline.note, /Check GitHub authentication/);
   assert.deepEqual(offline.pullRequests, []);
   assert.deepEqual(offline.worktrees, lanes.worktrees.map((row) => ({ ...row, openPr: null })));
-  const gitOnly = path.join(f.dir, "git-only");
-  fs.mkdirSync(gitOnly);
-  const gitExecutable = windows
-    ? spawnSync("where.exe", ["git.exe"], { encoding: "utf8" })
-    : spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" });
-  assert.equal(gitExecutable.status, 0, gitExecutable.stderr);
-  const gitPath = gitExecutable.stdout.trim().split(/\r?\n/)[0];
-  if (!windows) fs.symlinkSync(gitPath, path.join(gitOnly, "git"));
-  const missing = run(f.home, ["lanes", "--cwd", repo, "--json"], { ...env, PATH: windows ? path.dirname(gitPath) : gitOnly });
+  const missing = run(f.home, ["lanes", "--cwd", repo, "--json"], withoutGh);
   assert.equal(missing.status, 0, missing.stderr);
   assert.deepEqual(JSON.parse(missing.stdout), { ...offline, note: "PRs unavailable: gh is not installed." });
   assert.equal(fs.readFileSync(ghLog, "utf8"), ghCall.repeat(3));

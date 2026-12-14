@@ -30,6 +30,23 @@ function outputError(message) {
   console.error(`awb prune: ${message}`);
 }
 
+export function validLiteralBranchName(name) {
+  // Apply git check-ref-format --branch to a literal name under refs/heads/.
+  if (typeof name !== "string" || name === "HEAD" || name.startsWith("-") || name.endsWith(".")) return false;
+  if (name.includes("..") || name.includes("@{")) return false;
+  // The Unicode flag limits the surrogate range to unpaired surrogates.
+  if (/[\u0000-\u0020\u007f~^:?*\[\\\uD800-\uDFFF]/u.test(name)) return false;
+  return name.split("/").every((part) => part && !part.startsWith(".") && !part.endsWith(".lock"));
+}
+
+function validPullRequest(pr) {
+  if (!pr || typeof pr !== "object" || Array.isArray(pr)) return false;
+  const { headRefName, headRefOid, state } = pr;
+  if (!["OPEN", "CLOSED", "MERGED"].includes(state)) return false;
+  if (typeof headRefOid !== "string" || headRefOid.length !== 40 || /[^0-9a-f]/i.test(headRefOid)) return false;
+  return validLiteralBranchName(headRefName);
+}
+
 export function prune({ repo: requestedRepo, apply = false, json = false } = {}) {
   const repo = realpath(git(requestedRepo ?? process.cwd(), "rev-parse", "--show-toplevel"));
   const common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir");
@@ -38,9 +55,18 @@ export function prune({ repo: requestedRepo, apply = false, json = false } = {})
   const current = currentResult.status === 0 ? realpath(currentResult.stdout.replace(/\r?\n$/, "")) : (requestedRepo ? repo : "");
   const defaultRef = run("git", ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], repo);
   const defaultBranch = defaultRef.status === 0 ? defaultRef.stdout.trim().split("/").at(-1) : "main";
+  if (!git(repo, "remote")) throw new Error("No Git remote configured. Add a GitHub remote and retry.");
   const gh = listPullRequests(["--state", "all", "--limit", "1000", "--json", "headRefName,headRefOid,state"], repo);
-  if (gh.status !== 0) throw new Error(gh.stderr.trim() || "gh pr list failed");
-  const prs = JSON.parse(gh.stdout);
+  if (gh.error?.code === "ENOENT") throw new Error("Install the GitHub CLI (gh), then run gh auth login and retry.");
+  const lookupFailure = "gh pr list failed. Check the GitHub remote and run gh auth status.";
+  if (gh.status !== 0) throw new Error(lookupFailure);
+  let prs;
+  try {
+    prs = JSON.parse(gh.stdout);
+  } catch {
+    throw new Error(lookupFailure);
+  }
+  if (!Array.isArray(prs) || !prs.every(validPullRequest)) throw new Error(lookupFailure);
   const worktrees = git(repo, "worktree", "list", "--porcelain", "-z").split("\0\0").filter(Boolean).map((block) => {
     const entry = {};
     for (const field of block.split("\0")) {
@@ -162,7 +188,7 @@ export function prune({ repo: requestedRepo, apply = false, json = false } = {})
   }
   if (json) console.log(JSON.stringify(rows, null, 2));
   else {
-    console.log(apply ? "Applied" : "Dry run (use --apply to remove eligible items)");
+    console.log(apply ? "Applied" : "Dry run. --apply recalculates targets. Review ignored files before cleanup.");
     for (const row of rows) console.log(`${row.action.padEnd(8)} ${row.branch}${row.worktree ? `  ${row.worktree}` : ""}  ${row.reason}`);
   }
   return rows;
