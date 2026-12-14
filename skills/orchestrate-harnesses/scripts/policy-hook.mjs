@@ -3673,31 +3673,41 @@ async function main() {
       ? normalizedTool.replace(/^mcp__t3_code_direct__/, "mcp__t3_code__") : normalizedTool;
     const nativeSend = /^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send$/.test(normalizedTool);
     const attachmentSend = /^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send_attachments$/.test(normalizedTool);
-    const editsQueue = /^(?:mcp__t3_code(?:_direct)?__)?t3_queue$/.test(normalizedTool) &&
-      ["edit", "promote_to_steer"].includes(args?.action);
+    const queueMutation = /^(?:mcp__t3_code(?:_direct)?__)?t3_queue$/.test(normalizedTool) &&
+      ["edit", "cancel", "reorder", "promote_to_steer"].includes(args?.action);
     let protectedChiefSend = false;
-    if (nativeSend || attachmentSend || editsQueue) {
+    if (nativeSend || attachmentSend || queueMutation) {
       const { policy } = readBaseConfig(workers);
       const until = policy?.inbox_intake?.chief_exceptions_until;
       const chief = policy?.chief_pm;
       const input = inputObject(args);
-      const target = input.threadId ?? (nativeSend ? undefined : thread);
-      if (typeof until === "string" && Date.now() < Date.parse(until) && chief &&
-          typeof target === "string" && target.trim() === chief.thread) {
+      const explicitThread = typeof input.threadId === "string" ? input.threadId.trim() : "";
+      const target = explicitThread || (nativeSend ? undefined : thread);
+      const identity = t3Identity();
+      // Attachments are local. Any environmentId carried in the input has no bearing on their destination.
+      const environment = attachmentSend ? identity?.[0] : explicitSendEnvironment(input) || identity?.[0];
+      if (typeof until === "string" && Date.now() < Date.parse(until) &&
+          chief && target === chief.thread && (!environment || environment === chief.environment)) {
         protectedEvaluation = CHIEF_OWNER_EXCEPTION;
-        const identity = t3Identity();
-        const environment = explicitSendEnvironment(input) || identity?.[0];
-        if (!environment || environment === chief.environment) {
-          let nativeSender;
-          if (nativeSend) {
-            if (codex) nativeSender = codexThread;
-            else if (agy) nativeSender = await t3Thread(agySessionId, { sessionDriver: "antigravity" });
-            else nativeSender = await claudeNativeThread();
+        if (attachmentSend) {
+          emitPreToolUse("deny", "Attachment sends to the Chief PM are paused during this window.", protectedEvaluation);
+          return;
+        }
+        const nativeSender = codex ? codexThread : agy
+          ? await t3Thread(agySessionId, { sessionDriver: "antigravity" })
+          : await claudeNativeThread();
+        const verifiedManager = mainLoop && !workerContext && topLevelT3Thread(nativeSender) &&
+          nativeSender.parentThreadId == null && nativeSender.threadId === thread;
+        if (queueMutation) {
+          if (!verifiedManager || !targetsInbox(chief, thread, identity?.[0])) {
+            emitPreToolUse("deny", "Only the authenticated Chief PM can change this queue during the window.", protectedEvaluation);
+            return;
           }
+          protectedEvaluation = undefined;
+        } else {
           const footer = readFooter(input.message, true);
           const kind = footer?.fields.kind;
-          const coordinatorException = mainLoop && !workerContext && topLevelT3Thread(nativeSender) &&
-            nativeSender.parentThreadId == null && targetsInbox(policy.inbox_intake.coordinator, thread, identity?.[0]) &&
+          const coordinatorException = verifiedManager && targetsInbox(policy.inbox_intake.coordinator, thread, identity?.[0]) &&
             typeof input.message === "string" && /^Owner action required:[ \t]+\S/.test(input.message) &&
             ["decision-request", "blocked", "alert"].includes(kind);
           // Native T3 lineage identifies a Worker's parent within the local environment.
@@ -3712,7 +3722,7 @@ async function main() {
             return;
           }
           protectedChiefSend = true;
-        } else protectedEvaluation = undefined;
+        }
       }
     }
     const isSecretRequest = /^(?:mcp__t3_code(?:_direct)?__)?request_secret$/.test(canonicalTool);
