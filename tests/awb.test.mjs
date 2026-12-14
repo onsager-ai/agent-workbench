@@ -72,6 +72,19 @@ function localBin(home, command) {
   return path.join(home, ".local", "bin", launcherName(command));
 }
 
+function gitOnlyPath(dir) {
+  const gitExecutable = windows
+    ? spawnSync("where.exe", ["git.exe"], { encoding: "utf8" })
+    : spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" });
+  assert.equal(gitExecutable.status, 0, gitExecutable.stderr);
+  const gitPath = gitExecutable.stdout.trim().split(/\r?\n/)[0];
+  if (windows) return path.dirname(gitPath);
+  const gitOnly = path.join(dir, "git-only");
+  fs.mkdirSync(gitOnly);
+  fs.symlinkSync(gitPath, path.join(gitOnly, "git"));
+  return gitOnly;
+}
+
 function installNpmBins(bin, { recentShim = false } = {}) {
   const packageBin = path.join(path.dirname(bin), "lib", "node_modules", "@onsager", "awb", "bin");
   fs.mkdirSync(packageBin, { recursive: true });
@@ -146,6 +159,7 @@ test("prune cleans merged branches and removes worktrees only when process use c
   git("config", "user.email", "test@example.com");
   fs.writeFileSync(path.join(repo, "base"), "base\n");
   git("add", "base"); git("commit", "-m", "base");
+  git("remote", "add", "origin", "https://github.com/example/prune-fixture.git");
   git("worktree", "add", "-b", "merged-task-tree", tree);
   fs.writeFileSync(path.join(tree, "work"), "work\n");
   spawnSync("git", ["add", "work"], { cwd: tree });
@@ -172,7 +186,7 @@ test("prune cleans merged branches and removes worktrees only when process use c
   assert.ok(JSON.parse(dry.stdout).some((row) => row.branch === "empty-leftover" && row.action === "branch"));
   const preview = spawnSync(process.execPath, [cli, "prune", "--repo", repo], { encoding: "utf8", env, cwd: repo });
   assert.equal(preview.status, 0, preview.stderr);
-  assert.match(preview.stdout, /^Dry run \(use --apply to remove eligible items\)/);
+  assert.match(preview.stdout, /^Dry run\. --apply recalculates targets\. Review ignored files before cleanup\./);
   const apply = spawnSync(process.execPath, [cli, "prune", "--repo", repo, "--apply"], { encoding: "utf8", env, cwd: repo });
   assert.equal(apply.status, 0, apply.stderr);
   assert.match(apply.stdout, /^Applied\n/);
@@ -181,6 +195,61 @@ test("prune cleans merged branches and removes worktrees only when process use c
   const mergedBranch = spawnSync("git", ["show-ref", "--verify", "refs/heads/merged-task-tree"], { cwd: repo });
   assert.equal(mergedBranch.status === 0, !canCheckCwd);
 });
+
+for (const [failure, diagnostic] of [
+  ["no remote", "No Git remote configured. Add a GitHub remote and retry."],
+  ["missing gh", "Install the GitHub CLI (gh), then run gh auth login and retry."],
+  ["failed PR lookup", "gh pr list failed. Check the GitHub remote and run gh auth status."],
+]) {
+  test(`prune stops before cleanup with ${failure}`, (t) => {
+    const f = fixture();
+    t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+    const repo = path.join(f.dir, "repo");
+    const tree = path.join(f.dir, "task tree");
+    const fakeBin = path.join(f.dir, "bin");
+    fs.mkdirSync(repo);
+    fs.mkdirSync(fakeBin);
+    const env = { ...f.env, HOME: f.home, USERPROFILE: f.home, GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: path.join(f.home, ".gitconfig") };
+    const git = (...args) => {
+      const result = spawnSync("git", args, { cwd: repo, encoding: "utf8", env });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    git("init", "-b", "main");
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.com");
+    fs.writeFileSync(path.join(repo, ".gitignore"), "cache.local\n");
+    git("add", ".gitignore");
+    git("commit", "-m", "base");
+    if (failure !== "no remote") git("remote", "add", "origin", "https://github.com/example/prune-fixture.git");
+    // A stale tracking ref would make a branch eligible if PR lookup failure became an empty list.
+    git("update-ref", "refs/remotes/origin/main", "main");
+    git("branch", "empty-leftover");
+    git("worktree", "add", "-b", "task", tree);
+    const ignored = path.join(tree, "cache.local");
+    const userFile = path.join(repo, "notes.txt");
+    fs.writeFileSync(ignored, "ignored content\n");
+    fs.writeFileSync(userFile, "user content\n");
+    const branches = git("show-ref", "--heads");
+    const worktrees = git("worktree", "list", "--porcelain");
+
+    writeNodeTool(fakeBin, "gh", failure === "failed PR lookup"
+      ? 'console.log("[]"); console.error("https://example:fixture-token@github.com/example/prune-fixture.git"); process.exitCode = 1;\n'
+      : 'console.log("[]");\n');
+    const pruneEnv = { ...env, PATH: failure === "missing gh" ? gitOnlyPath(f.dir) : [fakeBin, env.PATH].join(path.delimiter) };
+    for (const mode of [[], ["--apply"]]) {
+      const result = spawnSync(process.execPath, [cli, "prune", "--repo", repo, ...mode], { encoding: "utf8", env: pruneEnv, cwd: f.dir });
+      assert.equal(result.status, 1, result.stderr);
+      assert.equal(result.stdout, "");
+      assert.equal(result.stderr, `awb prune: ${diagnostic}\n`);
+      assert.equal(git("show-ref", "--heads"), branches);
+      assert.equal(git("worktree", "list", "--porcelain"), worktrees);
+      assert.equal(fs.readFileSync(ignored, "utf8"), "ignored content\n");
+      assert.equal(fs.readFileSync(userFile, "utf8"), "user content\n");
+    }
+  });
+}
 
 test("lanes reports authored PR checks and local worktree status", (t) => {
   const f = fixture();
@@ -309,15 +378,7 @@ console.log(${JSON.stringify(JSON.stringify(prs))});
   assert.match(offline.note, /Check GitHub authentication/);
   assert.deepEqual(offline.pullRequests, []);
   assert.deepEqual(offline.worktrees, lanes.worktrees.map((row) => ({ ...row, openPr: null })));
-  const gitOnly = path.join(f.dir, "git-only");
-  fs.mkdirSync(gitOnly);
-  const gitExecutable = windows
-    ? spawnSync("where.exe", ["git.exe"], { encoding: "utf8" })
-    : spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" });
-  assert.equal(gitExecutable.status, 0, gitExecutable.stderr);
-  const gitPath = gitExecutable.stdout.trim().split(/\r?\n/)[0];
-  if (!windows) fs.symlinkSync(gitPath, path.join(gitOnly, "git"));
-  const missing = run(f.home, ["lanes", "--cwd", repo, "--json"], { ...env, PATH: windows ? path.dirname(gitPath) : gitOnly });
+  const missing = run(f.home, ["lanes", "--cwd", repo, "--json"], { ...env, PATH: gitOnlyPath(f.dir) });
   assert.equal(missing.status, 0, missing.stderr);
   assert.deepEqual(JSON.parse(missing.stdout), { ...offline, note: "PRs unavailable: gh is not installed." });
   assert.equal(fs.readFileSync(ghLog, "utf8"), ghCall.repeat(3));
