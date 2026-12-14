@@ -3254,7 +3254,9 @@ export class Setup {
       const templateCurrent = state.template_hash === digest(template) && state.version === VERSION;
       add(setupCurrent ? "ok" : "action needed", "Setup", setupCurrent ? `v${RELEASE} is current` : "setup files need refreshing",
         setupCurrent ? "" : "run awb install");
-      if (roster) {
+      const showShadow = roster && (report.identity_mode === "shadow" || report.roster_shadow.log_byte_coverage.state !== "missing");
+      if (roster && (showShadow || report.identity_mode_state !== "default" ||
+          report.roster.state !== "missing" || report.roster_sync_status_state !== "missing")) {
         const identity = report.roster;
         const modeError = report.identity_mode_error;
         const invalidSyncStatus = report.roster_sync_status_state === "invalid";
@@ -3272,6 +3274,8 @@ export class Setup {
         add(attention ? "action needed" : "ok", "Lane roster", detail,
           report.roster_recovery ?? (modeError ? "run awb mode legacy or awb mode shadow" : attention ? "run awb sync" : ""));
         add("ok", "Roster root", this.rosterRoot);
+      }
+      if (showShadow) {
         const { observation, log_byte_coverage: bytes, agreements, disagreements, unavailable, error } = report.roster_shadow;
         const detailBytes = [
           `log byte coverage ${bytes.state}`,
@@ -3283,7 +3287,7 @@ export class Setup {
         ].filter(Boolean).join("; ");
         add(observation.state, "Roster shadow observation",
           `${observation.reason}; recorded ${agreements} agreements, ${disagreements} disagreements, ${unavailable} unavailable; ${detailBytes}`);
-      } else if (!internalSetup) add("optional", "roster", "orchestration not installed");
+      }
       if (windows) add(report.codex_instructions === "applied" ? "ok" : "action needed", "Codex instructions",
         report.codex_instructions, report.codex_instructions === "applied" ? "" : "run awb install");
       if (workersStatus === "applied") add("ok", "Resolved Worker configuration", "applied");

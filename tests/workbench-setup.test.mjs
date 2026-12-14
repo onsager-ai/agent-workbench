@@ -1507,7 +1507,7 @@ describe("workbench setup", () => {
     }
   });
 
-  test("human status reads a cached release and keeps working without it", () => {
+  test("standalone status omits roster diagnostics and checks the cached release", () => {
     const f = new Fixture();
     f.installOrchestration();
     f.run("install");
@@ -1520,19 +1520,26 @@ describe("workbench setup", () => {
     const npmPath = `${bin}${path.delimiter}${process.env.PATH}`;
     writeNodeTool(bin, "npm", `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(marker)}, JSON.stringify(process.argv.slice(2)));\nprocess.stdout.write(JSON.stringify(${JSON.stringify(newerRelease)}));\n`);
     const runStatus = (args = []) => spawnSync(process.execPath, [f.script, "--home", f.home, "status", ...args], {
-      encoding: "utf8", env: { ...process.env, PATH: npmPath, XDG_CONFIG_HOME: "" },
+      encoding: "utf8", env: { ...process.env, PATH: npmPath, XDG_CONFIG_HOME: "", AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: "" },
     });
 
     const human = runStatus();
     assert.equal(human.status, 0, human.stderr);
     assert.match(human.stdout, new RegExp(`AWB update available: v${newerRelease.replaceAll(".", "\\.")}; run awb update`));
-    assert.match(human.stdout, /^unverified  Roster shadow observation: .*log byte coverage missing$/m);
+    assert.doesNotMatch(human.stdout, /Lane roster|Roster root|Roster shadow observation|run awb sync/);
+    assert.doesNotMatch(human.stdout, /^ok  Setup:/m);
+    const verbose = runStatus(["--verbose"]);
+    assert.equal(verbose.status, 0, verbose.stderr);
+    assert.doesNotMatch(verbose.stdout, /Lane roster|Roster root|Roster shadow observation|run awb sync/);
+    assert.ok(verbose.stdout.split(/\r?\n/).includes(`ok  Setup: v${release} is current`));
+    assert.match(verbose.stdout, /^ok  Claude hook UserPromptSubmit: applied$/m);
     assert.deepEqual(f.json(marker), ["view", "@onsager/awb", "version", "--json", "--offline"]);
     fs.unlinkSync(marker);
 
     const machine = runStatus(["--json"]);
     assert.equal(machine.status, 0, machine.stderr);
-    assert.deepEqual(Object.keys(JSON.parse(machine.stdout)).sort(), [
+    const report = JSON.parse(machine.stdout);
+    assert.deepEqual(Object.keys(report).sort(), [
       "agents", "available_release", "available_template_hash", "available_version", "claude", "codex",
       "codex_hooks", "codex_trust", "hooks", "installed_release", "installed_template_hash", "installed_version",
       "identity_mode", "identity_mode_state", "launcher", "native_settings", "personal", "personal_package",
@@ -1541,6 +1548,9 @@ describe("workbench setup", () => {
       "roster_root", "roster_shadow", "roster_stale", "roster_sync_status_state", "shared",
       ...(windows ? ["codex_instructions"] : []),
     ].sort());
+    assert.deepEqual(report.roster, { state: "missing" });
+    assert.equal(report.identity_mode_state, "default");
+    assert.equal(report.roster_shadow.log_byte_coverage.state, "missing");
     assert.ok(!fs.existsSync(marker), "JSON status does not make a network lookup");
 
     writeNodeTool(bin, "npm", "process.exit(1);\n");
@@ -1573,6 +1583,11 @@ describe("workbench setup", () => {
     };
     const machine = () => JSON.parse(f.run("status", [], true, env).stdout).roster_shadow;
 
+    f.run("mode", ["shadow"], true, env);
+    const waiting = human();
+    assert.match(waiting, /^action needed  Lane roster: shadow \(valid\); missing.*run awb sync$/m);
+    assert.match(waiting, /^unverified  Roster shadow observation: .*log byte coverage missing$/m);
+
     f.write(log, row);
     assert.match(human(), /^unverified  Roster shadow observation: .*recorded 1 agreements.*log byte coverage complete/m);
     const complete = machine();
@@ -1585,6 +1600,9 @@ describe("workbench setup", () => {
     assert.equal(partial.observation.state, "unverified");
     assert.equal(partial.log_byte_coverage.state, "partial");
     assert.equal(partial.log_byte_coverage.invalid_rows, 1);
+
+    f.run("mode", ["legacy"], true, env);
+    assert.match(human(), /^unverified  Roster shadow observation: .*recorded 1 agreements/m);
   });
 
   test("template update preserves private positions and bytes", () => {

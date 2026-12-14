@@ -79,7 +79,7 @@ Check the route's model metadata and effective context window: an unknown ID can
 
 Workbench has no custom orchestration runtime, task database, or process supervisor. Native runs use their tool IDs, briefs, and existing task/PR evidence; they do not create another task record.
 
-Codex CLI 0.141 or newer uses AWB's hook through `~/.codex/hooks.json` when `~/.codex` exists. Run `awb trust` after install to record the exact declaration hashes in `~/.codex/config.toml`. The command works in a noninteractive shell. Use Codex's `/hooks` review for a custom Codex home. A missing or edited AWB hook or a conflicting trust record prevents all trust writes. On failure, the command exits with status `1` and reports outstanding or unverifiable trust. Check `codex_hooks` and `codex_trust` in `awb status`.
+Codex CLI 0.141 or newer uses AWB's hook through `~/.codex/hooks.json` when `~/.codex` exists. Run `awb trust` after install to record the exact declaration hashes in `~/.codex/config.toml`. The command works in a noninteractive shell. In a session using a custom Codex home, use `/hooks` to review hooks already registered there. A missing or edited AWB hook or a conflicting trust record prevents all trust writes. On failure, the command exits with status `1` and reports outstanding or unverifiable trust. Check `Codex hook trust` in `awb status --verbose` or inspect `codex_hooks` and `codex_trust` in `awb status --json`.
 
 Antigravity CLI can use a workspace `PreToolUse` hook with `policy-hook --host antigravity`. Its hook uses `toolCall.name` and `toolCall.args` and returns changed arguments in `overwrite`. The hook checks protected shell and dispatch operations, monitors GitHub waits and schedule use, and stamps supported Worker briefs and WB_MSG footers. [Antigravity hook payload](https://antigravity.google/docs/hooks)
 
@@ -576,7 +576,7 @@ awb install
 # Update this repository's installed skills and example-workbench, then apply setup.
 awb update
 # Inspect hashes, versions, native paths, managed edits and masking overrides.
-awb status [--json]
+awb status [--json] [--verbose]
 # Show open PRs and local worktrees for the current repository or PATH.
 awb lanes [--cwd PATH] [--json]
 # Print effective Worker configuration.

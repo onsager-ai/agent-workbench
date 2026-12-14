@@ -11,7 +11,7 @@ English | [简体中文](README.zh-CN.md)
 
 Think of AI coding tools like Claude Code or Codex as factories. They run the AI workers that write your code. Agent Workbench gives your main chat a foreman’s playbook and work rules for splitting up a job, assigning it to workers, and checking their results.
 
-Install those rules into Claude Code or Codex with one command.
+AWB’s managed `setup`, `install`, `status`, `trust`, `update`, and `uninstall` commands require the default Codex home (`~/.codex`). If `CODEX_HOME` points elsewhere, stop before running these commands and keep your current setting. In a Codex session using the custom home, `/hooks` can only show hooks already registered there.
 
 ```sh
 npx @onsager/awb setup
@@ -44,15 +44,19 @@ Watch a Claude Code Manager delegate an off-by-one fix to a Haiku Worker, then v
 
 | Platform | Install / CLI / Hooks | Notes & limits |
 | --- | --- | --- |
-| Linux | Full support (CI-tested) | Thermal control, one-shot jobs, and automatic worktree cleanup require the Linux facilities described in the reference. |
-| macOS | Supported (CI-tested) | `awb ops thermal` and `awb ops run-once` require Linux. Without Linux `/proc`, `awb prune` cleans up branches without worktrees. Codex uses Seatbelt for sandboxing. |
-| Windows | Supported (CI-tested) | Codex instructions use a managed copy. PowerShell commands outside the read allowlist require Manager approval and are blocked for read-only Workers. `awb ops thermal` and `awb ops run-once` require Linux. Without `/proc`, `awb prune` only cleans up eligible branches without worktrees. Codex uses its native Windows sandbox. Use WSL or Linux for Linux kernel guarantees. |
+| Linux | Full support (CI-tested) | Thermal control and one-shot jobs require the Linux facilities described in the reference. `awb prune` previews eligible local branches and worktrees. Worktree eligibility checks require `/proc`. |
+| macOS | Supported (CI-tested) | `awb ops thermal` and `awb ops run-once` require Linux. Without Linux `/proc`, `awb prune` previews eligible branches without worktrees and skips worktrees. Codex uses Seatbelt for sandboxing. |
+| Windows | Supported (CI-tested) | Codex instructions use a managed copy. PowerShell commands outside the read allowlist require Manager approval and are blocked for read-only Workers. `awb ops thermal` and `awb ops run-once` require Linux. Without `/proc`, `awb prune` previews eligible branches without worktrees and skips worktrees. Codex uses its native Windows sandbox. Use WSL or Linux for Linux kernel guarantees. |
 
 See [platform-specific limits and fallbacks](docs/reference.md#platform-specific-limits).
+
+Before cleanup, [review each target, including ignored files in worktrees](skills/host-ops/references/disk.md#choose-what-to-reclaim). Use Git to remove only individually verified, authorized targets. Bulk `--apply` recalculates eligibility and can remove items absent from the preview.
 
 ## Get started in five minutes
 
 You’ll need Linux, macOS, or Windows, Node.js 22.20 or newer, Git, and Claude Code or Codex CLI already installed and signed in. For Codex hooks, use Codex CLI 0.141 or newer. On Windows, Codex hooks use the built-in Windows PowerShell, and Claude Code needs support for exec-form hooks.
+
+Use the default Codex home (`~/.codex`) for the steps below. If `CODEX_HOME` points elsewhere, stop here and keep that setting.
 
 1. Install the skills and apply the shared setup.
 
@@ -60,7 +64,14 @@ You’ll need Linux, macOS, or Windows, Node.js 22.20 or newer, Git, and Claude 
    npx @onsager/awb setup
    ```
 
-   For a global npm install, run `npm install -g @onsager/awb` and then `awb setup`. Follow the PATH hint if shown. `agent-workbench` remains available as a compatibility alias.
+   For a global npm install, run `npm install -g @onsager/awb`, then run `npm prefix -g` to find npm’s global prefix. Before running setup, verify which launcher your shell would run.
+
+   - On Linux or macOS, `command -v awb` should return `<prefix>/bin/awb`. Check `command -v agent-workbench` against `<prefix>/bin/agent-workbench` if `awb` is missing or points elsewhere.
+   - On Windows PowerShell, `(Get-Command awb).Path` should point to npm’s `awb` launcher (such as `awb.ps1` or `awb.cmd`) directly in `<prefix>`. If it’s missing or points elsewhere, check `(Get-Command agent-workbench).Path` for npm’s `agent-workbench` launcher in the same directory.
+
+   Run `awb setup` only if `awb` resolves to the expected launcher. If only `agent-workbench` matches, run `agent-workbench setup` and use `agent-workbench` for every later AWB command. If neither matches, skip both global commands and use `npx @onsager/awb setup` above.
+
+   After either npx or global setup, follow any PATH hint and open a new shell before continuing. If setup warns that another tool uses `awb`, use `agent-workbench` in every later AWB command, including `agent-workbench trust` and `agent-workbench status --verbose`.
 
 2. If you use Codex, explicitly trust the hooks that AWB installed.
 
@@ -68,15 +79,15 @@ You’ll need Linux, macOS, or Windows, Node.js 22.20 or newer, Git, and Claude 
    awb trust
    ```
 
-   Running `awb trust` is the approval. It works without a terminal and applies to AWB-managed hooks in the default Codex home.
+   Running `awb trust` explicitly approves the AWB-managed hooks in `~/.codex` without an interactive prompt. If it prints `No AWB Codex hooks are installed`, make sure Codex has initialized `~/.codex`, rerun setup, then run `awb trust` again.
 
 3. Check the setup.
 
    ```sh
-   awb status
+   awb status --verbose
    ```
 
-   Look for `setup: applied` and the hook status for your coding tool. For Codex, confirm the hooks show as `trusted`.
+   Look for `ok  Setup: v<version> is current`. In Claude Code, look for `ok  Claude hook UserPromptSubmit: applied` and the other `Claude hook` rows marked `applied`. When all registered AWB Codex hooks are trusted, verbose status shows `ok  Codex hook trust: N/N trusted`, where `N` is the hook count. With valid configuration and zero AWB Codex hook registrations, status omits the trust row. Configuration errors can still show `action needed`. Plain `awb status` counts the `ok` rows and shows details for the remaining rows.
 
 4. Open a new Claude Code or Codex session in a Git repository with a small fix you can review. Try this prompt.
 
@@ -122,14 +133,23 @@ On a Linux machine with a supported temperature sensor, run `awb ops thermal now
 
 ## Undo
 
+If you applied managed setup and `CODEX_HOME` points outside `~/.codex`, stop here and keep your setting, skills, and launcher.
+
 If you enabled the optional thermal logger, run `awb ops thermal uninstall` first. Your thermal logs are retained.
+
+With the default Codex home, roll back managed setup while the launcher and matching skills are still installed. This preserves your own edits.
 
 ```sh
 awb uninstall
+```
+
+After managed uninstall succeeds, or if you only installed skills, remove the AWB skills.
+
+```sh
 npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup
 ```
 
-The first command rolls back managed setup and preserves your own edits. The second removes the Agent Workbench skills. To remove every global skill, use `npx skills remove -g --all`.
+To remove every global skill, use `npx skills remove -g --all`.
 
 If you installed the npm CLI globally, remove it with `npm uninstall -g @onsager/awb`.
 
