@@ -167,9 +167,16 @@ test("prune cleans merged branches and removes worktrees only when process use c
   const mergedTip = spawnSync("git", ["rev-parse", "HEAD"], { cwd: tree, encoding: "utf8" }).stdout.trim();
   git("branch", "empty-leftover");
   git("update-ref", "refs/remotes/origin/main", "main");
+  const env = { ...process.env, PATH: [fakeBin, process.env.PATH].join(path.delimiter), HOME: f.home, USERPROFILE: f.home };
+  writeNodeTool(fakeBin, "gh", 'console.log("[]");\n');
+  const empty = spawnSync(process.execPath, [cli, "prune", "--repo", repo, "--json"], { encoding: "utf8", env, cwd: repo });
+  assert.equal(empty.status, 0, empty.stderr);
+  const emptyRows = JSON.parse(empty.stdout);
+  assert.equal(emptyRows.find((row) => row.branch === "empty-leftover").action, "branch");
+  assert.equal(emptyRows.find((row) => row.branch === "merged-task-tree").reason, "no PR");
+
   const merged = [{ headRefName: "merged-task-tree", headRefOid: mergedTip, state: "MERGED" }];
   writeNodeTool(fakeBin, "gh", 'console.log(' + JSON.stringify(JSON.stringify(merged)) + ');\n');
-  const env = { ...process.env, PATH: [fakeBin, process.env.PATH].join(path.delimiter), HOME: f.home, USERPROFILE: f.home };
   const dry = spawnSync(process.execPath, [cli, "prune", "--repo", repo, "--json"], { encoding: "utf8", env, cwd: repo });
   assert.equal(dry.status, 0, dry.stderr);
   const setup = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], f.env);
@@ -197,12 +204,24 @@ test("prune cleans merged branches and removes worktrees only when process use c
 });
 
 const lookupFailure = "gh pr list failed. Check the GitHub remote and run gh auth status.";
-for (const [failure, diagnostic] of [
+for (const [failure, diagnostic, invalidRows] of [
   ["no remote", "No Git remote configured. Add a GitHub remote and retry."],
   ["missing gh", "Install the GitHub CLI (gh), then run gh auth login and retry."],
   ["failed PR lookup", lookupFailure],
   ["malformed PR lookup stdout", lookupFailure],
   ["non-list PR lookup stdout", lookupFailure],
+  ["an empty PR record", lookupFailure, () => [{}]],
+  ["a null PR record", lookupFailure, () => [null]],
+  ["an array PR record", lookupFailure, () => [[]]],
+  ["mixed valid and malformed PR records", lookupFailure, (pr) => [pr, { headRefName: "synthetic-sensitive-stdout" }]],
+  ["an empty PR branch", lookupFailure, (pr) => [{ ...pr, headRefName: "" }]],
+  ["an invalid Git branch", lookupFailure, (pr) => [{ ...pr, headRefName: "task..branch" }]],
+  ["a NUL in the PR branch", lookupFailure, (pr) => [{ ...pr, headRefName: "task\0branch" }]],
+  ["an unknown PR state", lookupFailure, (pr) => [{ ...pr, state: "UNKNOWN" }]],
+  ["a lowercase PR state", lookupFailure, (pr) => [{ ...pr, state: "merged" }]],
+  ["an abbreviated PR head OID", lookupFailure, (pr) => [{ ...pr, headRefOid: pr.headRefOid.slice(0, 7) }]],
+  ["a non-hex PR head OID", lookupFailure, (pr) => [{ ...pr, headRefOid: "z".repeat(40) }]],
+  ["a PR head OID with trailing whitespace", lookupFailure, (pr) => [{ ...pr, headRefOid: `${pr.headRefOid}\n` }]],
 ]) {
   test(`prune stops before cleanup with ${failure}`, (t) => {
     const f = fixture();
@@ -259,6 +278,10 @@ for (const [failure, diagnostic] of [
       writeNodeTool(fakeBin, "gh", 'console.log("synthetic-sensitive-stdout");\n');
     }
     if (failure === "non-list PR lookup stdout") writeNodeTool(fakeBin, "gh", 'console.log("{}");\n');
+    if (invalidRows) {
+      const stdout = JSON.stringify(invalidRows(merged[0]));
+      writeNodeTool(fakeBin, "gh", `console.log(${JSON.stringify(stdout)});\n`);
+    }
     // A stale tracking ref makes the leftover branch eligible if lookup failure is treated as an empty list.
     git("update-ref", "refs/remotes/origin/main", "main");
     for (const mode of [[], ["--apply"]]) {

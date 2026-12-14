@@ -30,6 +30,17 @@ function outputError(message) {
   console.error(`awb prune: ${message}`);
 }
 
+function validPullRequest(pr, repo) {
+  if (!pr || typeof pr !== "object" || Array.isArray(pr)) return false;
+  const { headRefName, headRefOid, state } = pr;
+  if (!["OPEN", "CLOSED", "MERGED"].includes(state)) return false;
+  if (typeof headRefOid !== "string" || headRefOid.length !== 40 || /[^0-9a-f]/i.test(headRefOid)) return false;
+  if (typeof headRefName !== "string" || !headRefName || headRefName.includes("\0")) return false;
+  const ref = run("git", ["check-ref-format", "--branch", headRefName], repo);
+  // Git can expand checkout shorthand such as @{-1}; require the literal name.
+  return ref.status === 0 && ref.stdout.replace(/\r?\n$/, "") === headRefName;
+}
+
 export function prune({ repo: requestedRepo, apply = false, json = false } = {}) {
   const repo = realpath(git(requestedRepo ?? process.cwd(), "rev-parse", "--show-toplevel"));
   const common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir");
@@ -49,7 +60,7 @@ export function prune({ repo: requestedRepo, apply = false, json = false } = {})
   } catch {
     throw new Error(lookupFailure);
   }
-  if (!Array.isArray(prs)) throw new Error(lookupFailure);
+  if (!Array.isArray(prs) || !prs.every((pr) => validPullRequest(pr, repo))) throw new Error(lookupFailure);
   const worktrees = git(repo, "worktree", "list", "--porcelain", "-z").split("\0\0").filter(Boolean).map((block) => {
     const entry = {};
     for (const field of block.split("\0")) {
