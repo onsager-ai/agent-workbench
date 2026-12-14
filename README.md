@@ -62,7 +62,7 @@ The setup, status, and trust commands use the default Codex home (`~/.codex`). I
    npx @onsager/awb setup
    ```
 
-   For a global npm install, run `npm install -g @onsager/awb` and then `awb setup`. Follow the PATH hint if shown. `agent-workbench` remains available as a compatibility alias.
+   For a global npm install, run `npm install -g @onsager/awb` and then `awb setup`. If another tool already uses `awb`, use `agent-workbench setup` for global setup and replace `awb` with `agent-workbench` in the commands below. If either setup method prints a PATH hint, follow it and open a new shell before continuing.
 
 2. If you use Codex, explicitly trust the hooks that AWB installed.
 
@@ -70,7 +70,7 @@ The setup, status, and trust commands use the default Codex home (`~/.codex`). I
    awb trust
    ```
 
-   Running `awb trust` approves the AWB-managed hooks in `~/.codex`. It works without a terminal.
+   Running `awb trust` explicitly approves the AWB-managed hooks in `~/.codex` without an interactive prompt. If it prints `No AWB Codex hooks are installed` and you use the default Codex home, make sure Codex has initialized `~/.codex`, rerun setup, then run `awb trust` again.
 
 3. Check the setup.
 
@@ -78,7 +78,7 @@ The setup, status, and trust commands use the default Codex home (`~/.codex`). I
    awb status --verbose
    ```
 
-   Look for `ok  Setup: v<version> is current`. In Claude Code, look for `ok  Claude hook UserPromptSubmit: applied` and the other `Claude hook` rows marked `applied`. For Codex, check that `Codex hook trust` reports all hooks as `trusted`. Plain `awb status` counts the `ok` rows and shows details for the remaining rows.
+   Look for `ok  Setup: v<version> is current`. In Claude Code, look for `ok  Claude hook UserPromptSubmit: applied` and the other `Claude hook` rows marked `applied`. When all registered AWB Codex hooks are trusted, verbose status shows `ok  Codex hook trust: N/N trusted`, where `N` is the hook count. With zero AWB Codex hook registrations, status omits the trust row. Plain `awb status` counts the `ok` rows and shows details for the remaining rows.
 
 4. Open a new Claude Code or Codex session in a Git repository with a small fix you can review. Try this prompt.
 

@@ -63,7 +63,7 @@ Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话�
    npx @onsager/awb setup
    ```
 
-   如果想全局安装 npm 包，先运行 `npm install -g @onsager/awb`，再运行 `awb setup`。如果提示设置 PATH，按提示操作即可。旧命令 `agent-workbench` 仍可使用。
+   如果想全局安装 npm 包，先运行 `npm install -g @onsager/awb`，再运行 `awb setup`。如果系统中已有其他工具占用了 `awb` 命令，全局安装后请运行 `agent-workbench setup`，并把下文命令中的 `awb` 换成 `agent-workbench`。无论用哪种方式运行 setup，只要看到 PATH 提示，就先按提示配置，再打开新的终端继续。
 
    <img src="docs/media/demo.svg" alt="早期版本的终端演示，展示 setup 安装 skill、Worker 子智能体和策略钩子的过程。" width="720">
 
@@ -73,7 +73,7 @@ Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话�
    awb trust
    ```
 
-   运行 `awb trust` 即批准 `~/.codex` 下由 AWB 管理的钩子，无需终端确认。
+   运行 `awb trust` 会明确批准 `~/.codex` 下由 AWB 管理的钩子，无需交互确认。如果命令输出 `No AWB Codex hooks are installed`，且你使用的是默认 Codex 主目录，请确认 Codex 已初始化 `~/.codex`，重新运行 setup，再运行 `awb trust`。
 
 3. 检查设置。
 
@@ -81,7 +81,7 @@ Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话�
    awb status --verbose
    ```
 
-   确认输出里有 `ok  Setup: v<version> is current`。使用 Claude Code 时，检查 `ok  Claude hook UserPromptSubmit: applied`，以及其余 `Claude hook` 是否显示为 `applied`。使用 Codex 时，确认 `Codex hook trust` 显示所有钩子均为 `trusted`。直接运行 `awb status` 时，`ok` 项只显示总数，其余项会逐项列出。
+   确认输出里有 `ok  Setup: v<version> is current`。使用 Claude Code 时，检查 `ok  Claude hook UserPromptSubmit: applied`，以及其余 `Claude hook` 是否显示为 `applied`。如果 AWB 注册的 Codex 钩子全部受信任，详细输出会显示 `ok  Codex hook trust: N/N trusted`，其中 `N` 是钩子数量。如果 AWB 没有注册任何 Codex 钩子，状态输出会省略信任状态这一行。直接运行 `awb status` 时，`ok` 项只显示总数，其余项会逐项列出。
 
 4. 启动新的 Manager 会话，使用 harness 自带的 subagent 工具分配工作。设置和配置说明见[参考文档](docs/reference.md)。
 
