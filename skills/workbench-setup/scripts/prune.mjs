@@ -41,8 +41,15 @@ export function prune({ repo: requestedRepo, apply = false, json = false } = {})
   if (!git(repo, "remote")) throw new Error("No Git remote configured. Add a GitHub remote and retry.");
   const gh = listPullRequests(["--state", "all", "--limit", "1000", "--json", "headRefName,headRefOid,state"], repo);
   if (gh.error?.code === "ENOENT") throw new Error("Install the GitHub CLI (gh), then run gh auth login and retry.");
-  if (gh.status !== 0) throw new Error("gh pr list failed. Check the GitHub remote and run gh auth status.");
-  const prs = JSON.parse(gh.stdout);
+  const lookupFailure = "gh pr list failed. Check the GitHub remote and run gh auth status.";
+  if (gh.status !== 0) throw new Error(lookupFailure);
+  let prs;
+  try {
+    prs = JSON.parse(gh.stdout);
+  } catch {
+    throw new Error(lookupFailure);
+  }
+  if (!Array.isArray(prs)) throw new Error(lookupFailure);
   const worktrees = git(repo, "worktree", "list", "--porcelain", "-z").split("\0\0").filter(Boolean).map((block) => {
     const entry = {};
     for (const field of block.split("\0")) {

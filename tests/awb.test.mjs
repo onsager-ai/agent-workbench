@@ -196,10 +196,13 @@ test("prune cleans merged branches and removes worktrees only when process use c
   assert.equal(mergedBranch.status === 0, !canCheckCwd);
 });
 
+const lookupFailure = "gh pr list failed. Check the GitHub remote and run gh auth status.";
 for (const [failure, diagnostic] of [
   ["no remote", "No Git remote configured. Add a GitHub remote and retry."],
   ["missing gh", "Install the GitHub CLI (gh), then run gh auth login and retry."],
-  ["failed PR lookup", "gh pr list failed. Check the GitHub remote and run gh auth status."],
+  ["failed PR lookup", lookupFailure],
+  ["malformed PR lookup stdout", lookupFailure],
+  ["non-list PR lookup stdout", lookupFailure],
 ]) {
   test(`prune stops before cleanup with ${failure}`, (t) => {
     const f = fixture();
@@ -220,33 +223,54 @@ for (const [failure, diagnostic] of [
     git("config", "user.name", "Test");
     git("config", "user.email", "test@example.com");
     fs.writeFileSync(path.join(repo, ".gitignore"), "cache.local\n");
-    git("add", ".gitignore");
+    fs.writeFileSync(path.join(repo, "tracked.txt"), "tracked content\n");
+    git("add", ".gitignore", "tracked.txt");
     git("commit", "-m", "base");
-    if (failure !== "no remote") git("remote", "add", "origin", "https://github.com/example/prune-fixture.git");
-    // A stale tracking ref would make a branch eligible if PR lookup failure became an empty list.
-    git("update-ref", "refs/remotes/origin/main", "main");
+    git("remote", "add", "origin", "https://github.com/example/prune-fixture.git");
     git("branch", "empty-leftover");
     git("worktree", "add", "-b", "task", tree);
+    const tracked = path.join(tree, "tracked.txt");
     const ignored = path.join(tree, "cache.local");
-    const userFile = path.join(repo, "notes.txt");
+    const untracked = path.join(repo, "notes.txt");
     fs.writeFileSync(ignored, "ignored content\n");
-    fs.writeFileSync(userFile, "user content\n");
+    fs.writeFileSync(untracked, "user content\n");
     const branches = git("show-ref", "--heads");
     const worktrees = git("worktree", "list", "--porcelain");
 
-    writeNodeTool(fakeBin, "gh", failure === "failed PR lookup"
-      ? 'console.log("[]"); console.error("https://example:fixture-token@github.com/example/prune-fixture.git"); process.exitCode = 1;\n'
-      : 'console.log("[]");\n');
-    const pruneEnv = { ...env, PATH: failure === "missing gh" ? gitOnlyPath(f.dir) : [fakeBin, env.PATH].join(path.delimiter) };
+    const merged = [{ headRefName: "task", headRefOid: git("rev-parse", "refs/heads/task"), state: "MERGED" }];
+    const mergedLookup = `console.log(${JSON.stringify(JSON.stringify(merged))});\n`;
+    const pruneEnv = { ...env, PATH: [fakeBin, env.PATH].join(path.delimiter) };
+    const runPrune = (...args) => spawnSync(process.execPath, [cli, "prune", "--repo", repo, ...args], {
+      encoding: "utf8", env: pruneEnv, cwd: f.dir,
+    });
+    writeNodeTool(fakeBin, "gh", mergedLookup);
+    const eligible = runPrune("--json");
+    assert.equal(eligible.status, 0, eligible.stderr);
+    const task = JSON.parse(eligible.stdout).find((row) => row.branch === "task");
+    assert.equal(task.action, process.platform === "linux" ? "worktree" : "skip");
+
+    if (failure === "no remote") git("remote", "remove", "origin");
+    if (failure === "missing gh") pruneEnv.PATH = gitOnlyPath(f.dir);
+    if (failure === "failed PR lookup") {
+      writeNodeTool(fakeBin, "gh", mergedLookup +
+        'console.error("https://example:fixture-token@github.com/example/prune-fixture.git"); process.exitCode = 1;\n');
+    }
+    if (failure === "malformed PR lookup stdout") {
+      writeNodeTool(fakeBin, "gh", 'console.log("synthetic-sensitive-stdout");\n');
+    }
+    if (failure === "non-list PR lookup stdout") writeNodeTool(fakeBin, "gh", 'console.log("{}");\n');
+    // A stale tracking ref makes the leftover branch eligible if lookup failure is treated as an empty list.
+    git("update-ref", "refs/remotes/origin/main", "main");
     for (const mode of [[], ["--apply"]]) {
-      const result = spawnSync(process.execPath, [cli, "prune", "--repo", repo, ...mode], { encoding: "utf8", env: pruneEnv, cwd: f.dir });
+      const result = runPrune(...mode);
       assert.equal(result.status, 1, result.stderr);
       assert.equal(result.stdout, "");
       assert.equal(result.stderr, `awb prune: ${diagnostic}\n`);
       assert.equal(git("show-ref", "--heads"), branches);
       assert.equal(git("worktree", "list", "--porcelain"), worktrees);
+      assert.equal(fs.readFileSync(tracked, "utf8"), "tracked content\n");
       assert.equal(fs.readFileSync(ignored, "utf8"), "ignored content\n");
-      assert.equal(fs.readFileSync(userFile, "utf8"), "user content\n");
+      assert.equal(fs.readFileSync(untracked, "utf8"), "user content\n");
     }
   });
 }
