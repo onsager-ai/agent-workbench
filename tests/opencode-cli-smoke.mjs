@@ -88,7 +88,32 @@ try {
   const turn = () => run(cli, ["run", "--standalone", "--auto", "--model", "fixture/fixture", "--title", "AWB fixture",
     "--format", "json", "Run the fixture tools."], options);
   manage("install", "--reviewer");
-  assert.match((await plugins()).stdout, /agent-workbench\.policy/);
+  // The pinned CLI can read the inventory before the standalone server publishes its first activation.
+  // Include built-ins to distinguish an empty inventory from one missing just the fixture plugin.
+  const listing = await run(cli, ["plugin", "list", "--standalone", "--builtin"], {
+    ...options,
+    env: { ...env, OPENCODE_PRINT_LOGS: "1", OPENCODE_LOG_LEVEL: "DEBUG" },
+  }).then(
+    ({ stdout, stderr }) => ({ stdout, stderr, succeeded: true }),
+    ({ stdout = "", stderr = "" }) => ({ stdout, stderr, succeeded: false }),
+  );
+  if (!listing.succeeded || !/^agent-workbench\.policy\s/m.test(listing.stdout)) {
+    const pluginFile = path.join(configDir, "plugins", "agent-workbench-policy.ts");
+    const lines = listing.stderr.split("\n");
+    const logged = (event, target) => lines.some((line) => line.includes(event) && line.includes(target));
+    // Report only fixed labels and booleans. OpenCode can include paths and causes in its logs.
+    assert.fail([
+      "OpenCode did not list the installed AWB policy plugin",
+      `command succeeded=${listing.succeeded}`,
+      `plugin file exists=${fs.existsSync(pluginFile)}`,
+      `built-in plugins listed=${/^opencode\./m.test(listing.stdout)}`,
+      `fixture source listed=${listing.stdout.includes(pluginFile)}`,
+      `module load started=${logged('msg="loading plugin"', pluginFile)}`,
+      `module load failed=${logged('message="failed to load plugin"', pluginFile)}`,
+      `plugin setup failed=${logged('message="failed to load plugin"', "plugin.id=agent-workbench.policy")}`,
+      `fixture config diagnostics=${logged('message="configuration normalization diagnostic"', configFile)}`,
+    ].join(", "));
+  }
   const blocked = await turn();
   assert.equal(writeRequests, 1, blocked.stdout || blocked.stderr);
   assert.match(blocked.stdout, /Read-only Workers cannot edit/);
