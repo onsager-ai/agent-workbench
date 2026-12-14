@@ -50,7 +50,7 @@ Watch a Claude Code Manager delegate an off-by-one fix to a Haiku Worker, then v
 
 See [platform-specific limits and fallbacks](docs/reference.md#platform-specific-limits).
 
-Removal requires `awb prune --apply`. Before applying, [review each target, including ignored files in worktrees](skills/host-ops/references/disk.md#choose-what-to-reclaim).
+Before cleanup, [review each target, including ignored files in worktrees](skills/host-ops/references/disk.md#choose-what-to-reclaim). Use Git to remove only individually verified, authorized targets. Bulk `--apply` recalculates eligibility and can remove items absent from the preview.
 
 ## Get started in five minutes
 

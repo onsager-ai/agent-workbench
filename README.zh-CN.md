@@ -51,7 +51,7 @@ Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话�
 
 各平台的限制和替代方案见[参考文档](docs/reference.md#platform-specific-limits)。
 
-实际删除需要运行 `awb prune --apply`。执行前请[逐项检查清理目标，包括工作树中被 Git 忽略的文件](skills/host-ops/references/disk.md#choose-what-to-reclaim)。
+清理前请[逐项检查清理目标，包括工作树中被 Git 忽略的文件](skills/host-ops/references/disk.md#choose-what-to-reclaim)。只用 Git 逐项移除已核实且获准清理的目标。批量操作 `--apply` 会重新判断清理条件，可能删除预览中未列出的内容。
 
 ## 快速开始
 
