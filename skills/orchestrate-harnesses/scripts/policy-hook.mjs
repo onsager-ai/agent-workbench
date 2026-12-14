@@ -1,5 +1,5 @@
 // Enforce protected actions, report policy advisories, and stamp WB_MSG footers.
-import { spawnSync } from "node:child_process";
+import { fork, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -7,10 +7,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { denialModel } from "./denial-metadata.mjs";
-import { approvalReference, createHookAudit, readMetadataPrefix } from "./hook-audit.mjs";
+import { approvalReference, createHookAudit } from "./hook-audit.mjs";
 import { expandHome, protectedPolicyPaths } from "./protected-paths.mjs";
 import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
-import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
+import { CONFIG_MISSING, antigravityEnrolled, delegateTier, isT3ThreadId, readT3Environment, registeredManagerThread,
+  resolvePath, selectWorkerProfile,
+  t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
 import { decodeRosterSnapshot, readBoundedRosterState, readIdentityMode,
   ROSTER_SHADOW_MAX_ROW_BYTES, ROSTER_SHADOW_STOP_BYTES } from "./roster-identity.mjs";
 
@@ -48,6 +50,7 @@ const RULE = {
   managerSharePath: "manager-share-path", shareSafety: "share-safety",
   modelOverride: "model-override", inheritedModel: "inherited-model",
   nativeSubagent: "native-subagent", managerTurnGrant: "manager-turn-grant", browserGrant: "browser-grant",
+  managerQueueReminder: "manager-queue-reminder", managerQueueUnavailable: "manager-queue-reminder-unavailable",
   readOnlyWorker: "read-only-worker", workerSecret: "worker-secret", prWatchTarget: "pr-watch-target", workerAutomation: "worker-automation",
   workerPersistentAutomation: "worker-persistent-automation", unknownAutomation: "unknown-automation",
   workerEnvironmentLink: "worker-environment-link",
@@ -173,14 +176,7 @@ let localT3Identity;
 function t3Identity() {
   if (localT3Identity !== undefined) return localT3Identity;
   const thread = (process.env.T3CODE_THREAD_ID || "").trim();
-  const home = process.env.T3CODE_HOME || path.join(os.homedir(), ".t3");
-  let environment;
-  try {
-    const raw = readMetadataPrefix(path.join(home, "userdata/environment-id"), 1024);
-    if (Buffer.byteLength(raw) < 1024) environment = raw.trim();
-  } catch {
-    // T3 can be absent in a standalone harness session.
-  }
+  const environment = readT3Environment();
   return localT3Identity = environment ? [environment, thread] : null;
 }
 
@@ -510,9 +506,7 @@ function isManagerSendTarget(workers, event, input, targetThread, caller) {
   if (!workers.file) return false;
   try {
     const { config } = selectWorkerProfile(workers.read(), event);
-    const chief = config.policy.chief_pm;
-    return config.policy.manager_threads?.includes(targetThread) ||
-      (chief && targetEnvironment === chief.environment && targetThread === chief.thread);
+    return registeredManagerThread(config.policy, targetThread, targetEnvironment);
   } catch {
     return false;
   }
@@ -2301,6 +2295,47 @@ function appendPolicyEvents(entries) {
   }
 }
 
+const QUEUE_LOOKUP_MS = 275;
+const QUEUE_READER = fileURLToPath(new URL("./manager-queue-reader.mjs", import.meta.url));
+
+async function managerQueueLookup(...args) {
+  try {
+    return await new Promise((resolve) => {
+      const deadline = performance.now() + QUEUE_LOOKUP_MS;
+      const child = fork(QUEUE_READER, args, { execArgv: [], stdio: ["ignore", "ignore", "ignore", "ipc"] });
+      let result;
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        if (child.connected) child.disconnect();
+        child.unref();
+        resolve({});
+      }, Math.max(0, deadline - performance.now()));
+      const finish = (code) => {
+        clearTimeout(timer);
+        resolve(code === 0 && performance.now() < deadline ? result ?? {} : {});
+      };
+      child.once("message", (message) => { result = message; });
+      child.once("error", () => finish());
+      child.once("close", finish);
+    });
+  } catch {
+    return {};
+  }
+}
+
+function queueReminderContext(audit, summary) {
+  if (!summary) {
+    audit.rule({ rule: RULE.managerQueueUnavailable, group: "monitored", outcome: "warn" });
+    return;
+  }
+  if (!summary.queueSize) return;
+  const { queueSize, oldestAgeSeconds } = summary;
+  audit.rule({ rule: RULE.managerQueueReminder, group: "monitored", outcome: "warn",
+    queue_size: queueSize, oldest_age_seconds: oldestAgeSeconds });
+  const minutes = Math.floor(oldestAgeSeconds / 60);
+  return `Queue: ${queueSize} waiting, oldest ${minutes || "<1"} min. Batch or answer them this turn.`;
+}
+
 async function promptTriageContext(workers, thread, prompt) {
   if (!workers.file || typeof thread !== "string" || !/^\S+$/.test(thread)) return;
   let policy;
@@ -2321,7 +2356,6 @@ async function promptTriageContext(workers, thread, prompt) {
 }
 
 const isSessionId = (value) => typeof value === "string" && /^[A-Za-z0-9_-]+$/.test(value);
-const isT3ThreadId = (value) => typeof value === "string" && value.length > 0 && value === value.trim();
 
 function denialModelForEvent(raw, workers, event) {
   let model = denialModel(raw);
@@ -2396,17 +2430,6 @@ function codexManagerEnrolment() {
     return JSON.parse(fs.readFileSync(path.join(policyStateDirectory(), "codex-managers.json"), "utf8"));
   } catch {
     return undefined;
-  }
-}
-
-function antigravityManager(thread, row) {
-  if (!topLevelT3Thread(row)) return false;
-  try {
-    const { threads } = JSON.parse(fs.readFileSync(path.join(policyStateDirectory(), "antigravity-managers.json"), "utf8"));
-    return Array.isArray(threads) && threads.every(isT3ThreadId) &&
-      threads.includes(thread);
-  } catch {
-    return false;
   }
 }
 
@@ -2487,7 +2510,9 @@ async function readOnlyWorker(workers, event, agy, agyManager, workerThread) {
   return t3WorkerTier(workers.read, event, row)?.access === "read-only";
 }
 
-function resetManagerTurn(previous, prompt, turn, worker = previous.worker || /^Role: Worker\r?$/m.test(prompt)) {
+const isWorkerPrompt = (prompt) => /^Role: Worker\r?$/m.test(prompt);
+
+function resetManagerTurn(previous, prompt, turn, worker = previous.worker || isWorkerPrompt(prompt)) {
   const reference = approvalReference(prompt, /^Manager work approval: (\S.*)/gm);
   const approved = reference !== undefined;
   const forwarded = /^\s*\[T3 Code: (?:the agent in T3 thread |this message came through T3 Code's tools)/.test(prompt);
@@ -3296,6 +3321,16 @@ async function main() {
     logModel = event.model;
     const thread = process.env.T3CODE_THREAD_ID?.trim();
     audit.context.ambientThread = thread;
+    if (agy && event.hookEventName === "PreInvocation") {
+      if (event.invocationNum !== 0 || !isT3ThreadId(event.conversationId) ||
+          event.conversationId !== event.rootConversationId || !thread) return;
+      const queue = await managerQueueLookup("antigravity", thread, event.conversationId, policyStateDirectory());
+      if (queue.skipped) return;
+      if (queue.threadId) audit.context.nativeT3 = { threadId: queue.threadId };
+      const context = queueReminderContext(audit, queue.summary);
+      if (context) emit({ injectSteps: [{ systemMessage: { systemMessage: context } }] });
+      return;
+    }
     let agyManager = false;
     let agyThread;
     let agyTurn;
@@ -3311,7 +3346,7 @@ async function main() {
       }
       agyThread = await t3Thread(thread);
       logModel ??= agyThread?.model;
-      agyManager = antigravityManager(thread, agyThread);
+      agyManager = topLevelT3Thread(agyThread) && antigravityEnrolled(thread, policyStateDirectory());
       if (!agyManager && topLevelT3Thread(agyThread)) {
         enrolmentHint = "This top-level Antigravity thread is not enrolled as a Manager, so Worker rules apply. " +
           `To use Manager rules, ask the harness owner to enrol thread ${thread}.`;
@@ -3342,6 +3377,7 @@ async function main() {
     const sessions = enrolment?.sessions;
     const threads = enrolment?.threads;
     const sessionEnrolled = Array.isArray(sessions) && sessions.every(isSessionId) && sessions.includes(event.session_id);
+    const validThreads = Array.isArray(threads) && threads.every(isT3ThreadId);
     // Resolve T3 lineage for every Codex session. Hook marker fields are incomplete on some
     // delegated calls, while T3's native session mapping provides the trusted parent relation.
     const codexThread = codex && isSessionId(event.session_id) ? await codexNativeThread() : undefined;
@@ -3349,7 +3385,7 @@ async function main() {
     logModel ??= codexThread?.model;
     const codexWorker = codexThread?.relationship === "subagent";
     const workerThread = agyThread ?? (codexWorker ? codexThread : undefined);
-    const threadEnrolled = codexTopLevel && topLevelT3Thread(codexThread) && Array.isArray(threads) && threads.every(isT3ThreadId) &&
+    const threadEnrolled = codexTopLevel && topLevelT3Thread(codexThread) && validThreads &&
       threads.includes(codexThread.threadId);
     // A mapped native identity is eligible for either enrollment form only when
     // its unique T3 row explicitly represents a top-level thread. Preserve
@@ -3365,23 +3401,49 @@ async function main() {
     }
     if (event.hook_event_name === "UserPromptSubmit") {
       role = "manager";
-      if (codexManager || (host === "claude" && event.agent_id == null)) {
-        const nativeTurn = codexManager && typeof event.turn_id === "string" ? event.turn_id || undefined : undefined;
+      const claudeMainLoop = host === "claude" && event.agent_id == null;
+      const prompt = typeof event.prompt === "string" ? event.prompt : "";
+      const nativeTurn = codexManager && typeof event.turn_id === "string" ? event.turn_id || undefined : undefined;
+      const claudeQueue = claudeMainLoop && event.agent_type == null && stateFile && thread && workers.file && !isWorkerPrompt(prompt)
+        ? await managerQueueLookup("claude", thread, event.session_id, stateFile, workers.file,
+          typeof event.cwd === "string" ? event.cwd : "") : undefined;
+      let inspectQueue = false;
+      if (codexManager || claudeMainLoop) {
         try {
           // Codex can submit more input while the same native turn is running.
-          updateManagerState(stateFile, (previous) => nativeTurn && previous.turn === nativeTurn
-            ? previous
-            : resetManagerTurn(previous, typeof event.prompt === "string" ? event.prompt : "",
-              codexManager ? nativeTurn : crypto.randomUUID()));
+          updateManagerState(stateFile, (previous) => {
+            if (nativeTurn && previous.turn === nativeTurn) return previous;
+            const next = resetManagerTurn(previous, prompt, codexManager ? nativeTurn : crypto.randomUUID());
+            if (previous.queueReminderRun) next.queueReminderRun = previous.queueReminderRun;
+            if (!next.worker) {
+              if (codex) inspectQueue = Boolean(nativeTurn && (topLevelT3Thread(codexThread) || thread));
+              if (claudeQueue && !claudeQueue.skipped && (!claudeQueue.runId || claudeQueue.runId !== previous.queueReminderRun)) {
+                inspectQueue = true;
+                if (claudeQueue.runId) next.queueReminderRun = claudeQueue.runId;
+              }
+            }
+            return next;
+          });
         } catch {
+          inspectQueue = false;
           observe(RULE.policyError, "monitored");
           // Protected browser calls verify the current native turn before using a grant.
         }
       }
-      if (host === "claude" && event.agent_id == null) {
-        const context = await promptTriageContext(workers, process.env.T3CODE_THREAD_ID, event.prompt);
-        if (context) emit({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: context } });
+      let reminder;
+      if (inspectQueue) {
+        if (claudeQueue?.runId) audit.context.nativeT3 = { threadId: thread };
+        const queue = codex && topLevelT3Thread(codexThread)
+          ? await managerQueueLookup("codex", codexThread.threadId) : claudeQueue;
+        reminder = queueReminderContext(audit, queue?.summary);
+      } else if (codexTopLevel && !codexManager && !codexThread?.threadId && !isWorkerPrompt(prompt) &&
+          thread && (sessionEnrolled || (validThreads && threads.includes(thread)))) {
+        // An enrollment hint may explain a missing lookup, but cannot select a queue.
+        queueReminderContext(audit);
       }
+      const triage = claudeMainLoop && await promptTriageContext(workers, process.env.T3CODE_THREAD_ID, event.prompt);
+      const context = [triage, reminder].filter(Boolean).join("\n");
+      if (context) emit({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: context } });
       return;
     }
     if (event.hook_event_name === "PostToolUse") {

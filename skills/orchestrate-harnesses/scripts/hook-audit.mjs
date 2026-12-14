@@ -82,12 +82,13 @@ export function createHookAudit(host, append, { policyRevision = () => null, t3E
     const agy = harness === "antigravity";
     const copilot = harness === "copilot";
     const nativeTool = agy ? event.toolCall?.name : copilot && !copilotClaudeFormat ? event.toolName : event.tool_name;
-    const hookEvent = agy || copilot ? "PreToolUse" : event.hook_event_name ?? "PreToolUse";
+    const hookEvent = agy && event.hookEventName === "PreInvocation" ? "PreInvocation"
+      : agy || copilot ? "PreToolUse" : event.hook_event_name ?? "PreToolUse";
     const toolEvent = hookEvent === "PreToolUse" || hookEvent === "PostToolUse";
     captured = {
       lane: identifier(denialLane(event.cwd, os.homedir())),
       tool: toolEvent ? toolName(nativeTool) : null,
-      hook_event: ["PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop"].includes(hookEvent) ? hookEvent : null,
+      hook_event: ["PreToolUse", "PostToolUse", "UserPromptSubmit", "PreInvocation", "Stop"].includes(hookEvent) ? hookEvent : null,
       harness_session_id: identifier(agy ? event.conversationId : copilot && !copilotClaudeFormat ? event.sessionId : event.session_id),
       turn_id: harness === "codex" ? identifier(event.turn_id) : null,
       call_id: toolEvent && !copilot ? identifier(agy ? event.toolCall?.id : event.tool_use_id) : null,
