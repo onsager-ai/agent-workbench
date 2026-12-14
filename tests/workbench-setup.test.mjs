@@ -3093,14 +3093,14 @@ process.stdout.write(${JSON.stringify(stdout)});
 
   const codexHandler = (f) => ({ type: "command", command: f.codexHookCommand, timeout: 30 });
   const codexEnvironmentMatcher = "^mcp__t3_code(?:_direct)?__t3_environment_(?:un)?link$";
+  const codexChiefInboxMatcher = "^(?:mcp__t3_code_direct__t3_thread_send_attachments|mcp__t3_code(?:_direct)?__t3_queue)$";
   const CODEX_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegate_task", "mcp__t3_code__t3_thread_send", "mcp__t3_code__t3_thread_launch", "mcp__t3_code__t3_thread_configure", "mcp__t3_code__schedule_task", "mcp__t3_code__create_threads", "mcp__t3_code__watch_pull_request", "mcp__t3_code__preview_.*", "mcp__t3_code__t3_preview_.*", "mcp__t3_code_direct__(preview_|t3_preview_).*", "^apply_patch$",
     "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$",
     "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$", "^mcp__t3_code__tool_call$",
     "^mcp__t3_code_direct__tool_call$", "mcp__t3_code__t3_thread_(list|read)", "^mcp__t3_code_direct__t3_thread_(list|read)$",
     "^(?:mcp__t3_code(?:_direct)?__)?request_secret$"];
   if (windows) CODEX_MATCHERS.push("^(PowerShell|powershell)$");
-  CODEX_MATCHERS.push(codexEnvironmentMatcher);
-  CODEX_MATCHERS.push("^(?:mcp__t3_code_direct__t3_thread_send_attachments|mcp__t3_code(?:_direct)?__t3_queue)$");
+  CODEX_MATCHERS.push(codexEnvironmentMatcher, codexChiefInboxMatcher);
   const CODEX_LABELS = [...CODEX_MATCHERS, "Stop", "UserPromptSubmit"];
   const codexStatuses = (status) => Object.fromEntries(CODEX_LABELS.map((label) => [label, status]));
 
@@ -3180,8 +3180,8 @@ process.stdout.write(${JSON.stringify(stdout)});
     const state = f.stateJson();
     const existing = file.hooks.PreToolUse;
     const appended = existing.pop();
-    assert.equal(appended.matcher, codexEnvironmentMatcher);
-    state.codex_hooks = state.codex_hooks.filter((entry) => entry.matcher !== codexEnvironmentMatcher);
+    assert.equal(appended.matcher, codexChiefInboxMatcher);
+    state.codex_hooks = state.codex_hooks.filter((entry) => entry.matcher !== codexChiefInboxMatcher);
     f.write(f.codexHooksPath, JSON.stringify(file));
     f.write(path.join(f.state, "state.json"), JSON.stringify(state));
 
@@ -3191,7 +3191,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(f.json(f.codexHooksPath).hooks.PreToolUse, [...existing, appended]);
     const { codex_trust: trust } = JSON.parse(f.run("status").stdout);
     for (const { matcher } of existing) assert.equal(trust[matcher], "trusted", matcher);
-    assert.equal(trust[codexEnvironmentMatcher], "untrusted");
+    assert.equal(trust[codexChiefInboxMatcher], "untrusted");
     const config = path.join(f.home, ".codex/config.toml");
     const configBefore = read(config);
     const recordsBefore = f.stateJson().codex_trust;
