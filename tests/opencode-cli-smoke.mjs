@@ -95,7 +95,7 @@ const server = createServer(async (request, response) => {
       const schema = offered.get(name);
       return (schema?.required ?? []).some((key) => !Object.hasOwn(args, key)) ||
         Object.entries(args).some(([key, value]) => schema?.properties?.[key]?.type !== typeof value);
-    }).map(([key]) => key;
+    }).map(([key]) => key);
     requests.set(model, { count: (requests.get(model)?.count ?? 0) + 1, missing, invalid });
     produceTools = missing.length === 0 && invalid.length === 0;
   }
