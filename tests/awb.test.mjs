@@ -73,11 +73,15 @@ function localBin(home, command) {
   return path.join(home, ".local", "bin", launcherName(command));
 }
 
-function pruneFixtureEnv(f) {
+function pruneFixtureEnv(f, platform = process.platform) {
+  // Node uses the first lexicographic spelling when Windows child env keys differ only by case.
+  const isPath = (name) => name === "PATH" || (platform === "win32" && name.toUpperCase() === "PATH");
+  const pathKey = Object.keys(f.env).filter(isPath).sort()[0] ?? "PATH";
   // Git overrides can redirect fixture commands to a different repository or index.
-  const inherited = Object.fromEntries(Object.entries(f.env).filter(([name]) => !/^GIT_/i.test(name)));
+  const inherited = Object.fromEntries(Object.entries(f.env).filter(([name]) => !isPath(name) && !/^GIT_/i.test(name)));
   return {
     ...inherited,
+    PATH: f.env[pathKey],
     HOME: f.home,
     USERPROFILE: f.home,
     GIT_CONFIG_NOSYSTEM: "1",
@@ -91,7 +95,7 @@ function gitOnlyPath(dir, env = process.env) {
   const gitExecutable = windows
     ? spawnSync("where.exe", ["git.exe"], { encoding: "utf8", env })
     : spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8", env });
-  assert.equal(gitExecutable.status, 0, gitExecutable.stderr);
+  assert.equal(gitExecutable.status, 0, gitExecutable.error?.code ?? gitExecutable.stderr);
   const gitPath = gitExecutable.stdout.trim().split(/\r?\n/)[0];
   if (windows) return path.dirname(gitPath);
   const gitOnly = path.join(dir, "git-only");
@@ -169,6 +173,13 @@ test("prune validates literal Git branch names", () => {
   }
 });
 
+test("prune fixture preserves the inherited Windows path under one PATH key", () => {
+  for (const env of [{ Path: "runner-path" }, { pAtH: "runner-path" }, { Path: "shadowed", PATH: "runner-path" }]) {
+    const fixtureEnv = pruneFixtureEnv({ env, dir: "fixture", home: "fixture/home" }, "win32");
+    assert.deepEqual(Object.entries(fixtureEnv).filter(([name]) => /^PATH$/i.test(name)), [["PATH", "runner-path"]]);
+  }
+});
+
 test("prune cleans merged branches and removes worktrees only when process use can be checked", (t) => {
   const f = fixture();
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
@@ -202,7 +213,7 @@ test("prune cleans merged branches and removes worktrees only when process use c
   env.PATH = [fakeBin, env.PATH].join(path.delimiter);
   const gitIn = (cwd, ...args) => {
     const result = spawnSync("git", args, { cwd, encoding: "utf8", env });
-    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.status, 0, `git ${args[0]}: ${result.error?.code ?? result.stderr}`);
     return result.stdout.trim();
   };
   const git = (...args) => gitIn(repo, ...args);
@@ -290,7 +301,7 @@ for (const [failure, diagnostic, invalidRows] of [
     const env = pruneFixtureEnv(f);
     const git = (...args) => {
       const result = spawnSync("git", args, { cwd: repo, encoding: "utf8", env });
-      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.status, 0, `git ${args[0]}: ${result.error?.code ?? result.stderr}`);
       return result.stdout.trim();
     };
     git("init", "-b", "main");
@@ -319,9 +330,12 @@ for (const [failure, diagnostic, invalidRows] of [
     });
     writeNodeTool(fakeBin, "gh", mergedLookup);
     const eligible = runPrune("--json");
-    assert.equal(eligible.status, 0, eligible.stderr);
+    assert.equal(eligible.status, 0, eligible.error?.code ?? eligible.stderr);
     const task = JSON.parse(eligible.stdout).find((row) => row.branch === "task");
-    assert.equal(task.action, process.platform === "linux" ? "worktree" : "skip");
+    assert.ok(task, "prune preview omitted the task branch");
+    const canCheckCwd = process.platform === "linux";
+    assert.equal(task.action, canCheckCwd ? "worktree" : "skip");
+    assert.equal(task.reason, canCheckCwd ? "merged PR and unchanged tip" : "in use unknown");
 
     if (failure === "no remote") git("remote", "remove", "origin");
     if (failure === "missing gh") pruneEnv.PATH = gitOnlyPath(f.dir, env);
