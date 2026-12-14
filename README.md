@@ -44,11 +44,13 @@ Watch a Claude Code Manager delegate an off-by-one fix to a Haiku Worker, then v
 
 | Platform | Install / CLI / Hooks | Notes & limits |
 | --- | --- | --- |
-| Linux | Full support (CI-tested) | Thermal control, one-shot jobs, and automatic worktree cleanup require the Linux facilities described in the reference. |
-| macOS | Supported (CI-tested) | `awb ops thermal` and `awb ops run-once` require Linux. Without Linux `/proc`, `awb prune` cleans up branches without worktrees. Codex uses Seatbelt for sandboxing. |
-| Windows | Supported (CI-tested) | Codex instructions use a managed copy. PowerShell commands outside the read allowlist require Manager approval and are blocked for read-only Workers. `awb ops thermal` and `awb ops run-once` require Linux. Without `/proc`, `awb prune` only cleans up eligible branches without worktrees. Codex uses its native Windows sandbox. Use WSL or Linux for Linux kernel guarantees. |
+| Linux | Full support (CI-tested) | Thermal control and one-shot jobs require the Linux facilities described in the reference. `awb prune` previews eligible local branches and worktrees. Worktree eligibility checks require `/proc`. |
+| macOS | Supported (CI-tested) | `awb ops thermal` and `awb ops run-once` require Linux. Without Linux `/proc`, `awb prune` previews eligible branches without worktrees and skips worktrees. Codex uses Seatbelt for sandboxing. |
+| Windows | Supported (CI-tested) | Codex instructions use a managed copy. PowerShell commands outside the read allowlist require Manager approval and are blocked for read-only Workers. `awb ops thermal` and `awb ops run-once` require Linux. Without `/proc`, `awb prune` previews eligible branches without worktrees and skips worktrees. Codex uses its native Windows sandbox. Use WSL or Linux for Linux kernel guarantees. |
 
 See [platform-specific limits and fallbacks](docs/reference.md#platform-specific-limits).
+
+Removal requires `awb prune --apply`. Before applying, [review each target, including ignored files in worktrees](skills/host-ops/references/disk.md#choose-what-to-reclaim).
 
 ## Get started in five minutes
 

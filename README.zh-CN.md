@@ -45,11 +45,13 @@ Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话�
 
 | 平台 | 安装 / CLI / Hook | 说明与限制 |
 | --- | --- | --- |
-| Linux | 完整支持（CI 验证） | 温控、单次任务和自动清理工作树依赖 Linux 提供的系统功能。 |
-| macOS | 支持（CI 验证） | `awb ops thermal` 和 `awb ops run-once` 仅支持 Linux。macOS 没有 Linux 的 `/proc`，`awb prune` 只能清理没有工作树的分支。Codex 使用 Seatbelt 沙箱。 |
-| Windows | 支持（CI 验证） | Codex 指令使用安装程序管理的普通文件副本。PowerShell 命令超出只读允许列表时，Manager 需要审批，只读 Worker 会被拦截。`awb ops thermal` 和 `awb ops run-once` 仅支持 Linux。Windows 没有 Linux 的 `/proc`，`awb prune` 只清理符合条件且没有工作树的分支。Codex 使用原生 Windows 沙箱，需要 Linux 内核隔离时请使用 WSL 或 Linux。 |
+| Linux | 完整支持（CI 验证） | 温控和单次任务依赖参考文档所述的 Linux 系统功能。`awb prune` 会预览哪些本地分支和工作树符合清理条件，检查工作树需要 `/proc`。 |
+| macOS | 支持（CI 验证） | `awb ops thermal` 和 `awb ops run-once` 仅支持 Linux。macOS 没有 Linux 的 `/proc`，`awb prune` 会跳过工作树，只预览符合条件且没有工作树的分支。Codex 使用 Seatbelt 沙箱。 |
+| Windows | 支持（CI 验证） | Codex 指令使用安装程序管理的普通文件副本。PowerShell 命令超出只读允许列表时，Manager 需要审批，只读 Worker 会被拦截。`awb ops thermal` 和 `awb ops run-once` 仅支持 Linux。Windows 没有 Linux 的 `/proc`，`awb prune` 会跳过工作树，只预览符合条件且没有工作树的分支。Codex 使用原生 Windows 沙箱，需要 Linux 内核隔离时请使用 WSL 或 Linux。 |
 
 各平台的限制和替代方案见[参考文档](docs/reference.md#platform-specific-limits)。
+
+实际删除需要运行 `awb prune --apply`。执行前请[逐项检查清理目标，包括工作树中被 Git 忽略的文件](skills/host-ops/references/disk.md#choose-what-to-reclaim)。
 
 ## 快速开始
 
@@ -94,7 +96,7 @@ Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话�
 
 运行 `awb lanes` 查看你发起且仍处于打开状态的 PR，以及本地 worktree。
 
-Claude Pro/Max、ChatGPT Plus/Pro 和 DeepSeek API 的 Worker 配置方法见[Worker 服务商设置指南](docs/worker-provider-setup.md)。Claude Code 和 Codex 都可以直接用自带的子智能体。需要跨服务商分派任务时，可以选用 T3。手动安装 skill、更新、安装到项目本地、使用 `awb prune` 清理以及详细配置，见[参考文档](docs/reference.md)。设置过程不会安装智能体工具，也不会为 harness 完成身份验证。
+Claude Pro/Max、ChatGPT Plus/Pro 和 DeepSeek API 的 Worker 配置方法见[Worker 服务商设置指南](docs/worker-provider-setup.md)。Claude Code 和 Codex 都可以直接用自带的子智能体。需要跨服务商分派任务时，可以选用 T3。手动安装 skill、更新、安装到项目本地、使用 `awb prune` 预览清理目标以及详细配置，见[参考文档](docs/reference.md)。设置过程不会安装智能体工具，也不会为 harness 完成身份验证。
 
 使用网关或 CC Switch 的用户，可以复制[通用 Worker 配置](docs/reference.md#neutral-profile-for-provider-switching)，使用普通 Worker 名称，并遵循服务商提供的模型别名。
 
