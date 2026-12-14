@@ -30,15 +30,21 @@ function outputError(message) {
   console.error(`awb prune: ${message}`);
 }
 
-function validPullRequest(pr, repo) {
+export function validLiteralBranchName(name) {
+  // Apply git check-ref-format --branch to a literal name under refs/heads/.
+  if (typeof name !== "string" || name === "HEAD" || name.startsWith("-") || name.endsWith(".")) return false;
+  if (name.includes("..") || name.includes("@{")) return false;
+  // The Unicode flag limits the surrogate range to unpaired surrogates.
+  if (/[\u0000-\u0020\u007f~^:?*\[\\\uD800-\uDFFF]/u.test(name)) return false;
+  return name.split("/").every((part) => part && !part.startsWith(".") && !part.endsWith(".lock"));
+}
+
+function validPullRequest(pr) {
   if (!pr || typeof pr !== "object" || Array.isArray(pr)) return false;
   const { headRefName, headRefOid, state } = pr;
   if (!["OPEN", "CLOSED", "MERGED"].includes(state)) return false;
   if (typeof headRefOid !== "string" || headRefOid.length !== 40 || /[^0-9a-f]/i.test(headRefOid)) return false;
-  if (typeof headRefName !== "string" || !headRefName || headRefName.includes("\0")) return false;
-  const ref = run("git", ["check-ref-format", "--branch", headRefName], repo);
-  // Git can expand checkout shorthand such as @{-1}; require the literal name.
-  return ref.status === 0 && ref.stdout.replace(/\r?\n$/, "") === headRefName;
+  return validLiteralBranchName(headRefName);
 }
 
 export function prune({ repo: requestedRepo, apply = false, json = false } = {}) {
@@ -60,7 +66,7 @@ export function prune({ repo: requestedRepo, apply = false, json = false } = {})
   } catch {
     throw new Error(lookupFailure);
   }
-  if (!Array.isArray(prs) || !prs.every((pr) => validPullRequest(pr, repo))) throw new Error(lookupFailure);
+  if (!Array.isArray(prs) || !prs.every(validPullRequest)) throw new Error(lookupFailure);
   const worktrees = git(repo, "worktree", "list", "--porcelain", "-z").split("\0\0").filter(Boolean).map((block) => {
     const entry = {};
     for (const field of block.split("\0")) {

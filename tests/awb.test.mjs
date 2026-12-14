@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { validLiteralBranchName } from "../skills/workbench-setup/scripts/prune.mjs";
 import { launcherName, runLauncher, windows, writeNodeTool } from "./fixtures/executables.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -141,6 +142,19 @@ test("npm CLI exposes share and handles a missing configuration without installe
   assert.equal(fs.existsSync(path.join(f.home, ".agents")), false);
 });
 
+test("prune validates literal Git branch names", () => {
+  for (const name of ["task", "feature/合并/🚀", "release./-candidate", "task@review", "task]branch", "@", "team/HEAD"]) {
+    assert.equal(validLiteralBranchName(name), true, JSON.stringify(name));
+  }
+  for (const name of [
+    null, 42, "", "HEAD", "-task", "/task", "task/", "task//review", ".task", "task/.review",
+    "task.lock", "task.lock/review", "task.", "task..review", "@{-1}", "task@{upstream}",
+    ...Array.from("\0\t\n\r\x1b\x7f ~^:?*[\\\ud800", (character) => `task${character}branch`),
+  ]) {
+    assert.equal(validLiteralBranchName(name), false, JSON.stringify(name));
+  }
+});
+
 test("prune cleans merged branches and removes worktrees only when process use can be checked", (t) => {
   const f = fixture();
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
@@ -175,8 +189,11 @@ test("prune cleans merged branches and removes worktrees only when process use c
   assert.equal(emptyRows.find((row) => row.branch === "empty-leftover").action, "branch");
   assert.equal(emptyRows.find((row) => row.branch === "merged-task-tree").reason, "no PR");
 
-  const merged = [{ headRefName: "merged-task-tree", headRefOid: mergedTip, state: "MERGED" }];
-  writeNodeTool(fakeBin, "gh", 'console.log(' + JSON.stringify(JSON.stringify(merged)) + ');\n');
+  const prs = [
+    { headRefName: "merged-task-tree", headRefOid: mergedTip, state: "MERGED" },
+    { headRefName: "feature/合并", headRefOid: mergedTip, state: "OPEN" },
+  ];
+  writeNodeTool(fakeBin, "gh", 'console.log(' + JSON.stringify(JSON.stringify(prs)) + ');\n');
   const dry = spawnSync(process.execPath, [cli, "prune", "--repo", repo, "--json"], { encoding: "utf8", env, cwd: repo });
   assert.equal(dry.status, 0, dry.stderr);
   const setup = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], f.env);
@@ -215,7 +232,7 @@ for (const [failure, diagnostic, invalidRows] of [
   ["an array PR record", lookupFailure, () => [[]]],
   ["mixed valid and malformed PR records", lookupFailure, (pr) => [pr, { headRefName: "synthetic-sensitive-stdout" }]],
   ["an empty PR branch", lookupFailure, (pr) => [{ ...pr, headRefName: "" }]],
-  ["an invalid Git branch", lookupFailure, (pr) => [{ ...pr, headRefName: "task..branch" }]],
+  ["mixed valid and invalid Git branches", lookupFailure, (pr) => [pr, { ...pr, headRefName: "task..branch" }]],
   ["a NUL in the PR branch", lookupFailure, (pr) => [{ ...pr, headRefName: "task\0branch" }]],
   ["an unknown PR state", lookupFailure, (pr) => [{ ...pr, state: "UNKNOWN" }]],
   ["a lowercase PR state", lookupFailure, (pr) => [{ ...pr, state: "merged" }]],
