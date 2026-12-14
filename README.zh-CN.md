@@ -11,7 +11,7 @@
 
 Claude Code 和 Codex 这类 AI 编程工具就像工厂。帮你写代码的 AI 工人都在这些工具里运行。Agent Workbench 给工厂加上一套工作规程，告诉跟你对话的 AI 怎么拆任务、怎么派活、干完怎么验收。
 
-用下面这一行命令，就能把规则装进 Claude Code 或 Codex。
+AWB 的托管命令 `setup`、`install`、`status`、`trust`、`update` 和 `uninstall` 要求使用默认 Codex 主目录（`~/.codex`）。如果 `CODEX_HOME` 指向其他目录，请保留当前设置，先别运行这些命令。在使用自定义主目录的 Codex 会话中，`/hooks` 只能查看已在该目录注册的钩子。
 
 ```sh
 npx @onsager/awb setup
@@ -55,7 +55,7 @@ Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话�
 
 你需要 Linux、macOS 或 Windows、Node.js 22.20 或更高版本、Git，以及已安装并登录的 Claude Code 或 Codex CLI。
 
-安装、状态检查和信任命令使用默认的 Codex 主目录（`~/.codex`）。如果 `CODEX_HOME` 指向其他目录，请保留当前设置，在使用该目录的 Codex 会话里通过 `/hooks` 查看已注册的钩子。
+以下步骤要求使用默认 Codex 主目录（`~/.codex`）。如果 `CODEX_HOME` 指向其他目录，请保留当前设置并停止操作。
 
 1. 安装 Agent Workbench 的技能和共享设置。
 
@@ -63,7 +63,9 @@ Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话�
    npx @onsager/awb setup
    ```
 
-   如果想全局安装 npm 包，先运行 `npm install -g @onsager/awb`，再运行 `awb setup`。如果系统中已有其他工具占用了 `awb` 命令，全局安装后请运行 `agent-workbench setup`，并把下文命令中的 `awb` 换成 `agent-workbench`。无论用哪种方式运行 setup，只要看到 PATH 提示，就先按提示配置，再打开新的终端继续。
+   如果想全局安装 npm 包，先运行 `npm install -g @onsager/awb`，再运行 `awb setup`。如果已知有其他工具占用了 `awb`，请运行 `agent-workbench setup`。
+
+   无论是通过 npx 还是全局安装运行 setup，看到 PATH 提示就按提示配置，再打开新终端继续。如果 setup 提示 `awb` 被其他工具占用，之后的所有 AWB 命令都用 `agent-workbench`，包括 `agent-workbench trust` 和 `agent-workbench status --verbose`。
 
    <img src="docs/media/demo.svg" alt="早期版本的终端演示，展示 setup 安装 skill、Worker 子智能体和策略钩子的过程。" width="720">
 
@@ -73,7 +75,7 @@ Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话�
    awb trust
    ```
 
-   运行 `awb trust` 会明确批准 `~/.codex` 下由 AWB 管理的钩子，无需交互确认。如果命令输出 `No AWB Codex hooks are installed`，且你使用的是默认 Codex 主目录，请确认 Codex 已初始化 `~/.codex`，重新运行 setup，再运行 `awb trust`。
+   运行 `awb trust` 会明确批准 `~/.codex` 下由 AWB 管理的钩子，无需交互确认。如果命令输出 `No AWB Codex hooks are installed`，请确认 Codex 已初始化 `~/.codex`，重新运行 setup，再运行 `awb trust`。
 
 3. 检查设置。
 
@@ -81,7 +83,7 @@ Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话�
    awb status --verbose
    ```
 
-   确认输出里有 `ok  Setup: v<version> is current`。使用 Claude Code 时，检查 `ok  Claude hook UserPromptSubmit: applied`，以及其余 `Claude hook` 是否显示为 `applied`。如果 AWB 注册的 Codex 钩子全部受信任，详细输出会显示 `ok  Codex hook trust: N/N trusted`，其中 `N` 是钩子数量。如果 AWB 没有注册任何 Codex 钩子，状态输出会省略信任状态这一行。直接运行 `awb status` 时，`ok` 项只显示总数，其余项会逐项列出。
+   确认输出里有 `ok  Setup: v<version> is current`。使用 Claude Code 时，检查 `ok  Claude hook UserPromptSubmit: applied`，以及其余 `Claude hook` 是否显示为 `applied`。如果 AWB 注册的 Codex 钩子全部受信任，详细输出会显示 `ok  Codex hook trust: N/N trusted`，其中 `N` 是钩子数量。如果配置有效且 AWB 没有注册任何 Codex 钩子，状态输出会省略信任状态这一行。配置有误时仍可能显示 `action needed`。直接运行 `awb status` 时，`ok` 项只显示总数，其余项会逐项列出。
 
 4. 启动新的 Manager 会话，使用 harness 自带的 subagent 工具分配工作。设置和配置说明见[参考文档](docs/reference.md)。
 
@@ -117,14 +119,23 @@ Claude Pro/Max、ChatGPT Plus/Pro 和 DeepSeek API 的 Worker 配置方法见[Wo
 
 ## 撤销
 
-如果启用了可选日志记录器，请先运行 `awb ops thermal uninstall`，再移除 skill。温度日志会保留。
+如果已应用托管配置，且 `CODEX_HOME` 指向 `~/.codex` 以外的目录，请停止操作，保留当前设置、技能和启动器。
+
+如果启用了可选的温度日志记录器，请先运行 `awb ops thermal uninstall`。温度日志会保留。
+
+使用默认 Codex 主目录时，请在启动器和配套技能仍在时撤销托管配置。你自己的修改会保留。
 
 ```sh
-awb uninstall                       # 恢复说明、设置和 hook；保留你自己的修改
-npx skills remove -g --all          # 移除已安装的所有全局 skill
+awb uninstall
 ```
 
-若只想移除这些 skill，请明确列出名称：`npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup`。
+托管卸载成功后，或者如果你只安装了技能，可以移除 AWB 的技能。
+
+```sh
+npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup
+```
+
+如需移除所有全局技能，请运行 `npx skills remove -g --all`。
 
 如果全局安装了 npm 包，可用 `npm uninstall -g @onsager/awb` 移除。
 
