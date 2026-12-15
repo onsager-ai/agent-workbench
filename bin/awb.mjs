@@ -3,7 +3,9 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { homeEnvironment, NATIVE_SKILLS, notInstalled, npmInvocation, shellSplit } from "../skills/workbench-setup/scripts/cli.mjs";
+import { checkNativeHomes, Conflict, inspect, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, present, shellSplit, skillsHomeEnvironment } from "../skills/workbench-setup/scripts/cli.mjs";
+import { launcherReport, printIncompleteStatus, printLauncherReport, readRuntimeRelease, setupRecord,
+  workbenchScript } from "../skills/workbench-setup/scripts/launchers.mjs";
 import { runPrune } from "../skills/workbench-setup/scripts/prune.mjs";
 import { runOps } from "../skills/workbench-setup/scripts/ops.mjs";
 import { runEscalate } from "../skills/workbench-setup/scripts/escalate.mjs";
@@ -12,7 +14,8 @@ import { readUserConfig, selectedPersonalSkill, userConfigDirectory } from "../s
 import { runDecide } from "../skills/workbench-setup/scripts/decide.mjs";
 import { runTriageReport } from "../skills/workbench-setup/scripts/prompt-triage.mjs";
 
-const commands = ["install", "update", "status", "lanes", "trust", "uninstall", "workers", "ops", "rules", "decide", "sync", "mode"];
+const managed = ["install", "update", "status", "lanes", "trust", "uninstall", "workers", "rules", "sync", "mode"];
+const standalone = ["prune", "ops", "escalate", "share", "decide", "triage"];
 const usage = `Usage: awb <command> [options]
 
 Commands:
@@ -33,175 +36,217 @@ Commands:
   sync       Fetch and validate the Ostrom lane roster snapshot
   mode       Set lane identity mode (legacy or shadow)
   triage     Report local Claude prompt triage
-  version    Show the awb version
+  version    Show the effective awb version
   help       Show this help`;
 
-const argv = process.argv.slice(2);
+const packageVersion = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 const realHome = path.resolve(os.homedir());
-let home = realHome;
-let explicitHome = false;
-let skillsCmd;
-const args = [];
-for (let i = 0; i < argv.length; i += 1) {
-  if (!args.length && argv[i] === "prune") {
-    process.exit(runPrune(argv.slice(i + 1)));
-  } else if (!args.length && argv[i] === "escalate") {
-    process.exit(runEscalate(argv.slice(i + 1), { home }));
-  } else if (!args.length && argv[i] === "share") {
-    process.exit(await runShare(argv.slice(i + 1), home));
-  } else if (!args.length && argv[i] === "triage") {
-    process.exit(runTriageReport(argv.slice(i + 1), home));
-  } else if (!args.length && ["ops", "rules"].includes(argv[i])) {
-    args.push(...argv.slice(i));
-    break;
-  } else if (argv[i] === "--home") {
-    if (!argv[i + 1]) {
-      console.error("awb: --home requires a path");
-      process.exit(2);
+const executable = process.argv[1];
+const invocationEnv = { ...process.env, AWB_INVOKED_AS: executable, AWB_PACKAGE_VERSION: packageVersion };
+const publicSkills = ["host-ops", "manage-lane", "orchestrate-harnesses", "prompt-for-decisions", "workbench-setup"];
+const source = "onsager-ai/agent-workbench";
+
+function options(argv) {
+  let home = realHome;
+  let explicitHome = false;
+  let skillsCmd;
+  const args = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const match = /^(--home|--skills-cmd)(?:=(.*))?$/.exec(argv[i]);
+    if (!args.length && ["ops", "rules", "prune", "escalate", "share", "triage"].includes(argv[i])) {
+      args.push(...argv.slice(i));
+      break;
     }
-    home = path.resolve(argv[++i]);
-    explicitHome = true;
-  } else if (argv[i] === "--skills-cmd") {
-    if (!argv[i + 1]) {
-      console.error("awb: --skills-cmd requires a command");
-      process.exit(2);
+    if (!match) args.push(argv[i]);
+    else {
+      const value = match[2] ?? argv[++i];
+      if (!value) throw new Conflict(`${match[1]} requires ${match[1] === "--home" ? "a path" : "a command"}`);
+      if (match[1] === "--home") {
+        home = path.resolve(value);
+        explicitHome = true;
+      } else skillsCmd = value;
     }
-    skillsCmd = argv[++i];
-  } else {
-    args.push(argv[i]);
   }
+  return { home, explicitHome, skillsCmd, args };
 }
 
-const command = args[0] ?? "help";
-if (command === "setup" && (args.includes("--help") || args.includes("-h"))) {
-  console.log(`Usage: awb setup [options]
+function run(executable, parameters, env) {
+  const result = spawnSync(executable, parameters, { env, stdio: "inherit" });
+  if (result.error) throw result.error;
+  return result.status ?? 1;
+}
 
-Install Agent Workbench skills and apply global setup.
+function nativeLock(file, root) {
+  inspect(file, root);
+  if (!present(file)) return {};
+  try {
+    const { version, skills } = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (version === 3 && skills && typeof skills === "object" && !Array.isArray(skills)) return skills;
+  } catch {}
+  throw new Conflict(`invalid native Skills lock: ${file}; restore it before retrying setup`);
+}
+
+function bootstrap(home, explicitHome, skillsCmd, runWorkbench) {
+  const args = skillsCmd ? shellSplit(skillsCmd) : ["npx", "--yes", NATIVE_SKILLS];
+  if (!args.length) throw new Conflict("--skills-cmd must name a command");
+  const [skills, ...prefix] = args;
+  if (home === realHome) checkNativeHomes(home);
+  const env = skillsHomeEnvironment(home);
+  const lockRoot = path.resolve(env.XDG_STATE_HOME || home);
+  const lockPath = path.join(lockRoot, env.XDG_STATE_HOME ? "skills/.skill-lock.json" : ".agents/.skill-lock.json");
+  const personal = selectedPersonalSkill(home, readUserConfig(userConfigDirectory(explicitHome ? home : undefined), home));
+  const lock = nativeLock(lockPath, lockRoot);
+  const missing = publicSkills.filter((name) => {
+    const folder = path.join(home, ".agents", "skills", name);
+    inspect(folder, home, { directory: true });
+    const entry = lock[name];
+    if (Object.hasOwn(lock, name) && (entry?.source !== source || entry?.sourceType !== "github")) {
+      throw new Conflict(`native Skills lock has foreign ownership for ${name}; resolve it before retrying setup`);
+    }
+    if (name === "workbench-setup" && present(folder)) {
+      throw new Conflict(`partial setup runtime at ${folder}; restore the missing files before retrying setup`);
+    }
+    // Leave existing skill copies in place. The native updater owns refreshes.
+    return !present(folder);
+  });
+  const runSkills = (parameters) => run(...npmInvocation(skills, [...prefix, ...parameters]), env);
+  const result = runSkills(["add", source, "-g", "-a", "codex", "-a", "claude-code", "--skill",
+    ...(missing.length === publicSkills.length ? ["*"] : missing), "-y"]);
+  if (result !== 0) return result;
+  if (personal && Object.hasOwn(lock, personal) && present(path.join(home, ".agents", "skills", personal))) {
+    const updated = runSkills(["update", personal, "-g", "-y"]);
+    if (updated !== 0) return updated;
+  }
+  inspect(workbenchScript(home), home);
+  return runWorkbench(["install", "--from-setup"]);
+}
+
+function status(home, script, parameters, { json, verbose }) {
+  let state = null;
+  let release = null;
+  let diagnostic;
+  try {
+    state = setupRecord(home);
+    if (script) release = readRuntimeRelease(script, home);
+  } catch (error) { diagnostic = error.message; }
+  const runtime = launcherReport(home, state, { script, release, executable, packageVersion });
+  const legacy = script && !present(path.join(path.dirname(script), "launchers.mjs"));
+  if (script && !diagnostic) {
+    // Legacy human status probes npm on PATH. Use that runtime's offline JSON report.
+    const result = spawnSync(process.execPath, legacy ? [...parameters.filter((arg) => arg !== "--verbose" && arg !== "--json"), "--json"] : parameters,
+      { env: invocationEnv, encoding: "utf8", maxBuffer: LIMIT, stdio: ["inherit", "pipe", "pipe"] });
+    if (result.stderr) fs.writeSync(2, result.stderr);
+    if (result.stdout && !legacy) {
+      fs.writeSync(1, result.stdout);
+      return result.status ?? 1;
+    }
+    if (legacy && result.stdout) {
+      try {
+        const report = JSON.parse(result.stdout);
+        const setupState = !state ? "missing" : result.status !== 0 ? "partial" : state.release !== release ? "stale" : "current";
+        if (json) console.log(JSON.stringify({ ...report, setup_state: setupState, runtime }, null, 2));
+        else {
+          console.log(`AWB version: ${release ?? "unknown"}`);
+          printLauncherReport(runtime, verbose);
+          console.log(`Setup: ${setupState} (last applied: ${report.installed_release ?? "unknown"}). Use status --json for hook registrations and trust.`);
+        }
+        return result.status ?? 1;
+      } catch {}
+    }
+    diagnostic = result.error?.message ?? "the canonical runtime could not report status; inspect its files and rerun setup";
+  }
+  const partial = Boolean(diagnostic || state || script || present(workbenchScript(home)) ||
+    present(path.dirname(path.dirname(workbenchScript(home)))));
+  const setupError = diagnostic ?? (partial ? "restore the missing canonical runtime files before running setup" : notInstalled(home));
+  printIncompleteStatus({
+    setup_state: partial ? "partial" : "missing", setup_error: setupError,
+    installed_version: state?.version ?? null, available_version: null,
+    installed_release: state?.release ?? null, available_release: release,
+    runtime,
+  }, { json, verbose });
+  console.error(`awb: ${setupError}`);
+  return 1;
+}
+
+async function main({ home, explicitHome, skillsCmd, args }) {
+  const command = args[0] ?? "help";
+  const help = command === "help" || args.includes("--help") || args.includes("-h");
+  const topic = command === "help" ? args[1] : command;
+  if (help && topic === "setup") {
+    console.log(`Usage: awb setup [options]
+
+Install or refresh Agent Workbench skills and apply global setup.
 
 Options:
   --home <path>          Use a selected home directory
   --skills-cmd <command> Use a skills CLI command instead of npx`);
-  process.exit(0);
-}
-if (command === "version" && (args.includes("--help") || args.includes("-h"))) {
-  console.log(`Usage: awb version
+    return 0;
+  }
+  if (help && topic === "version") {
+    console.log("Usage: awb version\n\nPrint the effective awb version.");
+    return 0;
+  }
 
-Print the awb version.`);
-  process.exit(0);
-}
-if (command === "version" || command === "--version") {
-  console.log(JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version);
-  process.exit(0);
-}
-if (command === "decide") {
-  if (args.includes("--help") || args.includes("-h")) {
-    console.log("Usage: awb decide\n\nRead one JSON item or an array from stdin and print advisory choices as JSON.");
-    process.exit(0);
+  const script = workbenchScript(home);
+  const installed = present(script);
+  const parameters = (forwarded) => [script, ...(explicitHome ? ["--home", home] : []),
+    ...(skillsCmd ? ["--skills-cmd", skillsCmd] : []), ...forwarded];
+  const runWorkbench = (forwarded) => {
+    inspect(script, home);
+    return run(process.execPath, parameters(forwarded), invocationEnv);
+  };
+  if (command === "status" && !help) {
+    return status(home, installed ? script : null, parameters(args), { json: args.includes("--json"), verbose: args.includes("--verbose") });
   }
-  process.exit(await runDecide(explicitHome ? home : undefined));
-}
+  if (installed) {
+    if (command === "setup") {
+      // Existing runtimes already know how to refresh their lock and apply fresh code.
+      if (present(path.join(path.dirname(script), "launchers.mjs"))) return runWorkbench(["setup"]);
+      return runWorkbench(setupRecord(home) ? ["update"] : ["install", "--from-setup"]);
+    }
+    if ([...managed, ...standalone, "version", "--version"].includes(command) ||
+        (help && [...managed, ...standalone].includes(topic))) return runWorkbench(args.length ? args : ["help"]);
+  } else if (command === "setup") {
+    if (setupRecord(home)) throw new Conflict("applied setup is present but the canonical runtime is missing; restore the matching skills before retrying setup");
+    return bootstrap(home, explicitHome, skillsCmd, runWorkbench);
+  } else if (command === "version" || command === "--version") {
+    if (present(path.dirname(path.dirname(script))) || present(path.join(home, ".local", "state", "agent-workbench", "state.json"))) {
+      throw new Conflict("the canonical runtime is missing; run awb status to diagnose the partial setup");
+    }
+    console.log(packageVersion);
+    return 0;
+  }
 
-const script = path.join(home, ".agents", "skills", "workbench-setup", "scripts", "workbench.mjs");
-const run = (executable, parameters, options = {}) => {
-  const result = spawnSync(executable, parameters, { ...options, stdio: "inherit" });
-  if (result.error) {
-    console.error(`awb: ${result.error.message}`);
-    return 1;
+  // Standalone commands remain usable with only the npm package installed.
+  if (topic === "prune") return runPrune(help && command === "help" ? ["--help"] : args.slice(1));
+  if (topic === "escalate") return runEscalate(help && command === "help" ? ["--help"] : args.slice(1), { home });
+  if (topic === "share") return runShare(help && command === "help" ? ["--help"] : args.slice(1), home);
+  if (topic === "triage") return runTriageReport(help && command === "help" ? ["--help"] : args.slice(1), home);
+  if (topic === "ops") return runOps(help && command === "help" ? ["--help"] : args.slice(1), home);
+  if (command === "decide") {
+    if (help) {
+      console.log("Usage: awb decide\n\nRead one JSON item or an array from stdin and print advisory choices as JSON.");
+      return 0;
+    }
+    return runDecide(explicitHome ? home : undefined);
   }
-  return result.status ?? 1;
-};
-const runWorkbench = (parameters) => run(process.execPath, [script, ...(explicitHome ? ["--home", home] : []), ...parameters]);
-
-const topic = command === "help" ? args[1] : undefined;
-if (command === "ops" || topic === "ops") {
-  const opsArgs = topic === "ops" ? ["--help"] : args.slice(1);
-  if (!pathExists(script) || opsArgs[0] === "thermal") process.exit(runOps(opsArgs, home));
-  if ([undefined, "help", "--help", "-h"].includes(opsArgs[0])) {
-    process.exit(runWorkbench(["help", "ops"]));
+  if (command === "help" || command === "--help" || command === "-h" || (command === "status" && help)) {
+    console.log(usage);
+    return 0;
   }
-}
-
-if (command === "help" || command === "--help" || command === "-h") {
-  if (topic === "prune") process.exit(runPrune(["--help"]));
-  if (topic === "escalate") process.exit(runEscalate(["--help"]));
-  if (topic === "share") process.exit(await runShare(["--help"], home));
-  if (topic === "triage") process.exit(runTriageReport(["--help"], home));
-  if ([...commands, "setup", "version"].includes(topic) && pathExists(script)) {
-    process.exit(runWorkbench([topic, "--help"]));
-  }
-  console.log(usage);
-  process.exit(0);
-}
-
-if (command === "setup") {
-  let skillArgs;
-  try {
-    skillArgs = skillsCmd ? shellSplit(skillsCmd) : ["npx", "--yes", NATIVE_SKILLS];
-  } catch (error) {
-    console.error(`awb: ${error.message}`);
-    process.exit(2);
-  }
-  if (!skillArgs.length) {
-    console.error("awb: --skills-cmd must name a command");
-    process.exit(2);
-  }
-  let personal;
-  try {
-    personal = selectedPersonalSkill(home, readUserConfig(userConfigDirectory(explicitHome ? home : undefined), home));
-  } catch (error) {
-    console.error(`awb: ${error.message}`);
-    process.exit(1);
-  }
-  const [skills, ...prefix] = skillArgs;
-  const env = homeEnvironment(home);
-  if (home !== realHome) delete env.XDG_STATE_HOME;
-  const runSkills = (parameters) => run(...npmInvocation(skills, [...prefix, ...parameters]), { env });
-  const result = runSkills([
-    "add", "onsager-ai/agent-workbench", "-g", "-a", "codex",
-    "-a", "claude-code", "--skill", "*", "-y",
-  ]);
-  if (result !== 0) process.exit(result);
-  const lock = env.XDG_STATE_HOME
-    ? path.join(env.XDG_STATE_HOME, "skills", ".skill-lock.json")
-    : path.join(home, ".agents", ".skill-lock.json");
-  if (personal && pathExists(path.join(home, ".agents", "skills", personal)) && hasLockedPersonalSkill(lock, personal)) {
-    const updateResult = runSkills(["update", personal, "-g", "-y"]);
-    if (updateResult !== 0) process.exit(updateResult);
-  }
-  process.exit(runWorkbench(["install", "--from-setup"]));
-}
-
-if (!commands.includes(command)) {
+  if (managed.includes(command)) throw new Conflict(notInstalled(home));
   console.error(`awb: unknown command '${command}'\n\n${usage}`);
+  return 2;
+}
+
+let parsed;
+try { parsed = options(process.argv.slice(2)); }
+catch (error) {
+  console.error(`awb: ${error.message}`);
   process.exit(2);
 }
-if (!pathExists(script)) {
-  console.error(`awb: ${notInstalled(home)}`);
-  process.exit(1);
-}
-process.exit(runWorkbench(args));
-
-function hasLockedPersonalSkill(lock, personal) {
-  try {
-    const native = JSON.parse(fs.readFileSync(lock, "utf8"));
-    const skills = native?.skills;
-    if (native?.version !== 3 || !skills || typeof skills !== "object" || Array.isArray(skills)) {
-      throw new Error("unsupported native skills lock");
-    }
-    if (!Object.hasOwn(skills, personal)) return false;
-    const entry = skills[personal];
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error("invalid personal skill entry");
-    return true;
-  } catch {
-    console.error("awb: skipping personal skill refresh because the native skills lock is unreadable or invalid");
-    return false;
-  }
-}
-
-function pathExists(file) {
-  try {
-    return fs.existsSync(file);
-  } catch {
-    return false;
-  }
+try { process.exitCode = await main(parsed); }
+catch (error) {
+  console.error(`awb: ${error.message}`);
+  process.exitCode = 1;
 }

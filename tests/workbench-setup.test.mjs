@@ -1486,10 +1486,12 @@ describe("workbench setup", () => {
     assert.equal(fresh.available_version, "1");
     assert.equal(fresh.installed_release, release);
     assert.equal(fresh.available_release, release);
+    assert.equal(fresh.setup_state, "current");
 
     const olderRelease = "0.0.1";
     f.write(statePath, JSON.stringify({ ...legacyState, release: olderRelease }));
     assert.equal(status().installed_release, olderRelease);
+    assert.equal(status().setup_state, "stale");
     f.write(statePath, JSON.stringify(legacyState));
     assert.equal(status().installed_release, null);
     assert.equal(status().available_release, release);
@@ -1507,25 +1509,23 @@ describe("workbench setup", () => {
     }
   });
 
-  test("standalone status omits roster diagnostics and checks the cached release", () => {
+  test("standalone status omits roster diagnostics and reads launcher metadata without running npm", () => {
     const f = new Fixture();
     f.installOrchestration();
     f.run("install");
     const release = f.run("version").stdout.trim();
-    const [major, minor, patch] = release.split(/[+-]/, 1)[0].split(".").map(Number);
-    const newerRelease = `${major}.${minor}.${patch + 1}`;
     const bin = path.join(f.temporary, "mock-bin");
     fs.mkdirSync(bin);
     const marker = path.join(f.temporary, "npm-called");
     const npmPath = `${bin}${path.delimiter}${process.env.PATH}`;
-    writeNodeTool(bin, "npm", `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(marker)}, JSON.stringify(process.argv.slice(2)));\nprocess.stdout.write(JSON.stringify(${JSON.stringify(newerRelease)}));\n`);
+    writeNodeTool(bin, "npm", `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(marker)}, "called");\n`);
     const runStatus = (args = []) => spawnSync(process.execPath, [f.script, "--home", f.home, "status", ...args], {
       encoding: "utf8", env: { ...process.env, PATH: npmPath, XDG_CONFIG_HOME: "", AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: "" },
     });
 
     const human = runStatus();
     assert.equal(human.status, 0, human.stderr);
-    assert.match(human.stdout, new RegExp(`AWB update available: v${newerRelease.replaceAll(".", "\\.")}; run awb update`));
+    assert.match(human.stdout, /^AWB executable: /m);
     assert.doesNotMatch(human.stdout, /Lane roster|Roster root|Roster shadow observation|run awb sync/);
     assert.doesNotMatch(human.stdout, /^ok  Setup:/m);
     const verbose = runStatus(["--verbose"]);
@@ -1533,19 +1533,18 @@ describe("workbench setup", () => {
     assert.doesNotMatch(verbose.stdout, /Lane roster|Roster root|Roster shadow observation|run awb sync/);
     assert.ok(verbose.stdout.split(/\r?\n/).includes(`ok  Setup: v${release} is current`));
     assert.match(verbose.stdout, /^ok  Claude hook UserPromptSubmit: applied$/m);
-    assert.deepEqual(f.json(marker), ["view", "@onsager/awb", "version", "--json", "--offline"]);
-    fs.unlinkSync(marker);
+    assert.ok(!fs.existsSync(marker), "human status does not invoke npm");
 
     const machine = runStatus(["--json"]);
     assert.equal(machine.status, 0, machine.stderr);
     const report = JSON.parse(machine.stdout);
     assert.deepEqual(Object.keys(report).sort(), [
       "agents", "available_release", "available_template_hash", "available_version", "claude", "codex",
-      "codex_hooks", "codex_trust", "hooks", "installed_release", "installed_template_hash", "installed_version",
+      "codex_hook_identity", "codex_hooks", "codex_trust", "hook_runtime", "hooks", "installed_release", "installed_template_hash", "installed_version",
       "identity_mode", "identity_mode_state", "launcher", "native_settings", "personal", "personal_package",
       "policy_rule_dependency_warnings", "policy_rules_commit", "policy_rules_drift", "private_bytes", "resolved_workers",
       "roster", "roster_enrolment_warning", "roster_last_attempt_at", "roster_last_failure", "roster_last_success_at",
-      "roster_root", "roster_shadow", "roster_stale", "roster_sync_status_state", "shared",
+      "roster_root", "roster_shadow", "roster_stale", "roster_sync_status_state", "runtime", "setup_state", "shared",
       ...(windows ? ["codex_instructions"] : []),
     ].sort());
     assert.deepEqual(report.roster, { state: "missing" });
@@ -1553,12 +1552,6 @@ describe("workbench setup", () => {
     assert.equal(report.roster_shadow.log_byte_coverage.state, "missing");
     assert.ok(!fs.existsSync(marker), "JSON status does not make a network lookup");
 
-    writeNodeTool(bin, "npm", "process.exit(1);\n");
-    const offline = runStatus();
-    assert.equal(offline.status, 0, offline.stderr);
-    assert.match(offline.stdout, new RegExp(`AWB version: ${release.replaceAll(".", "\\.")}`));
-
-    writeNodeTool(bin, "npm", `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(marker)}, "called");\nprocess.stdout.write(JSON.stringify(${JSON.stringify(newerRelease)}));\n`);
     const internalSetup = spawnSync(process.execPath, [f.script, "--home", f.home, "install", "--from-setup"], {
       encoding: "utf8", env: { ...process.env, PATH: npmPath, XDG_CONFIG_HOME: "" },
     });

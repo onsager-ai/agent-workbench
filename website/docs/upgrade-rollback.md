@@ -8,19 +8,17 @@ Update AWB's skills and managed setup, or remove the installation while keeping 
 ## Update the launcher and skills {#upgrade}
 
 :::note[Before updating or rolling back]
-AWB v0.3.4 requires the default Codex home (`~/.codex`) for the `setup`, `install`, `update`, `status`, `trust`, and `uninstall` commands on this page. If `CODEX_HOME` points elsewhere, keep your current setting and stop before updating or rolling back managed setup. In a Codex session using the custom home, you can use `/hooks` to review only hooks already registered there.
+Managed setup requires the default Codex home (`~/.codex`) for the `setup`, `install`, `update`, `status`, `trust`, and `uninstall` commands on this page. If `CODEX_HOME` points elsewhere, keep your current setting and stop before updating or rolling back managed setup. In a Codex session using the custom home, you can use `/hooks` to review only hooks already registered there.
 :::
 
-If you installed the launcher globally with npm, update the package first. Then use `awb update` to refresh AWB's installed skills through the native Skills CLI and reapply setup.
+Use the same setup command for a fresh install or an upgrade. The explicit npm package spec lets you start even when a stale `awb` or `agent-workbench` appears first on PATH.
 
 ```sh
-npm install -g @onsager/awb@0.3.4
-awb update
-awb --version
-awb status
+npx --yes @onsager/awb@latest setup
+npx --yes @onsager/awb@latest status --verbose
 ```
 
-With an npx setup, you can run `npx @onsager/awb@0.3.4 setup` again to fetch AWB's public skills and apply setup. The npm pin selects the launcher version. Setup fetches the public skills from the repository's default ref, while `awb update` uses the installed Skills lock's sources and refs.
+For a working installation, `awb update` uses the same native Skills lock and reapplies the refreshed setup. Both launcher names use the home runtime once it exists. A global npm upgrade refreshes only the package entry point. If you keep a global npm package, update it with `npm install -g @onsager/awb@latest` in the intended prefix. `npm prefix -g` shows the current prefix. Use `command -v awb agent-workbench` on POSIX or `Get-Command awb, agent-workbench -All` in PowerShell to find any older entry points in other prefixes. Put the managed bin directory first if you still need an older npm package elsewhere. If npm reports a file conflict in the same directory as a managed launcher, use the one-shot setup command or choose another npm prefix.
 
 If you already refreshed the skills yourself or changed a local Worker override, run `awb install` to apply the files on disk. If any Codex hooks need approval after setup or update, approve them separately. For the default Codex home, run `awb trust` yourself or review and approve the hooks in `/hooks`. Then open a new session. [Check hook trust status](./troubleshooting.md#codex-trust).
 
@@ -48,7 +46,7 @@ Team maintainers rename `workers.yml` to `config.yml` and `workers.d/` to `confi
 
 Use the following AWB commands only with the default Codex home.
 
-For a bad Worker configuration change, restore the previous Worker settings in your user `config.yml` and run `awb install`. For a failed skill update, read the error and run `awb status --json` before retrying. Use [the reported status and paths](./troubleshooting.md#status) to find a missing file, invalid setting, or conflict.
+For a bad Worker configuration change, restore the previous Worker settings in your user `config.yml` and run `awb install`. For a failed skill update, run `npx --yes @onsager/awb@latest status --json` before retrying. Restore the matching canonical skill files or native Skills lock from a known copy if the runtime or its ownership is incomplete. For an edited launcher, keep a copy and move the edit aside after reviewing it. Then reapply the available assets with `node ~/.agents/skills/workbench-setup/scripts/workbench.mjs install` on POSIX or `node "$HOME/.agents/skills/workbench-setup/scripts/workbench.mjs" install` in PowerShell. Run the setup command again once the applied setup and native lock are sound. [Read the reported status and paths](./troubleshooting.md#status).
 
 `awb uninstall` rolls back AWB-managed setup and retains private edits and backups. Backups are historical snapshots. Recover individual settings from them after reviewing their contents.
 

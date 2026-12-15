@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -28,13 +29,24 @@ fs.mkdirSync(skills, { recursive: true });
 fs.writeFileSync(path.join(skills, 'skills-home'), process.env.HOME);
 const args = process.argv.slice(2);
 fs.appendFileSync(path.join(skills, 'skills-calls'), JSON.stringify(args) + '\\n');
-if (args[0] === 'update') {
+if (args[0] === 'update' && args.includes('example-workbench')) {
   if (process.env.XDG_STATE_HOME) process.exit(2);
   fs.writeFileSync(path.join(skills, 'example-workbench', 'workers.yml'), 'defaults: {timeout_s: 800}\\n');
-} else {
+}
+if (args[0] === 'add' || args.includes('workbench-setup')) {
   fs.cpSync(process.env.AWB_TEST_SOURCE, path.join(skills, 'workbench-setup'), { recursive: true });
+  const entry = path.join(skills, 'workbench-setup', 'scripts', 'workbench.mjs');
+  if (process.env.AWB_TEST_RUNTIME_RELEASE) {
+    fs.writeFileSync(entry, fs.readFileSync(entry, 'utf8').replace(/export const RELEASE = "[^"]+"/, 'export const RELEASE = "' + process.env.AWB_TEST_RUNTIME_RELEASE + '"'));
+  }
   if (process.env.AWB_TEST_ORCHESTRATION === '1') {
     fs.cpSync(process.env.AWB_TEST_ORCHESTRATION_SOURCE, path.join(skills, 'orchestrate-harnesses'), { recursive: true });
+  }
+  if (args[0] === 'add') {
+    const file = path.join(skills, '..', '.skill-lock.json');
+    const native = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { version: 3, skills: {} };
+    native.skills['workbench-setup'] = { source: 'onsager-ai/agent-workbench', sourceType: 'github' };
+    fs.writeFileSync(file, JSON.stringify(native));
   }
 }
 `, { mode: 0o755 });
@@ -134,10 +146,19 @@ process.exitCode = result.status ?? 1;
   return { withGh: { ...isolated, PATH: stubBin }, withoutGh: { ...isolated, PATH: emptyBin } };
 }
 
-function installNpmBins(bin, { recentShim = false } = {}) {
+function installNpmBins(bin, { recentShim = false, version, runnable = false } = {}) {
   const packageBin = path.join(path.dirname(bin), "lib", "node_modules", "@onsager", "awb", "bin");
   fs.mkdirSync(packageBin, { recursive: true });
-  fs.copyFileSync(path.join(root, "package.json"), path.join(packageBin, "..", "package.json"));
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+  if (version) manifest.version = version;
+  fs.writeFileSync(path.join(packageBin, "..", "package.json"), JSON.stringify(manifest));
+  if (runnable) {
+    for (const file of manifest.files) {
+      const destination = path.join(packageBin, "..", file);
+      fs.mkdirSync(path.dirname(destination), { recursive: true });
+      fs.cpSync(path.join(root, file), destination, { recursive: true });
+    }
+  }
   const script = path.join(packageBin, "awb.mjs");
   fs.copyFileSync(cli, script);
   fs.chmodSync(script, 0o755);
@@ -549,9 +570,9 @@ test("setup skips personal refresh when the skill is absent, then applies and re
   assert.equal(fs.existsSync(path.join(f.home, ".agents", "skills", "orchestrate-harnesses")), false);
   assert.equal(fs.readFileSync(path.join(f.home, ".agents", "skills", "skills-home"), "utf8"), f.home);
   for (const command of ["awb", "agent-workbench"]) fs.accessSync(localBin(f.home, command), fs.constants.X_OK);
-  const localSetup = runLauncher(localBin(f.home, "awb"), ["setup"], { encoding: "utf8", env: f.env });
+  const localSetup = runLauncher(localBin(f.home, "awb"), ["setup", "--skills-cmd", f.skillsCmd], { encoding: "utf8", env: f.env });
   assert.equal(localSetup.status, 0, localSetup.stderr);
-  assert.match(localSetup.stdout, /Run awb update or npx @onsager\/awb setup/);
+  assert.match(localSetup.stdout, /no-op: already installed/);
   const uninstall = run(f.home, ["uninstall"], f.env);
   assert.equal(uninstall.status, 0, uninstall.stderr);
   assert.ok(uninstall.stdout.includes(`uninstalled from ${f.home}`));
@@ -599,6 +620,167 @@ test("setup recognizes both npm bins on PATH and leaves npm-owned links intact",
     assert.match(uninstall.stdout, /npm uninstall -g @onsager\/awb/);
     for (const command of ["awb", "agent-workbench"]) assert.ok(fs.lstatSync(path.join(bin, launcherName(command))).isSymbolicLink() === !windows);
   }
+});
+
+test("both launcher names converge across installation order, PATH order and npm prefixes", (t) => {
+  const release = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
+  const names = ["awb", "agent-workbench"];
+  for (const npmFirst of [false, true]) {
+    const f = fixture({ orchestration: true });
+    t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+    const homeBin = path.dirname(localBin(f.home, "awb"));
+    const npmBin = path.join(f.dir, "npm-prefix", "bin");
+    const otherBin = path.join(f.dir, "other-prefix", "bin");
+    const env = { ...f.env, HOME: f.home, USERPROFILE: f.home, XDG_STATE_HOME: "", XDG_CONFIG_HOME: "",
+      CODEX_HOME: "", CLAUDE_CONFIG_DIR: "" };
+    const withPath = (...bins) => ({ ...env, PATH: [...bins, path.dirname(process.execPath), process.env.PATH].join(path.delimiter) });
+    const invoke = (bin, name, args, environment = withPath(bin)) =>
+      runLauncher(path.join(bin, launcherName(name)), args, { env: environment, encoding: "utf8" });
+    const success = (result) => {
+      assert.equal(result.status, 0, result.stderr + result.stdout);
+      return result.stdout;
+    };
+    const setupArgs = ["setup", "--skills-cmd", f.skillsCmd];
+    if (npmFirst) {
+      installNpmBins(npmBin, { version: release, runnable: true });
+      for (const name of names) {
+        assert.equal(success(invoke(npmBin, name, ["--version"])).trim(), release);
+      }
+    }
+
+    fs.mkdirSync(path.join(f.home, ".codex"));
+    fs.mkdirSync(path.join(f.home, ".claude"));
+    const initialEnv = { ...withPath(homeBin, npmBin), AWB_TEST_RUNTIME_RELEASE: "0.3.1" };
+    success(npmFirst ? invoke(npmBin, "awb", setupArgs, initialEnv) : run(f.home, setupArgs, initialEnv));
+    if (!npmFirst) installNpmBins(npmBin, { version: release, runnable: true });
+    installNpmBins(otherBin, { version: "0.3.0", runnable: true });
+
+    const stateFile = path.join(f.home, ".local/state/agent-workbench/state.json");
+    const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    for (const name of names) {
+      const file = localBin(f.home, name);
+      // Recreate the pre-diagnostics shell wrapper with its original ownership hash.
+      const old = fs.readFileSync(file, "utf8").replace(/^.*AWB_(?:INVOKED_AS|PACKAGE_VERSION)=.*\r?\n/gm, "");
+      fs.writeFileSync(file, old);
+      state[name === "awb" ? "awb_launcher_hash" : "launcher_hash"] = createHash("sha256").update(old).digest("hex");
+    }
+    fs.writeFileSync(stateFile, JSON.stringify(state));
+    let report = JSON.parse(success(invoke(npmBin, "agent-workbench", ["status", "--json"], withPath(homeBin, npmBin, otherBin))));
+    assert.equal(report.runtime.package_version, release);
+    assert.equal(report.runtime.version, "0.3.1");
+    assert.equal(report.runtime.launchers.awb.managed_state, "stale");
+    assert.equal(report.runtime.launchers.awb.path_candidates[1].shadowed, true);
+    assert.equal(report.installed_release, "0.3.1");
+    assert.ok(report.codex_hook_identity.length > 0);
+    assert.ok(Object.values(report.codex_trust).every((entry) => entry === "untrusted"));
+    assert.equal(report.hook_runtime.state, "current");
+
+    success(invoke(homeBin, "agent-workbench", ["trust"]));
+    const config = path.join(f.home, ".codex/config.toml");
+    const trusted = fs.readFileSync(config);
+    const pathOrder = npmFirst ? [npmBin, homeBin, otherBin] : [homeBin, otherBin, npmBin];
+    success(invoke(pathOrder[0], "agent-workbench", setupArgs, withPath(...pathOrder)));
+    assert.deepEqual(fs.readFileSync(config), trusted);
+    for (const order of [[homeBin, otherBin, npmBin], [otherBin, npmBin, homeBin]]) {
+      for (const name of names) {
+        assert.equal(success(invoke(order[0], name, ["--version"], withPath(...order))).trim(), release);
+        report = JSON.parse(success(invoke(order[0], name, ["status", "--json"], withPath(...order))));
+        assert.equal(report.runtime.version, release);
+        assert.equal(report.installed_release, release);
+        assert.equal(report.setup_state, "current");
+        assert.equal(report.runtime.launchers[name].path_candidates[0].path, path.join(order[0], launcherName(name)));
+        assert.ok(Object.values(report.codex_trust).every((entry) => entry === "trusted"));
+      }
+    }
+    const current = fs.readFileSync(stateFile);
+    assert.match(success(invoke(npmBin, "awb", ["update", "--skills-cmd", f.skillsCmd])), /no-op: already installed/);
+    assert.deepEqual(fs.readFileSync(stateFile), current);
+    assert.deepEqual(skillsCalls(f.home).map(([operation]) => operation), ["add", "update", "update"]);
+  }
+});
+
+test("upgrade preserves an edited launcher and recovers a missing owned launcher", (t) => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+  const setup = ["setup", "--skills-cmd", f.skillsCmd];
+  assert.equal(run(f.home, setup, f.env).status, 0);
+  const launcher = localBin(f.home, "agent-workbench");
+  const edited = "user-edited launcher\n";
+  fs.writeFileSync(launcher, edited);
+  const blocked = run(f.home, setup, f.env);
+  assert.equal(blocked.status, 1);
+  assert.match(blocked.stderr, /foreign or edited agent-workbench command/);
+  assert.equal(fs.readFileSync(launcher, "utf8"), edited);
+  assert.deepEqual(skillsCalls(f.home).map(([operation]) => operation), ["add"]);
+  assert.equal(JSON.parse(run(f.home, ["status", "--json"], f.env).stdout).setup_state, "partial");
+
+  fs.renameSync(launcher, launcher + ".saved");
+  assert.equal(run(f.home, ["install"], f.env).status, 0);
+  assert.equal(fs.readFileSync(launcher + ".saved", "utf8"), edited);
+  assert.equal(JSON.parse(run(f.home, ["status", "--json"], f.env).stdout).setup_state, "current");
+
+  const runtime = path.join(f.home, ".agents/skills/workbench-setup/scripts/workbench.mjs");
+  fs.renameSync(runtime, runtime + ".saved");
+  const status = run(f.home, ["status", "--json"], f.env);
+  assert.equal(status.status, 1);
+  assert.equal(JSON.parse(status.stdout).setup_state, "partial");
+  assert.match(run(f.home, setup, f.env).stderr, /canonical runtime is missing/);
+  assert.deepEqual(skillsCalls(f.home).map(([operation]) => operation), ["add"]);
+});
+
+test("the npm entry reports a legacy runtime and delegates bundled commands to it", (t) => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+  const script = path.join(f.home, ".agents/skills/workbench-setup/scripts/workbench.mjs");
+  fs.mkdirSync(path.dirname(script), { recursive: true });
+  fs.writeFileSync(script, `
+export const RELEASE = "0.3.1";
+const args = process.argv.slice(2);
+if (args.includes("--version")) console.log(RELEASE);
+else if (args.includes("triage")) console.log("from installed triage");
+else if (args.includes("status") && args.includes("--json")) {
+  console.log(JSON.stringify({ installed_release: RELEASE, available_release: RELEASE, codex_trust: {} }));
+} else process.exitCode = 41;
+`);
+  const state = path.join(f.home, ".local/state/agent-workbench/state.json");
+  fs.mkdirSync(path.dirname(state), { recursive: true });
+  fs.writeFileSync(state, JSON.stringify({ release: "0.3.1" }));
+  const version = run(f.home, ["--version"], f.env);
+  assert.equal(version.status, 0, version.stderr);
+  assert.equal(version.stdout.trim(), "0.3.1");
+  const triage = run(f.home, ["triage", "report"], f.env);
+  assert.equal(triage.status, 0, triage.stderr);
+  assert.equal(triage.stdout.trim(), "from installed triage");
+  const legacyStatus = run(f.home, ["status", "--json"], f.env);
+  assert.equal(legacyStatus.status, 0, legacyStatus.stderr);
+  const report = JSON.parse(legacyStatus.stdout);
+  assert.equal(report.installed_release, "0.3.1");
+  assert.equal(report.runtime.version, "0.3.1");
+  assert.equal(report.runtime.path, script);
+  assert.notEqual(report.runtime.package_version, report.runtime.version);
+});
+
+test("upgrade rejects foreign setup ownership and an older refreshed runtime", (t) => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+  const setup = ["setup", "--skills-cmd", f.skillsCmd];
+  assert.equal(run(f.home, setup, f.env).status, 0);
+  const lock = path.join(f.home, ".agents/.skill-lock.json");
+  const lockBytes = fs.readFileSync(lock);
+  const foreign = JSON.parse(lockBytes);
+  foreign.skills["workbench-setup"].source = "other/project";
+  fs.writeFileSync(lock, JSON.stringify(foreign));
+  assert.match(run(f.home, setup, f.env).stderr, /missing repository ownership/);
+  assert.deepEqual(skillsCalls(f.home).map(([operation]) => operation), ["add"]);
+
+  fs.writeFileSync(lock, lockBytes);
+  const state = path.join(f.home, ".local/state/agent-workbench/state.json");
+  const before = fs.readFileSync(state);
+  const downgrade = run(f.home, setup, { ...f.env, AWB_TEST_RUNTIME_RELEASE: "0.3.1" });
+  assert.equal(downgrade.status, 1);
+  assert.match(downgrade.stderr, /older or unidentified setup runtime/);
+  assert.deepEqual(fs.readFileSync(state), before);
+  assert.match(run(f.home, ["install"], f.env).stderr, /cannot apply older setup/);
 });
 
 test("setup finds a later foreign awb and points to the compatibility launcher", (t) => {
@@ -775,7 +957,6 @@ test("setup prints one PATH hint when needed and gives non-terminal Codex trust 
     if (hint) {
       assert.match(setup.stdout, hint);
       assert.equal(setup.stdout.match(/Add awb to PATH/g)?.length, 1);
-      if (!windows) assert.match(setup.stdout, /Alternatively, run npm install -g @onsager\/awb/);
     } else {
       assert.doesNotMatch(setup.stdout, /Add awb to PATH/);
     }
@@ -859,7 +1040,7 @@ test("setup refreshes a locked personal skill before validating its workers", (t
   assert.equal(JSON.parse(workers.stdout).defaults.timeout_s, 800);
 });
 
-test("setup skips personal refresh on invalid lock JSON and reports the install error", (t) => {
+test("setup stops before distributing skills when the native lock is invalid", (t) => {
   const f = fixture();
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
   writePersonalWorkers(f.home);
@@ -867,9 +1048,8 @@ test("setup skips personal refresh on invalid lock JSON and reports the install 
 
   const setup = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], f.env);
   assert.equal(setup.status, 1, setup.stderr);
-  assert.deepEqual(skillsCalls(f.home).map(([command]) => command), ["add"]);
-  assert.match(setup.stderr, /^awb: skipping personal skill refresh because the native skills lock is unreadable or invalid$/m);
-  assert.match(setup.stderr, /^awb: .*unknown keys in defaults: unknown/m);
+  assert.equal(fs.existsSync(path.join(f.home, ".agents", "skills", "skills-calls")), false);
+  assert.match(setup.stderr, /^awb: invalid native Skills lock:/m);
 });
 
 test("skills failure stops setup and preserves its exit code", (t) => {
@@ -916,11 +1096,13 @@ test("setup rejects a linked operator config parent before invoking the skills C
 test("uninstalled commands explain how to bootstrap", (t) => {
   const f = fixture();
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
-  for (const args of [["status"], ["status", "--help"]]) {
+  for (const args of [["status", "--json"], ["workers"]]) {
     const result = run(f.home, args);
     assert.equal(result.status, 1);
     assert.equal(result.stderr, `awb: not installed in ${f.home}; run awb setup (or npx @onsager/awb setup) with the selected home\n`);
+    if (args[0] === "status") assert.equal(JSON.parse(result.stdout).setup_state, "missing");
   }
+  assert.equal(run(f.home, ["status", "--help"]).status, 0);
 });
 
 test("awb subcommand help matches the installed launcher", (t) => {

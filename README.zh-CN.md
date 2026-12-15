@@ -14,7 +14,7 @@ Claude Code 和 Codex 这类 AI 编程工具就像工厂。帮你写代码的 AI
 AWB 的托管命令 `setup`、`install`、`status`、`trust`、`update` 和 `uninstall` 要求使用默认 Codex 主目录（`~/.codex`）。如果 `CODEX_HOME` 指向其他目录，请保留当前设置，先别运行这些命令。在使用自定义主目录的 Codex 会话中，`/hooks` 只能查看已在该目录注册的钩子。
 
 ```sh
-npx @onsager/awb setup
+npx --yes @onsager/awb@latest setup
 ```
 
 Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话、跨机器的交接。
@@ -62,17 +62,12 @@ Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话�
 1. 安装 Agent Workbench 的技能和共享设置。
 
    ```sh
-   npx @onsager/awb setup
+   npx --yes @onsager/awb@latest setup
    ```
 
-   如果想全局安装 npm 包，先运行 `npm install -g @onsager/awb`，再用 `npm prefix -g` 查看 npm 的全局安装前缀。运行 setup 前，先确认当前 shell 会调用哪个启动器。
+   如果 setup 提示配置 PATH，请按提示操作并打开新终端。如果 `awb` 已被其他工具占用，后续命令统一用 `agent-workbench`。全局 npm 包只提供启动入口。setup 会安装主目录下的运行代码，并应用指令和钩子。
 
-   - 在 Linux 或 macOS 上，`command -v awb` 应返回 `<prefix>/bin/awb`。如果找不到 `awb` 或路径不符，用 `command -v agent-workbench` 检查路径是否为 `<prefix>/bin/agent-workbench`。
-   - 在 Windows PowerShell 中，`(Get-Command awb).Path` 应指向 `<prefix>` 目录下 npm 安装的 `awb` 启动器（如 `awb.ps1` 或 `awb.cmd`）。如果找不到或路径不符，用 `(Get-Command agent-workbench).Path` 检查是否指向同一目录下 npm 安装的 `agent-workbench` 启动器。
-
-   只有路径匹配时才运行 `awb setup`。如果只有 `agent-workbench` 的路径匹配，就运行 `agent-workbench setup`，之后的 AWB 命令也都用 `agent-workbench`。如果两个路径都不匹配，跳过这两个全局命令，改用上面的 `npx @onsager/awb setup`。
-
-   无论是通过 npx 还是全局安装运行 setup，看到 PATH 提示就按提示配置，再打开新终端继续。如果 setup 提示 `awb` 被其他工具占用，之后的所有 AWB 命令都用 `agent-workbench`，包括 `agent-workbench trust` 和 `agent-workbench status --verbose`。
+   升级时，重新运行 `npx --yes @onsager/awb@latest setup`，或通过已安装的 Workbench 启动器运行 `awb update`。
 
    <img src="docs/media/demo.svg" alt="早期版本的终端演示，展示 setup 安装 skill、Worker 子智能体和策略钩子的过程。" width="720">
 

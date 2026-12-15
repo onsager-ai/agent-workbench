@@ -14,7 +14,7 @@ Think of AI coding tools like Claude Code or Codex as factories. They run the AI
 AWB’s managed `setup`, `install`, `status`, `trust`, `update`, and `uninstall` commands require the default Codex home (`~/.codex`). If `CODEX_HOME` points elsewhere, stop before running these commands and keep your current setting. In a Codex session using the custom home, `/hooks` can only show hooks already registered there.
 
 ```sh
-npx @onsager/awb setup
+npx --yes @onsager/awb@latest setup
 ```
 
 CLI skills and policy hooks for Claude Code and Codex.
@@ -61,17 +61,12 @@ Use the default Codex home (`~/.codex`) for the steps below. If `CODEX_HOME` poi
 1. Install the skills and apply the shared setup.
 
    ```sh
-   npx @onsager/awb setup
+   npx --yes @onsager/awb@latest setup
    ```
 
-   For a global npm install, run `npm install -g @onsager/awb`, then run `npm prefix -g` to find npm’s global prefix. Before running setup, verify which launcher your shell would run.
+   Follow any PATH hint and open a new shell. Use `agent-workbench` for subsequent commands if another tool owns `awb`. An optional global npm install provides the launcher. Setup distributes the home runtime and applies instructions and hooks.
 
-   - On Linux or macOS, `command -v awb` should return `<prefix>/bin/awb`. Check `command -v agent-workbench` against `<prefix>/bin/agent-workbench` if `awb` is missing or points elsewhere.
-   - On Windows PowerShell, `(Get-Command awb).Path` should point to npm’s `awb` launcher (such as `awb.ps1` or `awb.cmd`) directly in `<prefix>`. If it’s missing or points elsewhere, check `(Get-Command agent-workbench).Path` for npm’s `agent-workbench` launcher in the same directory.
-
-   Run `awb setup` only if `awb` resolves to the expected launcher. If only `agent-workbench` matches, run `agent-workbench setup` and use `agent-workbench` for every later AWB command. If neither matches, skip both global commands and use `npx @onsager/awb setup` above.
-
-   After either npx or global setup, follow any PATH hint and open a new shell before continuing. If setup warns that another tool uses `awb`, use `agent-workbench` in every later AWB command, including `agent-workbench trust` and `agent-workbench status --verbose`.
+   To upgrade, rerun `npx --yes @onsager/awb@latest setup` or run `awb update` from an installed Workbench launcher. See the [upgrade and recovery guide](https://awb.onsager.ai/docs/upgrade-rollback).
 
 2. If you use Codex, explicitly trust the hooks that AWB installed.
 
@@ -119,7 +114,7 @@ An opt-in preview for the local GitHub Copilot CLI checks protected-branch shell
 
 ## Skills
 
-The skills are published on [skills.sh](https://skills.sh/onsager-ai/agent-workbench). A skills-only install copies the skill files and leaves hooks and global instructions for you to apply. Run `npx @onsager/awb setup` to install the skills and apply both, or run `awb install` if you already have the launcher and skill files.
+The skills are published on [skills.sh](https://skills.sh/onsager-ai/agent-workbench). A skills-only install copies the skill files and leaves hooks and global instructions for you to apply. Run `npx --yes @onsager/awb@latest setup` to install the skills and apply both, or run `awb install` if you already have the launcher and skill files.
 
 - **manage-lane** keeps track of the task, what you approved, and handovers.
 - **orchestrate-harnesses** coordinates Workers and Managers.

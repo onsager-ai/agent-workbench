@@ -17,15 +17,14 @@ Orchestration's interactive Manager, native Worker ladder and configured context
 With the user's authorization, run setup to install skills, apply global instructions, and register hooks. Setup is optional if you only want the CLI.
 
 ```sh
-npm install -g @onsager/awb
-awb setup
+npx --yes @onsager/awb@latest setup
 awb status
 awb lanes   # open PRs and local worktrees
 ```
 
 Codex hook registration requires a separate trust choice before the hooks run. For the default Codex home, review and approve the hooks in `/hooks` or explicitly approve the AWB-owned registrations by running `awb trust`.
 
-Use `npx @onsager/awb setup` if you prefer to skip global npm installation. Follow the PATH hint if shown. `agent-workbench` remains available as a compatibility alias and is the fallback if another `awb` is present.
+Follow the PATH hint if shown. Use `agent-workbench` if another tool owns `awb`. Both launchers use the installed runtime. Use the same npx command or `awb update` to refresh skills and reapply setup. An npm package upgrade refreshes its launcher. Use `awb status --verbose` to see the actual launcher, runtime, settings, and hook identities.
 
 If you already distributed the skills directly, apply setup with `node ~/.agents/skills/workbench-setup/scripts/workbench.mjs install`.
 

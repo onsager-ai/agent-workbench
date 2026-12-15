@@ -20,6 +20,7 @@
     "skills/workbench-setup/scripts/chief-routing.mjs",
     "skills/workbench-setup/scripts/cli.mjs",
     "skills/workbench-setup/scripts/escalate.mjs",
+    "skills/workbench-setup/scripts/launchers.mjs",
     "skills/workbench-setup/scripts/decide.mjs",
     "skills/workbench-setup/scripts/config-source.mjs",
     "skills/workbench-setup/scripts/repository-config.mjs",

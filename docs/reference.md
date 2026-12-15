@@ -14,7 +14,7 @@ The current interactive session is the **Manager**, using the model the user pic
 
 Agent Workbench covers user and machine instructions and Manager/Worker scope, distributed globally. Repository-committed conventions (pinned skills, the generated shared section of `AGENTS.md`, `.claude` projections and generated `.githooks`) stay owned by each repository's tooling and sync process. Agent Workbench never writes into managed repos.
 
-`awb status --json` reports the release that last applied the setup in `installed_release` and the release of the running setup code in `available_release`. Older setup records have `installed_release: null` until the next install. The legacy `installed_version` and `available_version` fields report the setup state version (currently the string `"1"`). The state file separately tracks its ownership schema.
+`awb status --json` reports the release that last applied the setup in `installed_release` and the release of the running setup code in `available_release`. Older setup records have `installed_release: null` until the next install. The legacy `installed_version` and `available_version` fields report the setup state version (currently the string `"1"`). The state file separately tracks its ownership schema. The report also includes the invoked executable and PATH candidates under `runtime`, the applied setup condition under `setup_state`, and the on-disk hook identities under `hook_runtime`. `codex_hook_identity` lists AWB-owned registration keys and hashes. Check `codex_trust` for native approval.
 
 ## Platform-specific limits
 
@@ -346,14 +346,13 @@ No live Copilot CLI testing has been performed. The planned live-test date is Ja
 
 ## Install and update
 
-Install the CLI, distribute the skills, and apply setup.
+Distribute the skills and apply setup with the same command on a fresh home or an existing installation.
 
 ```sh
-npm install -g @onsager/awb
-awb setup
+npx --yes @onsager/awb@latest setup
 ```
 
-For setup without a global npm install, run `npx @onsager/awb setup` and follow the PATH hint if shown. `agent-workbench` remains available as a compatibility alias. If setup detects another `awb` on PATH or at `~/.local/bin/awb`, it leaves that command in place and you can use `agent-workbench`.
+Follow the PATH hint if shown. Use `agent-workbench` if another tool owns `awb`. Once the home runtime is installed, both aliases use it for their commands and report its version. A global npm installation provides an optional package entry point. See the [upgrade and recovery guide](https://awb.onsager.ai/docs/upgrade-rollback).
 
 For manual skill installation, use the native skills CLI:
 
@@ -599,7 +598,7 @@ For any worktree or branch cleanup, including routine post-merge cleanup and rep
 
 `update` reads native version-3 skills lock ownership (`~/.agents/.skill-lock.json`, or `$XDG_STATE_HOME/skills/.skill-lock.json` when configured) and delegates to `skills@1.10.1 update` with this repository's installed skill names plus the configured personal skill when present in the lock, regardless of its source. Owned lock entries whose skill directory under `~/.agents/skills` is gone (skills removed upstream and deleted locally) are dropped from the lock first, so the native update stops warning about them. A failed native update leaves global instruction files unchanged. Updates honor the installed native skill source/ref metadata. `npx skills update -g -y` remains available for ordinary updates across all skills; use `awb install` afterward to apply any newly distributed instruction template.
 
-`awb update` and `awb setup` refresh the installed personal skill before validating Worker configuration. This lets you recover from a bad installed `workers.yml` by pushing a corrected personal package and rerunning either command. Like its `skills add` step, `awb setup` refreshes the personal skill without the symlink and ownership checks that `awb update` runs before fetching, so rerun `awb setup` if the refresh fails.
+`awb update` and `awb setup` refresh the installed personal skill before validating Worker configuration. This lets you recover from a bad installed `workers.yml` by pushing a corrected personal package and rerunning either command. On an existing setup both commands use the same updater and ownership checks.
 
 `awb install` records `personal` provenance when the version-3 native Skills lock has a 40-character resolved Git commit for the skill selected by `personalSkill` in `operator.json`. AWB does not derive a commit from a ref, folder hash, or branch. The record contains `schema: 1`, the exact commit, the UTC time AWB first saved that baseline, each relative file path and its SHA-256, and `manifest_sha256`. A separate AWB-private `personal_identity` sibling tracks the selected skill name and any native lock `source`, `sourceType`, and `skillPath` strings so same-commit package or source switches receive a new baseline; it does not change the `personal` record or status output. The manifest is UTF-8 bytes formed from every file in the selected skill directory under `.agents/skills`, sorted by path using JavaScript code-unit ordering, with one `path<TAB>lowercase-sha256<LF>` line per file (including a final LF when nonempty). Paths use `/`; unsupported special files or path names containing tabs/newlines leave provenance unavailable and do not block an otherwise valid install. AWB uses its existing selected-home safety checks and does not follow symlinks inside the skill tree.
 

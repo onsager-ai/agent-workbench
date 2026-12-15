@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 const windows = process.platform === "win32";
@@ -123,6 +124,28 @@ export function npmBatchShimTarget(shim, file) {
 }
 
 export const homeEnvironment = (home) => ({ ...process.env, HOME: home, USERPROFILE: home });
+
+export function skillsHomeEnvironment(home) {
+  const env = homeEnvironment(home);
+  if (path.relative(os.homedir(), home) !== "") {
+    for (const key of ["XDG_STATE_HOME", "XDG_CONFIG_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR"]) delete env[key];
+  }
+  return env;
+}
+
+export function checkNativeHomes(home) {
+  for (const [variable, expected] of [["CODEX_HOME", path.join(home, ".codex")],
+    ["CLAUDE_CONFIG_DIR", path.join(home, ".claude")]]) {
+    let configured = process.env[variable];
+    if (!configured) continue;
+    if (configured === "~" || configured.startsWith("~/") || (windows && configured.startsWith("~\\"))) {
+      configured = home + configured.slice(1);
+    }
+    if (path.relative(configured, expected) !== "") {
+      throw new Conflict(`${variable} selects another instruction location; unset it or select the intended home, then rerun the command`);
+    }
+  }
+}
 
 export function isExecutable(candidate) {
   try {

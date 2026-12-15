@@ -8,19 +8,17 @@ description: 更新启动器和技能，恢复 Worker 配置，或移除安装�
 ## 更新启动器和技能 {#upgrade}
 
 :::note[更新或回滚前]
-本页的 AWB v0.3.4 `setup`、`install`、`update`、`status`、`trust` 和 `uninstall` 命令仅适用于默认 Codex 主目录（`~/.codex`）。如果 `CODEX_HOME` 指向其他位置，请保留当前设置，暂停更新或回滚托管配置。在使用自定义主目录的 Codex 会话中，`/hooks` 只能查看已在该目录注册的钩子。
+本页的 AWB `setup`、`install`、`update`、`status`、`trust` 和 `uninstall` 命令仅适用于默认 Codex 主目录（`~/.codex`）。如果 `CODEX_HOME` 指向其他位置，请保留当前设置，暂停更新或回滚托管配置。在使用自定义主目录的 Codex 会话中，`/hooks` 只能查看已在该目录注册的钩子。
 :::
 
-如果启动器是通过 npm 全局安装的，先更新 npm 包。再运行 `awb update`，由 Skills CLI 更新 AWB 已安装的技能并重新应用配置。
+首次安装和升级都可以用下面的命令。即使 PATH 最前面是旧版启动器，也可以通过明确指定 npm 包来运行。
 
 ```sh
-npm install -g @onsager/awb@0.3.4
-awb update
-awb --version
-awb status
+npx --yes @onsager/awb@latest setup
+npx --yes @onsager/awb@latest status --verbose
 ```
 
-如果当初使用 npx 安装，也可以再次运行 `npx @onsager/awb@0.3.4 setup`，拉取公开技能并应用配置。npm 版本号固定的是启动器版本。Setup 从仓库的默认引用拉取公开技能，`awb update` 则沿用 Skills 锁文件中记录的来源和引用。
+已有可用安装时，`awb update` 同样会按照 Skills 锁文件更新技能并重新应用配置。两个启动器都使用主目录下安装的运行代码。全局 npm 升级只更新 npm 启动入口。如需保留全局 npm 包，可在目标前缀运行 `npm install -g @onsager/awb@latest`，用 `npm prefix -g` 查看当前前缀。在 POSIX 系统上用 `command -v awb agent-workbench` 查看当前命令路径，在 PowerShell 中用 `Get-Command awb, agent-workbench -All`。如果 npm 和托管启动器要写入同一个位置，改用上面的 npx 命令，或选一个不同的 npm 前缀。
 
 如果已经自行更新了技能，或刚修改本机的 Worker 配置，运行 `awb install` 应用磁盘上的文件。安装或更新后，如果还有 Codex 钩子待批准，请另行批准。使用默认 Codex 主目录时，可以亲自运行 `awb trust`，也可以在 `/hooks` 中查看并批准钩子。之后新开会话。[检查钩子的信任状态](./troubleshooting.md#codex-trust)。
 
@@ -48,7 +46,7 @@ AWB 先写入新密钥，再发布 YAML。如果写完密钥后中断，重跑�
 
 以下 AWB 命令仅适用于默认 Codex 主目录。
 
-改坏了 Worker 配置时，在用户 `config.yml` 中恢复之前的 Worker 设置，再运行 `awb install`。技能更新失败时，先读报错并运行 `awb status --json`，根据[输出中的状态和路径](./troubleshooting.md#status)找到缺失文件、无效设置或冲突，再重试。
+改坏了 Worker 配置时，在用户 `config.yml` 中恢复之前的 Worker 设置，再运行 `awb install`。技能更新失败时，先运行 `npx --yes @onsager/awb@latest status --json`。如果主目录下的运行代码或 Skills 锁文件不完整，先从已核实的副本恢复对应文件。启动器如果改过，检查后另存改动。然后在 POSIX 系统运行 `node ~/.agents/skills/workbench-setup/scripts/workbench.mjs install`，或在 PowerShell 中运行 `node "$HOME/.agents/skills/workbench-setup/scripts/workbench.mjs" install`，再重新运行 setup。
 
 `awb uninstall` 会回滚 AWB 托管的配置，保留个人修改和备份。备份是历史快照，查看内容后只恢复所需的设置。
 
