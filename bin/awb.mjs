@@ -3,9 +3,10 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { checkNativeHomes, Conflict, inspect, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, present, shellSplit, skillsHomeEnvironment } from "../skills/workbench-setup/scripts/cli.mjs";
-import { launcherReport, printIncompleteStatus, printLauncherReport, readRuntimeRelease, setupRecord,
-  workbenchScript } from "../skills/workbench-setup/scripts/launchers.mjs";
+import { checkRefreshedRuntime, compareReleases, launcherReport, printIncompleteStatus, printLauncherReport,
+  readRuntimeRelease, setupRecord, workbenchScript } from "../skills/workbench-setup/scripts/launchers.mjs";
 import { runPrune } from "../skills/workbench-setup/scripts/prune.mjs";
 import { runOps } from "../skills/workbench-setup/scripts/ops.mjs";
 import { runEscalate } from "../skills/workbench-setup/scripts/escalate.mjs";
@@ -40,6 +41,7 @@ Commands:
   help       Show this help`;
 
 const packageVersion = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+const bundledWorkbench = fileURLToPath(new URL("../skills/workbench-setup/scripts/workbench.mjs", import.meta.url));
 const realHome = path.resolve(os.homedir());
 const executable = process.argv[1];
 const invocationEnv = { ...process.env, AWB_INVOKED_AS: executable, AWB_PACKAGE_VERSION: packageVersion };
@@ -113,11 +115,11 @@ function bootstrap(home, explicitHome, skillsCmd, runWorkbench) {
   const result = runSkills(["add", source, "-g", "-a", "codex", "-a", "claude-code", "--skill",
     ...(missing.length === publicSkills.length ? ["*"] : missing), "-y"]);
   if (result !== 0) return result;
+  checkRefreshedRuntime(workbenchScript(home), home, packageVersion);
   if (personal && Object.hasOwn(lock, personal) && present(path.join(home, ".agents", "skills", personal))) {
     const updated = runSkills(["update", personal, "-g", "-y"]);
     if (updated !== 0) return updated;
   }
-  inspect(workbenchScript(home), home);
   return runWorkbench(["install", "--from-setup"]);
 }
 
@@ -189,20 +191,24 @@ Options:
 
   const script = workbenchScript(home);
   const installed = present(script);
-  const parameters = (forwarded) => [script, ...(explicitHome ? ["--home", home] : []),
+  const parameters = (forwarded, entry = script) => [entry, ...(explicitHome ? ["--home", home] : []),
     ...(skillsCmd ? ["--skills-cmd", skillsCmd] : []), ...forwarded];
-  const runWorkbench = (forwarded) => {
+  const runWorkbench = (forwarded, entry = script) => {
     inspect(script, home);
-    return run(process.execPath, parameters(forwarded), invocationEnv);
+    return run(process.execPath, parameters(forwarded, entry), invocationEnv);
   };
   if (command === "status" && !help) {
     return status(home, installed ? script : null, parameters(args), { json: args.includes("--json"), verbose: args.includes("--verbose") });
   }
   if (installed) {
     if (command === "setup") {
-      // Existing runtimes already know how to refresh their lock and apply fresh code.
-      if (present(path.join(path.dirname(script), "launchers.mjs"))) return runWorkbench(["setup"]);
-      return runWorkbench(setupRecord(home) ? ["update"] : ["install", "--from-setup"]);
+      const release = readRuntimeRelease(script, home);
+      if (release && compareReleases(release, packageVersion) >= 0) {
+        if (present(path.join(path.dirname(script), "launchers.mjs"))) return runWorkbench(["setup"]);
+        if (!setupRecord(home)) return runWorkbench(["install", "--from-setup"]);
+      }
+      // The bundled updater can check the outcome before handing off to a stale or legacy runtime.
+      return runWorkbench(["setup"], bundledWorkbench);
     }
     if ([...managed, ...standalone, "version", "--version"].includes(command) ||
         (help && [...managed, ...standalone].includes(topic))) return runWorkbench(args.length ? args : ["help"]);

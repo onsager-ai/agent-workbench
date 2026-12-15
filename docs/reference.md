@@ -348,6 +348,8 @@ npx --yes @onsager/awb@latest setup
 
 Follow the PATH hint if shown. Use `agent-workbench` if another tool owns `awb`. Once the home runtime is installed, both aliases use it for their commands and report its version. A global npm installation provides an optional package entry point. See the [upgrade and recovery guide](https://awb.onsager.ai/docs/upgrade-rollback).
 
+For exact public and personal commits, [stage each ref separately and run the canonical `install` command](https://awb.onsager.ai/docs/upgrade-rollback#pinned-skills). It applies the files on disk without a native refresh. The npm package version sets the minimum runtime release when invoking npm `setup`.
+
 For manual skill installation, use the native skills CLI:
 
 ```sh

@@ -22,6 +22,18 @@ For a working installation, `awb update` uses the same native Skills lock and re
 
 If you already refreshed the skills yourself or changed a local Worker override, run `awb install` to apply the files on disk. If any Codex hooks need approval after setup or update, approve them separately. For the default Codex home, run `awb trust` yourself or review and approve the hooks in `/hooks`. Then open a new session. [Check hook trust status](./troubleshooting.md#codex-trust).
 
+## Apply pinned public and personal skills {#pinned-skills}
+
+For a rollout pinned to exact commits, stage the public skills and any configured personal skill separately. Replace `PUBLIC_COMMIT` and `PERSONAL_COMMIT` with the full 40-character commit SHAs. Replace `ORG/REPO` and `example-workbench` with your private repository and configured skill name. Use your existing GitHub access for the private repository and skip that command if you use only public skills.
+
+```sh
+npx --yes skills@1.10.1 add 'https://github.com/onsager-ai/agent-workbench#PUBLIC_COMMIT' -g -a codex -a claude-code --skill '*' -y
+npx --yes skills@1.10.1 add 'https://github.com/ORG/REPO#PERSONAL_COMMIT' -g -a codex -a claude-code --skill example-workbench -y
+node "$HOME/.agents/skills/workbench-setup/scripts/workbench.mjs" install
+```
+
+The last command also works in PowerShell. Run it after both stages succeed. It applies the staged files without fetching skills. `setup` and `update` are the commands for native Skills refresh. They use the recorded source and ref on an existing setup. A fresh npm bootstrap uses the public repository's default ref. The npm package version selects the launcher and sets the minimum runtime release for npm setup. If a refresh cannot reach that release, npm setup reports the mismatch before applying managed setup. Use the staged commands when you need exact commits.
+
 ## Migrate older configuration {#config-migration}
 
 With the default Codex home, `awb install` and `awb update` migrate user-owned settings to [the user config directory](./workers-config.md#files), normally `~/.awb`. For the selected home, they look for these files.

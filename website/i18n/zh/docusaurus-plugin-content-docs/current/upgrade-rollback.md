@@ -22,6 +22,18 @@ npx --yes @onsager/awb@latest status --verbose
 
 如果已经自行更新了技能，或刚修改本机的 Worker 配置，运行 `awb install` 应用磁盘上的文件。安装或更新后，如果还有 Codex 钩子待批准，请另行批准。使用默认 Codex 主目录时，可以亲自运行 `awb trust`，也可以在 `/hooks` 中查看并批准钩子。之后新开会话。[检查钩子的信任状态](./troubleshooting.md#codex-trust)。
 
+## 应用固定版本的公开技能和个人技能 {#pinned-skills}
+
+如果这次升级指定了确切的提交，先分别安装公开技能和已配置的个人技能。将 `PUBLIC_COMMIT` 和 `PERSONAL_COMMIT` 替换为完整的 40 位提交 SHA，将 `ORG/REPO` 和 `example-workbench` 替换为私有仓库和配置中的技能名。用现有的 GitHub 权限访问私有仓库。如果只用公开技能，跳过第二条命令。
+
+```sh
+npx --yes skills@1.10.1 add 'https://github.com/onsager-ai/agent-workbench#PUBLIC_COMMIT' -g -a codex -a claude-code --skill '*' -y
+npx --yes skills@1.10.1 add 'https://github.com/ORG/REPO#PERSONAL_COMMIT' -g -a codex -a claude-code --skill example-workbench -y
+node "$HOME/.agents/skills/workbench-setup/scripts/workbench.mjs" install
+```
+
+所需技能都安装成功后，再运行最后一条命令。PowerShell 也可以直接运行这条命令。它只应用磁盘上的文件，不会拉取技能。常规更新使用 `setup` 或 `update`，已有托管配置时会按 Skills 锁文件记录的来源和引用刷新。首次通过 npm 安装技能时会使用公开仓库的默认引用。npm 包版本决定启动器，也规定 npm `setup` 所需的最低运行版本。如果刷新后仍低于该版本，`setup` 会报错，托管配置不会重新应用。需要固定到确切的提交时，请用上面的步骤。
+
 ## 迁移旧版配置 {#config-migration}
 
 使用默认 Codex 主目录时，`awb install` 和 `awb update` 会将用户设置迁移到[用户配置目录](./workers-config.md#files)，默认为 `~/.awb`。命令会在所选主目录中查找以下旧文件。

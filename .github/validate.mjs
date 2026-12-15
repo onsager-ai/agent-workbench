@@ -426,20 +426,31 @@ if (check === "tests") {
       const output = npm("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", directory], { env });
       const [tarball] = JSON.parse(output);
       const files = tarball.files.map((item) => item.path).sort();
-      const yamlVendor = "skills/workbench-setup/vendor/yaml";
-      const vendorFiles = fs.readdirSync(yamlVendor, { recursive: true, withFileTypes: true })
+      const vendorFiles = ["yaml", "smol-toml"].flatMap((name) =>
+        fs.readdirSync(path.join("skills/workbench-setup/vendor", name), { recursive: true, withFileTypes: true }))
         .filter((entry) => entry.isFile())
         .map((entry) => path.join(entry.parentPath, entry.name).split(path.sep).join("/"));
       const expected = [
         ...vendorFiles,
         "LICENSE", "README.md", "README.zh-CN.md", "bin/awb.mjs", "bin/prune.mjs", "package.json",
         "skills/workbench-setup/scripts/chief-routing.mjs",
+        "skills/workbench-setup/scripts/claude-hook-matchers.mjs",
         "skills/workbench-setup/scripts/cli.mjs",
+        "skills/workbench-setup/scripts/config-migration.mjs",
         "skills/workbench-setup/scripts/escalate.mjs",
         "skills/workbench-setup/scripts/launchers.mjs",
+        "skills/workbench-setup/scripts/lanes.mjs",
         "skills/workbench-setup/scripts/decide.mjs",
         "skills/workbench-setup/scripts/config-source.mjs",
+        "skills/workbench-setup/scripts/policy-exceptions.mjs",
+        "skills/workbench-setup/scripts/policy-resolver.mjs",
         "skills/workbench-setup/scripts/repository-config.mjs",
+        "skills/workbench-setup/scripts/rule-dependencies.mjs",
+        "skills/workbench-setup/scripts/rules-test.mjs",
+        "skills/workbench-setup/scripts/run-once.mjs",
+        "skills/workbench-setup/scripts/shared-config.mjs",
+        "skills/workbench-setup/scripts/typed-rules.mjs",
+        "skills/workbench-setup/scripts/workbench.mjs",
         "skills/workbench-setup/scripts/prompt-triage.mjs",
         "skills/workbench-setup/scripts/share.mjs",
         "skills/workbench-setup/scripts/prune.mjs",

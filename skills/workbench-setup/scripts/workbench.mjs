@@ -12,8 +12,8 @@ import { runOps, opsHelp } from "./ops.mjs";
 import { runOnceCommand, validOneShotJob, validOneShotThermalHosts } from "./run-once.mjs";
 import { showLanes } from "./lanes.mjs";
 import { checkNativeHomes, Conflict, inspect, isRelativeTo, isSymlink, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, present, runFixedCommand, shellSplit, skillsHomeEnvironment, warnLegacyConfig, whichAll, workbenchStateDir } from "./cli.mjs";
-import { compareReleases, isOwnAwbBin, launcherKind, launcherReport, managedLauncher, printIncompleteStatus, printLauncherReport,
-  readRuntimeRelease, sameFile, workbenchScript } from "./launchers.mjs";
+import { checkRefreshedRuntime, compareReleases, isOwnAwbBin, launcherKind, launcherReport, managedLauncher,
+  printIncompleteStatus, printLauncherReport, readRuntimeRelease, sameFile, workbenchScript } from "./launchers.mjs";
 import { runPrune } from "./prune.mjs";
 import { isChiefRoutingEntry, validateChiefRouting } from "./chief-routing.mjs";
 import { escalateHelp, isEscalationAddress, runEscalate } from "./escalate.mjs";
@@ -1430,10 +1430,14 @@ export class Setup {
   launcherBytes() {
     if (windows) {
       const [node, script, home] = [process.execPath, this.script, this.home].map((file) => '"' + file.replaceAll("%", "%%") + '"');
-      return Buffer.from(["@echo off", "setlocal DisableDelayedExpansion",
-        "rem Managed by agent-workbench; ownership is recorded in state.json.",
-        'set "AWB_INVOKED_AS=%~f0"', 'set "AWB_PACKAGE_VERSION="',
-        [node, script, ...(this.isRealHome ? [] : ["--home", home]), "%*"].join(" "), ""].join("\r\n"));
+      const identity = ['set "AWB_INVOKED_AS=%~f0"', 'set "AWB_PACKAGE_VERSION="'].join("\r\n");
+      const exit = " & exit /b";
+      const legacyComment = "rem Managed by agent-workbench; ownership is recorded in state.json.";
+      // A legacy cmd.exe invocation can resume reading at its old EOF after replacing itself.
+      // Keep that offset stable. New invocations exit on the same line as the node command.
+      const comment = "rem".padEnd(legacyComment.length - identity.length - exit.length - 2);
+      const command = [node, script, ...(this.isRealHome ? [] : ["--home", home]), "%*"].join(" ");
+      return Buffer.from(["@echo off", "setlocal DisableDelayedExpansion", comment, identity, command + exit, ""].join("\r\n"));
     }
     return Buffer.from("#!/bin/sh\n" +
       "# Managed by agent-workbench; ownership is recorded in state.json.\n" +
@@ -3464,6 +3468,7 @@ export class Setup {
     if (!args.length) throw new Conflict("empty skills command; provide an executable command with --skills-cmd");
     this.withLock(() => {
       const [state] = this.preflight({ config: false });
+      const previousRelease = readRuntimeRelease(this.script, this.home);
       if (state?.hook_runtime_hashes) {
         const current = this.hookRuntimeFiles().map(({ sha256 }) => sha256);
         if (!isDeepStrictEqual(current, state.hook_runtime_hashes)) {
@@ -3511,11 +3516,8 @@ export class Setup {
       // Revalidate updated canonical resource paths without executing replaced symlinks.
       // Config is left to the fresh install process: this process may predate new keys.
       this.preflight({ config: false });
-      const refreshed = readRuntimeRelease(this.script, this.home);
-      if (!refreshed || compareReleases(refreshed, RELEASE) < 0 ||
-          (state?.release && compareReleases(refreshed, state.release) < 0)) {
-        throw new Conflict("native skills refresh left an older or unidentified setup runtime; restore matching or newer skills before applying setup");
-      }
+      checkRefreshedRuntime(this.script, this.home, fromSetup ? process.env.AWB_PACKAGE_VERSION : null,
+        state?.release, previousRelease, RELEASE);
     });
     // Fresh process loads the newly distributed code, after releasing our lock.
     const installed = spawnSync(process.execPath, [this.script, ...(this.explicitHome ? ["--home", this.home] : []),
@@ -3898,7 +3900,11 @@ export async function main(argv = process.argv.slice(2)) {
       readWorkerConfig: !["trust", "uninstall"].includes(args.command) });
     if (args.command === "setup") {
       const state = setup.load();
-      if (state) return setup.update(args.skillsCmd, { fromSetup: true });
+      const requestedRelease = process.env.AWB_PACKAGE_VERSION;
+      const installedRelease = requestedRelease && readRuntimeRelease(setup.script, setup.home);
+      if (state || (requestedRelease && (!installedRelease || compareReleases(installedRelease, requestedRelease) < 0))) {
+        return setup.update(args.skillsCmd, { fromSetup: true });
+      }
       setup.install({ fromSetup: true, rulesReference: await setup.readRulesReference() });
     } else if (args.command === "workers") setup.workers(args.cwd);
     else if (args.command === "update") return setup.update(args.skillsCmd);

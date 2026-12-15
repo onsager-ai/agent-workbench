@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { inspect, LIMIT, npmBatchShimTarget, present, whichAll, workbenchStateDir } from "./cli.mjs";
+import { Conflict, inspect, LIMIT, npmBatchShimTarget, present, whichAll, workbenchStateDir } from "./cli.mjs";
 
 const windows = process.platform === "win32";
 export const launcherNames = ["awb", "agent-workbench"];
@@ -142,6 +142,14 @@ export function readRuntimeRelease(script, home) {
   // Releases before launcher diagnostics also declare this literal in the canonical entry point.
   const release = /^export const RELEASE = "([^"]+)";$/m.exec(fs.readFileSync(script, "utf8"))?.[1];
   return release && semverParts(release) ? release : null;
+}
+
+export function checkRefreshedRuntime(script, home, ...minimums) {
+  const release = readRuntimeRelease(script, home);
+  const required = minimums.find((minimum) => minimum && (!release || compareReleases(release, minimum) < 0));
+  if (required) {
+    throw new Conflict(`native Skills refresh left an older or unidentified setup runtime (found ${release ?? "unknown"}, need ${required} or newer); restore matching or newer skills before applying setup`);
+  }
 }
 
 export function setupRecord(home) {
