@@ -12,8 +12,8 @@ import { runOps, opsHelp } from "./ops.mjs";
 import { runOnceCommand, validOneShotJob, validOneShotThermalHosts } from "./run-once.mjs";
 import { showLanes } from "./lanes.mjs";
 import { checkNativeHomes, Conflict, inspect, isExecutable, isRelativeTo, isSymlink, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, present, runFixedCommand, shellSplit, skillsHomeEnvironment, validNativeRefreshEntry, warnLegacyConfig, whichAll, workbenchStateDir } from "./cli.mjs";
-import { checkRefreshedRuntime, compareReleases, hasPathReleaseMismatch, isOwnAwbBin, launcherKind, launcherReport, managedLauncher,
-  printIncompleteStatus, printLauncherReport, readRuntimeRelease, sameFile, workbenchScript } from "./launchers.mjs";
+import { checkRefreshedRuntime, compareReleases, hasLauncherDiagnostics, hasPathReleaseMismatch, isOwnAwbBin, launcherKind, launcherReport,
+  managedLauncher, printIncompleteStatus, printLauncherReport, readRuntimeRelease, sameFile, workbenchScript } from "./launchers.mjs";
 import { runPrune } from "./prune.mjs";
 import { isChiefRoutingEntry, validateChiefRouting } from "./chief-routing.mjs";
 import { escalateHelp, isEscalationAddress, runEscalate } from "./escalate.mjs";
@@ -3596,8 +3596,14 @@ export class Setup {
         native.skills[name] = entry;
       }
       const runtimeHome = changes.has("workbench-setup") ? stage : this.home;
-      checkRefreshedRuntime(workbenchScript(runtimeHome), runtimeHome, fromSetup ? process.env.AWB_PACKAGE_VERSION : null,
+      const runtimeScript = workbenchScript(runtimeHome);
+      checkRefreshedRuntime(runtimeScript, runtimeHome, fromSetup ? process.env.AWB_PACKAGE_VERSION : null,
         state?.release, previousRelease, RELEASE);
+      // Legacy installers predate the refresh lock handoff.
+      if (!hasLauncherDiagnostics(runtimeScript)) {
+        throw new Conflict("native Skills refresh left a legacy setup runtime; use native Skills to point workbench-setup at a release that " +
+          `supports staged setup, then rerun awb ${fromSetup ? "setup" : "update"}`);
+      }
       if (state?.hook_runtime_hashes && changes.has(RULES_SKILL)) {
         for (const file of [this.nativePolicyHook, this.policyHook + ".mjs"]) {
           const staged = path.join(stage, path.relative(this.home, file));

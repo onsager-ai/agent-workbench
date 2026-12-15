@@ -812,6 +812,56 @@ test("upgrade rejects foreign setup ownership and an older refreshed runtime", (
   assert.match(run(f.home, setup, f.env).stdout, /no-op: already installed/);
 });
 
+test("npm setup rejects a same-version legacy runtime retained by a pinned refresh", (t) => {
+  const f = fixture({ orchestration: true });
+  t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(f.home, ".codex"));
+  fs.mkdirSync(path.join(f.home, ".claude"));
+  const setup = ["setup", "--skills-cmd", f.skillsCmd];
+  const applied = run(f.home, setup, f.env);
+  assert.equal(applied.status, 0, applied.stderr);
+  const trusted = run(f.home, ["trust"], f.env);
+  assert.equal(trusted.status, 0, trusted.stderr);
+
+  const skill = path.join(f.home, ".agents/skills/workbench-setup");
+  const runtime = path.join(skill, "scripts/workbench.mjs");
+  const state = path.join(f.home, ".local/state/agent-workbench/state.json");
+  const { release } = JSON.parse(fs.readFileSync(state, "utf8"));
+  fs.rmSync(path.join(skill, "scripts/launchers.mjs"));
+  fs.writeFileSync(runtime, `export const RELEASE = "${release}";
+console.error("another awb operation holds the lock");
+process.exitCode = 1;
+`);
+  const lock = path.join(f.home, ".agents/.skill-lock.json");
+  const native = JSON.parse(fs.readFileSync(lock, "utf8"));
+  const ref = "a".repeat(40);
+  Object.assign(native.skills["workbench-setup"], { ref, commit: ref, skillFolderHash: "b".repeat(40) });
+  fs.writeFileSync(lock, JSON.stringify(native));
+  fs.appendFileSync(f.skillsScript, `
+if (args[0] === 'update') {
+  const lockFile = path.join(skills, '..', '.skill-lock.json');
+  const native = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+  native.skills['orchestrate-harnesses'].commit = 'c'.repeat(40);
+  fs.writeFileSync(lockFile, JSON.stringify(native));
+  fs.appendFileSync(path.join(skills, 'orchestrate-harnesses', 'scripts', 'policy-hook.mjs'), '\\n');
+}
+`);
+
+  const files = [lock, state, runtime, ...[".codex/config.toml", ".codex/hooks.json",
+    ".agents/skills/orchestrate-harnesses/scripts/policy-hook.mjs"].map((file) => path.join(f.home, file))];
+  const before = files.map((file) => fs.readFileSync(file));
+  const lockInode = fs.statSync(lock, { bigint: true }).ino;
+  const failed = run(f.home, setup, { ...f.env, AWB_TEST_SOURCE: skill });
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.match(failed.stderr, /legacy setup runtime; use native Skills to point workbench-setup/);
+  assert.match(failed.stderr, /supports staged setup, then rerun awb setup/);
+  assert.doesNotMatch(failed.stderr, /another awb operation holds the lock/);
+  assert.deepEqual(files.map((file) => fs.readFileSync(file)), before);
+  assert.equal(fs.statSync(lock, { bigint: true }).ino, lockInode);
+  assert.deepEqual(skillsCalls(f.home).map(([operation]) => operation), ["add", "update"]);
+  assert.equal(fs.existsSync(path.join(path.dirname(state), "lock.d")), false);
+});
+
 test("npm setup refreshes stale skills with no applied setup and refuses a refresh below the npm release", (t) => {
   const f = fixture();
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));

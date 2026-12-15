@@ -5,8 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkNativeHomes, Conflict, inspect, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, present, shellSplit, skillsHomeEnvironment, validNativeRefreshEntry } from "../skills/workbench-setup/scripts/cli.mjs";
-import { checkRefreshedRuntime, compareReleases, hasPathReleaseMismatch, launcherReport, printIncompleteStatus, printLauncherReport,
-  readRuntimeRelease, setupRecord, workbenchScript } from "../skills/workbench-setup/scripts/launchers.mjs";
+import { checkRefreshedRuntime, compareReleases, hasLauncherDiagnostics, hasPathReleaseMismatch, launcherReport, printIncompleteStatus,
+  printLauncherReport, readRuntimeRelease, setupRecord, workbenchScript } from "../skills/workbench-setup/scripts/launchers.mjs";
 import { runPrune } from "../skills/workbench-setup/scripts/prune.mjs";
 import { runOps } from "../skills/workbench-setup/scripts/ops.mjs";
 import { runEscalate } from "../skills/workbench-setup/scripts/escalate.mjs";
@@ -136,7 +136,7 @@ function status(home, script, parameters, { json, verbose }) {
     if (script) release = readRuntimeRelease(script, home);
   } catch (error) { diagnostic = error.message; }
   const runtime = launcherReport(home, state, { script, release, executable, packageVersion });
-  const legacy = script && !present(path.join(path.dirname(script), "launchers.mjs"));
+  const legacy = script && !hasLauncherDiagnostics(script);
   if (script && !diagnostic) {
     // Legacy human status probes npm on PATH. Use that runtime's offline JSON report.
     const result = spawnSync(process.execPath, legacy ? [...parameters.filter((arg) => arg !== "--verbose" && arg !== "--json"), "--json"] : parameters,
@@ -209,7 +209,7 @@ Options:
     if (command === "setup") {
       const release = readRuntimeRelease(script, home);
       if (release && compareReleases(release, packageVersion) >= 0) {
-        if (present(path.join(path.dirname(script), "launchers.mjs"))) return runWorkbench(["setup"]);
+        if (hasLauncherDiagnostics(script)) return runWorkbench(["setup"]);
         if (!setupRecord(home)) return runWorkbench(["install", "--from-setup"]);
       }
       // The bundled updater can check the outcome before handing off to a stale or legacy runtime.

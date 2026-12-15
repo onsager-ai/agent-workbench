@@ -7,6 +7,7 @@ const windows = process.platform === "win32";
 export const launcherNames = ["awb", "agent-workbench"];
 export const managedLauncher = (home, name) => path.join(home, ".local", "bin", name + (windows ? ".cmd" : ""));
 export const workbenchScript = (home) => path.join(home, ".agents", "skills", "workbench-setup", "scripts", "workbench.mjs");
+export const hasLauncherDiagnostics = (script) => present(path.join(path.dirname(script), "launchers.mjs"));
 export const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 function semverParts(value) {
