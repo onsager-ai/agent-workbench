@@ -3719,8 +3719,8 @@ async function main() {
         }
         // T3 binds new tasks in the current project by default.
         if (needsT3 && ((input.environmentId != null && input.environmentId !== t3Identity()?.[0]) ||
-            input.projectId != null || input.bindToCurrentThread === false)) {
-          [decision, reason, rule] = ["deny", "Use your current T3 project and thread for scheduled work. Leave projectId unset.", RULE.scheduleScope];
+            (input.projectId != null && input.projectId !== caller.projectId) || input.bindToCurrentThread === false)) {
+          [decision, reason, rule] = ["deny", "Use your current T3 environment, project, and thread for scheduled work.", RULE.scheduleScope];
         }
       }
       protectedEvaluation = undefined;

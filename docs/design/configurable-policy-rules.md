@@ -80,7 +80,7 @@ before its decision is emitted.
 | `thread-observation` | `thread.read`: list/read operation, limits, status/project/title filters and subagent scope | Input + lookup | No |
 | `schedule`, `schedule-authority` | `schedule.write`: optional preferences and metadata for Manager scheduling | Input + lookup | No |
 | `worker-automation` | `schedule.write`, `shell.exec`: block Worker and unknown schedule changes and wakeups, with a pause-only form. `pr.watch`: record Worker calls as advice | Input + lookup | No |
-| `schedule-scope` | `schedule.write`: check explicit T3 destinations against the caller's current environment and binding | Input + lookup | No |
+| `schedule-scope` | `schedule.write`: check explicit T3 destinations against the caller's current environment, project, and thread binding | Input + lookup | No |
 | `pr-watch-target` | `pr.watch`: repository and PR, URL or explicit thread target | Input | No |
 | `pr-watch-status` | `pr.watch`: local GitHub target, watch kind and observed closed/draft/conflicting state | Input + lookup | No |
 | `worker-environment-link` | `environment.write`: link/unlink and verified caller role | Input + lookup | No |

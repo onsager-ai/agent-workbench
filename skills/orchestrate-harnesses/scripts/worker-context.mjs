@@ -111,6 +111,7 @@ export async function t3Thread(id, { sessionDriver } = {}) {
                  json_type(thread.payload_json, '$.lineage.relationshipToParent') AS relationshipType,
                  json_extract(thread.payload_json, '$.lineage.relationshipToParent') AS relationship,
                  json_extract(thread.payload_json, '$.lineage.parentThreadId') AS parentThreadId,
+                 json_extract(thread.payload_json, '$.projectId') AS projectId,
                  json_extract(thread.payload_json, '$.providerInstanceId') AS providerInstanceId,
                  json_extract(thread.payload_json, '$.modelSelection.model') AS model
           FROM orchestration_v2_projection_threads AS thread

@@ -200,7 +200,7 @@ Without `--json`, the command prints the target and message as plain text. The `
 
 Verified top-level Claude Managers and enrolled top-level Codex and Antigravity Managers can schedule their own work in T3. The hook records their calls as `schedule-authority` advisories. `policy.schedules` is optional and records preferences by thread and task. T3 validates inputs and applies its native permissions, job admission, and capacity limits.
 
-Use `list_scheduled_tasks` in your current project to find a task with the same purpose and bound thread. Update an existing task with its `scheduledTaskId` and the fields you want to change. For a new task, supply a title, prompt, and schedule. Leave `projectId` unset and use the current environment and thread. Use a stable `clientRequestId` if you retry the same create. T3 supports these time-based schedules.
+Use `list_scheduled_tasks` in your current project to find a task with the same purpose and bound thread. Update an existing task with its `scheduledTaskId` and the fields you want to change. For a new task, supply a title, prompt, and schedule. Keep the task in your current environment and bound to your current thread. You can omit `projectId` or pass the ID of your current project. Use a stable `clientRequestId` if you retry the same create. T3 supports these time-based schedules.
 
 - `interval`: integer `everyMs` of at least 60000.
 - `fixed_time`: quoted 24-hour `timeOfDay` (`"09:00"`) and optional `weekdays` (0 for Sunday through 6 for Saturday).
