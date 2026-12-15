@@ -5172,16 +5172,44 @@ process.stdout.write("[]");
       const session = "automation-worker";
       for (const cmd of ["nohup true", "daemonize /bin/true", "setsid /bin/true", "systemctl --user start app.service",
         "systemctl --user reload-or-restart app.timer", "systemctl --user -- reload-or-restart app.timer",
-        "sudo -n /usr/bin/systemctl reload-or-restart app.timer",
+        "systemctl --user --job-mode fail reload-or-restart app.timer",
+        "systemctl --user --job-mode=fail reload-or-restart app.timer",
+        "systemctl --user --job-mode fail -- reload-or-restart app.timer",
+        "systemctl --user --machine .host reload-or-restart app.timer",
+        "systemctl --user -qM .host reload-or-restart app.timer",
+        "systemctl --user -qM.host reload-or-restart app.timer",
+        "sudo -n /usr/bin/systemctl --job-mode fail reload-or-restart app.timer",
+        "bash -lc 'systemctl --user --job-mode fail reload-or-restart app.timer'",
         "systemctl --user force-reload app.timer", "systemctl condrestart app.timer",
         "sudo -n -- /usr/bin/systemd-run --user --wait true", "bash -lc 'sudo -u runner systemd-run --wait true'"]) {
         assert.equal(tool(session, "exec_command", { cmd }, { agent_id: "worker" })?.permissionDecision, "deny", cmd);
         assert.equal(denialEntries().at(-1).rule, "worker-automation");
       }
       for (const cmd of ["printf '%s' 'nohup true'", "systemctl --user status app.service", "systemctl --user is-enabled app.timer",
+        "systemctl --user --job-mode fail status app.timer", "systemctl --property restart status app.timer",
+        "systemctl -qp restart show app.timer", "systemctl -qprestart show app.timer",
+        "systemctl --user status -- restart app.timer",
         "crontab -l", "at -l"]) {
         assert.equal(tool(session, "exec_command", { cmd }, { agent_id: "worker" }), null, cmd);
       }
+    });
+
+    test("Codex Manager timer activation respects the scheduled-turn guard", { skip: windows }, () => {
+      const thread = "timer-manager";
+      const session = "timer-manager-session";
+      mapCodexSessions(thread, { relationshipToParent: null }, [session]);
+      enrol(session);
+      seedSchedules(t3Home());
+      const shell = (cmd) => tool(session, "exec_command", { cmd, workdir: directory });
+      const activate = "systemctl --user --job-mode fail reload-or-restart app.timer";
+      const status = "systemctl --user --job-mode fail status app.timer";
+      assert.equal(shell(activate), null);
+      assert.equal(shell(status), null);
+
+      seedSchedules(t3Home(), [], [{ id: "timer-occurrence", threadId: thread, status: "running", scheduledTaskId: "existing" }]);
+      assert.equal(shell(activate)?.permissionDecision, "deny");
+      assert.equal(denialEntries().at(-1).rule, "schedule-loop");
+      assert.equal(shell(status), null);
     });
 
     test("Codex thread enrolment excludes a T3 subagent even without native worker markers", () => {

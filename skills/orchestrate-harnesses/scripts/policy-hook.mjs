@@ -2085,6 +2085,32 @@ function withoutSudo(words) {
   return commandWords(words.slice(index));
 }
 
+const SYSTEMCTL_VALUE_OPTIONS = new Set([
+  "--boot-loader-entry", "--boot-loader-menu", "--capsule", "--check-inhibitors", "--drop-in", "--host",
+  "--image", "--image-policy", "--job-mode", "--kernel-cmdline", "--kill-subgroup", "--kill-value", "--kill-who",
+  "--kill-whom", "--legend", "--lines", "--machine", "--message", "--output", "--preset-mode", "--property",
+  "--reboot-argument", "--root", "--signal", "--state", "--timestamp", "--type", "--wait-timeout", "--what", "--when",
+]);
+
+function systemctlOperands(args) {
+  const operands = [];
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === "--") return operands.concat(args.slice(index + 1));
+    if (arg.startsWith("--")) {
+      if (SYSTEMCTL_VALUE_OPTIONS.has(arg)) index++;
+    } else if (arg.startsWith("-") && arg !== "-") {
+      // A required short option value can follow the flag in the cluster or in the next argument.
+      // The optional value for "-." must be attached.
+      const valueOption = /[CHMnopPst.]/.exec(arg);
+      if (valueOption && valueOption[0] !== "." && valueOption.index === arg.length - 1) index++;
+    } else {
+      operands.push(arg);
+    }
+  }
+  return operands;
+}
+
 function shellAutomation(commands, nativeWindows) {
   const result = { schedule: false, persistent: false, hostJob: false };
   for (const command of commands) {
@@ -2104,10 +2130,10 @@ function shellAutomation(commands, nativeWindows) {
           result.schedule ||= !options.some((arg) => ["-l", "-r", "-d", "-c", "-V"].includes(arg));
           break;
         case "systemctl": {
-          const verb = options.find((arg) => !arg.startsWith("-")) ?? (endOptions >= 0 ? args[endOptions + 1] : undefined);
+          const [verb, ...units] = systemctlOperands(args);
           const activates = ["enable", "reenable", "start", "restart", "reload-or-restart", "try-restart",
             "try-reload-or-restart", "reload-or-try-restart", "force-reload", "condrestart"].includes(verb);
-          result.schedule ||= activates && args.some((arg) => arg.endsWith(".timer"));
+          result.schedule ||= activates && units.some((unit) => unit.endsWith(".timer"));
           result.persistent ||= activates || verb === "daemon-reload";
           break;
         }
