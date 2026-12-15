@@ -88,7 +88,7 @@ class Fixture {
   }
 
   // Only the selected disposable home is traversed; symlinks are never followed.
-  snapshot() {
+  snapshot({ identity = true } = {}) {
     const entries = {};
     const walk = (directory) => {
       for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
@@ -98,7 +98,7 @@ class Fixture {
         else if (entry.isDirectory()) walk(file);
         else if (entry.isFile()) {
           const info = fs.statSync(file, { bigint: true });
-          entries[relative] = ["file", fs.readFileSync(file).toString("hex"), info.ino, info.mtimeNs];
+          entries[relative] = ["file", fs.readFileSync(file).toString("hex"), ...(identity ? [info.ino, info.mtimeNs] : [info.mode])];
         }
       }
     };
@@ -131,11 +131,20 @@ class Fixture {
     this.write(lockPath, JSON.stringify(lock));
   }
 
-  fakeCommand(body) {
-    const file = path.join(this.home, "fake-skills.mjs");
-    this.write(file, `import { homedir } from "node:os";
+  fakeCommand(body = "", { omit = [], file = path.join(this.home, "fake-skills.mjs") } = {}) {
+    this.write(file, `import { cpSync, existsSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join, relative } from "node:path";
-const staged = (file) => join(homedir(), relative(${JSON.stringify(this.home)}, file));
+const liveHome = ${JSON.stringify(this.home)};
+const staged = (file) => join(homedir(), relative(liveHome, file));
+if (liveHome === homedir()) throw new Error("expected isolated home");
+for (const name of process.argv.slice(3, -2)) {
+  if (${JSON.stringify(omit)}.includes(name)) continue;
+  const directory = staged(join(liveHome, ".agents", "skills", name));
+  cpSync(join(liveHome, ".agents", "skills", name), directory, { recursive: true, force: false, errorOnExist: true });
+  const manifest = join(directory, "SKILL.md");
+  if (!existsSync(manifest)) writeFileSync(manifest, "---\\nname: " + name + "\\ndescription: fixture\\n---\\n");
+}
 ${body}`);
     return [process.execPath, file].map(shellQuote).join(" ");
   }
@@ -250,7 +259,7 @@ describe("workbench setup", () => {
     f.run("install");
     assert.ok(!exists(path.join(workspace, ".agents/hooks.json")));
     f.nativeLock();
-    f.run("update", ["--skills-cmd", f.fakeCommand("process.exit(0);")]);
+    f.run("update", ["--skills-cmd", f.fakeCommand()]);
     assert.ok(!exists(path.join(workspace, ".agents/hooks.json")));
   });
 
@@ -376,7 +385,7 @@ describe("workbench setup", () => {
       f.write(path.join(workspace, ".agents/hooks.json"), JSON.stringify({ "agent-workbench": previous }));
       if (command === "update") {
         f.nativeLock();
-        f.run("update", ["--skills-cmd", f.fakeCommand("process.exit(0);")]);
+        f.run("update", ["--skills-cmd", f.fakeCommand()]);
       } else f.run("install");
       assert.deepEqual(f.json(path.join(workspace, ".agents/hooks.json"))["agent-workbench"], current);
       assert.deepEqual(f.json(ownershipFile).group, current);
@@ -707,7 +716,7 @@ describe("workbench setup", () => {
     fs.chmodSync(legacyThermal, 0o700);
     f.run("install", [], true, env);
     f.nativeLock();
-    f.run("update", ["--skills-cmd", f.fakeCommand("process.exit(0);")], true, env);
+    f.run("update", ["--skills-cmd", f.fakeCommand()], true, env);
     assert.ok(!exists(calls));
     assert.ok(!exists(service));
 
@@ -1274,7 +1283,7 @@ describe("workbench setup", () => {
     assert.deepEqual(shellSplit("a\u00a0b  c\t'd e'\n\"f g\""), ["a\u00a0b", "c", "d e", "f g"]);
   });
 
-  test("a partially successful native refresh leaves the active hook, lock and trust intact for retry", () => {
+  test("a partial native refresh leaves the active hook, lock and trust intact even if Skills exits zero", () => {
     const f = new Fixture();
     f.installOrchestration();
     f.run("install");
@@ -1287,6 +1296,9 @@ describe("workbench setup", () => {
       source: "onsager-ai/agent-workbench", sourceType: "github", skillPath: "skills/orchestrate-harnesses/SKILL.md",
     };
     f.write(lockPath, JSON.stringify(lock));
+    f.write(f.personalFile(), "Personal instructions\n");
+    f.personalCommit();
+    const lockBytes = read(lockPath);
     if (!windows) fs.chmodSync(lockPath, 0o640);
     const lockMode = mode(lockPath);
     const hookMode = mode(nativePolicyHook);
@@ -1295,7 +1307,7 @@ describe("workbench setup", () => {
     const note = path.join(path.dirname(nativePolicyHook), "local-notes.txt");
     f.write(note, "local hook notes\n");
     const commit = "a".repeat(40);
-    const command = f.fakeCommand(`
+    const writeHook = `
 import assert from "node:assert/strict";
 import fs from "node:fs";
 const hook = ${JSON.stringify(nativePolicyHook)};
@@ -1305,18 +1317,22 @@ const native = JSON.parse(fs.readFileSync(staged(lock), "utf8"));
 native.skills["orchestrate-harnesses"].commit = ${JSON.stringify(commit)};
 fs.writeFileSync(staged(lock), JSON.stringify(native));
 assert.equal(fs.readFileSync(hook, "base64"), ${JSON.stringify(hook.toString("base64"))});
-assert.deepEqual(JSON.parse(fs.readFileSync(lock, "utf8")), ${JSON.stringify(lock)});
+assert.equal(fs.readFileSync(lock, "base64"), ${JSON.stringify(lockBytes.toString("base64"))});
 console.log("native updater wrote the first skill and lock");
-if (process.env.AWB_FIXTURE_NEXT_SKILL_FAILS === "1") {
-  fs.unlinkSync(staged(${JSON.stringify(note)}));
-  process.exitCode = 7;
-}
-`);
+`;
+    const command = f.fakeCommand(writeHook);
+    const partial = f.fakeCommand(writeHook, { omit: ["example-workbench"], file: path.join(f.temporary, "partial-skills.mjs") });
+    const failedCommand = f.fakeCommand(writeHook + "process.exitCode = 7;\n", {
+      omit: ["example-workbench"], file: path.join(f.temporary, "failed-skills.mjs"),
+    });
     const before = f.snapshot();
-    const failed = f.run("update", ["--skills-cmd", command], false, { AWB_FIXTURE_NEXT_SKILL_FAILS: "1" });
-    assert.match(failed.stderr, /native skills update failed \(7\).*unchanged/);
-    assert.match(failed.stdout, /native updater wrote the first skill and lock/);
-    assert.deepEqual(f.snapshot(), before);
+    for (const [updater, message] of [[partial, /native Skills did not refresh example-workbench/],
+      [failedCommand, /native skills update failed \(7\).*unchanged/]]) {
+      const failed = f.run("update", ["--skills-cmd", updater], false);
+      assert.match(failed.stderr, message);
+      assert.match(failed.stdout, /native updater wrote the first skill and lock/);
+      assert.deepEqual(f.snapshot(), before);
+    }
     assert.equal(mode(lockPath), lockMode);
     assert.equal(mode(nativePolicyHook), hookMode);
     assert.equal(JSON.parse(f.run("status").stdout).hook_runtime.state, "current");
@@ -1399,29 +1415,135 @@ fs.symlinkSync(${JSON.stringify(outside)}, staged(${JSON.stringify(nested)}), ${
     assert.deepEqual(f.snapshot(), before);
   });
 
-  test("update only repo skills then fresh updated code", () => {
+  test("update runs fresh code under the setup lock and rolls back when the install fails", () => {
     const f = new Fixture();
+    f.installOrchestration();
     f.run("install");
+    f.run("trust");
     f.nativeLock();
-    const log = path.join(f.home, "calls.json");
-    const marker = path.join(f.home, "fresh-process");
+    const log = path.join(f.temporary, "calls.json");
+    const marker = path.join(f.temporary, "fresh-process");
     const template = path.join(f.skill, "assets/AGENTS.md");
-    // The updated script writes a marker only when entered as the new process.
+    const stateFile = path.join(f.state, "state.json");
+    const freshCode = `{
+      if (process.argv.includes("install")) {
+        const concurrent = spawnSync(process.execPath, [process.argv[1], "--home", ${JSON.stringify(f.home)}, "trust"], { encoding: "utf8" });
+        if (concurrent.status !== 1 || !concurrent.stderr.includes("another awb operation holds the lock")) {
+          throw new Error("fixture: concurrent trust acquired the setup lock");
+        }
+        fs.writeFileSync(${JSON.stringify(marker)}, "fresh");
+        if (process.env.AWB_TEST_FAIL_INSTALL) {
+          const rename = fs.renameSync;
+          fs.renameSync = (source, target) => {
+            if (target === ${JSON.stringify(stateFile)}) throw new Error("fixture: cannot publish state");
+            return rename(source, target);
+          };
+        }
+      }
+      process.exitCode = await main();
+      if (process.argv.includes("install") && process.env.AWB_TEST_FAIL_INSTALL && process.exitCode === 1) process.exitCode = 7;
+    }`;
     const command = f.fakeCommand(
       'import fs from "node:fs";\n' +
       `fs.writeFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)));\n` +
       `fs.writeFileSync(staged(${JSON.stringify(template)}), "new public template\\n");\n` +
       `let s = fs.readFileSync(staged(${JSON.stringify(f.script)}), "utf8");\n` +
-      `s = s.replace("process.exitCode = await main();", ${JSON.stringify(`fs.writeFileSync(${JSON.stringify(marker)}, "fresh"); process.exitCode = await main();`)});\n` +
+      `s = s.replace("process.exitCode = await main();", ${JSON.stringify(freshCode)});\n` +
       `fs.writeFileSync(staged(${JSON.stringify(f.script)}), s);\n`);
-    f.run("update", ["--skills-cmd", command]);
+    const before = f.snapshot({ identity: false });
+    const args = ["--skills-cmd", command];
+    const failed = f.run("update", args, false, { AWB_TEST_FAIL_INSTALL: "1" });
+    assert.equal(failed.status, 7, failed.stderr);
+    assert.match(failed.stderr, /fixture: cannot publish state/);
+    assert.deepEqual(f.snapshot({ identity: false }), before);
+    f.run("update", args);
     assert.deepEqual(f.json(log), ["update", "host-ops", "workbench-setup", "-g", "-y"]);
     assert.equal(read(marker).toString(), "fresh");
     assert.ok(read(f.shared).includes("new public template"));
   });
 
+  test("update verifies an unchanged pinned skill without replacing its lock entry or local files", () => {
+    const f = new Fixture();
+    f.run("install");
+    f.nativeLock();
+    const lockFile = path.join(f.home, ".agents/.skill-lock.json");
+    const lock = f.json(lockFile);
+    const entry = lock.skills["workbench-setup"];
+    const pinnedRef = "a".repeat(40);
+    Object.assign(entry, { ref: pinnedRef, commit: pinnedRef, skillFolderHash: "b".repeat(40), installMode: "copy" });
+    f.write(lockFile, JSON.stringify(lock));
+    const localFile = path.join(f.skill, "local-note.txt");
+    f.write(localFile, "local note\n");
+    const command = f.fakeCommand(`
+import assert from "node:assert/strict";
+import fs from "node:fs";
+const file = staged(${JSON.stringify(lockFile)});
+const lock = JSON.parse(fs.readFileSync(file, "utf8"));
+assert.deepEqual(Object.keys(lock.skills), ["host-ops", "workbench-setup"]);
+assert.deepEqual(lock.skills["workbench-setup"], ${JSON.stringify(entry)});
+lock.skills["workbench-setup"].updatedAt = "fresh native check";
+fs.writeFileSync(file, JSON.stringify(lock));
+fs.unlinkSync(staged(${JSON.stringify(localFile)}));
+`);
+    const before = f.snapshot();
+    f.run("update", ["--skills-cmd", command]);
+    assert.deepEqual(f.snapshot(), before);
+  });
+
+  test("update blocks a stale Claude copy and allows a placement linked to the canonical skill", () => {
+    const f = new Fixture();
+    f.run("install");
+    f.nativeLock();
+    const placement = path.join(f.home, ".claude/skills/workbench-setup");
+    const manifest = path.join(placement, "SKILL.md");
+    f.write(manifest, "user-owned copy\n");
+    const template = path.join(f.skill, "assets/AGENTS.md");
+    const command = f.fakeCommand(`import fs from "node:fs";
+fs.writeFileSync(staged(${JSON.stringify(template)}), "new template\\n");
+`);
+    const args = ["--skills-cmd", command];
+    const before = f.snapshot();
+    const failed = f.run("update", args, false);
+    assert.match(failed.stderr, /skill placement does not point to the canonical directory/);
+    assert.ok(failed.stderr.includes(placement));
+    assert.deepEqual(f.snapshot(), before);
+
+    fs.renameSync(placement, placement + ".saved");
+    fs.symlinkSync(f.skill, placement, windows ? "junction" : "dir");
+    f.run("update", args);
+    assert.equal(read(path.join(placement, "assets/AGENTS.md")).toString(), "new template\n");
+    assert.equal(read(path.join(placement + ".saved", "SKILL.md")).toString(), "user-owned copy\n");
+  });
+
+  test("update verifies an unchanged well-known personal skill using its native digest", () => {
+    const f = new Fixture();
+    f.write(f.personalFile("SKILL.md"), "personal skill\n");
+    f.run("install");
+    f.nativeLock();
+    const lockFile = path.join(f.home, ".agents/.skill-lock.json");
+    const lock = f.json(lockFile);
+    const digest = `sha256:${"a".repeat(64)}`;
+    const source = "https://example.invalid/skills";
+    lock.skills["example-workbench"] = { source, sourceType: "well-known", sourceBaseUrl: source, wellKnownDigest: digest };
+    f.write(lockFile, JSON.stringify(lock));
+    const command = f.fakeCommand(`
+import assert from "node:assert/strict";
+import fs from "node:fs";
+const file = staged(${JSON.stringify(lockFile)});
+const lock = JSON.parse(fs.readFileSync(file, "utf8"));
+const entry = lock.skills["example-workbench"];
+assert.equal(entry.sourceBaseUrl, ${JSON.stringify(source)});
+assert.notEqual(entry.wellKnownDigest, ${JSON.stringify(digest)});
+entry.wellKnownDigest = ${JSON.stringify(digest)};
+fs.writeFileSync(file, JSON.stringify(lock));
+`);
+    const before = f.snapshot();
+    f.run("update", ["--skills-cmd", command]);
+    assert.deepEqual(f.snapshot(), before);
+  });
+
   for (const repaired of [true, false]) {
-    test(`update refreshes a private personal skill and validates the ${repaired ? "fixed" : "still invalid"} config`, () => {
+    test(`update ${repaired ? "repairs invalid" : "restores the previous"} personal config`, () => {
       const f = new Fixture();
       f.installOrchestration();
       f.run("install");
@@ -1431,21 +1553,31 @@ fs.symlinkSync(${JSON.stringify(outside)}, staged(${JSON.stringify(nested)}), ${
       lock.skills["example-workbench"] = { source: "private/personal", sourceType: "git",
         sourceUrl: "https://example.invalid/private/personal.git", skillPath: "SKILL.md" };
       fs.writeFileSync(lockPath, JSON.stringify(lock));
-      const log = path.join(f.home, "calls.json");
+      const log = path.join(f.temporary, "calls.json");
       const personal = f.personalFile("workers.yml");
-      f.write(personal, "defaults: {unknown: true}\n");
+      f.write(personal, repaired ? "defaults: {unknown: true}\n" : "defaults: {timeout_s: 900}\n");
+      if (!repaired) f.run("install");
+      f.run("trust");
+      const template = path.join(f.skill, "assets/AGENTS.md");
+      const stagedConfig = repaired ? "defaults: {timeout_s: 800}\n" : "defaults: {unknown: true}\n";
       const command = f.fakeCommand(
         'import fs from "node:fs";\n' +
         `fs.writeFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)));\n` +
-        (repaired ? `fs.writeFileSync(staged(${JSON.stringify(personal)}), "defaults: {timeout_s: 800}\\n");\n` : ""));
-      const before = read(path.join(f.state, "workers.json"));
+        `fs.writeFileSync(staged(${JSON.stringify(personal)}), ${JSON.stringify(stagedConfig)});\n` +
+        `fs.appendFileSync(staged(${JSON.stringify(template)}), "\\nnew public template\\n");\n` +
+        `const file = staged(${JSON.stringify(lockPath)});\n` +
+        `const lock = JSON.parse(fs.readFileSync(file, "utf8"));\n` +
+        `lock.skills["example-workbench"].commit = "a".repeat(40);\n` +
+        `fs.writeFileSync(file, JSON.stringify(lock));\n`);
+      const before = f.snapshot({ identity: false });
       const result = f.run("update", ["--skills-cmd", command], repaired);
       assert.deepEqual(f.json(log), ["update", "example-workbench", "host-ops", "workbench-setup", "-g", "-y"]);
       if (repaired) {
         assert.equal(f.json(path.join(f.state, "workers.json")).base.defaults.timeout_s, 800);
       } else {
         assert.match(result.stderr, /unknown keys in defaults: unknown/);
-        assert.deepEqual(read(path.join(f.state, "workers.json")), before);
+        assert.match(result.stderr, /previous skills and lock restored/);
+        assert.deepEqual(f.snapshot({ identity: false }), before);
       }
     });
   }
@@ -1577,9 +1709,7 @@ fs.symlinkSync(${JSON.stringify(outside)}, staged(${JSON.stringify(nested)}), ${
     const retired = path.join(f.home, ".agents/skills/review-storybook");
     f.write(path.join(retired, "SKILL.md"), content);
     const log = path.join(f.temporary, "skills-update.json");
-    const commandFile = path.join(f.temporary, "fake-skills.mjs");
-    fs.writeFileSync(commandFile, `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)));\n`);
-    const command = [process.execPath, commandFile].map(shellQuote).join(" ");
+    const command = f.fakeCommand(`import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)));\n`);
 
     f.run("update", ["--skills-cmd", command]);
     assert.equal(fs.existsSync(retired), false);
@@ -2179,6 +2309,7 @@ globalThis.fetch = async (url) => {
     };
     const setSource = (commit, yaml, exit = 0) => {
       skill.commit = commit;
+      skill.skillFolderHash = crypto.createHash("sha1").update(yaml).digest("hex");
       return f.fakeCommand(`
 import fs from "node:fs";
 fs.writeFileSync(staged(${JSON.stringify(lockFile)}), ${JSON.stringify(JSON.stringify(lock))});
@@ -4482,7 +4613,7 @@ profile: selected
         const f = new Fixture();
         f.installOrchestration();
         f.nativeLock();
-        const args = command === "update" ? ["--skills-cmd", f.fakeCommand("process.exit(0);")] : [];
+        const args = command === "update" ? ["--skills-cmd", f.fakeCommand()] : [];
         const file = path.join(f.state, "workers.json");
         f.run("install");
         const original = read(file);
@@ -4730,7 +4861,7 @@ describe("user configuration migration", () => {
     f.nativeLock();
     f.run("install");
     f.write(f.overridePath, "defaults: {timeout_s: 900}\n");
-    const result = f.run("update", ["--skills-cmd", f.fakeCommand("process.exit(0);")]);
+    const result = f.run("update", ["--skills-cmd", f.fakeCommand()]);
     assert.match(result.stdout, /Migrated 1 legacy configuration file/);
     assert.equal(readConfig(f.userConfig).data.defaults.timeout_s, 900);
     assert.equal(f.json(path.join(f.state, "workers.json")).base.defaults.timeout_s, 900);

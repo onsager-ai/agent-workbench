@@ -2605,6 +2605,15 @@ export class Setup {
 
   // Atomic mkdir lock holding the owner pid. A lock whose owner is gone is stale and removed.
   withLock(action, lockPath = this.lockPath) {
+    if (lockPath === this.refreshLock) {
+      // The update parent keeps its lock while the fresh installer applies the staged skills.
+      const owner = path.join(lockPath, "pid");
+      inspect(owner, this.home);
+      if (read(owner)?.toString() !== String(process.ppid)) {
+        throw new Conflict("the parent AWB update no longer holds the setup lock; rerun awb update");
+      }
+      return action();
+    }
     mkdirLeaf(path.dirname(lockPath), 0o700);
     for (let attempt = 0; ; attempt++) {
       try {
@@ -2754,12 +2763,6 @@ export class Setup {
       if (state?.release && compareReleases(RELEASE, state.release) < 0) {
         throw new Conflict(`cannot apply older setup v${RELEASE} over v${state.release}; restore matching or newer skills, or uninstall before downgrading`);
       }
-      let nativeLock;
-      try {
-        const lockFile = this.nativeLockPath();
-        if (present(lockFile)) nativeLock = JSON.parse(utf8(read(lockFile)));
-      } catch {}
-      if (nativeLock) this.retirePublicSkills(nativeLock);
       // Saving the new release completes the one-time transition.
       preserveCodex = state?.release === "0.2.65" && state.codex_hooks?.length > 0;
       const codexBefore = windows ? snapshot(this.codex) : null;
@@ -2858,7 +2861,6 @@ export class Setup {
         workersAside = `${this.workersPath}.edited-${windows ? timestamp.replaceAll(":", "-") : timestamp}`;
       }
       const workspacePlan = workspace === undefined ? undefined : planAntigravityWorkspace(workspace, this);
-      migration.publish?.();
       for (const name of ["shared", "codex", "claude", "launcher"]) this.backup(name, this[name]);
       if (installAwb) this.backup("awb_launcher", this.awbLauncher);
       for (const file of nativePlans.keys()) this.backup(this.backupName(file), file);
@@ -3028,7 +3030,19 @@ export class Setup {
           changed = true;
         }
         changed = atomic(this.statePath, statePlan[1]) || changed;
+        if (fromSetup) this.status({ internalSetup: true });
+        migration.publish?.();
       });
+      // Retirement follows a successful install so a failed refresh can restore the original lock and skills.
+      let nativeLock;
+      try {
+        const lockFile = this.nativeLockPath();
+        if (present(lockFile)) nativeLock = JSON.parse(utf8(read(lockFile)));
+      } catch {}
+      if (nativeLock) {
+        try { this.retirePublicSkills(nativeLock); }
+        catch (error) { console.warn(`warning: could not retire old AWB skills: ${error.message}`); }
+      }
       return notes;
     });
     if (workersAside) console.log(`Regenerated resolved Worker configuration and saved the previous file to ${workersAside}`);
@@ -3042,7 +3056,6 @@ export class Setup {
     const { command, onPath } = this.launcherHint(name);
     if (this.isRealHome && !onPath) this.printPathHint(name);
     refreshAntigravityWorkspaces(this, { skipWorkspace: workspace });
-    if (fromSetup) this.status({ internalSetup: true });
     if (needsTrust || preserveCodex) {
       console.log(`Run ${collision ? command : name} trust to trust awb's Codex hooks.`);
     }
@@ -3516,16 +3529,21 @@ export class Setup {
     const stagedLock = path.join(stage, ".agents", ".skill-lock.json");
     const moved = [];
     let retainStage = false;
+    let installFailure;
+    let installStatus;
     try {
       fs.mkdirSync(stagedSkills, { recursive: true });
       fs.mkdirSync(path.join(stage, ".codex"));
-      for (const name of names) {
-        if (trees.get(name)) fs.cpSync(path.join(skills, name), path.join(stagedSkills, name), { recursive: true });
-      }
       for (const name of stale) delete native.skills[name];
       const encode = (lock) => Buffer.from(JSON.stringify(lock, null, 2) + "\n");
-      const stagedEntries = { ...native.skills };
-      for (const name of retired) delete stagedEntries[name];
+      // Skills 1.10.1 reinstalls missing Git and download skills even when their hashes
+      // match. For well-known sources, a different digest requests the same reinstall.
+      // A fresh canonical directory then proves success even if Skills exits 0 on fetch failure.
+      const refreshDigest = "awb-refresh";
+      const stagedEntries = Object.fromEntries(names.map((name) => {
+        const entry = native.skills[name];
+        return [name, entry.sourceType === "well-known" ? { ...entry, wellKnownDigest: refreshDigest } : entry];
+      }));
       fs.writeFileSync(stagedLock, encode({ ...native, skills: stagedEntries }), { mode: 0o600 });
 
       // Skills may replace canonical files and save the lock after each skill. It also writes
@@ -3558,18 +3576,27 @@ export class Setup {
       }
       const changes = new Map();
       for (const name of names) {
+        const staged = path.join(stagedSkills, name);
+        const tree = refreshTree(staged, stage);
+        if (!tree || !isFile(path.join(staged, "SKILL.md"))) {
+          throw new Conflict(`native Skills did not refresh ${name}; check its source and access, then rerun awb update`);
+        }
         const entry = refreshed.skills[name];
         const original = native.skills[name];
-        if (!validNativeRefreshEntry(entry) || entry.source !== original.source || entry.sourceType !== original.sourceType) {
+        if (!validNativeRefreshEntry(entry) || entry.source !== original.source || entry.sourceType !== original.sourceType ||
+            entry.ref !== original.ref || entry.wellKnownDigest === refreshDigest) {
           throw new Conflict(`native skills refresh returned invalid ownership for ${name}`);
         }
-        const tree = refreshTree(path.join(stagedSkills, name), stage);
-        if (!tree) throw new Conflict(`native skills refresh left the canonical ${name} directory missing`);
+        // The forced reinstall is evidence of a check. Keep native update's normal behavior
+        // for an already installed, unchanged upstream skill, including local bytes and lock metadata.
+        const hashField = original.sourceType === "well-known" ? "wellKnownDigest" : "skillFolderHash";
+        if (trees.get(name) && original[hashField] && original[hashField] === entry[hashField] &&
+            original.skillPath === entry.skillPath) continue;
         if (!isDeepStrictEqual(tree, trees.get(name))) changes.set(name, tree);
         native.skills[name] = entry;
       }
-      const stagedScript = workbenchScript(stage);
-      checkRefreshedRuntime(stagedScript, stage, fromSetup ? process.env.AWB_PACKAGE_VERSION : null,
+      const runtimeHome = changes.has("workbench-setup") ? stage : this.home;
+      checkRefreshedRuntime(workbenchScript(runtimeHome), runtimeHome, fromSetup ? process.env.AWB_PACKAGE_VERSION : null,
         state?.release, previousRelease, RELEASE);
       if (state?.hook_runtime_hashes && changes.has(RULES_SKILL)) {
         for (const file of [this.nativePolicyHook, this.policyHook + ".mjs"]) {
@@ -3587,6 +3614,19 @@ export class Setup {
       }
       const originalLock = JSON.parse(utf8(lockBefore[1]));
       const plans = isDeepStrictEqual(originalLock, native) ? new Map() : new Map([[lockFile, ["file", nextLock, lockBefore[2]]]]);
+      for (const name of changes.keys()) {
+        const canonical = path.join(skills, name);
+        for (const agent of [".claude", ".codex"]) {
+          const placement = path.join(this.home, agent, "skills", name);
+          const info = fs.lstatSync(placement, { throwIfNoEntry: false });
+          if (!info || sameFile(placement, canonical)) continue;
+          // A link can point to a missing canonical directory that this update will restore.
+          if (!trees.get(name) && info.isSymbolicLink() &&
+              !path.relative(canonical, path.resolve(path.dirname(placement), fs.readlinkSync(placement)))) continue;
+          throw new Conflict(`skill placement does not point to the canonical directory: ${placement}; ` +
+            `back it up and link it to ${canonical}, or refresh the copies from the locked source with native Skills and run awb install`);
+        }
+      }
       transaction(plans, () => {
         for (const [name, tree] of changes) {
           const live = path.join(skills, name);
@@ -3600,8 +3640,19 @@ export class Setup {
         // Keep the original preflight after promotion, without loading new code into the old process.
         this.preflight({ config: false });
         if (plans.size) atomic(lockFile, nextLock, lockBefore[2]);
+        const installed = spawnSync(process.execPath, [this.script, ...(this.explicitHome ? ["--home", this.home] : []),
+          "install", ...(fromSetup ? ["--from-setup"] : [])], {
+          stdio: "inherit", env: { ...process.env, AWB_REFRESH_LOCK: this.lockPath },
+        });
+        if (installed.error) throw installed.error;
+        installStatus = installed.status ?? 1;
+        if (installStatus) {
+          installFailure = new Conflict(`refreshed setup failed (${installed.signal ?? installStatus})`);
+          throw installFailure;
+        }
       });
       if (stale.length) console.log(`dropped stale skills lock entries: ${stale.join(", ")}`);
+      return 0;
     } catch (error) {
       const failures = [];
       for (const { live, saved, published } of moved.reverse()) {
@@ -3617,6 +3668,10 @@ export class Setup {
       if (retainStage) {
         throw new Conflict(`could not restore ${failures.join(", ")}; inspect the retained skill backups at ${stage} before retrying`, { cause: error });
       }
+      if (installFailure && error === installFailure) {
+        console.error(`awb: ${error.message}; previous skills and lock restored; correct the setup error, then rerun awb update`);
+        return installStatus;
+      }
       throw error;
     } finally {
       if (!retainStage) fs.rmSync(stage, { recursive: true, force: true });
@@ -3631,7 +3686,7 @@ export class Setup {
     if (!present(lockFile)) throw new Conflict("native skills lock is missing; install global skills first, then rerun awb update");
     const args = command ? shellSplit(command) : ["npx", "--yes", NATIVE_SKILLS];
     if (!args.length) throw new Conflict("empty skills command; provide an executable command with --skills-cmd");
-    this.withLock(() => {
+    return this.withLock(() => {
       const [state] = this.preflight({ config: false });
       const previousRelease = readRuntimeRelease(this.script, this.home);
       if (state?.hook_runtime_hashes) {
@@ -3640,13 +3695,8 @@ export class Setup {
           throw new Conflict("installed hook runtime files changed since setup; review and restore the files or run awb install to apply a verified skills refresh");
         }
       }
-      this.refreshSkills(args, lockFile, { state, previousRelease, fromSetup });
+      return this.refreshSkills(args, lockFile, { state, previousRelease, fromSetup });
     });
-    // Fresh process loads the newly distributed code, after releasing our lock.
-    const installed = spawnSync(process.execPath, [this.script, ...(this.explicitHome ? ["--home", this.home] : []),
-      "install", ...(fromSetup ? ["--from-setup"] : [])], { stdio: "inherit" });
-    if (installed.error) throw installed.error;
-    return installed.status ?? 1;
   }
 }
 
@@ -4034,6 +4084,7 @@ export async function main(argv = process.argv.slice(2)) {
     else if (args.command === "status") setup.status({ json: args.json, verbose: args.verbose });
     else if (args.command === "trust") setup.trust();
     else if (args.command === "install") {
+      if (process.env.AWB_REFRESH_LOCK === setup.lockPath) setup.refreshLock = setup.lockPath;
       const rulesReference = args.workspace === undefined ? await setup.readRulesReference() : null;
       setup.install({ workspace: args.workspace, fromSetup: args.fromSetup, rulesReference });
     }

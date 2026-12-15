@@ -33,7 +33,10 @@ if (args[0] === 'add') fs.writeFileSync(path.join(live, 'skills-home'), home);
 fs.appendFileSync(path.join(live, 'skills-calls'), JSON.stringify(args) + '\\n');
 if (args[0] === 'update' && args.includes('example-workbench')) {
   if (process.env.XDG_STATE_HOME) process.exit(2);
-  fs.writeFileSync(path.join(skills, 'example-workbench', 'workers.yml'), 'defaults: {timeout_s: 800}\\n');
+  const personal = path.join(skills, 'example-workbench');
+  fs.mkdirSync(personal, { recursive: true });
+  fs.writeFileSync(path.join(personal, 'SKILL.md'), '---\\nname: example-workbench\\ndescription: fixture\\n---\\n');
+  fs.writeFileSync(path.join(personal, 'workers.yml'), 'defaults: {timeout_s: 800}\\n');
 }
 if (args[0] === 'add' || args.includes('workbench-setup')) {
   fs.cpSync(process.env.AWB_TEST_SOURCE, path.join(skills, 'workbench-setup'), { recursive: true });

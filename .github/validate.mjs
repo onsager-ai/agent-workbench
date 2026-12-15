@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { NATIVE_SKILLS, npmInvocation } from "../skills/workbench-setup/scripts/cli.mjs";
+import { sameFile } from "../skills/workbench-setup/scripts/launchers.mjs";
 import { launcherName, runLauncher } from "../tests/fixtures/executables.mjs";
 
 const skills = ["host-ops", "manage-lane", "orchestrate-harnesses", "prompt-for-decisions", "workbench-setup"];
@@ -95,13 +96,17 @@ function installedCli(tmp, tarball, env) {
       assert.equal(drift.setup_state, "stale");
       const selected = run("pwsh.exe", ["-NoProfile", "-NonInteractive", "-Command",
         "(Get-Command awb, agent-workbench).Source"], statusOptions).trim().split(/\r?\n/);
+      assert.equal(selected.length, aliases.length);
       for (const [index, name] of aliases.entries()) {
         const ps1 = path.join(bin, name + ".ps1");
         assert.equal(current.runtime.launchers[name].path_candidates[0].path, path.join(bin, name + ".cmd"));
         assert.equal(current.runtime.launchers[name].powershell_path_candidates[0].path, ps1);
         assert.equal(current.runtime.launchers[name].powershell_path_candidates[0].kind, "npm");
         assert.equal(drift.runtime.launchers[name].path_candidates[0].path, path.join(homeBin, name + ".cmd"));
-        assert.equal(drift.runtime.launchers[name].powershell_path_candidates[0].path, selected[index]);
+        // PowerShell can report an 8.3 spelling for a parent directory.
+        assert.equal(path.basename(selected[index]).toLowerCase(), `${name}.ps1`);
+        assert.ok(sameFile(drift.runtime.launchers[name].powershell_path_candidates[0].path, selected[index]),
+          `PowerShell selected ${selected[index]} instead of ${ps1}`);
         assert.deepEqual(drift.runtime.launchers[name].path_release_mismatches.map(({ shell, path }) => [shell, path]),
           [["powershell", ps1]]);
       }
