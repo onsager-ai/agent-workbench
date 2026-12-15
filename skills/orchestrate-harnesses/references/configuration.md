@@ -62,11 +62,7 @@ Repo and personal `workers.yml` settings and profiles may set positive integers 
 
 `policy.manager_models` lists exact T3 model IDs that a Manager can use when launching or creating a thread with a quoted `L3 approval: <link to the approval>` in its launch text or prompt. Set it to a list of nonblank strings such as `[example/manager-model]`. The default `[]` grants no exception. Profiles inherit the base list and can replace it. Managers can use this list to configure targets listed in `policy.manager_threads`. For a configure-only exception, use `policy.manager_model_pairs`, a list of mappings with exact `thread` and `model` IDs. Each pair grants only the corresponding target and model combination.
 
-`policy.schedules` lists registered recurring T3 schedules by `name`, `thread`, and exact `schedule`. A Claude Manager in the registered thread can create a matching thread-bound schedule. Set the optional `task_id` to the existing T3 scheduled task ID to also allow that Manager to re-enable it with `scheduledTaskId` and `enabled: true`. Re-enable calls can also supply `environmentId`. When a create or re-enable call supplies `freshSession`, it must match the entry’s optional `fresh_session` boolean, which defaults to `false`.
-
-The bound Manager can update a registered `interval` task's prompt in its own environment by passing only the registered `scheduledTaskId` and a nonblank `prompt`.
-
-A bound Manager in a current turn can update an existing registered task's schedule in place by passing only `scheduledTaskId` and `schedule`, matching the registered `task_id` and `schedule` in `policy.schedules` from the bound thread in the local T3 environment. Codex Managers can update only `fixed_time` and `once` schedules this way.
+`policy.schedules` optionally records preferred T3 schedules by `name`, `thread`, and `schedule`. Use `task_id` to match changes to an existing task. When a call that matches a preference supplies a different schedule or `freshSession` value, the hook records an advisory. The configured `fresh_session` preference defaults to `false`. Older entries may still contain `allow_interval_enable`. The hook checks Manager enrolment and the task's stored T3 binding. [Automation policy](automations.md)
 
 ### Context windows
 

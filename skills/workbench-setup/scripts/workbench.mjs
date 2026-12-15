@@ -86,7 +86,8 @@ const CODEX_HOOK_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegat
   "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$", "^mcp__t3_code__tool_call$",
   "^mcp__t3_code_direct__tool_call$", "mcp__t3_code__t3_thread_(list|read)", CODEX_DIRECT_OBSERVATION_MATCHER,
   "^(?:mcp__t3_code(?:_direct)?__)?request_secret$",
-  ...(windows ? ["^(PowerShell|powershell)$"] : []), "^mcp__t3_code(?:_direct)?__t3_environment_(?:un)?link$"];
+  ...(windows ? ["^(PowerShell|powershell)$"] : []), "^mcp__t3_code(?:_direct)?__t3_environment_(?:un)?link$",
+  "^mcp__t3_code(?:_direct)?__run_scheduled_task_now$", "^ScheduleWakeup$", "^mcp__t3_code(?:_direct)?__delete_scheduled_task$"];
 const CODEX_HOOK_LEGACY_MATCHERS = new Set(["Read|Grep|Glob", CODEX_265_COMBINED_MATCHER]);
 
 const CODEX_POLICY_EVENTS = ["PreToolUse", "Stop", "UserPromptSubmit"];
@@ -3543,7 +3544,9 @@ const ANTIGRAVITY_WORKSPACE_TOOLS = "write_file|edit_file|create_file|delete_fil
   `schedule|manage_task|manage_subagents|${ANTIGRAVITY_MANAGER_TOOLS}`;
 const ANTIGRAVITY_ENVIRONMENT_TOOLS = "(?:mcp_t3-code_)?t3_environment_(?:un)?link";
 const ANTIGRAVITY_WORKSPACE_AND_T3_TOOLS = `${ANTIGRAVITY_WORKSPACE_TOOLS}|${ANTIGRAVITY_ENVIRONMENT_TOOLS}|t3_thread_send`;
-const ANTIGRAVITY_MATCHER = `^(${ANTIGRAVITY_WORKSPACE_AND_T3_TOOLS}|ask_question|(?:mcp_t3-code_)?request_secret|mcp_t3-code_tool_call|call_mcp_tool)$`;
+const ANTIGRAVITY_DEFERRED_TOOLS = `${ANTIGRAVITY_WORKSPACE_AND_T3_TOOLS}|ask_question|(?:mcp_t3-code_)?request_secret|mcp_t3-code_tool_call|call_mcp_tool`;
+const ANTIGRAVITY_RUN_SCHEDULE_MATCHER = `^(${ANTIGRAVITY_DEFERRED_TOOLS}|mcp_t3-code_run_scheduled_task_now)$`;
+const ANTIGRAVITY_MATCHER = `^(${ANTIGRAVITY_DEFERRED_TOOLS}|mcp_t3-code_(?:run_scheduled_task_now|delete_scheduled_task))$`;
 const OWNED_ANTIGRAVITY_MATCHERS = new Set([
   "run_command", LEGACY_ANTIGRAVITY_MATCHER, LEGACY_ANTIGRAVITY_MANAGER_MATCHER,
   `^(${ANTIGRAVITY_WORKSPACE_TOOLS})$`,
@@ -3551,6 +3554,8 @@ const OWNED_ANTIGRAVITY_MATCHERS = new Set([
   `^(${ANTIGRAVITY_WORKSPACE_AND_T3_TOOLS})$`,
   `^(${ANTIGRAVITY_WORKSPACE_AND_T3_TOOLS}|ask_question)$`,
   `^(${ANTIGRAVITY_WORKSPACE_AND_T3_TOOLS}|ask_question|mcp_t3-code_tool_call|call_mcp_tool)$`,
+  `^(${ANTIGRAVITY_DEFERRED_TOOLS})$`,
+  ANTIGRAVITY_RUN_SCHEDULE_MATCHER,
   ANTIGRAVITY_MATCHER,
 ]);
 

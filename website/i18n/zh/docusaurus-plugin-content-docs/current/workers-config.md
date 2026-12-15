@@ -130,7 +130,7 @@ awb install
 | --- | --- |
 | `policy.manager_models` | 列出 Manager 经本次任务批准后可用于创建 T3 会话的完整模型 ID。默认为空列表。 |
 | `policy.manager_threads`、`policy.manager_model_pairs` | 指定 Manager 可以配置的会话。模型配对只允许配置指定的 `thread` 和 `model` 组合。 |
-| `policy.schedules` | 按 `name`、`thread` 和完整的 `schedule` 登记周期任务。可通过 `task_id` 指定已有任务，以执行受支持的更新或重新启用操作。如果调用时指定了是否新开会话，必须和登记项的 `fresh_session` 一致，该字段默认为 `false`。 |
+| `policy.schedules` | 可选的 T3 调度偏好，按 `name`、`thread` 和 `schedule` 配置。可用 `task_id` 匹配已有任务的更新。钩子记录与首选调度或 `fresh_session` 设置不一致的调用，供排查时参考。 |
 | `policy.browser.profiles` | 为专用浏览器档案配置 `urls`，列出其可访问的 HTTPS 地址前缀。默认未启用任何专用档案。 |
 | `policy.one_shot_jobs`、`policy.one_shot_thermal_hosts` | 为符合条件的 Worker 登记可在前台执行的一次性任务，并指定执行前须通过温度检查的主机。 |
 
