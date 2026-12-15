@@ -10,7 +10,7 @@ import { denialModel } from "./denial-metadata.mjs";
 import { approvalReference, createHookAudit, readMetadataPrefix } from "./hook-audit.mjs";
 import { expandHome, protectedPolicyPaths } from "./protected-paths.mjs";
 import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
-import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
+import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3ScheduleSnapshot, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
 import { decodeRosterSnapshot, readBoundedRosterState, readIdentityMode,
   ROSTER_SHADOW_MAX_ROW_BYTES, ROSTER_SHADOW_STOP_BYTES } from "./roster-identity.mjs";
 
@@ -44,6 +44,7 @@ const RULE = {
   workerEffort: "worker-effort", workerSandbox: "worker-sandbox",
   threadLaunch: "thread-launch", threadLaunchAuthority: "thread-launch-authority",
   schedule: "schedule", scheduleAuthority: "schedule-authority", browserManager: "browser-manager",
+  scheduleScope: "schedule-scope", scheduleDuplicate: "schedule-duplicate", scheduleLoop: "schedule-loop", scheduleOverlap: "schedule-overlap",
   managerWorkLimit: "manager-work-limit", managerEdit: "manager-edit", managerShellWrite: "manager-shell-write",
   managerSharePath: "manager-share-path", shareSafety: "share-safety",
   modelOverride: "model-override", inheritedModel: "inherited-model",
@@ -120,7 +121,7 @@ const DEFERRED_T3_CALL = /^mcp__t3[-_]code(?:_direct)?__tool_call$/;
 // Browser enforcement still covers the preview namespace, including future tools.
 const AUDITED_T3_ROUTES = new Set([
   "delegate_task", "t3_thread_list", "t3_thread_read", "t3_thread_send", "t3_thread_launch", "t3_thread_configure",
-  "create_threads", "schedule_task", "watch_pull_request", "request_secret", "t3_environment_link", "t3_environment_unlink",
+  "create_threads", "schedule_task", "run_scheduled_task_now", "delete_scheduled_task", "watch_pull_request", "request_secret", "t3_environment_link", "t3_environment_unlink",
   "preview_act", "preview_close", "preview_dialog", "preview_evaluate", "preview_list", "preview_navigate", "preview_open",
   "preview_recording_start", "preview_recording_stop", "preview_resize", "preview_set_appearance", "preview_snapshot",
   "preview_status", "preview_wait_for", "t3_preview_close", "t3_preview_list",
@@ -1722,43 +1723,104 @@ function checkDelegation(workers, event, input, { stampRole, codex, agy, assigne
   return update;
 }
 
-const SCHEDULE_CREATE_KEYS = new Set(["title", "prompt", "schedule", "bindToCurrentThread", "clientRequestId", "enabled", "freshSession"]);
-const SCHEDULE_UPDATE_KEYS = new Set(["scheduledTaskId", "enabled", "freshSession", "environmentId"]);
+const SCHEDULE_PAUSE_KEYS = new Set(["scheduledTaskId", "enabled", "environmentId"]);
 
-function registeredScheduleAllowed(workers, event, input, { thread, codex }) {
+function registeredClaudeManager(workers, event, caller) {
+  if (!topLevelT3Thread(caller)) return false;
+  try {
+    const { policy } = selectWorkerProfile(workers.read(), event).config;
+    return (Array.isArray(policy.manager_threads) && policy.manager_threads.includes(caller.threadId)) ||
+      (typeof caller.model === "string" && caller.model.trim() && Array.isArray(policy.manager_model_pairs) &&
+        policy.manager_model_pairs.some((pair) => pair?.thread === caller.threadId && pair.model === caller.model));
+  } catch {
+    return false;
+  }
+}
+
+const TIME_BASED_CADENCES = new Set(["once", "fixed_time", "interval"]);
+const SCHEDULE_SCOPE_REASON = "Use a task bound to your current T3 environment, project, and thread.";
+const SCHEDULE_LOOP_REASON = "A scheduled turn can pause or clean up tasks. Use a separate Manager turn to schedule or run work.";
+
+// Use the same cadence equivalence as T3's Schedule.ts when comparing timed tasks.
+function scheduleCadence(schedule) {
+  switch (schedule?.type) {
+    case "interval":
+      if (Number.isSafeInteger(schedule.everyMs)) return ["interval", Math.max(60_000, schedule.everyMs)];
+      break;
+    case "once": {
+      const at = Date.parse(schedule.runAt);
+      if (Number.isFinite(at)) return ["once", at];
+      break;
+    }
+    case "fixed_time": {
+      if (typeof schedule.timeOfDay !== "string" || (schedule.weekdays != null && !Array.isArray(schedule.weekdays))) break;
+      const match = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(schedule.timeOfDay.trim());
+      if (!match) break;
+      const weekdays = [...new Set(schedule.weekdays ?? [])].sort((a, b) => a - b);
+      return ["fixed_time", Number(match[1]), Number(match[2]), weekdays.length === 7 ? [] : weekdays];
+    }
+  }
+}
+
+async function checkT3Schedule(input, caller, ambientThread, runNow, observe) {
+  const scopeDenial = ["deny", SCHEDULE_SCOPE_REASON, RULE.scheduleScope];
+  const { threadId, projectId } = caller;
+  if (!isT3ThreadId(projectId) || (ambientThread && ambientThread !== threadId) ||
+      (input.environmentId != null && input.environmentId !== t3Identity()?.[0]) ||
+      (input.projectId != null && input.projectId !== projectId) || input.bindToCurrentThread === false) return scopeDenial;
+  const rawId = runNow ? input.taskId : input.scheduledTaskId;
+  const taskId = typeof rawId === "string" ? rawId.trim() : undefined;
+  if ((runNow || rawId !== undefined) && !taskId) return scopeDenial;
+  const prompt = typeof input.prompt === "string" ? input.prompt.trim() : undefined;
+  let requested = input.schedule;
+  // T3 also accepts JSON text for clients that serialize nested MCP arguments.
+  if (typeof requested === "string") {
+    try { requested = JSON.parse(requested); } catch { return scopeDenial; }
+  }
+  const cadence = scheduleCadence(requested);
+  const stableKey = taskId === undefined && prompt && cadence
+    ? `awb-${crypto.createHash("sha256").update(JSON.stringify([
+      threadId, projectId, prompt, cadence, input.freshSession === true, input.enabled !== false,
+    ])).digest("hex")}` : undefined;
+  const state = await t3ScheduleSnapshot(threadId, { projectId, taskId, prompt, createKey: stableKey });
+  const own = (task) => task?.projectId === projectId && task.threadId === threadId;
+  if (!state || (taskId !== undefined && !own(state.task)) || state.replays.some((task) => !own(task))) return scopeDenial;
+  const previous = state.task && JSON.parse(state.task.cadence);
+  const effective = requested ?? previous;
+  const operation = runNow ? "run-now" : taskId === undefined ? "create" : input.enabled === true ? "enable" : "update";
+  observe(RULE.scheduleAuthority, "monitored", undefined, { schedule_operation: operation,
+    schedule_cadence: TIME_BASED_CADENCES.has(effective?.type) || effective?.type === "webhook" ? effective.type : null });
+  if (previous?.type === "webhook" || effective?.type === "webhook") {
+    return ["deny", "Manager scheduling supports time-based tasks. Use operator controls for webhook tasks.", RULE.scheduleScope];
+  }
+  if (state.scheduledRun) return ["deny", SCHEDULE_LOOP_REASON, RULE.scheduleLoop];
+  if (runNow && (state.overlappingRun || state.task.pendingOutcome || state.task.lastRunStatus === "running")) {
+    return ["deny", "This task already has an unfinished run. Wait for it to finish before running it again.", RULE.scheduleOverlap];
+  }
+  const enabled = input.enabled ?? (state.task ? state.task.enabled === 1 : true);
+  const fresh = input.freshSession ?? (state.task?.freshSession === 1);
+  const previousCadence = scheduleCadence(previous);
+  const effectiveCadence = cadence ?? previousCadence;
+  const changesEnabledTask = state.task?.enabled !== 1 || state.task.promptChanged ||
+    (state.task.freshSession === 1) !== fresh || !isDeepStrictEqual(previousCadence, effectiveCadence);
+  // When equivalent paused tasks are enabled concurrently, only the lowest ID can win.
+  const competes = (task) => task.enabled === 1 || (state.task?.enabled === 0 && task.id < taskId);
+  if (state.replays.length || (!runNow && enabled && changesEnabledTask && effectiveCadence && state.matching.some((task) =>
+    competes(task) && (task.freshSession === 1) === fresh && isDeepStrictEqual(scheduleCadence(JSON.parse(task.cadence)), effectiveCadence)))) {
+    return ["deny", "This schedule already has a task. Use the current thread's inventory and update the existing task by ID.", RULE.scheduleDuplicate];
+  }
+  return [undefined, undefined, undefined, stableKey];
+}
+
+function differsFromSchedulePreference(workers, event, input, thread) {
   if (!workers.file || !thread) return false;
-  const update = Object.hasOwn(input, "scheduledTaskId");
-  const promptOnly = update && Object.hasOwn(input, "prompt") && Object.keys(input).length === 2 &&
-    typeof input.prompt === "string" && Boolean(input.prompt.trim());
-  const scheduleOnly = update && Object.hasOwn(input, "schedule") && Object.keys(input).length === 2 &&
-    isDict(input.schedule) && ["interval", "fixed_time", "once"].includes(input.schedule.type);
-  const enableOnly = update && input.enabled === true && Object.keys(input).length === 2;
-  if (update) {
-    if (typeof input.scheduledTaskId !== "string" || !input.scheduledTaskId.trim()) return false;
-    if (!promptOnly && !scheduleOnly && (input.enabled !== true ||
-        !Object.keys(input).every((key) => SCHEDULE_UPDATE_KEYS.has(key)) ||
-        (input.environmentId !== undefined && (typeof input.environmentId !== "string" || !input.environmentId.trim())))) return false;
-  } else if (input.bindToCurrentThread !== true || typeof input.prompt !== "string" || !input.prompt.trim() ||
-      (Object.hasOwn(input, "enabled") && input.enabled !== true) ||
-      !Object.keys(input).every((key) => SCHEDULE_CREATE_KEYS.has(key)) ||
-      !["interval", "fixed_time", "once"].includes(input.schedule?.type)) return false;
-
-  const hasFreshSession = Object.hasOwn(input, "freshSession");
-  if (hasFreshSession && typeof input.freshSession !== "boolean") return false;
   try {
     const { config } = selectWorkerProfile(workers.read(), event);
-    if (promptOnly) return config.policy.schedules?.some((entry) => entry.thread === thread &&
-      entry.schedule?.type === "interval" && entry.task_id === input.scheduledTaskId) ?? false;
-    if (scheduleOnly) return config.policy.schedules?.some((entry) => entry.thread === thread &&
-      (!codex || ["fixed_time", "once"].includes(entry.schedule?.type)) &&
-      entry.task_id === input.scheduledTaskId && isDeepStrictEqual(entry.schedule, input.schedule)) ?? false;
-    if (enableOnly && config.policy.schedules?.some((entry) => entry.thread === thread &&
-        entry.schedule?.type === "interval" && entry.task_id === input.scheduledTaskId && entry.allow_interval_enable === true)) return true;
-    return config.policy.schedules?.some((entry) => entry.thread === thread &&
-      (!codex || ["fixed_time", "once"].includes(entry.schedule?.type)) &&
-      (!hasFreshSession || input.freshSession === (entry.fresh_session ?? false)) &&
-      (update ? entry.task_id === input.scheduledTaskId :
-        entry.name === input.title && isDeepStrictEqual(entry.schedule, input.schedule))) ?? false;
+    const entries = config.policy.schedules?.filter((entry) => entry.thread === thread);
+    const update = typeof input.scheduledTaskId === "string";
+    const preference = entries?.find((entry) => update ? entry.task_id === input.scheduledTaskId : entry.name === input.title);
+    return Boolean(preference && ((Object.hasOwn(input, "schedule") && !isDeepStrictEqual(preference.schedule, input.schedule)) ||
+      (Object.hasOwn(input, "freshSession") && input.freshSession !== (preference.fresh_session ?? false))));
   } catch {
     return false;
   }
@@ -2008,30 +2070,108 @@ function codexExecDispatch(call, workers, event, observe, useApproval) {
   }, observe, useApproval);
 }
 
-function isAutomationShellCommand(shell, nativeWindows) {
-  const command = shell.source;
-  if (/(?:^|[;&|\n]+)\s*(?:sudo\s+)?(?:crontab\b(?!\s+-[lr]\b)|systemctl\s+(?:enable|start|restart|daemon-reload)\b|(?:\S*\/)?systemd-run\b|at\b(?!q\b|rm\b)|nohup\b|daemonize\b|setsid\b)/i.test(command)) return true;
-  if (!shell.heredocs.length && !command.includes("systemd-run")) return false;
-  try {
-    return shellStatements(shell, nativeWindows).some((statement) => {
-      const [program] = commandWords(statement.words);
-      if (path.basename(program ?? "") === "systemd-run") return true;
-      for (const body of shellBodies(statement)) {
-        if (isAutomationShellCommand(shellSource(body, false), false)) return true;
-      }
-      return false;
-    });
-  } catch {
-    return true;
+const SUDO_VALUE_OPTIONS = new Set(["-C", "-D", "-g", "-h", "-p", "-R", "-r", "-t", "-T", "-u",
+  "--chdir", "--chroot", "--close-from", "--command-timeout", "--group", "--host", "--prompt", "--role", "--type", "--user"]);
+
+function withoutSudo(words) {
+  if (executableName(words[0]) !== "sudo") return words;
+  let index = 1;
+  while (words[index]?.startsWith("-")) {
+    const flag = words[index++];
+    if (flag === "--") break;
+    if (["-l", "--list", "-v", "--validate", "-K", "--remove-timestamp"].includes(flag)) return [];
+    if (SUDO_VALUE_OPTIONS.has(flag) || /^-[nSEk]+[CDghpRrtTu]$/.test(flag)) index++;
   }
+  return commandWords(words.slice(index));
 }
 
-function startsUnregisteredHostJob(command, nativeWindows) {
-  try {
-    return someShellCommand(command, nativeWindows, (words) => executableName(words[0]) === "systemd-run");
-  } catch {
-    return false;
+const SYSTEMCTL_VALUE_OPTIONS = new Set([
+  "--boot-loader-entry", "--boot-loader-menu", "--capsule", "--check-inhibitors", "--drop-in", "--host",
+  "--image", "--image-policy", "--job-mode", "--kill-subgroup", "--kill-value", "--kill-who",
+  "--kill-whom", "--legend", "--lines", "--machine", "--message", "--output", "--preset-mode", "--property",
+  "--reboot-argument", "--root", "--signal", "--state", "--timestamp", "--type", "--what", "--when",
+]);
+const SYSTEMCTL_SWITCHES = new Set([
+  "--after", "--all", "--before", "--dry-run", "--fail", "--failed", "--firmware-setup", "--force", "--full",
+  "--global", "--help", "--ignore-dependencies", "--ignore-inhibitors", "--irreversible", "--marked", "--mkdir",
+  "--no-ask-password", "--no-block", "--no-legend", "--no-pager", "--no-reload", "--no-wall", "--no-warn",
+  "--now", "--plain", "--quiet", "--read-only", "--recursive", "--reverse", "--runtime", "--show-transaction",
+  "--show-types", "--stdin", "--system", "--user", "--value", "--verbose", "--version", "--wait", "--with-dependencies",
+]);
+const SYSTEMCTL_PERSISTENT_VERBS = new Set([
+  "enable", "reenable", "start", "restart", "reload-or-restart", "try-restart", "try-reload-or-restart",
+  "reload-or-try-restart", "force-reload", "condrestart", "daemon-reload",
+]);
+
+function systemctlStartsAutomation(args) {
+  // Work backward so each option can reuse the result with or without a separate value.
+  let next = false;
+  let afterValue = false;
+  for (let index = args.length - 1; index >= 0; index--) {
+    const arg = args[index];
+    let persistent;
+    if (arg === "--") {
+      persistent = SYSTEMCTL_PERSISTENT_VERBS.has(args[index + 1]);
+    } else if (arg.startsWith("--")) {
+      if (SYSTEMCTL_VALUE_OPTIONS.has(arg)) persistent = afterValue;
+      else if (arg.includes("=") || SYSTEMCTL_SWITCHES.has(arg)) persistent = next;
+      else {
+        const matchesValue = [...SYSTEMCTL_VALUE_OPTIONS].some((option) => option.startsWith(arg));
+        const matchesSwitch = [...SYSTEMCTL_SWITCHES].some((option) => option.startsWith(arg));
+        // Unknown prefixes and prefixes with mixed arities can leave or consume the next argument.
+        if (matchesValue === matchesSwitch) persistent = next || afterValue;
+        else persistent = matchesValue ? afterValue : next;
+      }
+    } else if (arg.startsWith("-") && arg !== "-") {
+      // A required short option value can follow the flag in the cluster or in the next argument.
+      // The optional value for "-." must be attached.
+      const valueOption = /[CHMnopPst.]/.exec(arg);
+      const takesNext = valueOption && valueOption[0] !== "." && valueOption.index === arg.length - 1;
+      persistent = takesNext ? afterValue : next;
+    } else {
+      persistent = SYSTEMCTL_PERSISTENT_VERBS.has(arg);
+    }
+    afterValue = next;
+    next = persistent;
   }
+  return next;
+}
+
+function shellAutomation(commands, nativeWindows) {
+  const result = { schedule: false, persistent: false, hostJob: false };
+  for (const command of commands) {
+    if (!/\b(?:crontab|at|batch|systemctl|systemd-run|nohup|daemonize|setsid)\b/i.test(command.source) &&
+        !command.heredocs.length) continue;
+    someShellCommand(command, nativeWindows, (words) => {
+      const [program, ...args] = withoutSudo(words);
+      const endOptions = args.indexOf("--");
+      const options = endOptions === -1 ? args : args.slice(0, endOptions);
+      if (["--help", "--version"].includes(args[0])) return false;
+      switch (executableName(program)) {
+        case "crontab":
+          result.schedule ||= !options.some((arg) => ["-l", "-r", "-T"].includes(arg));
+          break;
+        case "at":
+        case "batch":
+          result.schedule ||= !options.some((arg) => ["-l", "-r", "-d", "-c", "-V"].includes(arg));
+          break;
+        case "systemctl":
+          result.persistent ||= systemctlStartsAutomation(args);
+          break;
+        case "systemd-run":
+          result.hostJob = true;
+          result.schedule ||= options.some((arg) => /^--(?:on-(?:active|boot|startup|unit-active|unit-inactive|calendar)|timer-property)(?:=|$)/.test(arg));
+          break;
+        case "nohup":
+        case "daemonize":
+        case "setsid":
+          result.persistent = true;
+          break;
+      }
+      return false;
+    }, () => {});
+  }
+  return result;
 }
 
 function mentionsOneShotCall(shell, nativeWindows = false) {
@@ -3317,10 +3457,6 @@ async function main() {
           `To use Manager rules, ask the harness owner to enrol thread ${thread}.`;
       }
       role = agyManager ? "manager" : agyThread?.relationship ? "worker" : "unknown";
-      if (tool === "schedule") {
-        observe(RULE.schedule, "default", "Prefer a registered T3 schedule with a reliable wake route.");
-        observe(agyManager ? RULE.scheduleAuthority : agyThread?.relationship ? RULE.workerPersistentAutomation : RULE.unknownAutomation, "monitored");
-      }
       if (AGY_SUBAGENTS.has(tool)) observe(RULE.nativeSubagent, "default");
       if (thread) {
         // Hash the prompt and thread separately; neither raw prompts nor paths from IDs go on disk.
@@ -3695,25 +3831,53 @@ async function main() {
       return;
     }
     const isScheduleTask = /^mcp__t3_code(?:_direct)?__schedule_task$/.test(canonicalTool);
+    const isScheduledRun = /^mcp__t3_code(?:_direct)?__run_scheduled_task_now$/.test(canonicalTool);
+    const isScheduleDelete = /^mcp__t3_code(?:_direct)?__delete_scheduled_task$/.test(canonicalTool);
     const isThreadLaunch = /^mcp__t3_code(?:_direct)?__t3_thread_launch$/.test(normalizedTool);
     const isThreadConfigure = /^mcp__t3_code(?:_direct)?__t3_thread_configure$/.test(normalizedTool);
     const isCreateThreads = /^mcp__t3_code(?:_direct)?__create_threads$/.test(normalizedTool);
     const isPrWatch = canonicalTool === "watch_pull_request" || canonicalTool === "mcp__t3_code__watch_pull_request";
-    const isLocalWakeup = tool === "CronCreate" || (tool === "Skill" && isDict(args) && args.skill === "loop");
-    const isLocalAutomation = isLocalWakeup || commands.some((value) => isAutomationShellCommand(value, nativeWindowsShell));
-    const localAutomationWorker = isLocalAutomation && !workerContext &&
-      (agyThread ?? await t3Thread(process.env.T3CODE_THREAD_ID?.trim()))?.relationship === "subagent";
-    if (isScheduleTask) {
-      const input = inputObject(args);
-      const pauseOnly = input.enabled === false && !Object.hasOwn(input, "prompt") && !Object.hasOwn(input, "schedule");
-      if (!pauseOnly) {
-        const currentThread = codex ? codexThread?.threadId : agy ? agyThread?.threadId : thread;
-        if (!registeredScheduleAllowed(workers, event, input, { thread: currentThread, codex })) {
-          observe(RULE.schedule, "default");
+    const isLocalWakeup = ["CronCreate", "ScheduleWakeup"].includes(tool) || (tool === "Skill" && args?.skill === "loop");
+    const isNativeSchedule = agy && tool === "schedule";
+    const automation = shellAutomation(commands, nativeWindowsShell);
+    const isLocalAutomation = isLocalWakeup || isNativeSchedule || automation.schedule || automation.persistent || automation.hostJob;
+    const input = inputObject(args);
+    const pauseOnly = isScheduleTask && input.enabled === false && typeof input.scheduledTaskId === "string" &&
+      input.scheduledTaskId.trim() && Object.keys(input).every((key) => SCHEDULE_PAUSE_KEYS.has(key));
+    const writesSchedule = (isScheduleTask && !pauseOnly) || isScheduledRun;
+    let scheduleKey;
+    if (isScheduleTask || isScheduledRun || isScheduleDelete || isLocalAutomation) {
+      protectedEvaluation = RULE.workerAutomation;
+      const caller = agy ? agyThread : codex ? codexThread : await claudeNativeThread();
+      const mappedWorker = caller?.relationship === "subagent" ? caller : workerThread;
+      if (await readOnlyWorker(workers, event, agy, agyManager, mappedWorker)) {
+        [decision, reason, rule] = ["deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker];
+      } else if (!pauseOnly && !isScheduleDelete) {
+        const manager = mainLoop && !workerContext && (host !== "claude" || registeredClaudeManager(workers, event, caller));
+        if (automation.hostJob && readBaseConfig(workers).policy?.one_shot_jobs?.some(({ host }) => host === os.hostname().split(".")[0])) {
+          [decision, reason, rule] = ["deny", "Use the registered one-shot runner so this host can apply resource limits.", RULE.hostJobAdmission];
+        } else if (!manager || (writesSchedule && !topLevelT3Thread(caller))) {
+          const knownWorker = caller?.relationship === "subagent" || event.agent_id != null ||
+            event.agent_type != null || managerState.worker;
+          role = knownWorker ? "worker" : "unknown";
+          observe(knownWorker ? RULE.workerPersistentAutomation : RULE.unknownAutomation, "monitored");
+          [decision, reason, rule] = ["deny", "Only registered Managers can create, change, enable, or trigger schedules or persistent automation. Ask your Manager to schedule the work.", RULE.workerAutomation];
+        } else if (writesSchedule) {
+          [decision, reason, rule, scheduleKey] = await checkT3Schedule(input, caller, thread, isScheduledRun, observe);
+          if (!decision && isScheduleTask && differsFromSchedulePreference(workers, event, input, caller.threadId)) {
+            observe(RULE.schedule, "default");
+          }
+        } else {
+          observe(RULE.scheduleAuthority, "monitored", undefined, { schedule_operation: "local" });
+          const state = caller && await t3ScheduleSnapshot(caller.threadId);
+          if (caller && !state) [decision, reason, rule] = ["deny", "Could not verify the current T3 run.", RULE.scheduleScope];
+          else if (state?.scheduledRun) [decision, reason, rule] = ["deny", SCHEDULE_LOOP_REASON, RULE.scheduleLoop];
+          if (isNativeSchedule) observe(RULE.schedule, "default", "Prefer T3 schedule_task for a reliable wakeup while no turn is active.");
         }
-        observe(!currentThread ? RULE.unknownAutomation : workerContext ? RULE.workerPersistentAutomation : RULE.scheduleAuthority, "monitored");
       }
-    } else if (isThreadLaunch || isCreateThreads || isThreadConfigure) {
+      protectedEvaluation = undefined;
+    }
+    if (isThreadLaunch || isCreateThreads || isThreadConfigure) {
       protectedEvaluation = RULE.workerConfig;
       const input = inputObject(args);
       if (await assignedReadOnly()) [decision, reason, rule] = ["deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker];
@@ -3744,17 +3908,7 @@ async function main() {
       if (!hasPrWatchTarget(args)) observe(RULE.prWatchTarget, "default");
       if (workerContext) observe(RULE.workerAutomation, "default");
       if (matchesPrWatchStatusRule(args)) observe(PR_WATCH_STATUS_RULE.id, "default", PR_WATCH_STATUS_RULE.reason);
-    } else if (isLocalAutomation) {
-      const automationThread = codex ? codexThread?.threadId : agy ? agyThread?.threadId : thread;
-      observe(!automationThread ? RULE.unknownAutomation :
-        workerContext || localAutomationWorker ? RULE.workerPersistentAutomation : RULE.scheduleAuthority, "monitored");
-      if (commands.some((value) => startsUnregisteredHostJob(value, nativeWindowsShell)) &&
-          readBaseConfig(workers).policy?.one_shot_jobs?.some(({ host }) => host === os.hostname().split(".")[0])) {
-        [decision, reason, rule] = ["deny", "Use the registered one-shot runner so this host can apply resource limits.", RULE.hostJobAdmission];
-      }
     }
-    if ((isScheduleTask || isLocalAutomation || (agy && tool === "schedule")) &&
-        await assignedReadOnly()) [decision, reason, rule] = ["deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker];
     const workLimit = agy ? 8 : 5;
     const wrappedSend = routed?.name === "t3_thread_send" ? routed : undefined;
     const nativeSend = /^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send$/.test(normalizedTool);
@@ -4019,7 +4173,8 @@ async function main() {
         protectedCall: typeof subagentType === "string" && subagentType.endsWith("-review"),
       }, observe, useApproval);
     }
-    if (decision || agy || warnings.length) emitPreToolUse(decision ?? "allow", reason, rule);
+    if (!decision && scheduleKey) emitRoutedUpdate({ ...input, clientRequestId: scheduleKey }, { clientRequestId: scheduleKey });
+    else if (decision || agy || warnings.length) emitPreToolUse(decision ?? "allow", reason, rule);
   } catch (error) {
     approvalsEvaluated = false;
     audit.context.outcome = "error";

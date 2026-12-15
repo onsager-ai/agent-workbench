@@ -78,8 +78,11 @@ before its decision is emitted.
 | `native-subagent` | `worker.dispatch` or `task.manage`: Antigravity native subagent tool | Input | No |
 | `thread-launch` | `thread.write`: launch/batch/model change, caller role, target IDs, model allowlist and approval | Input + lookup | No |
 | `thread-observation` | `thread.read`: list/read operation, limits, status/project/title filters and subagent scope | Input + lookup | No |
-| `schedule` | `schedule.write`: native or registered route, pause-only form, Manager/current turn and schedule registration | Input + lookup | No |
-| `worker-automation` | `schedule.write`, `pr.watch`, `shell.exec`: Worker, native schedule/wake, watch or recognized local automation | Input + lookup | No |
+| `schedule`, `schedule-authority` | `schedule.write`: optional preferences and metadata for Manager scheduling | Input + lookup | No |
+| `worker-automation` | `schedule.write`, `shell.exec`: block Worker and unknown schedule changes and wakeups, with a pause-only form. `pr.watch`: record Worker calls as advice | Input + lookup | No |
+| `schedule-scope` | `schedule.write`: require a time-based T3 task with a verified destination and stored project and thread binding | Input + lookup | No |
+| `schedule-duplicate` | `schedule.write`: find an existing create key or enabled equivalent in the same thread | Input + lookup | No |
+| `schedule-loop`, `schedule-overlap` | `schedule.write`: block scheduling from a scheduled turn and manual runs of a task with an unfinished occurrence | Lookup result | No |
 | `pr-watch-target` | `pr.watch`: repository and PR, URL or explicit thread target | Input | No |
 | `pr-watch-status` | `pr.watch`: local GitHub target, watch kind and observed closed/draft/conflicting state | Input + lookup | No |
 | `worker-environment-link` | `environment.write`: link/unlink and verified caller role | Input + lookup | No |

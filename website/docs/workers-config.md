@@ -129,7 +129,7 @@ These settings are for teams using T3 with AWB's policy hooks. See [hook coverag
 | --- | --- |
 | `policy.manager_models` | Exact T3 model IDs eligible for Manager thread creation with a task-specific approval citation. Defaults to an empty list. |
 | `policy.manager_threads`, `policy.manager_model_pairs` | Targets a Manager can configure. A model pair grants a configure-only exception for one exact `thread` and `model` combination. |
-| `policy.schedules` | Registers recurring tasks by `name`, `thread`, and exact `schedule`. An optional `task_id` identifies an existing task for supported updates or re-enabling. A supplied fresh-session flag must match the entry's `fresh_session`, which defaults to `false`. |
+| `policy.schedules` | Optional T3 schedule preferences by `name`, `thread`, and `schedule`. An optional `task_id` matches updates to an existing task. The hook records deviations from the preferred schedule or `fresh_session` value as guidance. |
 | `policy.browser.profiles` | Maps dedicated browser profile IDs to their permitted HTTPS URL prefixes in `urls`. No dedicated profiles are enabled by default. |
 | `policy.one_shot_jobs`, `policy.one_shot_thermal_hosts` | Register exact foreground jobs for eligible Workers and identify hosts that must pass a thermal check before running them. |
 
