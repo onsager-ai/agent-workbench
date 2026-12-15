@@ -44,6 +44,7 @@ const RULE = {
   workerEffort: "worker-effort", workerSandbox: "worker-sandbox",
   threadLaunch: "thread-launch", threadLaunchAuthority: "thread-launch-authority",
   schedule: "schedule", scheduleAuthority: "schedule-authority", browserManager: "browser-manager",
+  scheduleScope: "schedule-scope",
   managerWorkLimit: "manager-work-limit", managerEdit: "manager-edit", managerShellWrite: "manager-shell-write",
   managerSharePath: "manager-share-path", shareSafety: "share-safety",
   modelOverride: "model-override", inheritedModel: "inherited-model",
@@ -120,7 +121,7 @@ const DEFERRED_T3_CALL = /^mcp__t3[-_]code(?:_direct)?__tool_call$/;
 // Browser enforcement still covers the preview namespace, including future tools.
 const AUDITED_T3_ROUTES = new Set([
   "delegate_task", "t3_thread_list", "t3_thread_read", "t3_thread_send", "t3_thread_launch", "t3_thread_configure",
-  "create_threads", "schedule_task", "watch_pull_request", "request_secret", "t3_environment_link", "t3_environment_unlink",
+  "create_threads", "schedule_task", "run_scheduled_task_now", "watch_pull_request", "request_secret", "t3_environment_link", "t3_environment_unlink",
   "preview_act", "preview_close", "preview_dialog", "preview_evaluate", "preview_list", "preview_navigate", "preview_open",
   "preview_recording_start", "preview_recording_stop", "preview_resize", "preview_set_appearance", "preview_snapshot",
   "preview_status", "preview_wait_for", "t3_preview_close", "t3_preview_list",
@@ -1722,43 +1723,17 @@ function checkDelegation(workers, event, input, { stampRole, codex, agy, assigne
   return update;
 }
 
-const SCHEDULE_CREATE_KEYS = new Set(["title", "prompt", "schedule", "bindToCurrentThread", "clientRequestId", "enabled", "freshSession"]);
-const SCHEDULE_UPDATE_KEYS = new Set(["scheduledTaskId", "enabled", "freshSession", "environmentId"]);
+const SCHEDULE_PAUSE_KEYS = new Set(["scheduledTaskId", "enabled", "environmentId"]);
 
-function registeredScheduleAllowed(workers, event, input, { thread, codex }) {
+function differsFromSchedulePreference(workers, event, input, thread) {
   if (!workers.file || !thread) return false;
-  const update = Object.hasOwn(input, "scheduledTaskId");
-  const promptOnly = update && Object.hasOwn(input, "prompt") && Object.keys(input).length === 2 &&
-    typeof input.prompt === "string" && Boolean(input.prompt.trim());
-  const scheduleOnly = update && Object.hasOwn(input, "schedule") && Object.keys(input).length === 2 &&
-    isDict(input.schedule) && ["interval", "fixed_time", "once"].includes(input.schedule.type);
-  const enableOnly = update && input.enabled === true && Object.keys(input).length === 2;
-  if (update) {
-    if (typeof input.scheduledTaskId !== "string" || !input.scheduledTaskId.trim()) return false;
-    if (!promptOnly && !scheduleOnly && (input.enabled !== true ||
-        !Object.keys(input).every((key) => SCHEDULE_UPDATE_KEYS.has(key)) ||
-        (input.environmentId !== undefined && (typeof input.environmentId !== "string" || !input.environmentId.trim())))) return false;
-  } else if (input.bindToCurrentThread !== true || typeof input.prompt !== "string" || !input.prompt.trim() ||
-      (Object.hasOwn(input, "enabled") && input.enabled !== true) ||
-      !Object.keys(input).every((key) => SCHEDULE_CREATE_KEYS.has(key)) ||
-      !["interval", "fixed_time", "once"].includes(input.schedule?.type)) return false;
-
-  const hasFreshSession = Object.hasOwn(input, "freshSession");
-  if (hasFreshSession && typeof input.freshSession !== "boolean") return false;
   try {
     const { config } = selectWorkerProfile(workers.read(), event);
-    if (promptOnly) return config.policy.schedules?.some((entry) => entry.thread === thread &&
-      entry.schedule?.type === "interval" && entry.task_id === input.scheduledTaskId) ?? false;
-    if (scheduleOnly) return config.policy.schedules?.some((entry) => entry.thread === thread &&
-      (!codex || ["fixed_time", "once"].includes(entry.schedule?.type)) &&
-      entry.task_id === input.scheduledTaskId && isDeepStrictEqual(entry.schedule, input.schedule)) ?? false;
-    if (enableOnly && config.policy.schedules?.some((entry) => entry.thread === thread &&
-        entry.schedule?.type === "interval" && entry.task_id === input.scheduledTaskId && entry.allow_interval_enable === true)) return true;
-    return config.policy.schedules?.some((entry) => entry.thread === thread &&
-      (!codex || ["fixed_time", "once"].includes(entry.schedule?.type)) &&
-      (!hasFreshSession || input.freshSession === (entry.fresh_session ?? false)) &&
-      (update ? entry.task_id === input.scheduledTaskId :
-        entry.name === input.title && isDeepStrictEqual(entry.schedule, input.schedule))) ?? false;
+    const entries = config.policy.schedules?.filter((entry) => entry.thread === thread);
+    const update = typeof input.scheduledTaskId === "string";
+    const preference = entries?.find((entry) => update ? entry.task_id === input.scheduledTaskId : entry.name === input.title);
+    return Boolean(preference && ((Object.hasOwn(input, "schedule") && !isDeepStrictEqual(preference.schedule, input.schedule)) ||
+      (Object.hasOwn(input, "freshSession") && input.freshSession !== (preference.fresh_session ?? false))));
   } catch {
     return false;
   }
@@ -2024,6 +1999,24 @@ function isAutomationShellCommand(shell, nativeWindows) {
   } catch {
     return true;
   }
+}
+
+function isScheduleShellCommand(shell, nativeWindows) {
+  if (!/\b(?:crontab|at|batch|systemctl|systemd-run)\b/i.test(shell.source) && !shell.heredocs.length) return false;
+  return someShellCommand(shell, nativeWindows, (words) => {
+    const [program, ...args] = executableName(words[0]) === "sudo" ? words.slice(1) : words;
+    const endOptions = args.indexOf("--");
+    const options = endOptions === -1 ? args : args.slice(0, endOptions);
+    switch (executableName(program)) {
+      case "crontab": return !options.some((arg) => ["-l", "-r", "-T", "--help", "--version"].includes(arg));
+      case "at":
+      case "batch": return !options.some((arg) => ["-l", "-r", "-d", "-c", "-V", "--help"].includes(arg));
+      case "systemctl": return args.some((arg) => ["enable", "reenable", "start", "restart"].includes(arg)) &&
+        args.some((arg) => arg.endsWith(".timer"));
+      case "systemd-run": return args.some((arg) => /^--(?:on-(?:active|boot|startup|unit-active|unit-inactive|calendar)|timer-property)(?:=|$)/.test(arg));
+      default: return false;
+    }
+  }, () => {});
 }
 
 function startsUnregisteredHostJob(command, nativeWindows) {
@@ -3317,10 +3310,6 @@ async function main() {
           `To use Manager rules, ask the harness owner to enrol thread ${thread}.`;
       }
       role = agyManager ? "manager" : agyThread?.relationship ? "worker" : "unknown";
-      if (tool === "schedule") {
-        observe(RULE.schedule, "default", "Prefer a registered T3 schedule with a reliable wake route.");
-        observe(agyManager ? RULE.scheduleAuthority : agyThread?.relationship ? RULE.workerPersistentAutomation : RULE.unknownAutomation, "monitored");
-      }
       if (AGY_SUBAGENTS.has(tool)) observe(RULE.nativeSubagent, "default");
       if (thread) {
         // Hash the prompt and thread separately; neither raw prompts nor paths from IDs go on disk.
@@ -3695,25 +3684,48 @@ async function main() {
       return;
     }
     const isScheduleTask = /^mcp__t3_code(?:_direct)?__schedule_task$/.test(canonicalTool);
+    const isScheduledRun = /^mcp__t3_code(?:_direct)?__run_scheduled_task_now$/.test(canonicalTool);
     const isThreadLaunch = /^mcp__t3_code(?:_direct)?__t3_thread_launch$/.test(normalizedTool);
     const isThreadConfigure = /^mcp__t3_code(?:_direct)?__t3_thread_configure$/.test(normalizedTool);
     const isCreateThreads = /^mcp__t3_code(?:_direct)?__create_threads$/.test(normalizedTool);
     const isPrWatch = canonicalTool === "watch_pull_request" || canonicalTool === "mcp__t3_code__watch_pull_request";
-    const isLocalWakeup = tool === "CronCreate" || (tool === "Skill" && isDict(args) && args.skill === "loop");
-    const isLocalAutomation = isLocalWakeup || commands.some((value) => isAutomationShellCommand(value, nativeWindowsShell));
-    const localAutomationWorker = isLocalAutomation && !workerContext &&
-      (agyThread ?? await t3Thread(process.env.T3CODE_THREAD_ID?.trim()))?.relationship === "subagent";
-    if (isScheduleTask) {
-      const input = inputObject(args);
-      const pauseOnly = input.enabled === false && !Object.hasOwn(input, "prompt") && !Object.hasOwn(input, "schedule");
-      if (!pauseOnly) {
-        const currentThread = codex ? codexThread?.threadId : agy ? agyThread?.threadId : thread;
-        if (!registeredScheduleAllowed(workers, event, input, { thread: currentThread, codex })) {
+    const isLocalWakeup = ["CronCreate", "ScheduleWakeup"].includes(tool) || (tool === "Skill" && args?.skill === "loop");
+    const isNativeSchedule = agy && tool === "schedule";
+    const isShellSchedule = commands.some((value) => isScheduleShellCommand(value, nativeWindowsShell));
+    const isLocalAutomation = isLocalWakeup || isShellSchedule || commands.some((value) => isAutomationShellCommand(value, nativeWindowsShell));
+    const input = inputObject(args);
+    const pauseOnly = isScheduleTask && input.enabled === false && typeof input.scheduledTaskId === "string" &&
+      input.scheduledTaskId.trim() && Object.keys(input).every((key) => SCHEDULE_PAUSE_KEYS.has(key));
+    const startsOrChangesSchedule = (isScheduleTask && !pauseOnly) || isScheduledRun || isNativeSchedule || isLocalWakeup || isShellSchedule;
+    if (startsOrChangesSchedule) {
+      protectedEvaluation = RULE.workerAutomation;
+      const caller = agy ? agyThread : codex ? codexThread :
+        !workerContext ? await claudeNativeThread() : undefined;
+      const needsT3 = isScheduleTask || isScheduledRun;
+      const manager = mainLoop && !workerContext && (needsT3 || thread || caller
+        ? topLevelT3Thread(caller)
+        : isSessionId(event.session_id));
+      if (!manager) {
+        const knownWorker = caller?.relationship === "subagent" || event.agent_id != null ||
+          event.agent_type != null || managerState.worker;
+        role = knownWorker ? "worker" : "unknown";
+        observe(knownWorker ? RULE.workerPersistentAutomation : RULE.unknownAutomation, "monitored");
+        [decision, reason, rule] = ["deny", "Only Managers can create, change, enable, or trigger schedules. Ask your Manager to schedule the work.", RULE.workerAutomation];
+      } else {
+        observe(RULE.scheduleAuthority, "monitored");
+        if (isNativeSchedule) observe(RULE.schedule, "default", "Prefer T3 schedule_task for a reliable wakeup while no turn is active.");
+        if (isScheduleTask && differsFromSchedulePreference(workers, event, input, caller.threadId)) {
           observe(RULE.schedule, "default");
         }
-        observe(!currentThread ? RULE.unknownAutomation : workerContext ? RULE.workerPersistentAutomation : RULE.scheduleAuthority, "monitored");
+        // T3 binds new tasks in the current project by default.
+        if (needsT3 && ((input.environmentId != null && input.environmentId !== t3Identity()?.[0]) ||
+            input.projectId != null || input.bindToCurrentThread === false)) {
+          [decision, reason, rule] = ["deny", "Use your current T3 project and thread for scheduled work. Leave projectId unset.", RULE.scheduleScope];
+        }
       }
-    } else if (isThreadLaunch || isCreateThreads || isThreadConfigure) {
+      protectedEvaluation = undefined;
+    }
+    if (isThreadLaunch || isCreateThreads || isThreadConfigure) {
       protectedEvaluation = RULE.workerConfig;
       const input = inputObject(args);
       if (await assignedReadOnly()) [decision, reason, rule] = ["deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker];
@@ -3745,15 +3757,18 @@ async function main() {
       if (workerContext) observe(RULE.workerAutomation, "default");
       if (matchesPrWatchStatusRule(args)) observe(PR_WATCH_STATUS_RULE.id, "default", PR_WATCH_STATUS_RULE.reason);
     } else if (isLocalAutomation) {
-      const automationThread = codex ? codexThread?.threadId : agy ? agyThread?.threadId : thread;
-      observe(!automationThread ? RULE.unknownAutomation :
-        workerContext || localAutomationWorker ? RULE.workerPersistentAutomation : RULE.scheduleAuthority, "monitored");
+      if (!startsOrChangesSchedule) {
+        const automationThread = codex ? codexThread?.threadId : agy ? agyThread?.threadId : thread;
+        const localWorker = !workerContext && (agyThread ?? await t3Thread(thread))?.relationship === "subagent";
+        observe(!automationThread ? RULE.unknownAutomation :
+          workerContext || localWorker ? RULE.workerPersistentAutomation : RULE.scheduleAuthority, "monitored");
+      }
       if (commands.some((value) => startsUnregisteredHostJob(value, nativeWindowsShell)) &&
           readBaseConfig(workers).policy?.one_shot_jobs?.some(({ host }) => host === os.hostname().split(".")[0])) {
         [decision, reason, rule] = ["deny", "Use the registered one-shot runner so this host can apply resource limits.", RULE.hostJobAdmission];
       }
     }
-    if ((isScheduleTask || isLocalAutomation || (agy && tool === "schedule")) &&
+    if ((isScheduleTask || isScheduledRun || isLocalAutomation || isNativeSchedule) &&
         await assignedReadOnly()) [decision, reason, rule] = ["deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker];
     const workLimit = agy ? 8 : 5;
     const wrappedSend = routed?.name === "t3_thread_send" ? routed : undefined;

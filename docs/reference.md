@@ -196,23 +196,17 @@ For the configured recipient, direct delivery outside the preferred sender list 
 
 Without `--json`, the command prints the target and message as plain text. The `awb-escalation/v1` payload includes an intentional request ID, the escalation inputs, and the UTC send time. T3 message hooks may stamp the delivered footer with a separate transport ID. Use the payload's `requestId` to identify the escalation payload; for a reply, set `re` to the `id` from the final stamped footer on the exact delivered source message. Never treat the outgoing request ID or a draft footer ID as the delivered WB_MSG ID.
 
-### Registered T3 schedules
+### T3 schedules
 
-Use `policy.schedules` to record preferred title, thread and schedule for a registered automation. The hook logs deviations and recurring-work usage. T3 validates native schedule arguments, and the runner enforces job admission and capacity where applicable.
+Verified top-level Claude Managers and enrolled top-level Codex and Antigravity Managers can schedule their own work in T3. The hook records their calls as `schedule-authority` advisories. `policy.schedules` is optional and records preferences by thread and task. T3 validates inputs and applies its native permissions, job admission, and capacity limits.
 
-To create a schedule, use the entry's `name` as `title`, supply a nonblank `prompt`, and set `bindToCurrentThread: true` to run on the thread's current model. Match the configured `schedule` object exactly:
+Use `list_scheduled_tasks` in your current project to find a task with the same purpose and bound thread. Update an existing task with its `scheduledTaskId` and the fields you want to change. For a new task, supply a title, prompt, and schedule. Leave `projectId` unset and use the current environment and thread. Use a stable `clientRequestId` if you retry the same create. T3 supports these time-based schedules.
 
 - `interval`: integer `everyMs` of at least 60000.
 - `fixed_time`: quoted 24-hour `timeOfDay` (`"09:00"`) and optional `weekdays` (0 for Sunday through 6 for Saturday).
-- `once`: quoted ISO 8601 `runAt` timestamp with seconds and a timezone, for example `schedule: {type: once, runAt: "2027-01-15T09:00:00Z"}`. Use the same `runAt` string in the call.
+- `once`: quoted ISO 8601 `runAt` timestamp with seconds and a timezone, for example `schedule: {type: once, runAt: "2027-01-15T09:00:00Z"}`.
 
-An optional `fresh_session` boolean defaults to `false`. If a create supplies `freshSession`, it must match that value. To let the same Manager re-enable a paused schedule, set the entry’s optional `task_id` to its T3 schedule ID and call with `scheduledTaskId` and `enabled: true`. The update may also include `environmentId` and a matching `freshSession`. Pause-only updates to identified schedules are unchanged.
-
-In a current Manager turn, the bound Manager can update an existing registered `interval` task's prompt with exactly `scheduledTaskId` and a nonblank `prompt`. Use the registered `task_id` and call from the bound thread in the local T3 environment. T3 keeps the stored interval, enabled state, and fresh-session setting.
-
-A bound Manager in a current turn can update an existing registered task's schedule in place by passing exactly `scheduledTaskId` and `schedule`, matching the registered `task_id` and `schedule` in `policy.schedules` from the bound thread in the local T3 environment. Codex Managers can use this only for registered `fixed_time` and `once` schedules.
-
-To let an enrolled Codex Manager re-enable an existing interval, set `allow_interval_enable: true` on its registered entry after approval. Pass only the matching `scheduledTaskId` and `enabled: true` from the bound thread in the local environment. This update keeps the stored prompt and cadence.
+Managers can re-enable their own tasks by ID with `enabled: true`. The hook blocks schedule creation, changes, re-enabling and wakeups by Workers and unknown callers. An identified pause-only call contains `scheduledTaskId`, `enabled: false`, and optionally `environmentId`. Existing permissions apply to pauses, inventory reads and cleanup. See the [automation policy](../skills/orchestrate-harnesses/references/automations.md) for budget, duplicate, and failure handling.
 
 ### Policy event log
 
@@ -244,7 +238,7 @@ Keep the native permission and trust configuration active. The hook sees registe
 
 ### Enrol an Antigravity Manager
 
-**Upgrade note:** Enrol your existing Antigravity Managers before upgrading the workspace hook. An unenrolled top-level session now gets Worker rules: it cannot launch, configure, or create threads; create or re-enable schedules with `schedule_task`; use T3 browser tools other than status; start `watch_pull_request`; or run recognized local automation shell commands. The [read-only Worker hook](#read-only-worker-hooks) also blocks edits and classified shell writes when the tier is read-only or unavailable. Pausing an identified schedule remains allowed.
+**Upgrade note:** Enrol your existing Antigravity Managers before upgrading the workspace hook. Unenrolled top-level sessions receive Worker restrictions on schedule changes and wakeups. The [read-only Worker hook](#read-only-worker-hooks) also blocks edits and classified shell writes when the tier is read-only or unavailable.
 
 1. Copy the **T3 thread ID** from the top-level session's T3 link. Use that ID, not Antigravity's hook `conversationId`. This role lookup was verified with T3 0.1.13 and its Antigravity provider.
 2. Add it to `agent-workbench/antigravity-managers.json` under the hook's state root (`AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`). The operator maintains the file; install does not create it.
@@ -261,7 +255,7 @@ The hook reads the trimmed `T3CODE_THREAD_ID` and checks its lineage in `${T3COD
 
 Antigravity uses the native active run and current user input to track Manager turns, retaining a digest of the input. The ninth counted call warns. Tool scope and actual host limits still apply.
 
-The workspace hook checks matched `mcp_t3-code_` calls, including thread, watch, scheduling, and [browser calls](#t3-bot-browser-profiles). Routine thread, watch, and scheduling choices follow native permissions and tool validation. Protected checks still apply to read-only Workers and approval-required model selections. The matcher covers Antigravity's supported T3 and native tool calls. Native Antigravity browser calls and tools outside the workspace matcher fall under native permissions.
+The workspace hook checks matched `mcp_t3-code_` calls, including thread, watch, scheduling, and [browser calls](#t3-bot-browser-profiles). Managers' [own scheduling calls](#t3-schedules) use native permissions and tool validation. Protected checks still apply to read-only Workers and approval-required model selections. The matcher covers Antigravity's supported T3 and native tool calls. Native Antigravity browser calls and tools outside the workspace matcher fall under native permissions.
 
 This is a cooperative guardrail, not a sandbox. It trusts the provider's thread ID and approval text, not the sender's identity. A process running as the same OS user can change the enrolment, database, turn state or hook, or use an unguarded path. Keep account rights narrow; do not rely on this hook for isolation.
 

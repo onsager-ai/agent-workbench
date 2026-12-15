@@ -62,7 +62,7 @@ policy:
   #   profiles:
   #     bot-github:
   #       urls: [https://github.com/onsager-ai/peirce/settings]
-  # Optional exact T3 schedules for registered automations. No entries by default.
+  # Optional T3 schedule preferences for audit. No entries by default.
   # schedules:
   #   - name: Hourly health check
   #     thread: "<t3-thread-id>"
