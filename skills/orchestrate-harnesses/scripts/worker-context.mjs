@@ -135,6 +135,57 @@ export async function t3Thread(id, { sessionDriver } = {}) {
   }
 }
 
+// Read the native state from T3's ScheduledTaskService and v2 projections. Compare
+// prompts inside SQLite and return cadence and binding metadata only.
+export async function t3ScheduleSnapshot(threadId, { projectId, taskId, prompt, requestKey } = {}) {
+  try {
+    const db = await openT3State();
+    if (!db) return undefined;
+    try {
+      db.exec("BEGIN");
+      const { scheduledRun, overlappingRun } = db.prepare(`
+        SELECT COALESCE(MAX(run.status IN ('preparing', 'starting', 'running')), 0) AS scheduledRun,
+               COALESCE(MAX(json_extract(message.payload_json, '$.scheduledTaskId') = ?), 0) AS overlappingRun
+        FROM orchestration_v2_projection_runs AS run
+        JOIN orchestration_v2_projection_messages AS message
+          ON message.message_id = json_extract(run.payload_json, '$.userMessageId')
+          AND message.thread_id = run.thread_id
+        WHERE run.thread_id = ? AND run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+          AND json_type(message.payload_json, '$.scheduledTaskId') = 'text'
+      `).get(taskId ?? null, threadId);
+      if (projectId === undefined) return { scheduledRun };
+
+      const cadence = `CASE json_extract(schedule_json, '$.type') WHEN 'webhook' THEN '{"type":"webhook"}' ELSE schedule_json END`;
+      const task = taskId === undefined ? undefined : db.prepare(`
+        SELECT project_id AS projectId, thread_id AS threadId, ${cadence} AS cadence,
+               enabled, thread_mode = 'fresh_session' AS freshSession, last_run_status AS lastRunStatus,
+               pending_outcome_message_id IS NOT NULL AS pendingOutcome
+        FROM scheduled_tasks WHERE task_id = ?
+      `).get(taskId);
+      // A retry rewrites its row. T3 uses an in-memory MCP credential as the command
+      // namespace and URI-encodes the key. The projection has no credential binding,
+      // so check all rows with the exact encoded key before permitting a create.
+      const suffix = requestKey && `:schedule-task:${encodeURIComponent(requestKey)}`;
+      const replays = !suffix ? [] : db.prepare(`
+        SELECT project_id AS projectId, thread_id AS threadId FROM scheduled_tasks
+        WHERE task_id GLOB 'scheduled-task:command:mcp:*:schedule-task:*'
+          AND substr(task_id, -length(?)) = ?
+      `).all(suffix, suffix);
+      const matching = db.prepare(`
+        SELECT ${cadence} AS cadence, thread_mode = 'fresh_session' AS freshSession
+        FROM scheduled_tasks WHERE project_id = ? AND thread_id = ? AND enabled = 1
+          AND task_id IS NOT ?
+          AND prompt = COALESCE(?, (SELECT prompt FROM scheduled_tasks WHERE task_id = ?))
+      `).all(projectId, threadId, taskId ?? null, prompt ?? null, taskId ?? null);
+      return { scheduledRun, overlappingRun, task, replays, matching };
+    } finally {
+      db.close();
+    }
+  } catch {
+    return undefined;
+  }
+}
+
 export async function t3HasActiveBackgroundWork(threadId) {
   if (!threadId) return undefined;
   try {

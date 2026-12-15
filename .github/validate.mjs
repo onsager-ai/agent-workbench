@@ -218,6 +218,8 @@ async function hookUpgrade(tmp, env, release64, release65) {
     observation,
     directObservation,
     "^(?:mcp__t3_code(?:_direct)?__)?request_secret$",
+    "^mcp__t3_code(?:_direct)?__run_scheduled_task_now$",
+    "^ScheduleWakeup$",
   ];
   for (const key of ["AGENT_WORKBENCH_STATE_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "T3CODE_HOME", "T3CODE_THREAD_ID"]) {
     delete env[key];

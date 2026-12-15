@@ -112,7 +112,7 @@ The `PreToolUse` hook denies the native edits below and recognized shell writes 
 
 On Claude, a marker-free Worker resolves its tier from the T3 thread identified by `T3CODE_THREAD_ID`. On Codex, a T3-delegated thread without native agent fields can resolve its tier from its own T3 row. A resolved mapped tier takes precedence over native markers; if it does not resolve, Codex keeps its native marker checks, and a mapped child does not borrow its parent or ambient thread's tier. An agent ID alone or a generic subagent profile used with a model override does not identify the configured tier. A standalone Worker launched without native tier identity or a T3 delegation record may have only its brief and native permissions.
 
-The Antigravity workspace matcher uses an explicit list. Read-only Workers are blocked from mutating `manage_task` and `manage_subagents` calls. Explicit task listing, task status, and subagent listing remain available. Native schedules for callers with write access are monitored.
+The Antigravity workspace matcher uses an explicit list. Read-only Workers are blocked from mutating `manage_task` and `manage_subagents` calls. Explicit task listing, task status, and subagent listing remain available. Native scheduling requires Manager enrolment.
 
 The shell classifier recognizes common commands, file mutations and redirections. Native permissions cover opaque scripts and tools outside hook coverage.
 
@@ -198,15 +198,15 @@ Without `--json`, the command prints the target and message as plain text. The `
 
 ### T3 schedules
 
-Verified top-level Claude Managers and enrolled top-level Codex and Antigravity Managers can schedule their own work in T3. The hook records their calls as `schedule-authority` advisories. `policy.schedules` is optional and records preferences by thread and task. T3 validates inputs and applies its native permissions, job admission, and capacity limits.
+Enrolled top-level Managers can schedule their own work in T3. Claude matches the verified T3 thread to `policy.manager_threads` or its thread and model to `policy.manager_model_pairs`. Codex and Antigravity use their native Manager enrolments. The hook records the operation and cadence category in `schedule-authority` advisories. `policy.schedules` is optional and records preferences by thread and task.
 
-Use `list_scheduled_tasks` in your current project to find a task with the same purpose and bound thread. Update an existing task with its `scheduledTaskId` and the fields you want to change. For a new task, supply a title, prompt, and schedule. Keep the task in your current environment and bound to your current thread. You can omit `projectId` or pass the ID of your current project. Use a stable `clientRequestId` if you retry the same create. T3 supports these time-based schedules.
+Use `list_scheduled_tasks` in your current project to find a task with the same purpose and bound thread. Update an existing task with its `scheduledTaskId` and the fields you want to change. For a new task, supply a title, prompt, and schedule. Keep the task in your current environment and bound to your current thread. You can omit `projectId` or pass the ID of your current project. AWB supplies a stable native retry key when you omit `clientRequestId`. T3 supports these time-based schedules.
 
 - `interval`: integer `everyMs` of at least 60000.
 - `fixed_time`: quoted 24-hour `timeOfDay` (`"09:00"`) and optional `weekdays` (0 for Sunday through 6 for Saturday).
 - `once`: quoted ISO 8601 `runAt` timestamp with seconds and a timezone, for example `schedule: {type: once, runAt: "2027-01-15T09:00:00Z"}`.
 
-Managers can re-enable their own tasks by ID with `enabled: true`. The hook blocks schedule creation, changes, re-enabling and wakeups by Workers and unknown callers. An identified pause-only call contains `scheduledTaskId`, `enabled: false`, and optionally `environmentId`. Existing permissions apply to pauses, inventory reads and cleanup. See the [automation policy](../skills/orchestrate-harnesses/references/automations.md) for budget, duplicate, and failure handling.
+AWB checks the stored binding before editing, re-enabling, or manually running a task by ID. Use operator controls for webhook tasks. In a scheduled T3 turn, pause and cleanup are available under existing native permissions. A pause-only call contains `scheduledTaskId`, `enabled: false`, and optionally `environmentId`. Review the budget, duplicate, and failure controls in the [automation policy](../skills/orchestrate-harnesses/references/automations.md).
 
 ### Policy event log
 

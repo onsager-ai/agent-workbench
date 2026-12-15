@@ -62,7 +62,7 @@ Repo and personal `workers.yml` settings and profiles may set positive integers 
 
 `policy.manager_models` lists exact T3 model IDs that a Manager can use when launching or creating a thread with a quoted `L3 approval: <link to the approval>` in its launch text or prompt. Set it to a list of nonblank strings such as `[example/manager-model]`. The default `[]` grants no exception. Profiles inherit the base list and can replace it. Managers can use this list to configure targets listed in `policy.manager_threads`. For a configure-only exception, use `policy.manager_model_pairs`, a list of mappings with exact `thread` and `model` IDs. Each pair grants only the corresponding target and model combination.
 
-`policy.schedules` optionally records preferred T3 schedules by `name`, `thread`, and `schedule`. Use `task_id` to match changes to an existing task. When a call that matches a preference supplies a different schedule or `freshSession` value, the hook records an advisory. The configured `fresh_session` preference defaults to `false`. Older entries may still contain `allow_interval_enable`. Manager scheduling uses the existing role check and native tool permissions for all three time-based cadences. [Automation policy](automations.md)
+`policy.schedules` optionally records preferred T3 schedules by `name`, `thread`, and `schedule`. Use `task_id` to match changes to an existing task. When a call that matches a preference supplies a different schedule or `freshSession` value, the hook records an advisory. The configured `fresh_session` preference defaults to `false`. Older entries may still contain `allow_interval_enable`. The hook checks Manager enrolment and the task's stored T3 binding. [Automation policy](automations.md)
 
 ### Context windows
 

@@ -217,6 +217,39 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     }
   }
 
+  function seedSchedules(home, tasks = [], runs = []) {
+    const db = new DatabaseSync(path.join(home, "userdata/statev2.sqlite"));
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS scheduled_tasks (
+          task_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, thread_id TEXT, prompt TEXT NOT NULL,
+          enabled INTEGER NOT NULL, schedule_json TEXT NOT NULL, thread_mode TEXT NOT NULL,
+          last_run_status TEXT NOT NULL, pending_outcome_message_id TEXT
+        );
+        CREATE TABLE IF NOT EXISTS orchestration_v2_projection_runs (
+          run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL, payload_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS orchestration_v2_projection_messages (
+          message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, payload_json TEXT NOT NULL
+        );
+      `);
+      const save = db.prepare("INSERT OR REPLACE INTO scheduled_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+      for (const { id, projectId, threadId, prompt = "fixture prompt", enabled = true, mode = "continue",
+        schedule = { type: "interval", everyMs: 120_000 }, lastRunStatus = "never", pendingMessage = null } of tasks) {
+        save.run(id, projectId, threadId, prompt, Number(enabled), JSON.stringify(schedule), mode, lastRunStatus, pendingMessage);
+      }
+      const saveRun = db.prepare("INSERT OR REPLACE INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?)");
+      const saveMessage = db.prepare("INSERT OR REPLACE INTO orchestration_v2_projection_messages VALUES (?, ?, ?)");
+      for (const { id, threadId, status, scheduledTaskId } of runs) {
+        const messageId = `${id}-user-message`;
+        saveRun.run(id, threadId, status, JSON.stringify({ userMessageId: messageId }));
+        saveMessage.run(messageId, threadId, JSON.stringify({ scheduledTaskId }));
+      }
+    } finally {
+      db.close();
+    }
+  }
+
   const rosterLane = (id, thread, harness, fields = {}) => ({ id, name: id, thread, harness, state: "active",
     role: "lane", host: "example-host", env: "env-1", previous_threads: [], paths: [], repos: [], ...fields });
   const rosterBytes = (lanes, generation = 1) => JSON.stringify({ schema: "ostrom-roster/v1", generation,
@@ -3025,7 +3058,7 @@ fs.mkdirSync = (file, ...args) => {
     assert.ok(denialEntries().some(({ rule, group }) => rule === "l3-approval" && group === "hard"));
   });
 
-  test("Claude top-level Managers can schedule without registration and delegated callers cannot", () => {
+  test("Claude scheduling requires a registered Manager and verifies stored destinations", () => {
     const manager = "schedule-manager";
     const worker = "schedule-worker";
     const projectId = "schedule-project-fixture";
@@ -3033,20 +3066,34 @@ fs.mkdirSync = (file, ...args) => {
     mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, ["native-manager"], "claudeAgent", null, { projectId });
     mapT3Sessions(env.T3CODE_HOME, worker, { relationshipToParent: "subagent", parentThreadId: manager },
       ["native-worker"], "claudeAgent");
+    const taskId = "schedule-id-fixture";
+    seedSchedules(env.T3CODE_HOME, [
+      { id: taskId, threadId: manager, projectId },
+      { id: "foreign-task", threadId: worker, projectId },
+      { id: "foreign-project", threadId: manager, projectId: "other" },
+      { id: "unbound-task", threadId: null, projectId },
+      { id: "webhook-task", threadId: manager, projectId, enabled: false, schedule: { type: "webhook" } },
+      { id: "scheduled-task:command:mcp:native-manager-mcp:schedule-task:rebound%20key", threadId: worker, projectId },
+    ]);
     const call = (session_id, tool_name, tool_input, meta = {}) => invoke(JSON.stringify({
       session_id, tool_name, tool_input, cwd: directory, ...meta,
     }), env);
     const create = { title: "schedule-title-fixture", prompt: "schedule-prompt-fixture", clientRequestId: "schedule-request-fixture",
       schedule: { type: "interval", everyMs: 60000 } };
-    const taskId = "schedule-id-fixture";
     const direct = "mcp__t3-code-direct__schedule_task";
+    const runNow = "mcp__t3_code__run_scheduled_task_now";
     const wrapped = "mcp__t3_code__tool_call";
     const wrap = (arguments_) => ({ name: "schedule_task", arguments: arguments_ });
+    for (const [tool, input] of [[direct, create], ["CronCreate", { prompt: create.prompt }]]) {
+      assert.equal(call("native-manager", tool, input)?.permissionDecision, "deny");
+    }
+    configureChief(undefined, [manager, worker]);
     for (const [tool, input] of [
       [direct, create],
       [wrapped, wrap({ scheduledTaskId: taskId, prompt: create.prompt })],
       [direct, { scheduledTaskId: taskId, enabled: true }],
       [direct, { scheduledTaskId: taskId, schedule: { type: "fixed_time", timeOfDay: "09:00" } }],
+      [runNow, { taskId }],
       ["CronCreate", { cron: "0 9 * * *", prompt: create.prompt, recurring: true }],
       ["ScheduleWakeup", { prompt: create.prompt }],
     ]) {
@@ -3057,6 +3104,7 @@ fs.mkdirSync = (file, ...args) => {
     }
     assert.equal(call("native-manager", direct, create, { agent_id: "native-agent" })?.permissionDecision, "deny");
     assert.equal(call("unmapped", direct, create)?.permissionDecision, "deny");
+    assert.equal(call("unmapped", "ScheduleWakeup", { prompt: create.prompt })?.permissionDecision, "deny");
     assert.equal(call("native-worker", direct, { ...create, enabled: false })?.permissionDecision, "deny");
     assert.equal(call("native-worker", direct, { scheduledTaskId: taskId, enabled: false, freshSession: true })
       ?.permissionDecision, "deny");
@@ -3065,6 +3113,18 @@ fs.mkdirSync = (file, ...args) => {
     assert.equal(call("native-worker", "mcp__t3_code__delete_scheduled_task", { scheduledTaskId: taskId }), null);
     assert.equal(call("native-worker", "CronDelete", { id: taskId }), null);
     assert.equal(call("native-manager", direct, { ...create, environmentId: "env-1", projectId }), null);
+    for (const id of ["foreign-task", "foreign-project", "unbound-task", "webhook-task", "missing-task"]) {
+      for (const [tool, input] of [[direct, { scheduledTaskId: id, enabled: true }], [runNow, { taskId: id }]]) {
+        assert.equal(call("native-manager", tool, input)?.permissionDecision, "deny", id);
+        assert.equal(denialEntries().at(-1).rule, "schedule-scope");
+      }
+    }
+    for (const webhook of [{ ...create, schedule: { type: "webhook" }, enabled: false },
+      { scheduledTaskId: taskId, schedule: { type: "webhook" } }, { ...create, clientRequestId: " rebound key " }]) {
+      assert.equal(call("native-manager", direct, webhook)?.permissionDecision, "deny");
+      assert.equal(denialEntries().at(-1).rule, "schedule-scope");
+    }
+    assert.equal(call("native-worker", direct, { scheduledTaskId: "webhook-task", enabled: false }), null);
     for (const target of [{ environmentId: "other", projectId }, { projectId: "other", bindToCurrentThread: true },
       { projectId, bindToCurrentThread: false }]) {
       assert.equal(call("native-manager", direct, { ...create, ...target })?.permissionDecision, "deny");
@@ -3072,19 +3132,24 @@ fs.mkdirSync = (file, ...args) => {
     }
     const events = denialEntries();
     assert.ok(events.some(({ rule, group }) => rule === "schedule-authority" && group === "monitored"));
+    assert.ok(events.some((row) => row.schedule_operation === "run-now" && row.schedule_cadence === "interval"));
     assert.ok(!events.some(({ rule }) => rule === "schedule"));
     assert.doesNotMatch(JSON.stringify(events), /schedule-(?:title|prompt|request|id|project)-fixture/);
   });
 
   test("configured T3 schedule preferences produce advice when supplied fields differ", () => {
     const manager = "schedule-preference-manager";
+    const projectId = "preferences-project";
+    const model = "registered-schedule-model";
     const env = { ...t3Env(manager), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
-    mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, ["schedule-preference"], "claudeAgent");
+    mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, ["schedule-preference"], "claudeAgent", null,
+      { projectId, modelSelection: { model } });
     const taskId = "example-task";
     const schedule = { type: "interval", everyMs: 120000 };
+    seedSchedules(env.T3CODE_HOME, [{ id: taskId, threadId: manager, projectId, schedule }]);
     const overlay = path.join(directory, "schedule-workers.yml");
     const schedules = [{ thread: manager, name: "Regular check", task_id: taskId, schedule }];
-    fs.writeFileSync(overlay, JSON.stringify({ policy: { schedules } }));
+    fs.writeFileSync(overlay, JSON.stringify({ policy: { schedules, manager_model_pairs: [{ thread: manager, model }] } }));
     writeBundle([overlay]);
     const call = (tool_input) => invoke(JSON.stringify({
       session_id: "schedule-preference", tool_name: "mcp__t3_code__schedule_task", tool_input, cwd: directory,
@@ -3096,6 +3161,54 @@ fs.mkdirSync = (file, ...args) => {
     assert.equal(call({ scheduledTaskId: taskId, schedule: { ...schedule, everyMs: 60000 } }), null);
     assert.deepEqual(denialEntries().map(({ rule, group }) => [rule, group]),
       [authority, authority, authority, advisory]);
+  });
+
+  test("T3 schedule safeguards use native tasks and their queued or active runs", () => {
+    const threadId = "loop-manager";
+    const projectId = "loop-project";
+    const session_id = "loop-session";
+    const env = { ...t3Env(threadId), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    const home = env.T3CODE_HOME;
+    mapT3Sessions(home, threadId, { relationshipToParent: null }, [session_id], "claudeAgent", null, { projectId });
+    configureChief(undefined, [threadId]);
+    const call = (tool_name, tool_input) => invoke(JSON.stringify({ session_id, tool_name, tool_input, cwd: directory }), env);
+    const scheduleTool = "mcp__t3_code__schedule_task";
+    const runNow = "mcp__t3_code__run_scheduled_task_now";
+    const schedule = { type: "fixed_time", timeOfDay: "09:00", weekdays: [3, 1, 1] };
+    const create = { title: "Follow up", prompt: "Check status", schedule };
+    const task = { id: "original", projectId, threadId, prompt: create.prompt,
+      schedule: { ...schedule, timeOfDay: "9:00", weekdays: [1, 3] } };
+    seedSchedules(home, [{ ...task, threadId: "other-manager" }]);
+    const stableKey = call(scheduleTool, create).updatedInput.clientRequestId;
+    assert.match(stableKey, /^awb-[a-f0-9]{64}$/);
+    assert.equal(call(scheduleTool, { ...create, title: "Retry", prompt: ` ${create.prompt} `,
+      schedule: task.schedule }).updatedInput.clientRequestId, stableKey);
+    seedSchedules(home, [task, { ...task, id: "disabled", enabled: false }]);
+    const deny = (tool, input, rule) => {
+      assert.equal(call(tool, input)?.permissionDecision, "deny");
+      assert.equal(denialEntries().at(-1).rule, rule);
+    };
+    deny(scheduleTool, { ...create, title: "Duplicate" }, "schedule-duplicate");
+    deny(scheduleTool, { scheduledTaskId: "disabled", enabled: true }, "schedule-duplicate");
+    assert.equal(call(scheduleTool, { scheduledTaskId: task.id, title: "Update existing" }), null);
+    assert.equal(call(scheduleTool, { ...create, clientRequestId: "separate", freshSession: true }), null);
+    seedSchedules(home, [{ ...task, id: `scheduled-task:command:mcp:${session_id}-mcp:schedule-task:${stableKey}`, enabled: false }]);
+    deny(scheduleTool, { ...create, prompt: "Changed replay", clientRequestId: stableKey }, "schedule-duplicate");
+
+    const occurrence = { id: "occurrence", threadId, scheduledTaskId: task.id };
+    seedSchedules(home, [], [{ ...occurrence, status: "queued" }]);
+    deny(runNow, { taskId: task.id }, "schedule-overlap");
+    assert.equal(call(runNow, { taskId: "disabled" }), null);
+    seedSchedules(home, [{ ...task, pendingMessage: "outcome-pending" }], [{ ...occurrence, status: "succeeded" }]);
+    deny(runNow, { taskId: task.id }, "schedule-overlap");
+
+    seedSchedules(home, [task], [{ ...occurrence, status: "running" }]);
+    deny(runNow, { taskId: "disabled" }, "schedule-loop");
+    deny(scheduleTool, { scheduledTaskId: task.id, enabled: true }, "schedule-loop");
+    deny(scheduleTool, { ...create, prompt: "Different task" }, "schedule-loop");
+    deny("ScheduleWakeup", { prompt: "Recur later" }, "schedule-loop");
+    assert.equal(call(scheduleTool, { scheduledTaskId: task.id, enabled: false }), null);
+    assert.equal(call("mcp__t3_code__delete_scheduled_task", { scheduledTaskId: task.id }), null);
   });
 
   test("T3 launches and each batch thread enforce approval on the effective model", () => {
@@ -3540,7 +3653,7 @@ fs.mkdirSync = (file, ...args) => {
       } }));
       bundle = workerBundle(WORKERS, [overlay]);
       fs.writeFileSync(workers, JSON.stringify(bundle));
-      const topLevel = JSON.stringify({ lineage: { relationshipToParent: null, parentThreadId: null },
+      const topLevel = JSON.stringify({ lineage: { relationshipToParent: null, parentThreadId: null }, projectId: "project",
         providerInstanceId: provider, modelSelection: { model: writerModel } });
       insert.run(manager, topLevel);
       insert.run("thread-unenrolled", topLevel);
@@ -3595,7 +3708,12 @@ fs.mkdirSync = (file, ...args) => {
     });
 
     test("Antigravity uses the same role check on native and wrapped schedule calls", () => {
-      const create = { title: "Follow up", prompt: "Report progress", schedule: { type: "once", runAt: "2027-01-15T09:00:00Z" } };
+      seedSchedules(env.T3CODE_HOME, [
+        { id: "existing", threadId: manager, projectId: "project" },
+        { id: "foreign", threadId: writer, projectId: "project" },
+      ]);
+      const create = { title: "Follow up", prompt: "Report progress", clientRequestId: "follow-up",
+        schedule: { type: "once", runAt: "2027-01-15T09:00:00Z" } };
       const lazy = (ToolName, Arguments) => ({ name: "call_mcp_tool", args: { ServerName: "t3-code", ToolName, Arguments } });
       const pause = { scheduledTaskId: "existing", enabled: false };
       const mutations = [
@@ -3620,6 +3738,16 @@ fs.mkdirSync = (file, ...args) => {
             ["deny", expectedRule, "hard", "block"], `${mutation.name}: ${thread}`);
         }
       }
+      for (const mutation of [lazy("schedule_task", { scheduledTaskId: "foreign", enabled: true }),
+        call("run_scheduled_task_now", { taskId: "foreign" })]) {
+        assert.equal(antigravity(mutation, env).decision, "deny");
+        assert.equal(denialEntries().at(-1).rule, "schedule-scope");
+      }
+      const nativeWake = { name: "schedule", args: { prompt: create.prompt } };
+      seedSchedules(env.T3CODE_HOME, [], [{ id: "agy-occurrence", threadId: manager, status: "running", scheduledTaskId: "existing" }]);
+      assert.equal(antigravity(nativeWake, env).decision, "deny");
+      assert.equal(denialEntries().at(-1).rule, "schedule-loop");
+      seedSchedules(env.T3CODE_HOME, [], [{ id: "agy-occurrence", threadId: manager, status: "succeeded", scheduledTaskId: "existing" }]);
       const writable = { ...env, T3CODE_THREAD_ID: writer };
       assert.deepEqual(antigravity(lazy("schedule_task", pause), writable), { decision: "allow" });
       assert.deepEqual(antigravity(lazy("delete_scheduled_task", { scheduledTaskId: "existing" }), writable), { decision: "allow" });
@@ -3889,7 +4017,8 @@ fs.mkdirSync = (file, ...args) => {
       assert.match(codexShell(command, { run_in_background: true }).permissionDecisionReason, /foreground/);
       assert.match(codexShell(command, {}, { agent_id: "native-child" }).permissionDecisionReason, /eligible T3 Worker/);
       for (const direct of ["systemd-run --user --wait true", "env FLAG=1 /usr/bin/systemd-run --user --wait true",
-        "bash -lc 'systemd-run --user --wait true'", `sh -c 'bash -c "systemd-run --user true"'`]) {
+        "sudo -n -- /usr/bin/systemd-run --user --wait true", "bash -lc 'systemd-run --user --wait true'",
+        `sh -c 'bash -c "systemd-run --user true"'`]) {
         assert.match(shell(direct, writer).reason, /registered one-shot runner/);
         assert.match(codexShell(direct).permissionDecisionReason, /registered one-shot runner/);
       }
@@ -4938,7 +5067,12 @@ process.stdout.write("[]");
     test("Codex Managers can create and change every time-based schedule without a configured entry", () => {
       const thread = "codex-schedule-manager";
       const session = "codex-schedule-session";
-      mapCodexSessions(thread, { relationshipToParent: null }, [session, "unenrolled"]);
+      const projectId = "codex-schedule-project";
+      mapCodexSessions(thread, { relationshipToParent: null }, [session, "unenrolled"], null, { projectId });
+      seedSchedules(t3Home(), [
+        { id: "existing", threadId: thread, projectId },
+        { id: "foreign", threadId: "other-manager", projectId },
+      ]);
       writeEnrolment({ sessions: [session, "standalone"] });
       const schedule = "mcp__t3_code__schedule_task";
       const direct = "mcp__t3_code_direct__schedule_task";
@@ -4947,7 +5081,8 @@ process.stdout.write("[]");
       const pause = { scheduledTaskId: "existing", enabled: false };
       for (const cadence of [{ type: "interval", everyMs: 60000 }, { type: "fixed_time", timeOfDay: "09:00" },
         { type: "once", runAt: "2027-01-15T09:00:00Z" }]) {
-        const create = { title: "Follow up", prompt: "Report progress", bindToCurrentThread: true, schedule: cadence };
+        const create = { title: "Follow up", prompt: "Report progress", bindToCurrentThread: true,
+          clientRequestId: "follow-up", schedule: cadence };
         assert.equal(tool(session, schedule, create), null);
         assert.equal(tool(session, direct, { scheduledTaskId: "existing", schedule: cadence }), null);
         for (const caller of ["unenrolled", "standalone", "unknown"]) {
@@ -4958,10 +5093,26 @@ process.stdout.write("[]");
       assert.equal(tool(session, wrapped, wrappedSchedule({ ...pause, enabled: true })), null);
       assert.equal(tool("unenrolled", wrapped, wrappedSchedule({ ...pause, enabled: true }))?.permissionDecision, "deny");
       assert.equal(tool("unenrolled", direct, pause), null);
+      const runNow = "mcp__t3_code_direct__run_scheduled_task_now";
+      assert.equal(tool(session, runNow, { taskId: "existing" }), null);
+      assert.equal(tool(session, runNow, { taskId: "foreign" })?.permissionDecision, "deny");
+      assert.equal(denialEntries().at(-1).rule, "schedule-scope");
       assert.equal(tool(session, "ScheduleWakeup", { prompt: "Report progress" }), null);
       assert.equal(tool("unknown", "ScheduleWakeup", { prompt: "Report progress" })?.permissionDecision, "deny");
       assert.ok(denialEntries().some(({ rule, group }) => rule === "schedule-authority" && group === "monitored"));
       assert.ok(denialEntries().some(({ rule, group }) => rule === "unknown-automation" && group === "monitored"));
+    });
+
+    test("writable Codex Workers cannot start persistent automation", { skip: windows }, () => {
+      const session = "automation-worker";
+      for (const cmd of ["nohup true", "daemonize /bin/true", "setsid /bin/true", "systemctl --user start app.service",
+        "sudo -n -- /usr/bin/systemd-run --user --wait true", "bash -lc 'sudo -u runner systemd-run --wait true'"]) {
+        assert.equal(tool(session, "exec_command", { cmd }, { agent_id: "worker" })?.permissionDecision, "deny", cmd);
+        assert.equal(denialEntries().at(-1).rule, "worker-automation");
+      }
+      for (const cmd of ["printf '%s' 'nohup true'", "systemctl --user status app.service", "crontab -l", "at -l"]) {
+        assert.equal(tool(session, "exec_command", { cmd }, { agent_id: "worker" }), null, cmd);
+      }
     });
 
     test("Codex thread enrolment excludes a T3 subagent even without native worker markers", () => {
