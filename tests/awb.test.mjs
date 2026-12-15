@@ -670,8 +670,7 @@ test("both launcher names converge across installation order, PATH order and npm
       const current = fs.readFileSync(file, "utf8");
       let old = current.replace(/^.*AWB_(?:INVOKED_AS|PACKAGE_VERSION)=.*\r?\n/gm, "");
       if (windows) {
-        old = old.replace(/^rem *\r$/m, "rem Managed by agent-workbench; ownership is recorded in state.json.\r")
-          .replace(" & exit /b\r\n", "\r\n");
+        old = old.replace(/^rem *\r$/m, "rem Managed by agent-workbench; ownership is recorded in state.json.\r");
         assert.equal(Buffer.byteLength(old), Buffer.byteLength(current));
       }
       fs.writeFileSync(file, old);
@@ -716,7 +715,7 @@ test("both launcher names converge across installation order, PATH order and npm
       }
     }
     const current = fs.readFileSync(stateFile);
-    assert.match(success(invoke(npmBin, "awb", ["update", "--skills-cmd", f.skillsCmd])), /no-op: already installed/);
+    assert.match(success(invoke(pathOrder[0], "awb", ["update", "--skills-cmd", f.skillsCmd])), /no-op: already installed/);
     assert.deepEqual(fs.readFileSync(stateFile), current);
     assert.deepEqual(skillsCalls(f.home).map(([operation]) => operation),
       npmFirst ? ["add", "update", "update", "update"] : ["add", "update", "update"]);

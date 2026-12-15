@@ -640,13 +640,23 @@ describe("workbench setup", () => {
     assert.deepEqual(read(f.codex), read(f.shared));
     assert.deepEqual(read(f.claude), cat(IMPORT, NL));
     const env = { ...process.env, PATH: [path.dirname(process.execPath), process.env.PATH].join(path.delimiter) };
-    const shareHelp = runLauncher(f.launcher, ["help", "share"], { encoding: "utf8", env });
-    assert.equal(shareHelp.status, 0, shareHelp.stderr);
-    assert.match(shareHelp.stdout, /Usage: awb share put/);
-    const share = runLauncher(f.launcher, ["share", "get", "invalid"], { encoding: "utf8", env });
-    assert.equal(share.status, 1);
-    assert.equal(share.stdout, "");
-    assert.match(share.stderr, /awb share: .*share\.json|awb share: share requires POSIX/);
+    for (const name of ["agent-workbench", "awb"]) {
+      const launcher = path.join(path.dirname(f.launcher), launcherName(name));
+      const shareHelp = runLauncher(launcher, ["help", "share"], { encoding: "utf8", env });
+      assert.equal(shareHelp.status, 0, shareHelp.stderr);
+      assert.match(shareHelp.stdout, /Usage: awb share put/);
+
+      const share = runLauncher(launcher, ["share", "get", "invalid"], { encoding: "utf8", env });
+      assert.equal(share.status, 1, share.stdout + share.stderr);
+      assert.equal(share.stdout, "");
+      assert.match(share.stderr, /awb share: .*share\.json|awb share: share requires POSIX/);
+
+      const unknown = "unknown & !AWB_TEST_LAUNCHER!";
+      const badCommand = runLauncher(launcher, [unknown], { encoding: "utf8", env });
+      assert.equal(badCommand.status, 2, badCommand.stdout + badCommand.stderr);
+      assert.equal(badCommand.stdout, "");
+      assert.ok(badCommand.stderr.includes(`invalid choice: '${unknown}'`), badCommand.stderr);
+    }
     const result = runLauncher(f.launcher, ["status", "--json"], { encoding: "utf8", env });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(JSON.parse(result.stdout).private_bytes, 0);

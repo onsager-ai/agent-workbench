@@ -1451,13 +1451,12 @@ export class Setup {
     if (windows) {
       const [node, script, home] = [process.execPath, this.script, this.home].map((file) => '"' + file.replaceAll("%", "%%") + '"');
       const identity = ['set "AWB_INVOKED_AS=%~f0"', 'set "AWB_PACKAGE_VERSION="'].join("\r\n");
-      const exit = " & exit /b";
       const legacyComment = "rem Managed by agent-workbench; ownership is recorded in state.json.";
-      // A legacy cmd.exe invocation can resume reading at its old EOF after replacing itself.
-      // Keep that offset stable. New invocations exit on the same line as the node command.
-      const comment = "rem".padEnd(legacyComment.length - identity.length - exit.length - 2);
+      // Keep the legacy EOF offset when cmd.exe resumes reading after replacing this file.
+      // Leave Node on the last line so its exit code becomes the batch exit code.
+      const comment = "rem".padEnd(legacyComment.length - identity.length - "\r\n".length);
       const command = [node, script, ...(this.isRealHome ? [] : ["--home", home]), "%*"].join(" ");
-      return Buffer.from(["@echo off", "setlocal DisableDelayedExpansion", comment, identity, command + exit, ""].join("\r\n"));
+      return Buffer.from(["@echo off", "setlocal DisableDelayedExpansion", comment, identity, command, ""].join("\r\n"));
     }
     return Buffer.from("#!/bin/sh\n" +
       "# Managed by agent-workbench; ownership is recorded in state.json.\n" +
