@@ -46,10 +46,19 @@ for (const locale of locales) {
   }
 
   const install = nonempty(prefix + '/docs/install.md');
-  assert.ok(install.includes('npx @onsager/awb@0.3.4 setup'));
-  assert.ok(install.includes('npm install -g @onsager/awb@0.3.4'));
-  assert.ok(!/\b0\.3\.[0-3]\b/.test(install), 'Old AWB version in ' + locale + ' install guide');
-  assert.ok(install.includes('npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup'));
+  const upgrade = nonempty(prefix + '/docs/upgrade-rollback.md');
+  for (const guide of [install, upgrade]) {
+    assert.ok(guide.includes('\nnpx --yes @onsager/awb@latest setup\n'), 'Missing setup command in ' + locale);
+    const uninstall = guide.indexOf('\nawb uninstall\n');
+    const removeSkills = guide.indexOf('\nnpx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup\n');
+    const removeLauncher = guide.indexOf('\nnpm uninstall -g @onsager/awb\n');
+    assert.ok(uninstall !== -1 && uninstall < removeSkills && removeSkills < removeLauncher,
+      'Rollback must uninstall managed setup before removing skills and the npm launcher in ' + locale);
+  }
+  assert.ok(install.includes('npm install -g @onsager/awb@latest'), 'Missing npm launcher command in ' + locale);
+  assert.ok(upgrade.includes('\nnpm install -g --prefix "/path/to/npm-prefix" @onsager/awb@latest\n'),
+    'Missing npm launcher upgrade command in ' + locale);
+  assert.ok(install.includes('\nawb status --verbose\n'), 'Missing verification command in ' + locale);
 }
 
 // Keep blocked identifiers out of public source by storing their SHA-256 hashes.

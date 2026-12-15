@@ -17,15 +17,14 @@ Orchestration's interactive Manager, native Worker ladder and configured context
 With the user's authorization, run setup to install skills, apply global instructions, and register hooks. Setup is optional if you only want the CLI.
 
 ```sh
-npm install -g @onsager/awb
-awb setup
+npx --yes @onsager/awb@latest setup
 awb status
 awb lanes   # open PRs and local worktrees
 ```
 
 Codex hook registration requires a separate trust choice before the hooks run. For the default Codex home, review and approve the hooks in `/hooks` or explicitly approve the AWB-owned registrations by running `awb trust`.
 
-Use `npx @onsager/awb setup` if you prefer to skip global npm installation. Follow the PATH hint if shown. `agent-workbench` remains available as a compatibility alias and is the fallback if another `awb` is present.
+Follow the PATH hint if shown. Use `agent-workbench` if another tool owns `awb`. Both launchers use the installed runtime. Use the same npx command or `awb update` to refresh skills and reapply setup. An npm package upgrade refreshes its launcher. Use `awb status --verbose` to see the actual launcher, runtime, settings, and hook identities.
 
 If you already distributed the skills directly, apply setup with `node ~/.agents/skills/workbench-setup/scripts/workbench.mjs install`.
 
@@ -75,4 +74,4 @@ When the Codex config directory exists, setup applies `model_auto_compact_token_
 
 Setup preserves other settings, including provider routing. If you edited an owned context setting and its live value exactly matches the new policy target, a successful install updates the ownership record and prints one note naming the setting. Other edits to owned context settings and differing foreign values cause a conflict. Missing managed values are reapplied. Status reports each key and uninstall removes only values that still match the ownership record. Restart running sessions to pick up changes. At the cap the harness compacts in place in the same thread and the Manager takes no action. Compaction does not enforce a hard request-token limit. Installation does not edit other skills, project files, shell configuration, credentials, or permissions.
 
-For isolated fixtures, put the skill at the canonical location under a disposable home, then pass `--home PATH` before the command. Alternate-home updates require an explicit `--skills-cmd` executable command; they never default to the real user's npx update. Native permission choices remain with the user.
+For isolated fixtures, put the skill at the canonical location under a disposable home, then pass `--home PATH` before the command. Alternate-home updates require an explicit `--skills-cmd` executable command. On an existing setup, AWB gives the updater a temporary home and publishes the refreshed canonical skill directories and native lock after checking the result. Custom refresh commands should locate the temporary home through `HOME` on POSIX or `USERPROFILE` on Windows. Native permission choices remain with the user.

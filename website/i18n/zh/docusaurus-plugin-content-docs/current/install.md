@@ -1,6 +1,6 @@
 ---
 title: 安装与验证
-description: 安装 Agent Workbench 0.3.4，验证钩子状态，并按需回滚配置。
+description: 安装 Agent Workbench，验证钩子状态，并按需回滚配置。
 ---
 
 import Tabs from '@theme/Tabs';
@@ -20,10 +20,10 @@ import {AgentPrompt, Step, Steps} from '@site/src/components/DocsBlocks';
 先告诉我安装会改动主目录里的哪些内容，以及哪些工具会注册钩子。等我确认后运行：
 
 ```sh
-npx @onsager/awb@0.3.4 setup
+npx --yes @onsager/awb@latest setup
 ```
 
-用 npx @onsager/awb@0.3.4 --version 确认 npm 启动器版本，再用 awb status --verbose 检查安装配置和相关钩子。如果我使用 Codex，安装时先注册钩子，再请我另行批准。使用默认 Codex 主目录时，我可以亲自执行 awb trust，也可以在 /hooks 中查看并批准钩子。不要绕过信任检查或自动批准。写入信任记录后，再新开会话。
+用 awb --version 确认实际运行的版本，再用 awb status --verbose 检查已应用的配置和钩子。如果我使用 Codex，安装时先注册钩子，再请我另行批准。使用默认 Codex 主目录时，我可以亲自执行 awb trust，也可以在 /hooks 中查看并批准钩子。不要绕过信任检查或自动批准。写入信任记录后，再新开会话。
 
 如果我要求回滚，按指南中的顺序执行。只移除明确列出的五个 AWB 公开技能。
 
@@ -35,10 +35,10 @@ npx @onsager/awb@0.3.4 setup
 - Codex 钩子要求 **Codex CLI 0.141+**。
 - 在 Windows 上，Codex 钩子使用 Windows PowerShell，Claude Code 需要支持 exec 形式的钩子。
 
-## 安装 v0.3.4 {#install}
+## 安装 {#install}
 
 :::note[运行安装前]
-AWB v0.3.4 的 `awb setup`、`awb install`、`awb status`、`awb trust` 和 `awb uninstall` 仅适用于默认 Codex 主目录（`~/.codex`）。如果 `CODEX_HOME` 指向其他位置，请跳过这些命令并保留当前设置。在使用自定义主目录的 Codex 会话中，`/hooks` 只能查看已在该目录注册的钩子。
+AWB 的 `awb setup`、`awb install`、`awb status`、`awb trust` 和 `awb uninstall` 仅适用于默认 Codex 主目录（`~/.codex`）。如果 `CODEX_HOME` 指向其他位置，请跳过这些命令并保留当前设置。在使用自定义主目录的 Codex 会话中，`/hooks` 只能查看已在该目录注册的钩子。
 
 安装会下载技能，在你的主目录里加上共享工作规则，并为已安装的工具注册钩子。你原有的指令会保留。安装完成后，请[另行批准 Codex 钩子](#verify)。
 :::
@@ -47,18 +47,8 @@ AWB v0.3.4 的 `awb setup`、`awb install`、`awb status`、`awb trust` 和 `awb
 <TabItem value="npx" label="单次运行（npx）">
 
 ```sh
-npx @onsager/awb@0.3.4 setup
+npx --yes @onsager/awb@latest setup
 ```
-
-</TabItem>
-<TabItem value="npm" label="全局安装（npm）">
-
-```sh
-npm install -g @onsager/awb@0.3.4
-awb setup
-```
-
-按提示配置 PATH。如果已有同名命令占用了 `awb`，请使用 `agent-workbench`。
 
 </TabItem>
 <TabItem value="skills" label="仅安装技能">
@@ -72,7 +62,7 @@ npx skills add onsager-ai/agent-workbench -g -a codex -a claude-code --skill '*'
 </TabItem>
 </Tabs>
 
-`@0.3.4` 固定的是 npm 启动器版本。`setup` 和仅安装技能都会从 GitHub 仓库的默认引用获取技能。
+首次运行 setup 会从 GitHub 仓库的默认引用获取公开技能。已有安装时，setup 按 Skills 锁文件更新技能，再应用配置。如果 `awb` 已被占用，请用 `agent-workbench`。如需在当前 npm 前缀额外安装启动器，可运行 `npm install -g @onsager/awb@latest`。
 
 ## 用户配置 {#user-config}
 
@@ -88,7 +78,7 @@ awb status --verbose
 awb status --json
 ```
 
-确认启动器版本，查看 Setup 一行和相关钩子的状态。钩子已应用时显示 `applied`。npm 全局安装的命令会显示固定的版本，从技能安装的启动器则可能显示技能版本。使用默认 Codex 主目录时，批准后检查 `codex_trust` 是否显示 `trusted`。请新开一个会话加载更改。[查看安装状态](./troubleshooting.md#status)
+`awb --version` 显示实际运行的 CLI 版本。状态输出列出本次使用的启动器、PATH 上的 npm 包、运行代码和上次应用配置的版本。查看 Setup 一行，确认相关钩子注册显示 `applied`。`hook_runtime` 列出磁盘上的钩子文件。使用默认 Codex 主目录时，批准后检查 `codex_trust` 是否显示 `trusted`。请新开一个会话加载更改。[查看安装状态](./troubleshooting.md#status)
 
 :::caution[请亲自批准 Codex 钩子]
 使用默认 Codex 主目录时，可以亲自运行 `awb trust`，也可以在 `/hooks` 中查看并批准钩子。运行 `awb trust` 即表示同意，即使标准输入、标准输出和标准错误都被重定向也是如此。

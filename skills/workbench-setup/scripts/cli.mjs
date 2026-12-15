@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 const windows = process.platform === "win32";
@@ -124,6 +125,48 @@ export function npmBatchShimTarget(shim, file) {
 
 export const homeEnvironment = (home) => ({ ...process.env, HOME: home, USERPROFILE: home });
 
+export function skillsHomeEnvironment(home) {
+  const env = homeEnvironment(home);
+  if (path.relative(os.homedir(), home) !== "") {
+    for (const key of ["XDG_STATE_HOME", "XDG_CONFIG_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR"]) delete env[key];
+  }
+  return env;
+}
+
+export function validNativeRefreshEntry(entry) {
+  if (typeof entry?.source !== "string" || !entry.source.trim()) return false;
+  if (["sourceUrl", "ref", "skillName", "skillFolderHash"].some((key) =>
+    entry[key] !== undefined && typeof entry[key] !== "string")) return false;
+  const hasUrl = typeof entry.sourceUrl === "string" && entry.sourceUrl.trim();
+  if (entry.sourceType === "download") return Boolean(hasUrl);
+  if (entry.sourceType === "well-known") {
+    return Boolean(entry.sourceBaseUrl && entry.wellKnownDigest &&
+      typeof entry.sourceBaseUrl === "string" && typeof entry.wellKnownDigest === "string");
+  }
+  if (!["github", "git", "gitlab"].includes(entry.sourceType) || typeof entry.skillPath !== "string") return false;
+  const parts = entry.skillPath.split(/[\\/]/);
+  if (parts.at(-1) !== "SKILL.md" || parts.some((part) => !part || part === "." || part === ".." || /[:\x00-\x1f]/.test(part))) {
+    return false;
+  }
+  // Other Git sources need a clone location because Skills cannot expand bare shorthand there.
+  return entry.sourceType === "github" || Boolean(hasUrl || entry.source.includes(":") ||
+    /^[./]/.test(entry.source));
+}
+
+export function checkNativeHomes(home) {
+  for (const [variable, expected] of [["CODEX_HOME", path.join(home, ".codex")],
+    ["CLAUDE_CONFIG_DIR", path.join(home, ".claude")]]) {
+    let configured = process.env[variable];
+    if (!configured) continue;
+    if (configured === "~" || configured.startsWith("~/") || (windows && configured.startsWith("~\\"))) {
+      configured = home + configured.slice(1);
+    }
+    if (path.relative(configured, expected) !== "") {
+      throw new Conflict(`${variable} selects another instruction location; unset it or select the intended home, then rerun the command`);
+    }
+  }
+}
+
 export function isExecutable(candidate) {
   try {
     if (!windows) fs.accessSync(candidate, fs.constants.X_OK);
@@ -133,13 +176,20 @@ export function isExecutable(candidate) {
   }
 }
 
-export function whichAll(name, cwd = process.cwd()) {
+export function whichAll(name, cwd = process.cwd(), { powershell = false } = {}) {
   const candidates = [];
-  const extensions = windows ? (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(path.delimiter).filter(Boolean) : [""];
+  const extensions = windows
+    ? (process.env.PATHEXT ?? (powershell ? "" : ".COM;.EXE;.BAT;.CMD")).toLowerCase().split(path.delimiter).filter(Boolean)
+    : [""];
+  if (windows && powershell) {
+    extensions.unshift(".ps1");
+    extensions.push("");
+  }
   for (const raw of (process.env.PATH ?? "").split(path.delimiter)) {
     const directory = windows ? raw.replace(/^"(.*)"$/, "$1") : raw;
+    if (windows && powershell && !directory) continue;
     for (const extension of extensions) {
-      const candidate = path.resolve(cwd, directory || ".", name + extension.toLowerCase());
+      const candidate = path.resolve(cwd, directory || ".", name + extension);
       if (isExecutable(candidate)) candidates.push(candidate);
     }
   }

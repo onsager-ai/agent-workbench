@@ -72,6 +72,23 @@ jobs:
           persist-credentials: false
       - name: Verify Codex hook trust across released installer upgrades
         run: node .github/validate.mjs hook-upgrade .ci-awb-v0.2.64 .ci-awb-v0.2.65
+      - uses: actions/checkout@v4
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          repository: onsager-ai/agent-workbench
+          ref: a9c7b54af089b5d1967373a27ee7e7846999c53a # v0.3.1 skills
+          path: .ci-awb-v0.3.1
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          repository: onsager-ai/agent-workbench
+          ref: 77f8c78f6d9fd32b05868aa8440834ee8a895ef4 # v0.3.2 npm package
+          path: .ci-awb-v0.3.2
+          persist-credentials: false
+      - name: Verify runtime upgrade across released npm launchers and skills
+        if: matrix.os == 'ubuntu-latest'
+        run: node .github/validate.mjs runtime-upgrade ci-package/awb.tgz .ci-awb-v0.3.1 .ci-awb-v0.3.2
       - uses: actions/setup-node@v4
         if: matrix.os == 'ubuntu-latest'
         with:

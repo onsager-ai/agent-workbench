@@ -17,7 +17,10 @@ awb status --json
 
 | Signal | What to check |
 | --- | --- |
-| Setup is missing | Run [setup](./install.md) with the default Codex home. |
+| `setup_state` is `missing` | Run [setup](./install.md) with the default Codex home. |
+| `setup_state` is `stale` or `partial` | Compare the applied setup, runtime and managed launchers. See [upgrade recovery](./upgrade-rollback.md#recover) before changing an edited or missing file. |
+| `runtime` | Contains the entry point used, the runtime path and version, the invoking npm package version, and ordered PATH candidates for both launcher names. A shadowed candidate comes later on PATH. Shell aliases, functions and command caches can affect the shell's choice. |
+| `hook_runtime`, `codex_hook_identity`, `codex_trust` | Hook file paths and SHA-256 identities, Codex registration keys and hashes, and the current native trust state. The hook file can change while the same native registration stays trusted. |
 | `installed_release`, `available_release` | These are the release that last applied setup and the release of the running setup code. Older records can have a null `installed_release`. The `installed_version` and `available_version` fields describe the setup state version. |
 | `resolved_workers` is invalid, missing, edited, or outdated | Fix any reported YAML error or missing distributed source, check the effective values with `awb workers --cwd PATH`, then run `awb install` to regenerate the managed configuration. |
 | Native settings or hooks show a conflict | Review the affected file and the reported setting. Resolve conflicting overrides or edits to the managed entry and rerun `awb install`. |

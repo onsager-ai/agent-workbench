@@ -1,6 +1,6 @@
 ---
 title: Install and verify
-description: Install Agent Workbench 0.3.4, verify hook status, and roll back the managed setup.
+description: Install Agent Workbench, verify hook status, and roll back the managed setup.
 ---
 
 import Tabs from '@theme/Tabs';
@@ -20,10 +20,10 @@ Before running any AWB setup, status, trust, or rollback command, check whether 
 Before setup, tell me what changes in my home directory and which tools get hooks. Wait for my approval, then run:
 
 ```sh
-npx @onsager/awb@0.3.4 setup
+npx --yes @onsager/awb@latest setup
 ```
 
-Verify the npm launcher with npx @onsager/awb@0.3.4 --version. Use awb status --verbose to check setup and the relevant hooks. If I use Codex, ask me to approve the hooks separately after setup registers them. With the default Codex home, I can run awb trust myself or review and approve the hooks in /hooks. Never auto-approve or bypass trust. Open a new session after hook trust is recorded.
+Use awb --version and awb status --verbose to check the effective runtime, setup, and hooks. If I use Codex, ask me to approve the hooks separately after setup registers them. With the default Codex home, I can run awb trust myself or review and approve the hooks in /hooks. Never auto-approve or bypass trust. Open a new session after hook trust is recorded.
 
 If I request rollback, follow the guide’s rollback steps in order. Remove only the five named public AWB skills.
 
@@ -35,10 +35,10 @@ If I request rollback, follow the guide’s rollback steps in order. Remove only
 - Codex hooks require **Codex CLI 0.141+**.
 - On Windows, Codex hooks use Windows PowerShell. Claude Code needs exec-form hook support.
 
-## Install v0.3.4 {#install}
+## Install {#install}
 
 :::note[Before running setup]
-AWB v0.3.4 requires the default Codex home (`~/.codex`) for `awb setup`, `awb install`, `awb status`, `awb trust`, and `awb uninstall`. If `CODEX_HOME` points elsewhere, skip those commands and keep your current setting. In a Codex session using the custom home, you can use `/hooks` to review only hooks already registered there.
+Managed setup requires the default Codex home (`~/.codex`) for `awb setup`, `awb install`, `awb status`, `awb trust`, and `awb uninstall`. If `CODEX_HOME` points elsewhere, skip those commands and keep your current setting. In a Codex session using the custom home, you can use `/hooks` to review only hooks already registered there.
 
 Setup downloads skills, adds shared work rules in your home directory, and registers hooks for installed tools. Your existing instructions stay in place. [Approve Codex hooks separately after setup](#verify).
 :::
@@ -47,18 +47,8 @@ Setup downloads skills, adds shared work rules in your home directory, and regis
 <TabItem value="npx" label="One-shot (npx)">
 
 ```sh
-npx @onsager/awb@0.3.4 setup
+npx --yes @onsager/awb@latest setup
 ```
-
-</TabItem>
-<TabItem value="npm" label="Global (npm)">
-
-```sh
-npm install -g @onsager/awb@0.3.4
-awb setup
-```
-
-Follow any PATH hint. Use the `agent-workbench` alias if another command already uses `awb`.
 
 </TabItem>
 <TabItem value="skills" label="Skills only">
@@ -72,7 +62,7 @@ This copies the skills. With the default Codex home, run `awb install` later if 
 </TabItem>
 </Tabs>
 
-`@0.3.4` pins the npm launcher. Both `setup` and skills-only installation fetch skills from the GitHub repository’s default ref.
+On a fresh home, setup distributes the public skills from the GitHub repository's default ref. On an existing installation, it updates through the native Skills lock and reapplies setup. Follow the PATH hint if shown. Use `agent-workbench` if another tool owns `awb`. An optional `npm install -g @onsager/awb@latest` adds the package's launcher to the current npm prefix.
 
 ## User configuration {#user-config}
 
@@ -88,7 +78,7 @@ awb status --verbose
 awb status --json
 ```
 
-Check the launcher version and look for the Setup row and the relevant hooks marked `applied`. The global npm command reports its pinned version, and the launcher installed from skills can report the version of those skills. For the default Codex home, check that `codex_trust` shows `trusted` after you approve the hooks. Open a new session to pick up changes. [Read setup status](./troubleshooting.md#status)
+`awb --version` prints the effective CLI release. Status lists the launcher used, npm packages found on PATH, the loaded runtime, and the last applied setup. Look for the Setup row and the registrations marked `applied`. Check `hook_runtime` for the installed hook files and `codex_trust` for approval after you trust the hooks. Open a new session to pick up changes. [Read setup status](./troubleshooting.md#status)
 
 :::caution[Codex hook approval stays with you]
 For the default Codex home, run `awb trust` yourself or review and approve the hooks in `/hooks`. Running `awb trust` is the approval, including when stdin, stdout, and stderr are redirected.
