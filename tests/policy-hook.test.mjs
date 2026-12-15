@@ -5175,6 +5175,13 @@ process.stdout.write("[]");
         "systemctl --user --job-mode fail reload-or-restart app.timer",
         "systemctl --user --job-mode=fail reload-or-restart app.timer",
         "systemctl --user --job-mode fail -- reload-or-restart app.timer",
+        "systemctl --user --job-mod fail reload-or-restart app.timer",
+        "systemctl --user --job-mod=fail reload-or-restart app.timer",
+        "systemctl --user --job-mod fail --mach .host reload-or-restart app.timer",
+        // Unknown options are synthetic. Cover both possible arities, including a verb-like value.
+        "systemctl --future-option restart app.timer",
+        "systemctl --future-option status restart app.timer",
+        "systemctl --future-option --property restart app.timer",
         "systemctl --user --machine .host reload-or-restart app.timer",
         "systemctl --user -qM .host reload-or-restart app.timer",
         "systemctl --user -qM.host reload-or-restart app.timer",
@@ -5187,6 +5194,8 @@ process.stdout.write("[]");
       }
       for (const cmd of ["printf '%s' 'nohup true'", "systemctl --user status app.service", "systemctl --user is-enabled app.timer",
         "systemctl --user --job-mode fail status app.timer", "systemctl --property restart status app.timer",
+        "systemctl --user --job-mod fail status app.timer", "systemctl --future-option=restart status app.timer",
+        "systemctl --future-option status app.timer", "systemctl --no-pager status restart app.timer",
         "systemctl -qp restart show app.timer", "systemctl -qprestart show app.timer",
         "systemctl --user status -- restart app.timer",
         "crontab -l", "at -l"]) {
@@ -5201,15 +5210,20 @@ process.stdout.write("[]");
       enrol(session);
       seedSchedules(t3Home());
       const shell = (cmd) => tool(session, "exec_command", { cmd, workdir: directory });
-      const activate = "systemctl --user --job-mode fail reload-or-restart app.timer";
-      const status = "systemctl --user --job-mode fail status app.timer";
-      assert.equal(shell(activate), null);
-      assert.equal(shell(status), null);
+      const activations = [
+        "systemctl --user --job-mode fail reload-or-restart app.timer",
+        "sudo -n -- /usr/bin/systemctl --user --job-mod fail -- reload-or-restart app.timer",
+        "systemctl --future-option status reload-or-restart app.timer",
+      ];
+      const status = "systemctl --user --job-mod fail status app.timer";
+      for (const cmd of [...activations, status]) assert.equal(shell(cmd), null, cmd);
 
       seedSchedules(t3Home(), [], [{ id: "timer-occurrence", threadId: thread, status: "running", scheduledTaskId: "existing" }]);
-      assert.equal(shell(activate)?.permissionDecision, "deny");
-      assert.equal(denialEntries().at(-1).rule, "schedule-loop");
-      assert.equal(shell(status), null);
+      for (const cmd of activations) {
+        assert.equal(shell(cmd)?.permissionDecision, "deny", cmd);
+        assert.equal(denialEntries().at(-1).rule, "schedule-loop");
+      }
+      assert.equal(shell(status), null, status);
     });
 
     test("Codex thread enrolment excludes a T3 subagent even without native worker markers", () => {

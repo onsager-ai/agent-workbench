@@ -2091,24 +2091,45 @@ const SYSTEMCTL_VALUE_OPTIONS = new Set([
   "--kill-whom", "--legend", "--lines", "--machine", "--message", "--output", "--preset-mode", "--property",
   "--reboot-argument", "--root", "--signal", "--state", "--timestamp", "--type", "--wait-timeout", "--what", "--when",
 ]);
+const SYSTEMCTL_SWITCHES = new Set([
+  "--after", "--all", "--before", "--dry-run", "--fail", "--failed", "--firmware-setup", "--force", "--full",
+  "--global", "--help", "--ignore-dependencies", "--ignore-inhibitors", "--irreversible", "--marked", "--mkdir",
+  "--no-ask-password", "--no-block", "--no-legend", "--no-pager", "--no-reload", "--no-wall", "--no-warn",
+  "--now", "--plain", "--quiet", "--read-only", "--recursive", "--reverse", "--runtime", "--show-transaction",
+  "--show-types", "--stdin", "--system", "--user", "--value", "--verbose", "--version", "--wait", "--with-dependencies",
+]);
+const SYSTEMCTL_PERSISTENT_VERBS = new Set([
+  "enable", "reenable", "start", "restart", "reload-or-restart", "try-restart", "try-reload-or-restart",
+  "reload-or-try-restart", "force-reload", "condrestart", "daemon-reload",
+]);
 
-function systemctlOperands(args) {
-  const operands = [];
-  for (let index = 0; index < args.length; index++) {
+function systemctlStartsAutomation(args) {
+  // Work backward so each option can reuse the result with or without a separate value.
+  let next = false;
+  let afterValue = false;
+  for (let index = args.length - 1; index >= 0; index--) {
     const arg = args[index];
-    if (arg === "--") return operands.concat(args.slice(index + 1));
-    if (arg.startsWith("--")) {
-      if (SYSTEMCTL_VALUE_OPTIONS.has(arg)) index++;
+    let persistent;
+    if (arg === "--") {
+      persistent = SYSTEMCTL_PERSISTENT_VERBS.has(args[index + 1]);
+    } else if (arg.startsWith("--")) {
+      if (SYSTEMCTL_VALUE_OPTIONS.has(arg)) persistent = afterValue;
+      else if (arg.includes("=") || SYSTEMCTL_SWITCHES.has(arg)) persistent = next;
+      // An abbreviated or unknown option might take the next argument or leave it in place.
+      else persistent = next || afterValue;
     } else if (arg.startsWith("-") && arg !== "-") {
       // A required short option value can follow the flag in the cluster or in the next argument.
       // The optional value for "-." must be attached.
       const valueOption = /[CHMnopPst.]/.exec(arg);
-      if (valueOption && valueOption[0] !== "." && valueOption.index === arg.length - 1) index++;
+      const takesNext = valueOption && valueOption[0] !== "." && valueOption.index === arg.length - 1;
+      persistent = takesNext ? afterValue : next;
     } else {
-      operands.push(arg);
+      persistent = SYSTEMCTL_PERSISTENT_VERBS.has(arg);
     }
+    afterValue = next;
+    next = persistent;
   }
-  return operands;
+  return next;
 }
 
 function shellAutomation(commands, nativeWindows) {
@@ -2129,14 +2150,9 @@ function shellAutomation(commands, nativeWindows) {
         case "batch":
           result.schedule ||= !options.some((arg) => ["-l", "-r", "-d", "-c", "-V"].includes(arg));
           break;
-        case "systemctl": {
-          const [verb, ...units] = systemctlOperands(args);
-          const activates = ["enable", "reenable", "start", "restart", "reload-or-restart", "try-restart",
-            "try-reload-or-restart", "reload-or-try-restart", "force-reload", "condrestart"].includes(verb);
-          result.schedule ||= activates && units.some((unit) => unit.endsWith(".timer"));
-          result.persistent ||= activates || verb === "daemon-reload";
+        case "systemctl":
+          result.persistent ||= systemctlStartsAutomation(args);
           break;
-        }
         case "systemd-run":
           result.hostJob = true;
           result.schedule ||= options.some((arg) => /^--(?:on-(?:active|boot|startup|unit-active|unit-inactive|calendar)|timer-property)(?:=|$)/.test(arg));
