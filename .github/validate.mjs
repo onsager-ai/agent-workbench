@@ -273,11 +273,10 @@ async function hookUpgrade(tmp, env, release64, release65) {
     delete env[key];
   }
   const installer = "skills/workbench-setup/scripts/workbench.mjs";
-  const { Setup, RELEASE, codexHookHash, codexHookKey } = await import(pathToFileURL(path.resolve(installer)).href);
+  const { Setup, RELEASE, codexHookHash, codexHookKey, shellQuote } = await import(pathToFileURL(path.resolve(installer)).href);
   assert.notEqual(RELEASE, "0.2.65", "The upgrade fixture needs a new saved release");
   const foreign = { matcher: "^fixture-first$", hooks: [{ type: "command", command: "foreign-first" }] };
   const guide = "Run awb trust to trust awb's Codex hooks.";
-  const skillsCmd = [process.execPath, "-e", "0", "--"].map((arg) => JSON.stringify(arg)).join(" ");
   const assertTrustHint = (output) => {
     assert.equal(output.trim().split(/\r?\n/).filter((line) => line === guide).length, 1);
     assert.doesNotMatch(output, /\/hooks|Codex hooks trusted/);
@@ -347,8 +346,9 @@ async function hookUpgrade(tmp, env, release64, release65) {
     writeJson(codexHooks, installed);
 
     deploy(".");
+    const template = path.join(skills, "workbench-setup/assets/AGENTS.md");
     if (scenario !== "append-only") {
-      fs.appendFileSync(path.join(skills, "workbench-setup/assets/AGENTS.md"), "\nUpdated setup fixture.\n");
+      fs.appendFileSync(template, "\nUpdated setup fixture.\n");
     }
     if (scenario === "append-only") {
       const configBefore = fs.readFileSync(codexSettings);
@@ -391,13 +391,37 @@ async function hookUpgrade(tmp, env, release64, release65) {
 
       if (scenario === "stock") {
         const priorTrust = fs.readFileSync(codexSettings);
-        // The stub updater uses the already staged files. Existing setup still checks native skill ownership.
-        writeJson(path.join(skills, "../.skill-lock.json"), {
+        const skillSource = "skills/workbench-setup";
+        const [commit, skillFolderHash] = run("git", ["rev-parse", "HEAD", `HEAD:${skillSource}`]).trim().split(/\r?\n/);
+        const lock = path.join(home, ".agents", ".skill-lock.json");
+        const native = {
           version: 3, skills: { "workbench-setup": {
-            source: "onsager-ai/agent-workbench", sourceType: "github", skillPath: "skills/workbench-setup/SKILL.md",
+            source: "onsager-ai/agent-workbench", sourceType: "github", skillPath: `${skillSource}/SKILL.md`,
+            commit, skillFolderHash,
           } },
-        });
+        };
+        writeJson(lock, native);
+        // Skills reinstalls into the fresh stage even when the upstream tree hash is unchanged.
+        const updater = path.join(tmp, "hook-upgrade-skills.mjs");
+        fs.writeFileSync(updater, `import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+assert.deepEqual(process.argv.slice(2), ["update", "workbench-setup", "-g", "-y"]);
+const stage = os.homedir();
+assert.equal(path.dirname(stage), ${JSON.stringify(skills)});
+const agents = path.join(stage, ".agents");
+fs.cpSync(${JSON.stringify(path.resolve(skillSource))}, path.join(agents, "skills", "workbench-setup"), { recursive: true });
+const lock = path.join(agents, ".skill-lock.json");
+const native = JSON.parse(fs.readFileSync(lock, "utf8"));
+native.skills["workbench-setup"].updatedAt = new Date().toISOString();
+fs.writeFileSync(lock, JSON.stringify(native));
+`);
+        const skillsCmd = [process.execPath, updater].map(shellQuote).join(" ");
+        const refreshFiles = [template, lock];
+        const beforeRefresh = refreshFiles.map((file) => fs.readFileSync(file));
         assertTrustHint(awb(".", "setup", "--skills-cmd", skillsCmd));
+        assert.deepEqual(refreshFiles.map((file) => fs.readFileSync(file)), beforeRefresh);
         const firstAddedIndex = list.length;
         list.push(...addedHooks);
         assert.deepEqual(readJson(codexHooks), installed);
@@ -430,6 +454,7 @@ async function hookUpgrade(tmp, env, release64, release65) {
         assert.match(next, /^no-op: already installed/m);
         assert.ok(!next.includes(guide));
         assert.deepEqual(files(), trusted);
+        assert.deepEqual(refreshFiles.map((file) => fs.readFileSync(file)), beforeRefresh);
       } else {
         // The edited handler is foreign even though it still has the combined matcher.
         const configBeforeAppend = fs.readFileSync(codexSettings);
