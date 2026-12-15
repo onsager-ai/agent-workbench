@@ -2114,7 +2114,8 @@ fs.mkdirSync = (file, ...args) => {
     fs.symlinkSync(path.join(agentsSkills, "orchestrate-harnesses"), path.join(claude, "skills/orchestrate-harnesses"), linkType);
     fs.symlinkSync(privateDir, path.join(agentsSkills, "escape"), linkType);
     const stateHome = path.join(directory, "startup-state");
-    const env = { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: claude, CODEX_HOME: codex, AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const env = { ...t3Env(""), HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: claude, CODEX_HOME: codex,
+      AGENT_WORKBENCH_STATE_HOME: stateHome, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
     const prompt = (session_id) => invoke(JSON.stringify({
       hook_event_name: "UserPromptSubmit", session_id, prompt: "Continue.",
     }), env);
@@ -2191,8 +2192,22 @@ fs.mkdirSync = (file, ...args) => {
       workdir: agentsSkills, Cwd: agentsSkills,
     });
 
+    const loop = (session_id) => call(session_id, "Skill", { skill: "loop" });
+    const manager = "loop-skill-manager";
+    mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, ["loop-skill"], "claudeAgent");
+    for (const session of ["standalone-loop-skill", "loop-skill"]) {
+      prompt(session);
+      assert.equal(loop(session)?.permissionDecision, "deny", session);
+      assert.equal(denialEntries(stateHome).at(-1).rule, "worker-automation");
+    }
+
+    configureChief(undefined, [manager]);
+    seedSchedules(env.T3CODE_HOME);
     prompt("loop-skill");
-    for (let index = 0; index < 7; index++) assert.equal(call("loop-skill", "Skill", { skill: "loop" }), null);
+    for (let index = 0; index < 7; index++) assert.equal(loop("loop-skill"), null);
+    for (let index = 0; index < 5; index++) assert.equal(call("loop-skill", "Read"), null);
+    assert.match(call("loop-skill", "Read").additionalContext, /Manager turn cap exceeded/);
+    assert.equal(denialEntries(stateHome).at(-1).rule, "manager-work-limit");
     invoke(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "worker-loop-skill",
       prompt: "Manager work approval: https://example.test/approval\nRole: Worker\nCheck status." }), env);
     const workerLoop = invoke(JSON.stringify({ hook_event_name: "PreToolUse", session_id: "worker-loop-skill",
@@ -5158,7 +5173,11 @@ process.stdout.write("[]");
       assert.equal(denialEntries().at(-1).rule, "worker-automation");
       assert.equal(tool("writer", "exec_command", { cmd: "crontab -l" }), null);
       assert.equal(tool("writer", "exec_command", { cmd: "crontab -r" }), null);
-      assert.equal(tool("writer", "exec_command", { cmd: "nohup true" }), null);
+      const persistent = tool("writer", "exec_command", { cmd: "nohup true" });
+      assert.equal(persistent?.permissionDecision, "deny");
+      assert.equal(persistent.permissionDecisionReason,
+        "Only registered Managers can create, change, enable, or trigger schedules or persistent automation. Ask your Manager to schedule the work.");
+      assert.equal(denialEntries().at(-1).rule, "worker-automation");
       assert.equal(tool("writer", "mcp__t3_code_direct__schedule_task", { scheduledTaskId: "existing", title: "new" })
         ?.permissionDecision, "deny");
       assert.equal(tool("reader", "mcp__t3_code_direct__schedule_task", { scheduledTaskId: "existing", title: "new" })
