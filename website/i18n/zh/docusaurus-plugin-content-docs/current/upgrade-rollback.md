@@ -18,21 +18,28 @@ npx --yes @onsager/awb@latest setup
 npx --yes @onsager/awb@latest status --verbose
 ```
 
-已有可用安装时，`awb update` 同样会按照 Skills 锁文件更新技能并重新应用配置。两个启动器都使用主目录下安装的运行代码。全局 npm 升级只更新 npm 启动入口。如需保留全局 npm 包，可在目标前缀运行 `npm install -g @onsager/awb@latest`，用 `npm prefix -g` 查看当前前缀。在 POSIX 系统上用 `command -v awb agent-workbench` 查看当前命令路径，在 PowerShell 中用 `Get-Command awb, agent-workbench -All`。如果 npm 和托管启动器要写入同一个位置，改用上面的 npx 命令，或选一个不同的 npm 前缀。
+已有可用安装时，`awb update` 会按照 Skills 锁文件更新技能并重新应用配置。如果保留全局 npm 启动器，需要单独更新 npm 包。`npm prefix -g` 会显示当前前缀。将 `/path/to/npm-prefix` 替换为要更新启动器的前缀。
+
+```sh
+npm install -g --prefix "/path/to/npm-prefix" @onsager/awb@latest
+```
+
+旧版 npm 启动器（如 v0.3.2）的 `--version` 会显示 npm 包版本，而 `status` 由已安装的技能执行。升级后，另一个前缀中的旧版仍可能排在 PATH 最前面。用 `status --verbose` 查看 `awb` 和 `agent-workbench` 各自的第一条路径。在 POSIX 系统上用 `command -v awb` 和 `command -v agent-workbench`，在 PowerShell 中用 `Get-Command awb, agent-workbench -All`，确认 shell 实际选中的路径。如果需要保留旧版包，把托管启动器目录或已更新前缀的启动器目录放在前面。如果 npm 提示与同目录的托管启动器冲突，改用上面的 npx 命令，或选一个不同的 npm 前缀。
 
 如果已经自行更新了技能，或刚修改本机的 Worker 配置，运行 `awb install` 应用磁盘上的文件。安装或更新后，如果还有 Codex 钩子待批准，请另行批准。使用默认 Codex 主目录时，可以亲自运行 `awb trust`，也可以在 `/hooks` 中查看并批准钩子。之后新开会话。[检查钩子的信任状态](./troubleshooting.md#codex-trust)。
 
 ## 应用固定版本的公开技能和个人技能 {#pinned-skills}
 
-如果这次升级指定了确切的提交，先分别安装公开技能和已配置的个人技能。将 `PUBLIC_COMMIT` 和 `PERSONAL_COMMIT` 替换为完整的 40 位提交 SHA，将 `ORG/REPO` 和 `example-workbench` 替换为私有仓库和配置中的技能名。用现有的 GitHub 权限访问私有仓库。如果只用公开技能，跳过第二条命令。
+如果这次升级指定了确切的提交，先分别安装公开技能和已配置的个人技能。将 `PUBLIC_COMMIT` 和 `PERSONAL_COMMIT` 替换为完整的 40 位提交 SHA，将 `ORG/REPO` 和 `example-workbench` 替换为私有仓库和配置中的技能名。用现有的 GitHub 权限访问私有仓库。如果只用公开技能，跳过第二条命令。如果保留全局 npm 启动器，用上面的前缀命令安装对应的包版本。
 
 ```sh
 npx --yes skills@1.10.1 add 'https://github.com/onsager-ai/agent-workbench#PUBLIC_COMMIT' -g -a codex -a claude-code --skill '*' -y
 npx --yes skills@1.10.1 add 'https://github.com/ORG/REPO#PERSONAL_COMMIT' -g -a codex -a claude-code --skill example-workbench -y
 node "$HOME/.agents/skills/workbench-setup/scripts/workbench.mjs" install
+node "$HOME/.agents/skills/workbench-setup/scripts/workbench.mjs" status --verbose
 ```
 
-所需技能都安装成功后，再运行最后一条命令。PowerShell 也可以直接运行这条命令。它只应用磁盘上的文件，不会拉取技能。常规更新使用 `setup` 或 `update`，已有托管配置时会按 Skills 锁文件记录的来源和引用刷新。首次通过 npm 安装技能时会使用公开仓库的默认引用。npm 包版本决定启动器，也规定 npm `setup` 所需的最低运行版本。如果刷新后仍低于该版本，`setup` 会报错，托管配置不会重新应用。需要固定到确切的提交时，请用上面的步骤。
+两条 `node` 命令都可以在 PowerShell 中运行。所需技能都安装成功后，运行 `install` 应用磁盘上的文件并更新托管启动器。这一步无需刷新技能。即使旧版 npm 启动器排在 PATH 最前面，也可以直接运行这条 `status` 命令，查看已安装的运行版本、已应用的配置版本和 PATH 中的命令。常规更新使用 `setup` 或 `update`，已有托管配置时会按 Skills 锁文件记录的来源和引用刷新。首次通过 npm 安装技能时会使用公开仓库的默认引用。npm 包版本规定了 npm `setup` 所需的最低运行版本。如果刷新后仍低于该版本，`setup` 会报错，托管配置不会重新应用。
 
 ## 迁移旧版配置 {#config-migration}
 

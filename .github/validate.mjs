@@ -344,6 +344,10 @@ async function hookUpgrade(tmp, env, release64, release65) {
 
       if (scenario === "stock") {
         const priorTrust = fs.readFileSync(codexSettings);
+        // The stub updater uses the already staged files. Existing setup still checks native skill ownership.
+        writeJson(path.join(skills, "../.skill-lock.json"), {
+          version: 3, skills: { "workbench-setup": { source: "onsager-ai/agent-workbench", sourceType: "github" } },
+        });
         assertTrustHint(awb(".", "setup", "--skills-cmd", skillsCmd));
         const firstAddedIndex = list.length;
         list.push(...addedHooks);
@@ -406,6 +410,125 @@ async function hookUpgrade(tmp, env, release64, release65) {
   }
 }
 
+function runtimeUpgrade(tmp, env, tarball, oldSkills, oldNpm) {
+  const home = path.join(tmp, "home");
+  const homeBin = path.join(home, ".local/bin");
+  const intendedPrefix = path.join(tmp, "intended-npm");
+  const otherPrefix = path.join(tmp, "other-npm");
+  const intendedBin = path.join(intendedPrefix, "bin");
+  const otherBin = path.join(otherPrefix, "bin");
+  const installed = path.join(home, ".agents/skills");
+  const lock = path.join(home, ".agents/.skill-lock.json");
+  const script = path.join(installed, "workbench-setup/scripts/workbench.mjs");
+  const state = path.join(home, ".local/state/agent-workbench/state.json");
+  const names = ["awb", "agent-workbench"];
+  const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+  const { version } = readJson("package.json");
+  const manifest = (prefix) => path.join(prefix, "lib/node_modules/@onsager/awb/package.json");
+  const options = (...bins) => ({ cwd: home, env: {
+    HOME: home, USERPROFILE: home,
+    PATH: [...bins, path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter),
+    npm_config_cache: env.npm_config_cache, npm_config_offline: "true",
+    // The Skills snapshot is local. Omit optional remote policy-reference lookups.
+    NODE_OPTIONS: "--no-experimental-fetch",
+  } });
+  const canonical = (...args) => run(process.execPath, [script, ...args], options(intendedBin, homeBin, otherBin));
+  const stage = (checkout) => {
+    // Reproduce the files and pinned provenance left by Skills from the exact checkout.
+    const commit = run("git", ["-C", path.resolve(checkout), "rev-parse", "HEAD"]).trim();
+    fs.rmSync(installed, { recursive: true, force: true });
+    fs.cpSync(path.join(checkout, "skills"), installed, { recursive: true });
+    const entries = skills.map((name) => [name, {
+      source: "onsager-ai/agent-workbench", sourceType: "github", ref: commit, commit,
+      sourceUrl: "https://github.com/onsager-ai/agent-workbench.git", skillPath: `skills/${name}/SKILL.md`,
+    }]);
+    fs.writeFileSync(lock, JSON.stringify({ version: 3, skills: Object.fromEntries(entries) }));
+  };
+  const installNpm = (prefix, archive) => npm("npm", ["install", "-g", "--prefix", prefix,
+    "--ignore-scripts", "--no-audit", "--no-fund", archive], options());
+
+  fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
+  const [packedOld] = JSON.parse(npm("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", tmp],
+    { ...options(), cwd: oldNpm }));
+  const oldTarball = path.join(tmp, packedOld.filename);
+  installNpm(intendedPrefix, oldTarball);
+  installNpm(otherPrefix, oldTarball);
+  stage(oldSkills);
+  assert.match(canonical("install"), /^installed$/m);
+  assert.equal(readJson(state).release, "0.3.1");
+  for (const [order, expected] of [
+    [[intendedBin, homeBin], "0.3.2"],
+    [[homeBin, intendedBin], "0.3.1"],
+  ]) {
+    for (const name of names) {
+      assert.equal(run(name, ["--version"], options(...order)).trim(), expected);
+      const status = JSON.parse(run(name, ["status", "--json"], options(...order)));
+      assert.equal(status.installed_release, "0.3.1");
+      assert.equal(status.available_release, "0.3.1");
+    }
+  }
+
+  const otherEntry = path.join(path.dirname(manifest(otherPrefix)), "bin/awb.mjs");
+  const foreignFiles = [manifest(otherPrefix), otherEntry];
+  const foreignBytes = foreignFiles.map((file) => fs.readFileSync(file));
+  const foreignLinks = names.map((name) => fs.readlinkSync(path.join(otherBin, name)));
+  const managedFiles = [state, ...names.map((name) => path.join(homeBin, name))];
+  const oldManaged = managedFiles.map((file) => fs.readFileSync(file));
+  const oldLock = fs.readFileSync(lock);
+  installNpm(intendedPrefix, path.resolve(tarball));
+  assert.equal(readJson(manifest(intendedPrefix)).version, version);
+  assert.deepEqual(managedFiles.map((file) => fs.readFileSync(file)), oldManaged);
+  assert.deepEqual(fs.readFileSync(lock), oldLock);
+  for (const name of names) {
+    assert.equal(run(name, ["--version"], options(intendedBin, homeBin)).trim(), "0.3.1");
+  }
+
+  stage(".");
+  const stagedLock = fs.readFileSync(lock);
+  assert.match(canonical("install"), /^installed$/m);
+  assert.equal(readJson(state).release, version);
+  for (const [index, file] of managedFiles.entries()) assert.notDeepEqual(fs.readFileSync(file), oldManaged[index]);
+  for (const [order, kind] of [
+    [[intendedBin, homeBin, otherBin], "npm"],
+    [[homeBin, intendedBin, otherBin], "managed"],
+  ]) {
+    for (const name of names) {
+      assert.equal(run(name, ["--version"], options(...order)).trim(), version);
+      const status = JSON.parse(run(name, ["status", "--json"], options(...order)));
+      assert.equal(status.runtime.path, script);
+      assert.equal(status.runtime.version, version);
+      assert.equal(status.runtime.package_version, kind === "npm" ? version : null);
+      assert.equal(status.installed_release, version);
+      assert.equal(status.setup_state, "current");
+      const [first] = status.runtime.launchers[name].path_candidates;
+      assert.equal(first.path, path.join(order[0], name));
+      assert.equal(first.kind, kind);
+      assert.equal(first.shadowed, false);
+    }
+  }
+
+  // The untouched package can still win on PATH. Its status delegates, but its version does not.
+  const otherFirst = options(otherBin, homeBin, intendedBin);
+  const verbose = run(process.execPath, [script, "status", "--verbose"], otherFirst);
+  for (const name of names) {
+    assert.equal(run(name, ["--version"], otherFirst).trim(), "0.3.2");
+    const status = JSON.parse(run(name, ["status", "--json"], otherFirst));
+    assert.equal(status.runtime.version, version);
+    assert.equal(status.installed_release, version);
+    assert.deepEqual(status.runtime.launchers[name].path_candidates[0], {
+      path: path.join(otherBin, name), kind: "npm", shadowed: false, package_version: "0.3.2", package_state: "older",
+    });
+    assert.ok(verbose.includes(`${name} on PATH: ${path.join(otherBin, name)} (npm, npm v0.3.2 (package older))`));
+  }
+  const currentManaged = managedFiles.map((file) => fs.readFileSync(file));
+  assert.match(canonical("install"), /^no-op: already installed$/m);
+  assert.deepEqual(managedFiles.map((file) => fs.readFileSync(file)), currentManaged);
+  assert.deepEqual(fs.readFileSync(lock), stagedLock);
+  assert.deepEqual(foreignFiles.map((file) => fs.readFileSync(file)), foreignBytes);
+  assert.deepEqual(names.map((name) => fs.readlinkSync(path.join(otherBin, name))), foreignLinks);
+  console.log("Verified runtime upgrade from v0.3.1 skills and v0.3.2 npm launchers");
+}
+
 const check = process.argv[2];
 if (check === "tests") {
   const tests = fs.readdirSync("tests", { withFileTypes: true })
@@ -419,6 +542,8 @@ if (check === "tests") {
     const env = { ...process.env, npm_config_cache: path.join(tmp, "npm-cache") };
     if (check === "hook-upgrade") {
       await hookUpgrade(tmp, env, ...process.argv.slice(3));
+    } else if (check === "runtime-upgrade") {
+      runtimeUpgrade(tmp, env, ...process.argv.slice(3));
     } else if (check === "pack") {
       const destination = path.resolve(process.argv[3]);
       const directory = path.dirname(destination);

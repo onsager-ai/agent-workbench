@@ -18,21 +18,28 @@ npx --yes @onsager/awb@latest setup
 npx --yes @onsager/awb@latest status --verbose
 ```
 
-For a working installation, `awb update` uses the same native Skills lock and reapplies the refreshed setup. Both launcher names use the home runtime once it exists. A global npm upgrade refreshes only the package entry point. If you keep a global npm package, update it with `npm install -g @onsager/awb@latest` in the intended prefix. `npm prefix -g` shows the current prefix. Use `command -v awb agent-workbench` on POSIX or `Get-Command awb, agent-workbench -All` in PowerShell to find any older entry points in other prefixes. Put the managed bin directory first if you still need an older npm package elsewhere. If npm reports a file conflict in the same directory as a managed launcher, use the one-shot setup command or choose another npm prefix.
+For a working installation, `awb update` uses the native Skills lock and reapplies the refreshed setup. If you keep global npm launchers, update the package separately. `npm prefix -g` shows the current prefix. Replace `/path/to/npm-prefix` with the prefix whose launchers you want to update.
+
+```sh
+npm install -g --prefix "/path/to/npm-prefix" @onsager/awb@latest
+```
+
+Older npm launchers such as v0.3.2 report the package version for `--version` and delegate `status` to the installed skills. An older package in another prefix can still come first on PATH after the upgrade. In `status --verbose`, check the first candidate for `awb` and `agent-workbench`. Use `command -v awb` and `command -v agent-workbench` on POSIX or `Get-Command awb, agent-workbench -All` in PowerShell to check which paths your shell selects. If you keep the older package, put the managed bin directory or the updated prefix first. If npm reports a conflict with a managed launcher in the same directory, use the one-shot setup command or choose another npm prefix.
 
 If you already refreshed the skills yourself or changed a local Worker override, run `awb install` to apply the files on disk. If any Codex hooks need approval after setup or update, approve them separately. For the default Codex home, run `awb trust` yourself or review and approve the hooks in `/hooks`. Then open a new session. [Check hook trust status](./troubleshooting.md#codex-trust).
 
 ## Apply pinned public and personal skills {#pinned-skills}
 
-For a rollout pinned to exact commits, stage the public skills and any configured personal skill separately. Replace `PUBLIC_COMMIT` and `PERSONAL_COMMIT` with the full 40-character commit SHAs. Replace `ORG/REPO` and `example-workbench` with your private repository and configured skill name. Use your existing GitHub access for the private repository and skip that command if you use only public skills.
+For a rollout pinned to exact commits, stage the public skills and any configured personal skill separately. Replace `PUBLIC_COMMIT` and `PERSONAL_COMMIT` with the full 40-character commit SHAs. Replace `ORG/REPO` and `example-workbench` with your private repository and configured skill name. Use your existing GitHub access for the private repository and skip that command if you use only public skills. If you keep global npm launchers, use the prefix command above with the intended package version.
 
 ```sh
 npx --yes skills@1.10.1 add 'https://github.com/onsager-ai/agent-workbench#PUBLIC_COMMIT' -g -a codex -a claude-code --skill '*' -y
 npx --yes skills@1.10.1 add 'https://github.com/ORG/REPO#PERSONAL_COMMIT' -g -a codex -a claude-code --skill example-workbench -y
 node "$HOME/.agents/skills/workbench-setup/scripts/workbench.mjs" install
+node "$HOME/.agents/skills/workbench-setup/scripts/workbench.mjs" status --verbose
 ```
 
-The last command also works in PowerShell. Run it after both stages succeed. It applies the staged files without fetching skills. `setup` and `update` are the commands for native Skills refresh. They use the recorded source and ref on an existing setup. A fresh npm bootstrap uses the public repository's default ref. The npm package version selects the launcher and sets the minimum runtime release for npm setup. If a refresh cannot reach that release, npm setup reports the mismatch before applying managed setup. Use the staged commands when you need exact commits.
+The two `node` commands also work in PowerShell. Run `install` after staging succeeds. It applies the staged files without refreshing skills and updates the managed launchers. The direct `status` command shows the installed and applied versions and the commands on PATH, even when an older npm launcher comes first. `setup` and `update` refresh skills through the native lock on an existing setup. A fresh npm bootstrap uses the public repository's default ref. The npm package version sets the minimum runtime release for npm `setup`. If a refresh cannot reach that release, npm `setup` reports the mismatch before applying managed setup.
 
 ## Migrate older configuration {#config-migration}
 
