@@ -19,7 +19,10 @@
     "react": "19.1.1",
     "react-dom": "19.1.1"
   },
-  "overrides": { "webpack": "5.101.3" },
+  "overrides": {
+    "@babel/core": "7.29.19",
+    "webpack": "5.101.3"
+  },
   "devDependencies": {
     "@docusaurus/module-type-aliases": "3.8.1",
     "@docusaurus/tsconfig": "3.8.1",
