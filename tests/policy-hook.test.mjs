@@ -5168,6 +5168,21 @@ process.stdout.write("[]");
       assert.ok(denialEntries().some(({ rule, group }) => rule === "unknown-automation" && group === "monitored"));
     });
 
+    const abbreviatedSystemctlActivations = [
+      "systemctl --no-pag restart app.timer",
+      "systemctl --wai restart app.timer",
+      "systemctl --user --job-mod fail reload-or-restart app.timer",
+      "systemctl --user --job-mod=fail reload-or-restart app.timer",
+    ];
+    const abbreviatedSystemctlReads = [
+      "systemctl --no-pag status restart",
+      "systemctl --wai status restart",
+      "systemctl --prop restart status enable",
+      "systemctl --prop=restart status enable",
+      "systemctl --user --job-mod fail status reload-or-restart",
+      "systemctl --user --job-mod=fail status reload-or-restart",
+    ];
+
     test("writable Codex Workers cannot start persistent automation", { skip: windows }, () => {
       const session = "automation-worker";
       for (const cmd of ["nohup true", "daemonize /bin/true", "setsid /bin/true", "systemctl --user start app.service",
@@ -5175,13 +5190,14 @@ process.stdout.write("[]");
         "systemctl --user --job-mode fail reload-or-restart app.timer",
         "systemctl --user --job-mode=fail reload-or-restart app.timer",
         "systemctl --user --job-mode fail -- reload-or-restart app.timer",
-        "systemctl --user --job-mod fail reload-or-restart app.timer",
-        "systemctl --user --job-mod=fail reload-or-restart app.timer",
+        ...abbreviatedSystemctlActivations,
         "systemctl --user --job-mod fail --mach .host reload-or-restart app.timer",
         // Unknown options are synthetic. Cover both possible arities, including a verb-like value.
         "systemctl --future-option restart app.timer",
         "systemctl --future-option status restart app.timer",
         "systemctl --future-option --property restart app.timer",
+        // A prefix that matches both arities still uses the conservative check.
+        "systemctl --re status restart app.timer",
         "systemctl --user --machine .host reload-or-restart app.timer",
         "systemctl --user -qM .host reload-or-restart app.timer",
         "systemctl --user -qM.host reload-or-restart app.timer",
@@ -5194,7 +5210,7 @@ process.stdout.write("[]");
       }
       for (const cmd of ["printf '%s' 'nohup true'", "systemctl --user status app.service", "systemctl --user is-enabled app.timer",
         "systemctl --user --job-mode fail status app.timer", "systemctl --property restart status app.timer",
-        "systemctl --user --job-mod fail status app.timer", "systemctl --future-option=restart status app.timer",
+        ...abbreviatedSystemctlReads, "systemctl --future-option=restart status app.timer",
         "systemctl --future-option status app.timer", "systemctl --no-pager status restart app.timer",
         "systemctl -qp restart show app.timer", "systemctl -qprestart show app.timer",
         "systemctl --user status -- restart app.timer",
@@ -5211,19 +5227,19 @@ process.stdout.write("[]");
       seedSchedules(t3Home());
       const shell = (cmd) => tool(session, "exec_command", { cmd, workdir: directory });
       const activations = [
+        ...abbreviatedSystemctlActivations,
         "systemctl --user --job-mode fail reload-or-restart app.timer",
         "sudo -n -- /usr/bin/systemctl --user --job-mod fail -- reload-or-restart app.timer",
         "systemctl --future-option status reload-or-restart app.timer",
       ];
-      const status = "systemctl --user --job-mod fail status app.timer";
-      for (const cmd of [...activations, status]) assert.equal(shell(cmd), null, cmd);
+      for (const cmd of [...activations, ...abbreviatedSystemctlReads]) assert.equal(shell(cmd), null, cmd);
 
       seedSchedules(t3Home(), [], [{ id: "timer-occurrence", threadId: thread, status: "running", scheduledTaskId: "existing" }]);
       for (const cmd of activations) {
         assert.equal(shell(cmd)?.permissionDecision, "deny", cmd);
         assert.equal(denialEntries().at(-1).rule, "schedule-loop");
       }
-      assert.equal(shell(status), null, status);
+      for (const cmd of abbreviatedSystemctlReads) assert.equal(shell(cmd), null, cmd);
     });
 
     test("Codex thread enrolment excludes a T3 subagent even without native worker markers", () => {

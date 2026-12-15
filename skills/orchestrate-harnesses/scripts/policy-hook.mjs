@@ -2087,9 +2087,9 @@ function withoutSudo(words) {
 
 const SYSTEMCTL_VALUE_OPTIONS = new Set([
   "--boot-loader-entry", "--boot-loader-menu", "--capsule", "--check-inhibitors", "--drop-in", "--host",
-  "--image", "--image-policy", "--job-mode", "--kernel-cmdline", "--kill-subgroup", "--kill-value", "--kill-who",
+  "--image", "--image-policy", "--job-mode", "--kill-subgroup", "--kill-value", "--kill-who",
   "--kill-whom", "--legend", "--lines", "--machine", "--message", "--output", "--preset-mode", "--property",
-  "--reboot-argument", "--root", "--signal", "--state", "--timestamp", "--type", "--wait-timeout", "--what", "--when",
+  "--reboot-argument", "--root", "--signal", "--state", "--timestamp", "--type", "--what", "--when",
 ]);
 const SYSTEMCTL_SWITCHES = new Set([
   "--after", "--all", "--before", "--dry-run", "--fail", "--failed", "--firmware-setup", "--force", "--full",
@@ -2115,8 +2115,13 @@ function systemctlStartsAutomation(args) {
     } else if (arg.startsWith("--")) {
       if (SYSTEMCTL_VALUE_OPTIONS.has(arg)) persistent = afterValue;
       else if (arg.includes("=") || SYSTEMCTL_SWITCHES.has(arg)) persistent = next;
-      // An abbreviated or unknown option might take the next argument or leave it in place.
-      else persistent = next || afterValue;
+      else {
+        const matchesValue = [...SYSTEMCTL_VALUE_OPTIONS].some((option) => option.startsWith(arg));
+        const matchesSwitch = [...SYSTEMCTL_SWITCHES].some((option) => option.startsWith(arg));
+        // Unknown prefixes and prefixes with mixed arities can leave or consume the next argument.
+        if (matchesValue === matchesSwitch) persistent = next || afterValue;
+        else persistent = matchesValue ? afterValue : next;
+      }
     } else if (arg.startsWith("-") && arg !== "-") {
       // A required short option value can follow the flag in the cluster or in the next argument.
       // The optional value for "-." must be attached.
