@@ -72,6 +72,48 @@ function installedCli(tmp, tarball, env) {
   if (result.error) throw result.error;
   assert.equal(result.status, 0, [launcher, result.stdout, result.stderr].join("\n"));
   assert.equal(result.stdout.trim(), version);
+  if (process.platform === "win32") {
+    const bin = path.dirname(launcher);
+    const homeBin = path.join(home, ".local", "bin");
+    const statusOptions = { cwd: home, env: {
+      ...Object.fromEntries(Object.entries(env).filter(([key]) => !/^(path|pathext)$/i.test(key))),
+      PATH: [bin, homeBin, process.env.PATH].join(path.delimiter),
+      PATHEXT: ".COM;.EXE;.BAT;.CMD",
+    } };
+    fs.cpSync("skills/workbench-setup", path.join(home, ".agents/skills/workbench-setup"), { recursive: true });
+    run(process.execPath, [entry, "--home", home, "install"], statusOptions);
+    const status = () => JSON.parse(run(process.execPath, [entry, "--home", home, "status", "--json"], statusOptions));
+    const current = status();
+    const manifestFile = path.join(pkg, "package.json");
+    const manifestBytes = fs.readFileSync(manifestFile);
+    const aliases = ["awb", "agent-workbench"];
+    try {
+      for (const name of aliases) fs.renameSync(path.join(bin, name + ".cmd"), path.join(bin, name + ".saved"));
+      fs.writeFileSync(manifestFile, JSON.stringify({ ...manifest, version: "0.3.2" }));
+      const drift = status();
+      assert.equal(current.setup_state, "current");
+      assert.equal(drift.setup_state, "stale");
+      const selected = run("pwsh.exe", ["-NoProfile", "-NonInteractive", "-Command",
+        "(Get-Command awb, agent-workbench).Source"], statusOptions).trim().split(/\r?\n/);
+      for (const [index, name] of aliases.entries()) {
+        const ps1 = path.join(bin, name + ".ps1");
+        assert.equal(current.runtime.launchers[name].path_candidates[0].path, path.join(bin, name + ".cmd"));
+        assert.equal(current.runtime.launchers[name].powershell_path_candidates[0].path, ps1);
+        assert.equal(current.runtime.launchers[name].powershell_path_candidates[0].kind, "npm");
+        assert.equal(drift.runtime.launchers[name].path_candidates[0].path, path.join(homeBin, name + ".cmd"));
+        assert.equal(drift.runtime.launchers[name].powershell_path_candidates[0].path, selected[index]);
+        assert.deepEqual(drift.runtime.launchers[name].path_release_mismatches.map(({ shell, path }) => [shell, path]),
+          [["powershell", ps1]]);
+      }
+    } finally {
+      for (const name of aliases) {
+        const saved = path.join(bin, name + ".saved");
+        if (fs.existsSync(saved)) fs.renameSync(saved, path.join(bin, name + ".cmd"));
+      }
+      fs.writeFileSync(manifestFile, manifestBytes);
+      for (const relative of [".agents", ".codex", ".claude", ".local"]) fs.rmSync(path.join(home, relative), { recursive: true, force: true });
+    }
+  }
   assert.match(run(process.execPath, [entry, "--home", home, "help", "share"], options), /Usage: awb share put/);
   assert.match(run(process.execPath, [entry, "--home", home, "triage", "report"], {
     ...options, env: { ...env, AGENT_WORKBENCH_STATE_HOME: path.join(home, ".local", "state") },
@@ -346,7 +388,9 @@ async function hookUpgrade(tmp, env, release64, release65) {
         const priorTrust = fs.readFileSync(codexSettings);
         // The stub updater uses the already staged files. Existing setup still checks native skill ownership.
         writeJson(path.join(skills, "../.skill-lock.json"), {
-          version: 3, skills: { "workbench-setup": { source: "onsager-ai/agent-workbench", sourceType: "github" } },
+          version: 3, skills: { "workbench-setup": {
+            source: "onsager-ai/agent-workbench", sourceType: "github", skillPath: "skills/workbench-setup/SKILL.md",
+          } },
         });
         assertTrustHint(awb(".", "setup", "--skills-cmd", skillsCmd));
         const firstAddedIndex = list.length;
@@ -500,6 +544,7 @@ function runtimeUpgrade(tmp, env, tarball, oldSkills, oldNpm) {
       assert.equal(status.runtime.package_version, kind === "npm" ? version : null);
       assert.equal(status.installed_release, version);
       assert.equal(status.setup_state, "current");
+      assert.equal(status.runtime.launchers[name].path_release_mismatches, undefined);
       const [first] = status.runtime.launchers[name].path_candidates;
       assert.equal(first.path, path.join(order[0], name));
       assert.equal(first.kind, kind);
@@ -515,9 +560,15 @@ function runtimeUpgrade(tmp, env, tarball, oldSkills, oldNpm) {
     const status = JSON.parse(run(name, ["status", "--json"], otherFirst));
     assert.equal(status.runtime.version, version);
     assert.equal(status.installed_release, version);
+    assert.equal(status.setup_state, "stale");
     assert.deepEqual(status.runtime.launchers[name].path_candidates[0], {
       path: path.join(otherBin, name), kind: "npm", shadowed: false, package_version: "0.3.2", package_state: "older",
     });
+    const [mismatch] = status.runtime.launchers[name].path_release_mismatches;
+    assert.equal(mismatch.shell, "posix");
+    assert.equal(mismatch.path, path.join(otherBin, name));
+    assert.equal(mismatch.package_version, "0.3.2");
+    assert.match(mismatch.action, /first on PATH/);
     assert.ok(verbose.includes(`${name} on PATH: ${path.join(otherBin, name)} (npm, npm v0.3.2 (package older))`));
   }
   const currentManaged = managedFiles.map((file) => fs.readFileSync(file));

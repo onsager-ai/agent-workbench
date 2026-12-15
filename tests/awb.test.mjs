@@ -23,12 +23,14 @@ function fixture({ orchestration = false } = {}) {
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-const skills = path.join(process.env.AWB_TEST_HOME, '.agents', 'skills');
-if (os.homedir() !== process.env.AWB_TEST_HOME || process.env.HOME !== process.env.AWB_TEST_HOME) process.exit(3);
+const home = os.homedir();
+const live = path.join(process.env.AWB_TEST_HOME, '.agents', 'skills');
+const skills = path.join(home, '.agents', 'skills');
+if (home !== process.env.HOME || (home !== process.env.AWB_TEST_HOME && path.dirname(home) !== live)) process.exit(3);
 fs.mkdirSync(skills, { recursive: true });
-fs.writeFileSync(path.join(skills, 'skills-home'), process.env.HOME);
 const args = process.argv.slice(2);
-fs.appendFileSync(path.join(skills, 'skills-calls'), JSON.stringify(args) + '\\n');
+if (args[0] === 'add') fs.writeFileSync(path.join(live, 'skills-home'), home);
+fs.appendFileSync(path.join(live, 'skills-calls'), JSON.stringify(args) + '\\n');
 if (args[0] === 'update' && args.includes('example-workbench')) {
   if (process.env.XDG_STATE_HOME) process.exit(2);
   fs.writeFileSync(path.join(skills, 'example-workbench', 'workers.yml'), 'defaults: {timeout_s: 800}\\n');
@@ -45,7 +47,9 @@ if (args[0] === 'add' || args.includes('workbench-setup')) {
   if (args[0] === 'add') {
     const file = path.join(skills, '..', '.skill-lock.json');
     const native = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { version: 3, skills: {} };
-    native.skills['workbench-setup'] = { source: 'onsager-ai/agent-workbench', sourceType: 'github' };
+    for (const name of ['workbench-setup', ...(process.env.AWB_TEST_ORCHESTRATION === '1' ? ['orchestrate-harnesses'] : [])]) {
+      native.skills[name] = { source: 'onsager-ai/agent-workbench', sourceType: 'github', skillPath: 'skills/' + name + '/SKILL.md' };
+    }
     fs.writeFileSync(file, JSON.stringify(native));
   }
 }
@@ -561,7 +565,8 @@ test("setup skips personal refresh when the skill is absent, then applies and re
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(f.home, ".agents"));
   fs.writeFileSync(path.join(f.home, ".agents", ".skill-lock.json"), JSON.stringify({
-    version: 3, skills: { "example-workbench": { source: "private/personal", sourceType: "git" } },
+    version: 3, skills: { "example-workbench": { source: "private/personal", sourceType: "git",
+      sourceUrl: "https://example.invalid/private/personal.git", skillPath: "SKILL.md" } },
   }));
   const result = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], f.env);
   assert.equal(result.status, 0, result.stderr);
@@ -703,8 +708,10 @@ test("both launcher names converge across installation order, PATH order and npm
         report = JSON.parse(success(invoke(order[0], name, ["status", "--json"], withPath(...order))));
         assert.equal(report.runtime.version, release);
         assert.equal(report.installed_release, release);
-        assert.equal(report.setup_state, "current");
+        assert.equal(report.setup_state, order[0] === homeBin ? "current" : "stale");
         assert.equal(report.runtime.launchers[name].path_candidates[0].path, path.join(order[0], launcherName(name)));
+        assert.equal(report.runtime.launchers[name].path_release_mismatches?.[0].package_version,
+          order[0] === homeBin ? undefined : "0.3.0");
         assert.ok(Object.values(report.codex_trust).every((entry) => entry === "trusted"));
       }
     }
@@ -792,12 +799,15 @@ test("upgrade rejects foreign setup ownership and an older refreshed runtime", (
 
   fs.writeFileSync(lock, lockBytes);
   const state = path.join(f.home, ".local/state/agent-workbench/state.json");
+  const runtime = path.join(f.home, ".agents/skills/workbench-setup/scripts/workbench.mjs");
   const before = fs.readFileSync(state);
+  const runtimeBefore = fs.readFileSync(runtime);
   const downgrade = run(f.home, setup, { ...f.env, AWB_TEST_RUNTIME_RELEASE: "0.3.1" });
   assert.equal(downgrade.status, 1);
   assert.match(downgrade.stderr, /older or unidentified setup runtime/);
   assert.deepEqual(fs.readFileSync(state), before);
-  assert.match(run(f.home, ["install"], f.env).stderr, /cannot apply older setup/);
+  assert.deepEqual(fs.readFileSync(runtime), runtimeBefore);
+  assert.match(run(f.home, setup, f.env).stdout, /no-op: already installed/);
 });
 
 test("npm setup refreshes stale skills with no applied setup and refuses a refresh below the npm release", (t) => {
@@ -1118,7 +1128,8 @@ test("setup refreshes a locked personal skill before validating its workers", (t
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
   writePersonalWorkers(f.home);
   fs.writeFileSync(path.join(f.home, ".agents", ".skill-lock.json"), JSON.stringify({
-    version: 3, skills: { "example-workbench": { source: "private/personal", sourceType: "git" } },
+    version: 3, skills: { "example-workbench": { source: "private/personal", sourceType: "git",
+      sourceUrl: "https://example.invalid/private/personal.git", skillPath: "SKILL.md" } },
   }));
 
   const setup = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], { ...f.env, XDG_STATE_HOME: path.join(f.dir, "other-state") });

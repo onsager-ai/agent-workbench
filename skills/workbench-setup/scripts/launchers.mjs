@@ -80,6 +80,30 @@ const shimBoilerplate = new Set([
   ';;', 'esac', 'else', 'fi', 'ret=$?',
 ]);
 
+// Match the npm cmd-shim PowerShell template, including both node locations and pipeline branches.
+function npmPowerShellShimTarget(shim, file) {
+  const target = /"\$basedir\/([^"`$\\]+\/bin\/awb\.mjs)" \$args/.exec(shim)?.[1];
+  if (!target || path.isAbsolute(target)) return undefined;
+  const local = '"$basedir/node$exe"';
+  const invoke = (node) => [
+    "  # Support pipeline input",
+    "  if ($MyInvocation.ExpectingInput) {",
+    `    $input | & ${node}  "$basedir/${target}" $args`,
+    "  } else {",
+    `    & ${node}  "$basedir/${target}" $args`,
+    "  }",
+    "  $ret=$LASTEXITCODE",
+  ];
+  const expected = [
+    "#!/usr/bin/env pwsh", "$basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent", "",
+    '$exe=""', 'if ($PSVersionTable.PSVersion -lt "6.0" -or $IsWindows) {',
+    "  # Fix case when both the Windows and Linux builds of Node",
+    "  # are installed in the same directory", '  $exe=".exe"', "}", "$ret=0",
+    `if (Test-Path ${local}) {`, ...invoke(local), "} else {", ...invoke('"node$exe"'), "}", "exit $ret",
+  ].join("\n");
+  return shim.trimEnd() === expected ? path.resolve(path.dirname(file), target) : undefined;
+}
+
 export function launcherPackage(commandPath) {
   try {
     const file = fs.realpathSync(commandPath);
@@ -88,9 +112,12 @@ export function launcherPackage(commandPath) {
     const info = fs.statSync(file);
     if (!info.isFile() || info.size > 4096) return null;
     const shim = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
-    if (windows && path.extname(file).toLowerCase() === ".cmd") {
-      const target = npmBatchShimTarget(shim, file);
-      return target === undefined ? null : awbPackage(fs.realpathSync(target));
+    if (windows) {
+      const extension = path.extname(file).toLowerCase();
+      if (extension === ".cmd" || extension === ".ps1") {
+        const target = extension === ".cmd" ? npmBatchShimTarget(shim, file) : npmPowerShellShimTarget(shim, file);
+        return target === undefined ? null : awbPackage(fs.realpathSync(target));
+      }
     }
     if (!shim.startsWith("#!/bin/sh\n")) return null;
     const followsLinks = shim.includes('\nbasedir=$(echo "$link" | command -p sed -e \'s,\\\\,/,g\')\nbasedir="${basedir%/*}"\n');
@@ -169,12 +196,7 @@ export function launcherReport(home, state, { script, release, executable, packa
     const hash = name === "awb" ? state?.awb_launcher_hash : state?.launcher_hash;
     const found = launcherKind(file, home, hash);
     const kind = found === "managed" && launcherHash && hash !== launcherHash ? "stale" : found;
-    const seen = new Set();
-    const candidates = whichAll(name).filter((candidate) => {
-      if (seen.has(candidate)) return false;
-      seen.add(candidate);
-      return true;
-    }).map((candidate, index) => {
+    const candidates = (paths) => [...new Set(paths)].map((candidate, index) => {
       const pkg = launcherPackage(candidate);
       const local = sameFile(file, candidate);
       const entry = { path: candidate, kind: pkg ? "npm" : local ? kind : "foreign", shadowed: index > 0 };
@@ -185,10 +207,26 @@ export function launcherReport(home, state, { script, release, executable, packa
       }
       return entry;
     });
-    return [name, { managed_path: file, managed_state: kind, path_candidates: candidates }];
+    const pathCandidates = candidates(whichAll(name));
+    const powershellCandidates = windows ? candidates(whichAll(name, process.cwd(), { powershell: true })) : null;
+    const active = [[windows ? "cmd" : "posix", pathCandidates[0]]];
+    if (powershellCandidates) active.push(["powershell", powershellCandidates[0]]);
+    const pathMismatches = active.filter(([, entry]) => ["older", "newer"].includes(entry?.package_state))
+      .map(([shell, { path, package_version }]) => ({
+        shell, path, package_version,
+        action: "Update the npm package in this prefix or put a launcher for the installed release first on PATH.",
+      }));
+    return [name, {
+      managed_path: file, managed_state: kind, path_candidates: pathCandidates,
+      ...(powershellCandidates ? { powershell_path_candidates: powershellCandidates } : {}),
+      ...(pathMismatches.length ? { path_release_mismatches: pathMismatches } : {}),
+    }];
   }));
   return { executable, path: script, version: release, package_version: packageVersion ?? null, launchers };
 }
+
+export const hasPathReleaseMismatch = (runtime) =>
+  Object.values(runtime.launchers).some((launcher) => launcher.path_release_mismatches?.length);
 
 export function printIncompleteStatus(report, { json, verbose } = {}) {
   if (json) console.log(JSON.stringify(report, null, 2));
@@ -204,11 +242,18 @@ export function printLauncherReport(runtime, verbose = false) {
   if (runtime.path) console.log(`AWB runtime: ${runtime.path} (${runtime.version ?? "unknown version"})`);
   if (runtime.package_version) console.log(`npm package: v${runtime.package_version}`);
   for (const [name, launcher] of Object.entries(runtime.launchers)) {
-    if (launcher.path_candidates.length === 0) console.log(`${name} on PATH: missing`);
-    for (const [index, entry] of launcher.path_candidates.entries()) {
-      if (index > 0 && !verbose && entry.kind === "foreign") continue;
-      const version = entry.package_version ? `, npm v${entry.package_version} (package ${entry.package_state})` : "";
-      console.log(`${name} on PATH: ${entry.path} (${entry.shadowed ? "shadowed, " : ""}${entry.kind}${version})`);
+    const showCandidates = (label, candidates) => {
+      if (!candidates.length) console.log(`${label}: missing`);
+      for (const [index, entry] of candidates.entries()) {
+        if (index > 0 && !verbose && entry.kind === "foreign") continue;
+        const version = entry.package_version ? `, npm v${entry.package_version} (package ${entry.package_state})` : "";
+        console.log(`${label}: ${entry.path} (${entry.shadowed ? "shadowed, " : ""}${entry.kind}${version})`);
+      }
+    };
+    showCandidates(`${name} on PATH${windows ? " (cmd)" : ""}`, launcher.path_candidates);
+    if (launcher.powershell_path_candidates) showCandidates(`${name} on PATH (PowerShell)`, launcher.powershell_path_candidates);
+    for (const mismatch of launcher.path_release_mismatches ?? []) {
+      console.log(`action needed  ${name} on ${mismatch.shell} PATH: npm v${mismatch.package_version} at ${mismatch.path} differs from the installed runtime. ${mismatch.action}`);
     }
     if (verbose || ["foreign", "missing", "stale"].includes(launcher.managed_state)) {
       console.log(`${name} home launcher: ${launcher.managed_state} at ${launcher.managed_path}`);

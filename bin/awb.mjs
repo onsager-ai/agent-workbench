@@ -4,8 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkNativeHomes, Conflict, inspect, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, present, shellSplit, skillsHomeEnvironment } from "../skills/workbench-setup/scripts/cli.mjs";
-import { checkRefreshedRuntime, compareReleases, launcherReport, printIncompleteStatus, printLauncherReport,
+import { checkNativeHomes, Conflict, inspect, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, present, shellSplit, skillsHomeEnvironment, validNativeRefreshEntry } from "../skills/workbench-setup/scripts/cli.mjs";
+import { checkRefreshedRuntime, compareReleases, hasPathReleaseMismatch, launcherReport, printIncompleteStatus, printLauncherReport,
   readRuntimeRelease, setupRecord, workbenchScript } from "../skills/workbench-setup/scripts/launchers.mjs";
 import { runPrune } from "../skills/workbench-setup/scripts/prune.mjs";
 import { runOps } from "../skills/workbench-setup/scripts/ops.mjs";
@@ -98,6 +98,10 @@ function bootstrap(home, explicitHome, skillsCmd, runWorkbench) {
   const lockPath = path.join(lockRoot, env.XDG_STATE_HOME ? "skills/.skill-lock.json" : ".agents/.skill-lock.json");
   const personal = selectedPersonalSkill(home, readUserConfig(userConfigDirectory(explicitHome ? home : undefined), home));
   const lock = nativeLock(lockPath, lockRoot);
+  const refreshPersonal = personal && Object.hasOwn(lock, personal) && present(path.join(home, ".agents", "skills", personal));
+  if (refreshPersonal && !validNativeRefreshEntry(lock[personal])) {
+    throw new Conflict(`invalid native Skills lock entry for ${personal}; restore it before retrying setup`);
+  }
   const missing = publicSkills.filter((name) => {
     const folder = path.join(home, ".agents", "skills", name);
     inspect(folder, home, { directory: true });
@@ -116,7 +120,7 @@ function bootstrap(home, explicitHome, skillsCmd, runWorkbench) {
     ...(missing.length === publicSkills.length ? ["*"] : missing), "-y"]);
   if (result !== 0) return result;
   checkRefreshedRuntime(workbenchScript(home), home, packageVersion);
-  if (personal && Object.hasOwn(lock, personal) && present(path.join(home, ".agents", "skills", personal))) {
+  if (refreshPersonal) {
     const updated = runSkills(["update", personal, "-g", "-y"]);
     if (updated !== 0) return updated;
   }
@@ -145,7 +149,8 @@ function status(home, script, parameters, { json, verbose }) {
     if (legacy && result.stdout) {
       try {
         const report = JSON.parse(result.stdout);
-        const setupState = !state ? "missing" : result.status !== 0 ? "partial" : state.release !== release ? "stale" : "current";
+        const setupState = !state ? "missing" : result.status !== 0 ? "partial"
+          : state.release !== release || hasPathReleaseMismatch(runtime) ? "stale" : "current";
         if (json) console.log(JSON.stringify({ ...report, setup_state: setupState, runtime }, null, 2));
         else {
           console.log(`AWB version: ${release ?? "unknown"}`);

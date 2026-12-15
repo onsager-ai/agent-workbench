@@ -11,8 +11,8 @@ import { isDeepStrictEqual } from "node:util";
 import { runOps, opsHelp } from "./ops.mjs";
 import { runOnceCommand, validOneShotJob, validOneShotThermalHosts } from "./run-once.mjs";
 import { showLanes } from "./lanes.mjs";
-import { checkNativeHomes, Conflict, inspect, isRelativeTo, isSymlink, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, present, runFixedCommand, shellSplit, skillsHomeEnvironment, warnLegacyConfig, whichAll, workbenchStateDir } from "./cli.mjs";
-import { checkRefreshedRuntime, compareReleases, isOwnAwbBin, launcherKind, launcherReport, managedLauncher,
+import { checkNativeHomes, Conflict, inspect, isExecutable, isRelativeTo, isSymlink, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, present, runFixedCommand, shellSplit, skillsHomeEnvironment, validNativeRefreshEntry, warnLegacyConfig, whichAll, workbenchStateDir } from "./cli.mjs";
+import { checkRefreshedRuntime, compareReleases, hasPathReleaseMismatch, isOwnAwbBin, launcherKind, launcherReport, managedLauncher,
   printIncompleteStatus, printLauncherReport, readRuntimeRelease, sameFile, workbenchScript } from "./launchers.mjs";
 import { runPrune } from "./prune.mjs";
 import { isChiefRoutingEntry, validateChiefRouting } from "./chief-routing.mjs";
@@ -890,6 +890,26 @@ const sha256File = (file) => {
   }
   return hash.digest("hex");
 };
+
+function refreshTree(directory, home) {
+  inspect(directory, home, { directory: true });
+  if (!present(directory)) return null;
+  const entries = [];
+  function walk(file, isDirectory) {
+    inspect(file, home, { directory: isDirectory });
+    const mode = fs.lstatSync(file).mode & 0o777;
+    entries.push([path.relative(directory, file), mode, isDirectory ? null : sha256File(file)]);
+    if (isDirectory) {
+      for (const name of fs.readdirSync(file).sort()) {
+        const child = path.join(file, name);
+        walk(child, fs.lstatSync(child).isDirectory());
+      }
+    }
+  }
+  walk(directory, true);
+  return entries;
+}
+
 const personalManifestFor = (directory, home) => {
   const root = path.resolve(directory);
   inspect(root, home, { directory: true });
@@ -1453,7 +1473,9 @@ export class Setup {
     const files = [...new Set([this.nativePolicyHook, this.policyHook + ".mjs"])];
     return files.map((file) => {
       inspect(file, this.home);
-      return { path: file, sha256: present(file) ? digest(read(file)) : null };
+      const exists = present(file);
+      return { path: file, sha256: exists ? digest(read(file)) : null,
+        ...(!windows && file === this.nativePolicyHook ? { executable: exists && isExecutable(file) } : {}) };
     });
   }
 
@@ -3150,6 +3172,7 @@ export class Setup {
       const files = registered ? this.hookRuntimeFiles() : [];
       const recorded = state.hook_runtime_hashes;
       const fileState = !registered ? "unregistered" : files.some(({ sha256 }) => !sha256) ? "missing"
+        : files.some(({ executable }) => executable === false) ? "not-executable"
         : !recorded ? "unrecorded" : isDeepStrictEqual(recorded, files.map(({ sha256 }) => sha256)) ? "current" : "changed";
       report.hook_runtime = { state: fileState, files, rules_source_commit: this.installedRulesCommit() };
     } catch (error) {
@@ -3167,11 +3190,12 @@ export class Setup {
     const { awb, "agent-workbench": alias } = report.runtime.launchers;
     const launcherPartial = ["foreign", "missing"].includes(alias.managed_state) ||
       (state.awb_launcher_hash && ["missing", "foreign"].includes(awb.managed_state));
-    const hookPartial = ["missing", "invalid"].includes(report.hook_runtime.state) ||
+    const hookPartial = ["missing", "invalid", "not-executable"].includes(report.hook_runtime.state) ||
       [hookStatus, codexHookStatus].some((hooks) => Object.values(hooks).includes("missing"));
+    const localStale = !templateCurrent || state.release !== RELEASE || report.hook_runtime.state === "changed" ||
+      [awb, alias].some((launcher) => launcher.managed_state === "stale");
     report.setup_state = launcherPartial || hookPartial || errors.some((error) => error.message !== report.update_error) ? "partial"
-      : !templateCurrent || state.release !== RELEASE || report.hook_runtime.state === "changed" ||
-        [awb, alias].some((launcher) => launcher.managed_state === "stale") ? "stale" : "current";
+      : localStale || hasPathReleaseMismatch(report.runtime) ? "stale" : "current";
     if (json) console.log(dumps(report, { sortKeys: true }));
     else {
       const rows = [];
@@ -3179,7 +3203,7 @@ export class Setup {
       const setupCurrent = report.setup_state === "current";
       add(setupCurrent ? "ok" : "action needed", "Setup",
         setupCurrent ? `v${RELEASE} is current` : `${report.setup_state} (last applied: ${state.release ?? "unknown"})`,
-        setupCurrent ? "" : "review the paths below, then run awb install");
+        report.setup_state === "partial" || localStale ? "review the paths below, then run awb install" : "");
       const showShadow = roster && (report.identity_mode === "shadow" || report.roster_shadow.log_byte_coverage.state !== "missing");
       if (roster && (showShadow || report.identity_mode_state !== "default" ||
           report.roster.state !== "missing" || report.roster_sync_status_state !== "missing")) {
@@ -3247,9 +3271,10 @@ export class Setup {
       addHooks("Codex", codexHookStatus);
       const hookRuntime = report.hook_runtime;
       if (hookRuntime.files?.length) {
-        const engine = hookRuntime.files.at(-1);
+        const engine = hookRuntime.files.find(({ executable }) => executable === false) ?? hookRuntime.files.at(-1);
         add(hookRuntime.state === "current" ? "ok" : "action needed", "Policy hook runtime",
-          `${hookRuntime.state}, ${engine.path} (${engine.sha256 ?? "missing"})`);
+          `${hookRuntime.state}, ${engine.path} (${engine.sha256 ?? "missing"})`,
+          hookRuntime.state === "not-executable" ? "restore execute permission on the policy hook wrapper" : "");
       } else if (hookRuntime.error) add("action needed", "Policy hook runtime", hookRuntime.error);
       if (report.codex_trust_error) add("action needed", "Codex hook trust", report.codex_trust_error, "resolve config.toml, then run awb status --json");
       else {
@@ -3457,13 +3482,154 @@ export class Setup {
     return removed;
   }
 
+  refreshSkills(args, lockFile, { state, previousRelease, fromSetup }) {
+    this.nativeLockPath();
+    const lockBefore = snapshot(lockFile);
+    let native, names;
+    try {
+      native = JSON.parse(utf8(lockBefore[1]));
+      if (native.version !== 3 || !isDict(native.skills) || native.skills["workbench-setup"]?.source !== SOURCE ||
+          native.skills["workbench-setup"]?.sourceType !== "github") throw new TypeError();
+      names = Object.entries(native.skills).filter(([name, entry]) => {
+        if (!isDict(entry)) throw new TypeError();
+        return name === this.personalName || (entry.source === SOURCE && entry.sourceType === "github");
+      }).map(([name]) => name).sort();
+      if (names.some((name) => !/^[a-z0-9][a-z0-9-]*$/.test(name))) throw new TypeError();
+    } catch {
+      throw new Conflict("unsupported native skills lock or missing repository ownership; restore a supported native skills lock, then rerun awb update");
+    }
+    const skills = path.join(this.home, ".agents", "skills");
+    const retired = names.filter((name) => Object.hasOwn(RETIRED_PUBLIC_SKILLS, name));
+    for (const name of retired) inspect(path.join(skills, name), this.home, { directory: true });
+    names = names.filter((name) => !Object.hasOwn(RETIRED_PUBLIC_SKILLS, name));
+    const trees = new Map(names.map((name) => [name, refreshTree(path.join(skills, name), this.home)]));
+    // Skills removed upstream and already deleted locally would make the native update warn every run.
+    const stale = names.filter((name) => name !== "workbench-setup" && name !== this.personalName && !trees.get(name));
+    names = names.filter((name) => !stale.includes(name));
+    for (const name of names) {
+      if (!validNativeRefreshEntry(native.skills[name])) {
+        throw new Conflict(`invalid native skills lock entry for ${name}; restore its source and skill path, then rerun awb update`);
+      }
+    }
+
+    const stage = fs.mkdtempSync(path.join(skills, ".awb-refresh-"));
+    const stagedSkills = path.join(stage, ".agents", "skills");
+    const stagedLock = path.join(stage, ".agents", ".skill-lock.json");
+    const moved = [];
+    let retainStage = false;
+    try {
+      fs.mkdirSync(stagedSkills, { recursive: true });
+      fs.mkdirSync(path.join(stage, ".codex"));
+      for (const name of names) {
+        if (trees.get(name)) fs.cpSync(path.join(skills, name), path.join(stagedSkills, name), { recursive: true });
+      }
+      for (const name of stale) delete native.skills[name];
+      const encode = (lock) => Buffer.from(JSON.stringify(lock, null, 2) + "\n");
+      const stagedEntries = { ...native.skills };
+      for (const name of retired) delete stagedEntries[name];
+      fs.writeFileSync(stagedLock, encode({ ...native, skills: stagedEntries }), { mode: 0o600 });
+
+      // Skills may replace canonical files and save the lock after each skill. It also writes
+      // agent placements, so keep its environment-controlled agent roots inside the temporary home.
+      const env = skillsHomeEnvironment(stage);
+      for (const key of ["AUTOHAND_HOME", "FLATPAK_XDG_CONFIG_HOME", "GROK_HOME", "HERMES_HOME", "REASONIX_HOME",
+        "SARVAM_HOME", "VIBE_HOME", "XDG_DATA_HOME"]) delete env[key];
+      if (windows) env.APPDATA = path.join(stage, "AppData", "Roaming");
+      if (this.isRealHome) {
+        const config = process.env.XDG_CONFIG_HOME || path.join(this.home, ".config");
+        env.GH_CONFIG_DIR ??= path.join(windows ? process.env.APPDATA || config : config, "gh");
+        const gitConfig = path.join(this.home, ".gitconfig");
+        env.GIT_CONFIG_GLOBAL ??= present(gitConfig) ? gitConfig : path.join(config, "git", "config");
+        env.npm_config_userconfig ??= path.join(this.home, ".npmrc");
+      }
+      const [executable, parameters] = npmInvocation(args[0], [...args.slice(1), "update", ...names, "-g", "-y"]);
+      const result = spawnSync(executable, parameters, { env, stdio: "inherit" });
+      if (result.error) throw result.error;
+      if (result.status !== 0) {
+        throw new Conflict(`native skills update failed (${result.status ?? result.signal}); installed skills and global instructions unchanged; correct the skills update error, then rerun awb update`);
+      }
+
+      inspect(stagedLock, stage);
+      let refreshed;
+      try {
+        refreshed = JSON.parse(utf8(read(stagedLock)));
+        if (refreshed.version !== 3 || !isDict(refreshed.skills)) throw new TypeError();
+      } catch {
+        throw new Conflict("native skills refresh returned an invalid lock; correct the skills updater, then rerun awb update");
+      }
+      const changes = new Map();
+      for (const name of names) {
+        const entry = refreshed.skills[name];
+        const original = native.skills[name];
+        if (!validNativeRefreshEntry(entry) || entry.source !== original.source || entry.sourceType !== original.sourceType) {
+          throw new Conflict(`native skills refresh returned invalid ownership for ${name}`);
+        }
+        const tree = refreshTree(path.join(stagedSkills, name), stage);
+        if (!tree) throw new Conflict(`native skills refresh left the canonical ${name} directory missing`);
+        if (!isDeepStrictEqual(tree, trees.get(name))) changes.set(name, tree);
+        native.skills[name] = entry;
+      }
+      const stagedScript = workbenchScript(stage);
+      checkRefreshedRuntime(stagedScript, stage, fromSetup ? process.env.AWB_PACKAGE_VERSION : null,
+        state?.release, previousRelease, RELEASE);
+      if (state?.hook_runtime_hashes && changes.has(RULES_SKILL)) {
+        for (const file of [this.nativePolicyHook, this.policyHook + ".mjs"]) {
+          const staged = path.join(stage, path.relative(this.home, file));
+          if (!isFile(staged) || (!windows && file === this.nativePolicyHook && !isExecutable(staged))) {
+            throw new Conflict(`native skills refresh left a missing or non-executable policy hook: ${file}`);
+          }
+        }
+      }
+      const nextLock = encode(native);
+      this.nativeLockPath();
+      if (!unchangedSnapshot(lockFile, lockBefore) || [...trees].some(([name, tree]) =>
+        !isDeepStrictEqual(refreshTree(path.join(skills, name), this.home), tree))) {
+        throw new Conflict("installed skills or lock changed during refresh; review the changes, then rerun awb update");
+      }
+      const originalLock = JSON.parse(utf8(lockBefore[1]));
+      const plans = isDeepStrictEqual(originalLock, native) ? new Map() : new Map([[lockFile, ["file", nextLock, lockBefore[2]]]]);
+      transaction(plans, () => {
+        for (const [name, tree] of changes) {
+          const live = path.join(skills, name);
+          const saved = trees.get(name) ? path.join(stage, `backup-${name}`) : null;
+          if (saved) fs.renameSync(live, saved);
+          const change = { live, saved, published: null };
+          moved.push(change);
+          fs.renameSync(path.join(stagedSkills, name), live);
+          change.published = tree;
+        }
+        // Keep the original preflight after promotion, without loading new code into the old process.
+        this.preflight({ config: false });
+        if (plans.size) atomic(lockFile, nextLock, lockBefore[2]);
+      });
+      if (stale.length) console.log(`dropped stale skills lock entries: ${stale.join(", ")}`);
+    } catch (error) {
+      const failures = [];
+      for (const { live, saved, published } of moved.reverse()) {
+        try {
+          if (!isDeepStrictEqual(refreshTree(live, this.home), published)) throw new Conflict("skill changed during publication");
+          if (published) fs.renameSync(live, path.join(stagedSkills, path.basename(live)));
+          if (saved) fs.renameSync(saved, live);
+        } catch {
+          failures.push(live);
+        }
+      }
+      retainStage = failures.length > 0;
+      if (retainStage) {
+        throw new Conflict(`could not restore ${failures.join(", ")}; inspect the retained skill backups at ${stage} before retrying`, { cause: error });
+      }
+      throw error;
+    } finally {
+      if (!retainStage) fs.rmSync(stage, { recursive: true, force: true });
+    }
+  }
+
   update(command, { fromSetup = false } = {}) {
     // The installed config may need the refresh before it can be validated.
     this.preflight({ config: false });
     if (!this.isRealHome && !command) throw new Conflict("alternate --home requires --skills-cmd; real-user npx was not invoked; rerun with --skills-cmd COMMAND");
     const lockFile = this.nativeLockPath();
     if (!present(lockFile)) throw new Conflict("native skills lock is missing; install global skills first, then rerun awb update");
-    const personalName = this.personalName;
     const args = command ? shellSplit(command) : ["npx", "--yes", NATIVE_SKILLS];
     if (!args.length) throw new Conflict("empty skills command; provide an executable command with --skills-cmd");
     this.withLock(() => {
@@ -3475,49 +3641,7 @@ export class Setup {
           throw new Conflict("installed hook runtime files changed since setup; review and restore the files or run awb install to apply a verified skills refresh");
         }
       }
-      let names;
-      let native;
-      try {
-        native = JSON.parse(utf8(read(lockFile)));
-        const skills = native.skills;
-        if (native.version !== 3 || !isDict(skills) || skills["workbench-setup"]?.source !== SOURCE ||
-            skills["workbench-setup"]?.sourceType !== "github") throw new TypeError("unsupported lock or foreign setup skill");
-        names = Object.entries(skills).filter(([name, item]) => {
-          if (!isDict(item)) throw new TypeError("invalid skill entry");
-          return name === personalName || (item.source === SOURCE && item.sourceType === "github");
-        }).map(([name]) => name).sort();
-        if (names.some((name) => !/^[a-z0-9][a-z0-9-]*$/.test(name))) {
-          throw new TypeError("setup ownership is missing or names are invalid");
-        }
-      } catch {
-        throw new Conflict("unsupported native skills lock or missing repository ownership; restore a supported native skills lock, then rerun awb update");
-      }
-      for (const name of names) inspect(path.join(this.home, ".agents", "skills", name), this.home, { directory: true });
-      this.retirePublicSkills(native);
-      names = names.filter((name) => !Object.hasOwn(RETIRED_PUBLIC_SKILLS, name));
-      // Skills removed upstream and already deleted locally would make the native update warn every run.
-      const stale = names.filter((name) => !Object.hasOwn(RETIRED_PUBLIC_SKILLS, name) && name !== "workbench-setup" && name !== personalName &&
-        !present(path.join(this.home, ".agents/skills", name)));
-      if (stale.length) {
-        for (const name of stale) delete native.skills[name];
-        const temporary = `${lockFile}.${process.pid}.tmp`;
-        fs.writeFileSync(temporary, JSON.stringify(native, null, 2) + "\n", { mode: fs.statSync(lockFile).mode & 0o777 });
-        fs.renameSync(temporary, lockFile);
-        console.log(`dropped stale skills lock entries: ${stale.join(", ")}`);
-        names = names.filter((name) => !stale.includes(name));
-      }
-      const [executable, parameters] = npmInvocation(args[0], [...args.slice(1), "update", ...names, "-g", "-y"]);
-      const env = skillsHomeEnvironment(this.home);
-      const result = spawnSync(executable, parameters, { env, stdio: "inherit" });
-      if (result.error) throw result.error;
-      if (result.status !== 0) {
-        throw new Conflict(`native skills update failed (${result.status ?? result.signal}); global instructions unchanged; correct the skills update error, then rerun awb update`);
-      }
-      // Revalidate updated canonical resource paths without executing replaced symlinks.
-      // Config is left to the fresh install process: this process may predate new keys.
-      this.preflight({ config: false });
-      checkRefreshedRuntime(this.script, this.home, fromSetup ? process.env.AWB_PACKAGE_VERSION : null,
-        state?.release, previousRelease, RELEASE);
+      this.refreshSkills(args, lockFile, { state, previousRelease, fromSetup });
     });
     // Fresh process loads the newly distributed code, after releasing our lock.
     const installed = spawnSync(process.execPath, [this.script, ...(this.explicitHome ? ["--home", this.home] : []),
