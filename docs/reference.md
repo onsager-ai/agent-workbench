@@ -200,13 +200,13 @@ Without `--json`, the command prints the target and message as plain text. The `
 
 Enrolled top-level Managers can schedule their own work in T3. Claude matches the verified T3 thread to `policy.manager_threads` or its thread and model to `policy.manager_model_pairs`. Codex and Antigravity use their native Manager enrolments. The hook records the operation and cadence category in `schedule-authority` advisories. `policy.schedules` is optional and records preferences by thread and task.
 
-Use `list_scheduled_tasks` in your current project to find a task with the same purpose and bound thread. Update an existing task with its `scheduledTaskId` and the fields you want to change. For a new task, supply a title, prompt, and schedule. Keep the task in your current environment and bound to your current thread. You can omit `projectId` or pass the ID of your current project. AWB supplies a stable native retry key when you omit `clientRequestId`. T3 supports these time-based schedules.
+Use `list_scheduled_tasks` in your current project to find a task with the same purpose and bound thread. Update an existing task with its `scheduledTaskId` and the fields you want to change. For a new task, supply a title, prompt, and schedule. Keep the task in your current environment and bound to your current thread. You can omit `projectId` or pass the ID of your current project. AWB sets `clientRequestId` for each create from the verified binding and task settings. T3 supports these time-based schedules.
 
 - `interval`: integer `everyMs` of at least 60000.
 - `fixed_time`: quoted 24-hour `timeOfDay` (`"09:00"`) and optional `weekdays` (0 for Sunday through 6 for Saturday).
 - `once`: quoted ISO 8601 `runAt` timestamp with seconds and a timezone, for example `schedule: {type: once, runAt: "2027-01-15T09:00:00Z"}`.
 
-AWB checks the stored binding before editing, re-enabling, or manually running a task by ID. Use operator controls for webhook tasks. In a scheduled T3 turn, pause and cleanup are available under existing native permissions. A pause-only call contains `scheduledTaskId`, `enabled: false`, and optionally `environmentId`. Review the budget, duplicate, and failure controls in the [automation policy](../skills/orchestrate-harnesses/references/automations.md).
+AWB checks the stored binding before editing, re-enabling, or manually running a task by ID. Use operator controls for webhook tasks. In a scheduled T3 turn, pause and delete remain available to callers with write permission under T3's native limits. Read-only Workers can list tasks. A pause-only call contains `scheduledTaskId`, `enabled: false`, and optionally `environmentId`. Review the budget, duplicate, and failure controls in the [automation policy](../skills/orchestrate-harnesses/references/automations.md).
 
 ### Policy event log
 

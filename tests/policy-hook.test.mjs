@@ -229,9 +229,13 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         CREATE TABLE IF NOT EXISTS orchestration_v2_projection_runs (
           run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL, payload_json TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS orchestration_v2_projection_runs_thread_status_idx
+          ON orchestration_v2_projection_runs(thread_id, status);
         CREATE TABLE IF NOT EXISTS orchestration_v2_projection_messages (
-          message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, payload_json TEXT NOT NULL
+          message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, payload_json TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS orchestration_v2_projection_messages_run_idx
+          ON orchestration_v2_projection_messages(run_id);
       `);
       const save = db.prepare("INSERT OR REPLACE INTO scheduled_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
       for (const { id, projectId, threadId, prompt = "fixture prompt", enabled = true, mode = "continue",
@@ -239,11 +243,11 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         save.run(id, projectId, threadId, prompt, Number(enabled), JSON.stringify(schedule), mode, lastRunStatus, pendingMessage);
       }
       const saveRun = db.prepare("INSERT OR REPLACE INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?)");
-      const saveMessage = db.prepare("INSERT OR REPLACE INTO orchestration_v2_projection_messages VALUES (?, ?, ?)");
-      for (const { id, threadId, status, scheduledTaskId } of runs) {
+      const saveMessage = db.prepare("INSERT OR REPLACE INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?)");
+      for (const { id, threadId, status, scheduledTaskId, messageRunId = id } of runs) {
         const messageId = `${id}-user-message`;
         saveRun.run(id, threadId, status, JSON.stringify({ userMessageId: messageId }));
-        saveMessage.run(messageId, threadId, JSON.stringify({ scheduledTaskId }));
+        saveMessage.run(messageId, threadId, messageRunId, JSON.stringify({ scheduledTaskId }));
       }
     } finally {
       db.close();
@@ -3088,7 +3092,7 @@ fs.mkdirSync = (file, ...args) => {
       { id: "foreign-project", threadId: manager, projectId: "other" },
       { id: "unbound-task", threadId: null, projectId },
       { id: "webhook-task", threadId: manager, projectId, enabled: false, schedule: { type: "webhook" } },
-      { id: "scheduled-task:command:mcp:native-manager-mcp:schedule-task:rebound%20key", threadId: worker, projectId },
+      { id: "scheduled-task:command:mcp:other-session-mcp:schedule-task:schedule-request-fixture", threadId: worker, projectId },
     ]);
     const call = (session_id, tool_name, tool_input, meta = {}) => invoke(JSON.stringify({
       session_id, tool_name, tool_input, cwd: directory, ...meta,
@@ -3103,8 +3107,10 @@ fs.mkdirSync = (file, ...args) => {
       assert.equal(call("native-manager", tool, input)?.permissionDecision, "deny");
     }
     configureChief(undefined, [manager, worker]);
+    const key = call("native-manager", direct, create).updatedInput.clientRequestId;
+    assert.match(key, /^awb-[a-f0-9]{64}$/);
+    assert.equal(call("native-worker", direct, create)?.permissionDecision, "deny");
     for (const [tool, input] of [
-      [direct, create],
       [wrapped, wrap({ scheduledTaskId: taskId, prompt: create.prompt })],
       [direct, { scheduledTaskId: taskId, enabled: true }],
       [direct, { scheduledTaskId: taskId, schedule: { type: "fixed_time", timeOfDay: "09:00" } }],
@@ -3125,9 +3131,15 @@ fs.mkdirSync = (file, ...args) => {
       ?.permissionDecision, "deny");
     assert.equal(call("native-worker", direct, { scheduledTaskId: taskId, enabled: false }), null);
     assert.equal(call("native-worker", "mcp__t3_code__list_scheduled_tasks", {}), null);
-    assert.equal(call("native-worker", "mcp__t3_code__delete_scheduled_task", { scheduledTaskId: taskId }), null);
+    const deleteInput = { scheduledTaskId: taskId };
+    for (const [tool, input] of [["mcp__t3_code__delete_scheduled_task", deleteInput],
+      [wrapped, { name: "delete_scheduled_task", arguments: deleteInput }]]) {
+      assert.equal(call("native-worker", tool, input), null);
+      assert.match(call("native-worker", tool, input, { agent_type: "haiku-review" })?.permissionDecisionReason, readOnlyDenial);
+      assert.equal(denialEntries().at(-1).rule, "read-only-worker");
+    }
     assert.equal(call("native-worker", "CronDelete", { id: taskId }), null);
-    assert.equal(call("native-manager", direct, { ...create, environmentId: "env-1", projectId }), null);
+    assert.equal(call("native-manager", direct, { ...create, environmentId: "env-1", projectId }).updatedInput.clientRequestId, key);
     for (const id of ["foreign-task", "foreign-project", "unbound-task", "webhook-task", "missing-task"]) {
       for (const [tool, input] of [[direct, { scheduledTaskId: id, enabled: true }], [runNow, { taskId: id }]]) {
         assert.equal(call("native-manager", tool, input)?.permissionDecision, "deny", id);
@@ -3135,7 +3147,8 @@ fs.mkdirSync = (file, ...args) => {
       }
     }
     for (const webhook of [{ ...create, schedule: { type: "webhook" }, enabled: false },
-      { scheduledTaskId: taskId, schedule: { type: "webhook" } }, { ...create, clientRequestId: " rebound key " }]) {
+      { ...create, schedule: '{"type":"webhook"}' },
+      { scheduledTaskId: taskId, schedule: { type: "webhook" } }]) {
       assert.equal(call("native-manager", direct, webhook)?.permissionDecision, "deny");
       assert.equal(denialEntries().at(-1).rule, "schedule-scope");
     }
@@ -3197,7 +3210,19 @@ fs.mkdirSync = (file, ...args) => {
     const stableKey = call(scheduleTool, create).updatedInput.clientRequestId;
     assert.match(stableKey, /^awb-[a-f0-9]{64}$/);
     assert.equal(call(scheduleTool, { ...create, title: "Retry", prompt: ` ${create.prompt} `,
-      schedule: task.schedule }).updatedInput.clientRequestId, stableKey);
+      schedule: task.schedule, clientRequestId: "first-caller-key" }).updatedInput.clientRequestId, stableKey);
+    const wrapped = call("mcp__t3_code_direct__tool_call", {
+      name: "schedule_task", arguments: { ...create, schedule: JSON.stringify(schedule), clientRequestId: "second-caller-key" },
+    });
+    assert.equal(wrapped.updatedInput.arguments.clientRequestId, stableKey);
+    const otherManager = "other-manager";
+    const otherSession = "other-manager-session";
+    mapT3Sessions(home, otherManager, { relationshipToParent: null }, [otherSession], "claudeAgent", null, { projectId });
+    configureChief(undefined, [threadId, otherManager]);
+    const otherKey = invoke(JSON.stringify({ session_id: otherSession, tool_name: scheduleTool,
+      tool_input: { ...create, prompt: "Other work", clientRequestId: "first-caller-key" }, cwd: directory,
+    }), { ...env, T3CODE_THREAD_ID: otherManager }).updatedInput.clientRequestId;
+    assert.notEqual(call(scheduleTool, { ...create, prompt: "Other work" }).updatedInput.clientRequestId, otherKey);
     seedSchedules(home, [task, { ...task, id: "disabled", enabled: false }]);
     const deny = (tool, input, rule) => {
       assert.equal(call(tool, input)?.permissionDecision, "deny");
@@ -3206,18 +3231,36 @@ fs.mkdirSync = (file, ...args) => {
     deny(scheduleTool, { ...create, title: "Duplicate" }, "schedule-duplicate");
     deny(scheduleTool, { scheduledTaskId: "disabled", enabled: true }, "schedule-duplicate");
     assert.equal(call(scheduleTool, { scheduledTaskId: task.id, title: "Update existing" }), null);
-    assert.equal(call(scheduleTool, { ...create, clientRequestId: "separate", freshSession: true }), null);
-    seedSchedules(home, [{ ...task, id: `scheduled-task:command:mcp:${session_id}-mcp:schedule-task:${stableKey}`, enabled: false }]);
-    deny(scheduleTool, { ...create, prompt: "Changed replay", clientRequestId: stableKey }, "schedule-duplicate");
+    assert.notEqual(call(scheduleTool, { ...create, clientRequestId: "separate", freshSession: true }).updatedInput.clientRequestId, stableKey);
+    const replayId = `scheduled-task:command:mcp:${session_id}-mcp:schedule-task:${stableKey}`;
+    seedSchedules(home, [{ ...task, id: replayId, enabled: false, prompt: "Edited task" }]);
+    deny(scheduleTool, { ...create, clientRequestId: "new caller key" }, "schedule-duplicate");
+    seedSchedules(home, [{ ...task, id: replayId, threadId: otherManager, enabled: false }]);
+    deny(scheduleTool, create, "schedule-scope");
+    assert.notEqual(call(scheduleTool, { ...create, prompt: "Other work", clientRequestId: stableKey }).updatedInput.clientRequestId, stableKey);
+
+    const paused = { ...task, prompt: "Paused equivalent", enabled: false };
+    seedSchedules(home, [{ ...paused, id: "paused-b" }, { ...paused, id: "paused-a" }]);
+    deny(scheduleTool, { scheduledTaskId: "paused-b", enabled: true }, "schedule-duplicate");
+    assert.equal(call(scheduleTool, { scheduledTaskId: "paused-a", enabled: true }), null);
+    assert.equal(call(scheduleTool, { scheduledTaskId: "paused-b", title: "Edited while paused" }), null);
+    seedSchedules(home, [{ ...paused, id: "paused-b", enabled: true }]);
+    deny(scheduleTool, { scheduledTaskId: "paused-a", enabled: true }, "schedule-duplicate");
+    seedSchedules(home, [{ ...paused, id: "paused-a", enabled: true }]);
+    assert.equal(call(scheduleTool, { scheduledTaskId: "paused-b", title: "Edited while enabled" }), null);
 
     const occurrence = { id: "occurrence", threadId, scheduledTaskId: task.id };
-    seedSchedules(home, [], [{ ...occurrence, status: "queued" }]);
+    seedSchedules(home, [], [{ ...occurrence, status: "queued", messageRunId: null }]);
     deny(runNow, { taskId: task.id }, "schedule-overlap");
     assert.equal(call(runNow, { taskId: "disabled" }), null);
     seedSchedules(home, [{ ...task, pendingMessage: "outcome-pending" }], [{ ...occurrence, status: "succeeded" }]);
     deny(runNow, { taskId: task.id }, "schedule-overlap");
 
-    seedSchedules(home, [task], [{ ...occurrence, status: "running" }]);
+    const ordinary = { id: "ordinary-turn", threadId };
+    seedSchedules(home, [task], [{ ...occurrence, status: "cancelled", messageRunId: ordinary.id },
+      { ...ordinary, status: "waiting" }]);
+    deny(runNow, { taskId: task.id }, "schedule-overlap");
+    seedSchedules(home, [], [{ ...ordinary, status: "running" }]);
     deny(runNow, { taskId: "disabled" }, "schedule-loop");
     deny(scheduleTool, { scheduledTaskId: task.id, enabled: true }, "schedule-loop");
     deny(scheduleTool, { ...create, prompt: "Different task" }, "schedule-loop");
@@ -3729,6 +3772,7 @@ fs.mkdirSync = (file, ...args) => {
       ]);
       const create = { title: "Follow up", prompt: "Report progress", clientRequestId: "follow-up",
         schedule: { type: "once", runAt: "2027-01-15T09:00:00Z" } };
+      assert.match(antigravity(call("schedule_task", create), env).overwrite.clientRequestId, /^awb-[a-f0-9]{64}$/);
       const lazy = (ToolName, Arguments) => ({ name: "call_mcp_tool", args: { ServerName: "t3-code", ToolName, Arguments } });
       const pause = { scheduledTaskId: "existing", enabled: false };
       const mutations = [
@@ -3765,9 +3809,15 @@ fs.mkdirSync = (file, ...args) => {
       seedSchedules(env.T3CODE_HOME, [], [{ id: "agy-occurrence", threadId: manager, status: "succeeded", scheduledTaskId: "existing" }]);
       const writable = { ...env, T3CODE_THREAD_ID: writer };
       assert.deepEqual(antigravity(lazy("schedule_task", pause), writable), { decision: "allow" });
-      assert.deepEqual(antigravity(lazy("delete_scheduled_task", { scheduledTaskId: "existing" }), writable), { decision: "allow" });
       const readOnly = { ...env, T3CODE_THREAD_ID: child };
       assert.match(antigravity(lazy("schedule_task", pause), readOnly).reason, readOnlyDenial);
+      const deleteInput = { scheduledTaskId: "existing" };
+      for (const deletion of [call("delete_scheduled_task", deleteInput), lazy("delete_scheduled_task", deleteInput),
+        lazy("tool_call", { name: "delete_scheduled_task", arguments: deleteInput })]) {
+        assert.deepEqual(antigravity(deletion, writable), { decision: "allow" });
+        assert.match(antigravity(deletion, readOnly).reason, readOnlyDenial);
+        assert.equal(denialEntries().at(-1).rule, "read-only-worker");
+      }
       assert.match(antigravity({ name: "schedule" }, env).reason, /Prefer T3 schedule_task/);
     });
 
@@ -5098,7 +5148,7 @@ process.stdout.write("[]");
         { type: "once", runAt: "2027-01-15T09:00:00Z" }]) {
         const create = { title: "Follow up", prompt: "Report progress", bindToCurrentThread: true,
           clientRequestId: "follow-up", schedule: cadence };
-        assert.equal(tool(session, schedule, create), null);
+        assert.match(tool(session, schedule, create).updatedInput.clientRequestId, /^awb-[a-f0-9]{64}$/);
         assert.equal(tool(session, direct, { scheduledTaskId: "existing", schedule: cadence }), null);
         for (const caller of ["unenrolled", "standalone", "unknown"]) {
           assert.equal(tool(caller, wrapped, wrappedSchedule(create))?.permissionDecision, "deny", caller);
@@ -5121,11 +5171,15 @@ process.stdout.write("[]");
     test("writable Codex Workers cannot start persistent automation", { skip: windows }, () => {
       const session = "automation-worker";
       for (const cmd of ["nohup true", "daemonize /bin/true", "setsid /bin/true", "systemctl --user start app.service",
+        "systemctl --user reload-or-restart app.timer", "systemctl --user -- reload-or-restart app.timer",
+        "sudo -n /usr/bin/systemctl reload-or-restart app.timer",
+        "systemctl --user force-reload app.timer", "systemctl condrestart app.timer",
         "sudo -n -- /usr/bin/systemd-run --user --wait true", "bash -lc 'sudo -u runner systemd-run --wait true'"]) {
         assert.equal(tool(session, "exec_command", { cmd }, { agent_id: "worker" })?.permissionDecision, "deny", cmd);
         assert.equal(denialEntries().at(-1).rule, "worker-automation");
       }
-      for (const cmd of ["printf '%s' 'nohup true'", "systemctl --user status app.service", "crontab -l", "at -l"]) {
+      for (const cmd of ["printf '%s' 'nohup true'", "systemctl --user status app.service", "systemctl --user is-enabled app.timer",
+        "crontab -l", "at -l"]) {
         assert.equal(tool(session, "exec_command", { cmd }, { agent_id: "worker" }), null, cmd);
       }
     });
@@ -5183,6 +5237,13 @@ process.stdout.write("[]");
       assert.equal(tool("reader", "mcp__t3_code_direct__schedule_task", { scheduledTaskId: "existing", title: "new" })
         ?.permissionDecision, "deny");
       assert.equal(denialEntries().at(-1).rule, "read-only-worker");
+
+      const cleanup = { scheduledTaskId: "existing" };
+      for (const [name, input] of [["mcp__t3_code_direct__delete_scheduled_task", cleanup],
+        ["mcp__t3_code__tool_call", { name: "delete_scheduled_task", arguments: cleanup }]]) {
+        assert.equal(tool("writer", name, input), null);
+        assert.match(tool("reader", name, input)?.permissionDecisionReason, readOnlyDenial);
+      }
 
       const watch = {};
       const tool_name = "request_secret";

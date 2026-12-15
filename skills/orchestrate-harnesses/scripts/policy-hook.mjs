@@ -121,7 +121,7 @@ const DEFERRED_T3_CALL = /^mcp__t3[-_]code(?:_direct)?__tool_call$/;
 // Browser enforcement still covers the preview namespace, including future tools.
 const AUDITED_T3_ROUTES = new Set([
   "delegate_task", "t3_thread_list", "t3_thread_read", "t3_thread_send", "t3_thread_launch", "t3_thread_configure",
-  "create_threads", "schedule_task", "run_scheduled_task_now", "watch_pull_request", "request_secret", "t3_environment_link", "t3_environment_unlink",
+  "create_threads", "schedule_task", "run_scheduled_task_now", "delete_scheduled_task", "watch_pull_request", "request_secret", "t3_environment_link", "t3_environment_unlink",
   "preview_act", "preview_close", "preview_dialog", "preview_evaluate", "preview_list", "preview_navigate", "preview_open",
   "preview_recording_start", "preview_recording_stop", "preview_resize", "preview_set_appearance", "preview_snapshot",
   "preview_status", "preview_wait_for", "t3_preview_close", "t3_preview_list",
@@ -1772,18 +1772,21 @@ async function checkT3Schedule(input, caller, ambientThread, runNow, observe) {
   const taskId = typeof rawId === "string" ? rawId.trim() : undefined;
   if ((runNow || rawId !== undefined) && !taskId) return scopeDenial;
   const prompt = typeof input.prompt === "string" ? input.prompt.trim() : undefined;
-  const cadence = scheduleCadence(input.schedule);
-  const stableKey = taskId === undefined && input.clientRequestId === undefined && prompt && cadence
+  let requested = input.schedule;
+  // T3 also accepts JSON text for clients that serialize nested MCP arguments.
+  if (typeof requested === "string") {
+    try { requested = JSON.parse(requested); } catch { return scopeDenial; }
+  }
+  const cadence = scheduleCadence(requested);
+  const stableKey = taskId === undefined && prompt && cadence
     ? `awb-${crypto.createHash("sha256").update(JSON.stringify([
       threadId, projectId, prompt, cadence, input.freshSession === true, input.enabled !== false,
     ])).digest("hex")}` : undefined;
-  const requestKey = stableKey ?? (taskId === undefined && typeof input.clientRequestId === "string" &&
-    input.clientRequestId.isWellFormed() ? input.clientRequestId.trim() : undefined);
-  const state = await t3ScheduleSnapshot(threadId, { projectId, taskId, prompt, requestKey });
+  const state = await t3ScheduleSnapshot(threadId, { projectId, taskId, prompt, createKey: stableKey });
   const own = (task) => task?.projectId === projectId && task.threadId === threadId;
   if (!state || (taskId !== undefined && !own(state.task)) || state.replays.some((task) => !own(task))) return scopeDenial;
   const previous = state.task && JSON.parse(state.task.cadence);
-  const effective = input.schedule ?? previous;
+  const effective = requested ?? previous;
   const operation = runNow ? "run-now" : taskId === undefined ? "create" : input.enabled === true ? "enable" : "update";
   observe(RULE.scheduleAuthority, "monitored", undefined, { schedule_operation: operation,
     schedule_cadence: TIME_BASED_CADENCES.has(effective?.type) || effective?.type === "webhook" ? effective.type : null });
@@ -1796,9 +1799,14 @@ async function checkT3Schedule(input, caller, ambientThread, runNow, observe) {
   }
   const enabled = input.enabled ?? (state.task ? state.task.enabled === 1 : true);
   const fresh = input.freshSession ?? (state.task?.freshSession === 1);
-  const effectiveCadence = cadence ?? scheduleCadence(previous);
-  if (state.replays.length || (!runNow && enabled && effectiveCadence && state.matching.some((task) =>
-    (task.freshSession === 1) === fresh && isDeepStrictEqual(scheduleCadence(JSON.parse(task.cadence)), effectiveCadence)))) {
+  const previousCadence = scheduleCadence(previous);
+  const effectiveCadence = cadence ?? previousCadence;
+  const changesEnabledTask = state.task?.enabled !== 1 || state.task.promptChanged ||
+    (state.task.freshSession === 1) !== fresh || !isDeepStrictEqual(previousCadence, effectiveCadence);
+  // When equivalent paused tasks are enabled concurrently, only the lowest ID can win.
+  const competes = (task) => task.enabled === 1 || (state.task?.enabled === 0 && task.id < taskId);
+  if (state.replays.length || (!runNow && enabled && changesEnabledTask && effectiveCadence && state.matching.some((task) =>
+    competes(task) && (task.freshSession === 1) === fresh && isDeepStrictEqual(scheduleCadence(JSON.parse(task.cadence)), effectiveCadence)))) {
     return ["deny", "This schedule already has a task. Use the current thread's inventory and update the existing task by ID.", RULE.scheduleDuplicate];
   }
   return [undefined, undefined, undefined, stableKey];
@@ -2096,8 +2104,9 @@ function shellAutomation(commands, nativeWindows) {
           result.schedule ||= !options.some((arg) => ["-l", "-r", "-d", "-c", "-V"].includes(arg));
           break;
         case "systemctl": {
-          const verb = options.find((arg) => !arg.startsWith("-"));
-          const activates = ["enable", "reenable", "start", "restart"].includes(verb);
+          const verb = options.find((arg) => !arg.startsWith("-")) ?? (endOptions >= 0 ? args[endOptions + 1] : undefined);
+          const activates = ["enable", "reenable", "start", "restart", "reload-or-restart", "try-restart",
+            "try-reload-or-restart", "reload-or-try-restart", "force-reload", "condrestart"].includes(verb);
           result.schedule ||= activates && args.some((arg) => arg.endsWith(".timer"));
           result.persistent ||= activates || verb === "daemon-reload";
           break;
@@ -3776,6 +3785,7 @@ async function main() {
     }
     const isScheduleTask = /^mcp__t3_code(?:_direct)?__schedule_task$/.test(canonicalTool);
     const isScheduledRun = /^mcp__t3_code(?:_direct)?__run_scheduled_task_now$/.test(canonicalTool);
+    const isScheduleDelete = /^mcp__t3_code(?:_direct)?__delete_scheduled_task$/.test(canonicalTool);
     const isThreadLaunch = /^mcp__t3_code(?:_direct)?__t3_thread_launch$/.test(normalizedTool);
     const isThreadConfigure = /^mcp__t3_code(?:_direct)?__t3_thread_configure$/.test(normalizedTool);
     const isCreateThreads = /^mcp__t3_code(?:_direct)?__create_threads$/.test(normalizedTool);
@@ -3789,13 +3799,13 @@ async function main() {
       input.scheduledTaskId.trim() && Object.keys(input).every((key) => SCHEDULE_PAUSE_KEYS.has(key));
     const writesSchedule = (isScheduleTask && !pauseOnly) || isScheduledRun;
     let scheduleKey;
-    if (isScheduleTask || isScheduledRun || isLocalAutomation) {
+    if (isScheduleTask || isScheduledRun || isScheduleDelete || isLocalAutomation) {
       protectedEvaluation = RULE.workerAutomation;
       const caller = agy ? agyThread : codex ? codexThread : await claudeNativeThread();
       const mappedWorker = caller?.relationship === "subagent" ? caller : workerThread;
       if (await readOnlyWorker(workers, event, agy, agyManager, mappedWorker)) {
         [decision, reason, rule] = ["deny", READ_ONLY_WRITE_REASON, RULE.readOnlyWorker];
-      } else if (!pauseOnly) {
+      } else if (!pauseOnly && !isScheduleDelete) {
         const manager = mainLoop && !workerContext && (host !== "claude" || registeredClaudeManager(workers, event, caller));
         if (automation.hostJob && readBaseConfig(workers).policy?.one_shot_jobs?.some(({ host }) => host === os.hostname().split(".")[0])) {
           [decision, reason, rule] = ["deny", "Use the registered one-shot runner so this host can apply resource limits.", RULE.hostJobAdmission];

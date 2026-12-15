@@ -137,43 +137,52 @@ export async function t3Thread(id, { sessionDriver } = {}) {
 
 // Read the native state from T3's ScheduledTaskService and v2 projections. Compare
 // prompts inside SQLite and return cadence and binding metadata only.
-export async function t3ScheduleSnapshot(threadId, { projectId, taskId, prompt, requestKey } = {}) {
+export async function t3ScheduleSnapshot(threadId, { projectId, taskId, prompt, createKey } = {}) {
   try {
     const db = await openT3State();
     if (!db) return undefined;
     try {
       db.exec("BEGIN");
       const { scheduledRun, overlappingRun } = db.prepare(`
-        SELECT COALESCE(MAX(run.status IN ('preparing', 'starting', 'running')), 0) AS scheduledRun,
-               COALESCE(MAX(json_extract(message.payload_json, '$.scheduledTaskId') = ?), 0) AS overlappingRun
-        FROM orchestration_v2_projection_runs AS run
-        JOIN orchestration_v2_projection_messages AS message
-          ON message.message_id = json_extract(run.payload_json, '$.userMessageId')
-          AND message.thread_id = run.thread_id
-        WHERE run.thread_id = ? AND run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-          AND json_type(message.payload_json, '$.scheduledTaskId') = 'text'
-      `).get(taskId ?? null, threadId);
+        WITH unfinished AS (
+          SELECT run_id, status, json_extract(payload_json, '$.userMessageId') AS userMessageId
+          FROM orchestration_v2_projection_runs
+          WHERE thread_id = ? AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+        ), scheduled_messages AS (
+          SELECT run.status, message.payload_json FROM unfinished AS run
+          CROSS JOIN orchestration_v2_projection_messages AS message ON message.message_id = run.userMessageId
+          UNION ALL
+          -- A queued scheduled message can be promoted to a steer in an existing run.
+          SELECT run.status, message.payload_json FROM unfinished AS run
+          CROSS JOIN orchestration_v2_projection_messages AS message ON message.run_id = run.run_id
+        )
+        SELECT COALESCE(MAX(status IN ('preparing', 'starting', 'running')), 0) AS scheduledRun,
+               COALESCE(MAX(json_extract(payload_json, '$.scheduledTaskId') = ?), 0) AS overlappingRun
+        FROM scheduled_messages
+        WHERE json_type(payload_json, '$.scheduledTaskId') = 'text'
+      `).get(threadId, taskId ?? null);
       if (projectId === undefined) return { scheduledRun };
 
       const cadence = `CASE json_extract(schedule_json, '$.type') WHEN 'webhook' THEN '{"type":"webhook"}' ELSE schedule_json END`;
       const task = taskId === undefined ? undefined : db.prepare(`
         SELECT project_id AS projectId, thread_id AS threadId, ${cadence} AS cadence,
                enabled, thread_mode = 'fresh_session' AS freshSession, last_run_status AS lastRunStatus,
-               pending_outcome_message_id IS NOT NULL AS pendingOutcome
+               pending_outcome_message_id IS NOT NULL AS pendingOutcome,
+               prompt IS NOT COALESCE(?, prompt) AS promptChanged
         FROM scheduled_tasks WHERE task_id = ?
-      `).get(taskId);
-      // A retry rewrites its row. T3 uses an in-memory MCP credential as the command
-      // namespace and URI-encodes the key. The projection has no credential binding,
-      // so check all rows with the exact encoded key before permitting a create.
-      const suffix = requestKey && `:schedule-task:${encodeURIComponent(requestKey)}`;
+      `).get(prompt ?? null, taskId);
+      // T3 scopes a create to the provider session and can overwrite a replayed row.
+      // Check only the AWB key, which already includes the original project and thread.
+      // Check its current binding even if the task has since been moved or unbound.
+      const suffix = createKey && `:schedule-task:${createKey}`;
       const replays = !suffix ? [] : db.prepare(`
         SELECT project_id AS projectId, thread_id AS threadId FROM scheduled_tasks
         WHERE task_id GLOB 'scheduled-task:command:mcp:*:schedule-task:*'
           AND substr(task_id, -length(?)) = ?
       `).all(suffix, suffix);
       const matching = db.prepare(`
-        SELECT ${cadence} AS cadence, thread_mode = 'fresh_session' AS freshSession
-        FROM scheduled_tasks WHERE project_id = ? AND thread_id = ? AND enabled = 1
+        SELECT task_id AS id, ${cadence} AS cadence, enabled, thread_mode = 'fresh_session' AS freshSession
+        FROM scheduled_tasks WHERE project_id = ? AND thread_id = ?
           AND task_id IS NOT ?
           AND prompt = COALESCE(?, (SELECT prompt FROM scheduled_tasks WHERE task_id = ?))
       `).all(projectId, threadId, taskId ?? null, prompt ?? null, taskId ?? null);
