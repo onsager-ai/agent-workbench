@@ -75,6 +75,41 @@ test("Copilot defers unrelated calls to native permissions without granting acce
   }
 });
 
+test("Copilot blocks rule mutations through AWB and npm launchers and permits reads", (t) => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "awb-copilot-rules-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const run = (toolName, command) => {
+    const result = invoke([], JSON.stringify({ toolName, toolArgs: { command }, cwd }), cwd);
+    assert.equal(result.status, 0, result.stderr || command);
+    return result.stdout;
+  };
+  for (const [tool, launch] of [
+    ["bash", (args) => `agent-workbench ${args}`],
+    ["bash", (args) => `node bin/awb.mjs ${args}`],
+    ["bash", (args) => `npx --yes @onsager/awb@latest ${args}`],
+    ["bash", (args) => `npm exec --package=@onsager/awb -- awb ${args}`],
+    ["bash", (args) => `npm --package @onsager/awb x -- agent-workbench ${args}`],
+    ["bash", (args) => `npm exec -- awb ${args}`],
+    ["bash", (args) => `npx --package @onsager/awb@latest agent-workbench ${args}`],
+    ["bash", (args) => `npx -p=@onsager/awb awb ${args}`],
+    ["bash", (args) => `npm exec --package=@onsager/awb --call='awb ${args}'`],
+    ["bash", (args) => `npx -p @onsager/awb -c 'agent-workbench ${args}'`],
+    ["powershell", (args) => `npx.cmd --package="@onsager/awb" awb.cmd ${args}`],
+  ]) {
+    const mutation = launch("rules disable manager-edit");
+    const decision = JSON.parse(run(tool, mutation));
+    assert.equal(decision.permissionDecision, "deny", mutation);
+    assert.match(decision.permissionDecisionReason, /operator's terminal/, mutation);
+    const read = launch("rules show manager-edit --json");
+    assert.equal(run(tool, read), "", read);
+  }
+  for (const command of [
+    "npm exec --package=@onsager/awb -- printf '%s' awb rules disable manager-edit",
+    "npx --package=@onsager/awb awb rules list",
+    "npm exec --package=@onsager/awb -- agent-workbench rules test --action inbox.send --fixture demo",
+  ]) assert.equal(run("bash", command), "", command);
+});
+
 test("Copilot checks executable heredocs and trailing commands while leaving data to native permissions", (t) => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "awb-copilot-"));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));

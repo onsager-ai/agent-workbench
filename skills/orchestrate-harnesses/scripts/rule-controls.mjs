@@ -32,7 +32,7 @@ const definitions = {
   threadLaunch: advisory("thread-launch", "thread launch"),
   threadLaunchAuthority: observe("thread-launch-authority", "thread launch"),
   schedule: advisory("schedule", "Manager schedule preferences", true),
-  scheduleAuthority: observe("schedule-authority", "authorized Manager scheduling", true),
+  scheduleAuthority: observe("schedule-authority", "Manager scheduling that passes AWB checks", true),
   scheduleScope: enforce("schedule-scope", "schedule ownership and cadence"),
   scheduleDuplicate: enforce("schedule-duplicate", "duplicate schedules"),
   scheduleLoop: enforce("schedule-loop", "scheduled turns"),
@@ -83,6 +83,11 @@ const definitions = {
 export const RULE = Object.fromEntries(Object.entries(definitions).map(([key, rule]) => [key, rule.id]));
 export const hookRules = new Map(Object.values(definitions).map((rule) => [rule.id, rule]));
 export const ruleControlCommands = ["enable", "disable", "set"];
+
+export function chiefInboxTypedRule(rules) {
+  return Array.isArray(rules) ? rules.find((rule) =>
+    rule?.id === RULE.chiefInbox && rule.action === "inbox.send" && rule.decide === "deny") : undefined;
+}
 
 export function validateRuleModes(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {

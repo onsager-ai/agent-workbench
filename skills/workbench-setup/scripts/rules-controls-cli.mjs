@@ -24,9 +24,10 @@ function installedTypedRules(home) {
 }
 
 function describeRules(home, state, registry) {
-  const { hookRules, ruleMode, RULE } = registry;
+  const { chiefInboxTypedRule, hookRules, ruleMode, RULE } = registry;
   const installed = installedTypedRules(home);
   const typed = new Map(installed?.map((rule) => [rule.id, rule]));
+  const inboxRule = chiefInboxTypedRule(installed);
   const rows = [...hookRules.values()].map((rule) => {
     const mode = ruleMode(rule.id, state.modes);
     const row = {
@@ -41,8 +42,8 @@ function describeRules(home, state, registry) {
       enforced_outcome: "unknown",
     };
     if (rule.id === RULE.chiefInbox) {
-      row.typed_input = installed === null ? "unknown" : typed.has(rule.id) ? "compiled distributed policy" : "legacy hook fallback";
-      if (typed.has(rule.id)) row.typed_decision = typed.get(rule.id).decide;
+      row.typed_input = installed === null ? "unknown" : inboxRule ? "compiled distributed policy" : "legacy hook fallback";
+      if (inboxRule) row.typed_decision = inboxRule.decide;
     }
     return row;
   });
@@ -67,7 +68,8 @@ export async function runRuleControls(args, { home, json, write }) {
     const rule = hookRules.get(id);
     const mode = command === "disable" ? "off" : command === "enable" ? rule?.mode : requested;
     if (!rule?.supportedModes?.includes(mode)) throw new Conflict(`unsupported mode change for rule ${JSON.stringify(id)}`);
-    if (process.env.T3CODE_THREAD_ID || process.env.CLAUDECODE || process.env.CODEX_THREAD_ID) {
+    if (process.env.T3CODE_THREAD_ID || process.env.CLAUDECODE || process.env.CODEX_THREAD_ID ||
+        process.env.COPILOT_AGENT_SESSION_ID || process.env.COPILOT_CLI === "1") {
       throw new Conflict("change local rule controls from the operator's terminal");
     }
     write(operatorConfigPath(home), () => {

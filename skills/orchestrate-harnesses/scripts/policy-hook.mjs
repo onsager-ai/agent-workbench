@@ -9,7 +9,7 @@ import { isDeepStrictEqual } from "node:util";
 import { denialModel } from "./denial-metadata.mjs";
 import { approvalReference, createHookAudit, readMetadataPrefix } from "./hook-audit.mjs";
 import { expandHome, policyHome, protectedOperatorPath, protectedPolicyPaths } from "./protected-paths.mjs";
-import { RULE, hookRules, ruleControlCommands, ruleMode, validateRuleModes } from "./rule-controls.mjs";
+import { chiefInboxTypedRule, RULE, hookRules, ruleControlCommands, ruleMode, validateRuleModes } from "./rule-controls.mjs";
 import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3ScheduleSnapshot, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
 import { decodeRosterSnapshot, readBoundedRosterState, readIdentityMode,
@@ -442,8 +442,7 @@ async function resultCheckpointFallbackReason() {
 
 async function routineIntakeDenial(rules, intakeEnabled, kind) {
   if (!intakeEnabled) return;
-  const rule = Array.isArray(rules) && rules.find((row) =>
-    row?.id === RULE.chiefInbox && row.action === "inbox.send" && row.decide === "deny");
+  const rule = chiefInboxTypedRule(rules);
   if (rule) {
     try {
       const { evaluateRules, normalizeMessageKind } = await import("../../workbench-setup/scripts/typed-rules.mjs");
@@ -3249,14 +3248,52 @@ function someShellCommand(shell, nativeWindows, match, onParseError) {
   return false;
 }
 
+const AWB_COMMANDS = new Set(["awb", "agent-workbench"]);
+const NPM_EXEC_VALUE_FLAGS = new Set(["--package", "--workspace", "-w", "--prefix", "--cache", "--userconfig",
+  "--script-shell", "--shell", "--registry"]);
+
+function npmExecArguments(words, npx) {
+  const args = [];
+  let call;
+  let options = true;
+  for (let index = 1; index < words.length; index++) {
+    const word = words[index];
+    if (options && word === "--") {
+      options = false;
+    } else if (options && word.startsWith("-")) {
+      const equals = word.indexOf("=");
+      const flag = equals < 0 ? word : word.slice(0, equals);
+      if (flag === "--call" || flag === "-c") {
+        call = equals < 0 ? words[++index] : word.slice(equals + 1);
+      } else if (equals < 0 && (NPM_EXEC_VALUE_FLAGS.has(flag) || (npx && flag === "-p"))) {
+        index++;
+      }
+    } else {
+      args.push(word);
+      // npx passes everything after the first positional argument to that command.
+      if (npx) options = false;
+    }
+  }
+  if (!npx && !["exec", "exe", "x"].includes(args.shift())) return;
+  return { args, call };
+}
+
 function changesRuleControls(shell, nativeWindows) {
   return someShellCommand(shell, nativeWindows, (statement) => {
-    const words = withoutSudo(statement);
+    let words = withoutSudo(statement);
     const program = executableName(words[0]).replace(/\.(?:cmd|ps1)$/, "");
-    const launcher = ["awb", "agent-workbench"].includes(program) ? 0
-      : program === "node" ? words.findIndex((word) => /^(?:awb|workbench)\.mjs$/.test(executableName(word)))
-      : program === "npx" || (program === "npm" && words[1] === "exec")
-        ? words.findIndex((word) => /^@onsager\/awb(?:@.+)?$/.test(word)) : -1;
+    let launcher = AWB_COMMANDS.has(program) ? 0 : -1;
+    if (program === "node") {
+      launcher = words.findIndex((word) => /^(?:awb|workbench)\.mjs$/.test(executableName(word)));
+    } else if (program === "npm" || program === "npx") {
+      const invocation = npmExecArguments(words, program === "npx");
+      if (!invocation) return false;
+      const { args, call } = invocation;
+      if (call !== undefined) return args.length === 0 && changesRuleControls(shellSource(call, nativeWindows), nativeWindows);
+      words = args;
+      const binary = executableName(words[0]).replace(/\.(?:cmd|ps1)$/, "");
+      if (AWB_COMMANDS.has(binary) || /^@onsager\/awb(?:@.+)?$/.test(words[0])) launcher = 0;
+    }
     return launcher >= 0 && words.some((word, index) =>
       index > launcher && word === "rules" && ruleControlCommands.includes(words[index + 1]));
   }, () => {});
