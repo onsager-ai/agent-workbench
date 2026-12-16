@@ -55,6 +55,27 @@ function discoverSkills(env) {
   for (const skill of skills) assert.ok(output.includes(skill), `skills CLI did not discover ${skill}`);
 }
 
+function verifyRulesAliases(bin, home, options) {
+  const env = { ...options.env };
+  const pathKey = Object.keys(env).find((key) => /^path$/i.test(key)) ?? "PATH";
+  env[pathKey] = [bin, env[pathKey]].filter(Boolean).join(path.delimiter);
+  for (const name of ["awb", "agent-workbench"]) {
+    const invoke = (...args) => {
+      const result = runLauncher(launcherName(name), ["--home", home, "rules", ...args], {
+        ...options, env, encoding: "utf8",
+      });
+      if (result.error) throw result.error;
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout;
+    };
+    assert.match(invoke("--help"), /awb rules list/);
+    const list = JSON.parse(invoke("list", "--json"));
+    const show = JSON.parse(invoke("show", "worker-automation", "--json"));
+    assert.deepEqual(show, list.find(({ id }) => id === show.id));
+    assert.deepEqual(show.checks.map(({ effectiveMode }) => effectiveMode), ["deny", "advisory"]);
+  }
+}
+
 function installedCli(tmp, tarball, env) {
   const project = path.join(tmp, "project");
   const home = path.join(tmp, "hook smoke's % home");
@@ -73,6 +94,7 @@ function installedCli(tmp, tarball, env) {
   if (result.error) throw result.error;
   assert.equal(result.status, 0, [launcher, result.stdout, result.stderr].join("\n"));
   assert.equal(result.stdout.trim(), version);
+  verifyRulesAliases(path.dirname(launcher), home, options);
   if (process.platform === "win32") {
     const bin = path.dirname(launcher);
     const homeBin = path.join(home, ".local", "bin");
@@ -148,6 +170,7 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
   fs.writeFileSync(override, JSON.stringify({ policy: { chief_pm: chief, inbox_intake: { coordinator } } }));
   const awb = (...args) => run(process.execPath, [path.resolve(entry), ...args], { cwd: project, env });
   awb("install");
+  verifyRulesAliases(path.join(home, ".local", "bin"), home, { cwd: project, env });
   run("git", ["init", "--quiet"], { cwd: project, env });
   assert.match(awb("rules", "test", "--action", "worker.dispatch", "--fixture", "demo", "--repo", project), /Decision: ask/);
   const status = JSON.parse(awb("status", "--json"));
@@ -652,10 +675,12 @@ if (check === "tests") {
         "skills/workbench-setup/scripts/policy-resolver.mjs",
         "skills/workbench-setup/scripts/repository-config.mjs",
         "skills/workbench-setup/scripts/rule-dependencies.mjs",
+        "skills/workbench-setup/scripts/rules-inventory.mjs",
         "skills/workbench-setup/scripts/rules-test.mjs",
         "skills/workbench-setup/scripts/run-once.mjs",
         "skills/workbench-setup/scripts/shared-config.mjs",
         "skills/workbench-setup/scripts/typed-rules.mjs",
+        "skills/workbench-setup/scripts/workbench-runtime.mjs",
         "skills/workbench-setup/scripts/workbench.mjs",
         "skills/workbench-setup/scripts/prompt-triage.mjs",
         "skills/workbench-setup/scripts/share.mjs",

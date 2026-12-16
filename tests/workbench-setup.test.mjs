@@ -9,7 +9,7 @@ import { after, describe, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-import { Setup, cliErrorMessage, codexHookHash, codexHookKey, effectiveWorkers, mergeWorkers, shellQuote, shellSplit, validateWorkerShape, workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
+import { Setup, cliErrorMessage, codexHookHash, codexHookKey, effectiveWorkers, mergeWorkers, shellQuote, shellSplit, validateWorkerShape, workerBundle } from "../skills/workbench-setup/scripts/workbench-runtime.mjs";
 
 import { readOperatorConfig } from "../skills/workbench-setup/scripts/cli.mjs";
 import { readDecisionConfig, readLegacyDecisionConfig } from "../skills/workbench-setup/scripts/decide.mjs";

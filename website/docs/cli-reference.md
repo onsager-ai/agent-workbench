@@ -22,6 +22,8 @@ Use `awb --help` for the command list and `awb help COMMAND` for command-specifi
 | `awb prune --repo PATH [--json]` | Previews eligible local worktrees and branches for the selected repository. |
 | `awb ops thermal` | Shows thermal operations. `now` checks temperature, `gate` runs a command under thermal limits, `status` reports status, and `install` or `uninstall` manages the optional logger. |
 | `awb ops run-once JOB` | Runs a configured operation once on Linux with user systemd and a cgroup v2 CPU quota. |
+| `awb rules list [--json]` | Lists shipped policy rule IDs and their local modes. |
+| `awb rules show ID [--json]` | Shows the same information for one rule. |
 | `awb rules test` | Evaluates repository policy rules as a dry run. |
 | [`awb decide`](./decide-config.md) | Reads a JSON item or array on stdin and returns advisory choices as JSON. |
 | `awb escalate` | Team feature for reporting a decision or blocker. |
@@ -30,6 +32,14 @@ Use `awb --help` for the command list and `awb help COMMAND` for command-specifi
 | `awb version` or `awb --version` | Prints the launcher version. |
 
 Place `--home <path>` before the command to select a home directory. The npm launcher accepts `--skills-cmd <command>` for `setup`. An alternate-home update requires that option on the installed Workbench script (`workbench.mjs`).
+
+## Rule inventory {#rule-inventory}
+
+`awb rules list` and `awb rules show ID` work offline with either launcher name, even before setup. `--json` returns an array for `list` or one matching object for `show`. An unknown ID exits with status `2` and points to `awb rules list`.
+
+Each rule reports its code origin and the scope, supported mode, effective mode, and expected effect of each check. The effective mode describes the check using the available local inputs. For example, `worker-automation` can deny persistent automation and record a PR-watch advisory. The inbox check uses the base policy in the selected home's compiled `workers.json`. Missing or invalid input leaves that mode unknown with a reason.
+
+The inventory reads no hook registrations, approvals, or audit records. Approval and actual outcome stay unknown for every rule, and listing a rule leaves the local installation untouched.
 
 ## Cleanup scope {#cleanup-scope}
 

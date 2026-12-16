@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { loadSharedConfig, readDecisionKey } from "../skills/workbench-setup/scripts/shared-config.mjs";
-import { workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
+import { workerBundle } from "../skills/workbench-setup/scripts/workbench-runtime.mjs";
 import { evaluateRules } from "../skills/workbench-setup/scripts/typed-rules.mjs";
 
 const legacyBase = new URL("../skills/orchestrate-harnesses/workers.yml", import.meta.url);

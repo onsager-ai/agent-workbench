@@ -9,7 +9,7 @@ import { composeRules, validateRules } from "./typed-rules.mjs";
 import {
   effectiveWorkers, FRAGMENT_POLICY_KEYS, mergePersonalWorkerFragments, mergeWorkers,
   resolveWorkerBundle, validateWorkerProfiles, validateWorkerShape,
-} from "./workbench.mjs";
+} from "./workbench-runtime.mjs";
 
 // These ceilings also apply when the Worker policy omits a configured cap.
 const THREAD_LIMITS = { list_limit: 25, read_limit: 20, run_limit: 3 };

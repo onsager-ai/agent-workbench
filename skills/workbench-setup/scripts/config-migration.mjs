@@ -6,7 +6,7 @@ import { Conflict, inspect, operatorConfigPath, present, readOperatorConfig, war
 import { checkDecisionKey, decisionKeyPath, inspectConfigFile, migrationMarker, parseConfig } from "./config-source.mjs";
 import { readLegacyDecisionConfig } from "./decide.mjs";
 import { validateLayer } from "./shared-config.mjs";
-import { atomic, readWorkerRuleSource } from "./workbench.mjs";
+import { atomic, readWorkerRuleSource } from "./workbench-runtime.mjs";
 
 function importSettings(document, current, incoming, file, source, prefix = []) {
   let additions = 0;
