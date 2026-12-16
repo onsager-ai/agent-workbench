@@ -2,19 +2,7 @@ import { resolveRepositoryPolicy } from "./policy-resolver.mjs";
 import { RepositoryConfigError } from "./repository-config.mjs";
 import { composeRepositoryRules, loadRepositoryLayer } from "./shared-config.mjs";
 import { composeRules, evaluateRules, ruleEffect } from "./typed-rules.mjs";
-
-export const rulesTestHelp = `Usage: awb rules test --action <name> --repo <path> [--facts <json-object>] [--show-origin]
-       awb rules test --action <name> --fixture demo --repo <path>
-
-Evaluate one action against the installed distributed rules, local user rules,
-and optional .awb/config.yml at the supplied repository root. This is a dry run only.
-
-Options:
-  --action <name>   One exact harness-neutral action name
-  --fixture demo    Use the built-in trusted demonstration user layer
-  --repo <path>     Git worktree root containing the optional .awb/config.yml
-  --facts <json>    Fact object for the typed rules (default: {})
-  --show-origin     Show winning rule locations and their full shadow chains`;
+import { rulesTestHelp } from "./operator-command.mjs";
 
 const dryRunNotice = "Dry run only: this result does not authorize or enforce an action.";
 

@@ -19,6 +19,8 @@ import { isChiefRoutingEntry, validateChiefRouting } from "./chief-routing.mjs";
 import { escalateHelp, isEscalationAddress, runEscalate } from "./escalate.mjs";
 import { runShare, shareHelp } from "./share.mjs";
 import { composeSourceRules, runRulesTest } from "./rules-test.mjs";
+import { interpretWorkbenchCommand, invalidWorkbenchCommand, rulesTestHelp, WORKBENCH_VALUE_OPTIONS } from "./operator-command.mjs";
+import { rulesInventoryHelp, runRulesInventory } from "./rules-inventory.mjs";
 import { CLAUDE_T3_SEND_MATCHER } from "./claude-hook-matchers.mjs";
 import { runDecide } from "./decide.mjs";
 import { inspectConfigFile, legacyConfigAvailable, migrationMarker, readConfig, readUserConfig,
@@ -3906,7 +3908,7 @@ const COMMANDS = {
   ops: "Run host operations",
   escalate: "Prepare an escalation for the Coordinator or Chief PM",
   share: "Transfer files through a private R2 bucket",
-  rules: "Evaluate repository policy rules (dry run)",
+  rules: "List, inspect, or dry-run policy rules",
   decide: "Evaluate a decision from JSON on stdin using the configured System One provider",
   triage: "Report local Claude prompt triage",
   version: "Print the installed Agent Workbench version",
@@ -3922,7 +3924,6 @@ function parseArguments(argv) {
     console.error(`${USAGE}\nawb: error: ${message}`);
     process.exit(2);
   };
-  const flags = { "--home": "home", "--skills-cmd": "skillsCmd", "--cwd": "cwd", "--workspace": "workspace" };
   for (let index = 0; index < argv.length; index++) {
     if (argv[index] === "--help" || argv[index] === "-h") {
       options.help = true;
@@ -3936,10 +3937,10 @@ function parseArguments(argv) {
     if (argv[index] === "--version" && options.command === undefined) { options.command = "version"; continue; }
     const [flag, inline] = argv[index].startsWith("--") && argv[index].includes("=") ?
       [argv[index].slice(0, argv[index].indexOf("=")), argv[index].slice(argv[index].indexOf("=") + 1)] : [argv[index]];
-    if (has(flags, flag)) {
+    if (WORKBENCH_VALUE_OPTIONS.has(flag)) {
       const value = inline ?? argv[++index];
       if (value === undefined) fail(`argument ${flag}: expected one argument`);
-      options[flags[flag]] = value;
+      options[WORKBENCH_VALUE_OPTIONS.get(flag)] = value;
       if (flag === "--home") options.explicitHome = true;
     } else if (flag.startsWith("-")) {
       fail(`unrecognized arguments: ${argv[index]}`);
@@ -3988,7 +3989,9 @@ function printHelp(command) {
   } else if (command === "share") {
     console.log(shareHelp);
   } else if (command === "rules") {
-    runRulesTest(["--help"]);
+    console.log(rulesInventoryHelp);
+  } else if (command === "rules test") {
+    console.log(rulesTestHelp);
   } else if (command === "decide") {
     console.log("usage: awb decide [--home HOME]\n\nRead one JSON item or an array from stdin and print advisory choices as JSON.");
   } else if (command === "triage") {
@@ -4016,6 +4019,13 @@ export function cliErrorMessage(error, command) {
 }
 
 export async function main(argv = process.argv.slice(2)) {
+  const operator = interpretWorkbenchCommand(argv);
+  if (operator?.kind === "invalid") {
+    console.error(invalidWorkbenchCommand);
+    return 2;
+  }
+  if (operator?.kind === "inventory") return runRulesInventory({ ...operator, home: operator.home ?? os.homedir() });
+  if (operator?.kind === "help" && argv.length) { printHelp(operator.topic); return 0; }
   const args = parseArguments(argv);
   if (args.help) { printHelp(args.helpCommand ?? (args.command === "help" ? undefined : args.command)); return 0; }
   try {
@@ -4047,14 +4057,8 @@ export async function main(argv = process.argv.slice(2)) {
     if (args.command === "escalate") return runEscalate(args.subcommandArgs, { home: args.home });
     if (args.command === "share") return runShare(args.subcommandArgs, args.home);
     if (args.command === "rules") {
-      const [subcommand, ...testArgs] = args.subcommandArgs;
-      if (["--help", "-h"].includes(subcommand)) { printHelp("rules"); return 0; }
-      if (subcommand !== "test") {
-        console.error("awb: rules requires the 'test' subcommand");
-        return 2;
-      }
       const explicitHome = Boolean(args.explicitHome);
-      return runRulesTest(testArgs, (cwd) => new Setup(args.home, { explicitHome }).workerRuleInputs(cwd),
+      return runRulesTest(args.subcommandArgs.slice(1), (cwd) => new Setup(args.home, { explicitHome }).workerRuleInputs(cwd),
         { home: explicitHome ? path.resolve(args.home) : undefined });
     }
     if (args.command === "decide") return await runDecide(args.explicitHome ? path.resolve(args.home) : undefined);

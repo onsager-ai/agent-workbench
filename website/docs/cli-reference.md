@@ -22,6 +22,8 @@ Use `awb --help` for the command list and `awb help COMMAND` for command-specifi
 | `awb prune --repo PATH [--json]` | Previews eligible local worktrees and branches for the selected repository. |
 | `awb ops thermal` | Shows thermal operations. `now` checks temperature, `gate` runs a command under thermal limits, `status` reports status, and `install` or `uninstall` manages the optional logger. |
 | `awb ops run-once JOB` | Runs a configured operation once on Linux with user systemd and a cgroup v2 CPU quota. |
+| `awb rules list [--json]` | Lists shipped policy checks and their local modes. |
+| `awb rules show ID [--json]` | Describes the checks for one rule. |
 | `awb rules test` | Evaluates repository policy rules as a dry run. |
 | [`awb decide`](./decide-config.md) | Reads a JSON item or array on stdin and returns advisory choices as JSON. |
 | `awb escalate` | Team feature for reporting a decision or blocker. |
@@ -30,6 +32,10 @@ Use `awb --help` for the command list and `awb help COMMAND` for command-specifi
 | `awb version` or `awb --version` | Prints the launcher version. |
 
 Place `--home <path>` before the command to select a home directory. The npm launcher accepts `--skills-cmd <command>` for `setup`. An alternate-home update requires that option on the installed Workbench script (`workbench.mjs`).
+
+Both `awb` and `agent-workbench` can read the rule inventory offline before setup. `--json` returns an array for `list` or a single object for `show`. An unknown ID exits with status `2`. Inventory reads leave installation files and hook audit logs unchanged.
+
+AWB hooks reserve changes to policy, trust, and the installed runtime for the operator. When invoking the CLI through `npm exec`, place `--` before the AWB command and its arguments, as in `npm exec --package @onsager/awb -- awb rules list --json`.
 
 ## Cleanup scope {#cleanup-scope}
 

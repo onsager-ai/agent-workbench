@@ -14,6 +14,8 @@ import { runShare } from "../skills/workbench-setup/scripts/share.mjs";
 import { readUserConfig, selectedPersonalSkill, userConfigDirectory } from "../skills/workbench-setup/scripts/config-source.mjs";
 import { runDecide } from "../skills/workbench-setup/scripts/decide.mjs";
 import { runTriageReport } from "../skills/workbench-setup/scripts/prompt-triage.mjs";
+import { interpretWorkbenchCommand, invalidWorkbenchCommand, rulesTestHelp } from "../skills/workbench-setup/scripts/operator-command.mjs";
+import { rulesInventoryHelp, runRulesInventory } from "../skills/workbench-setup/scripts/rules-inventory.mjs";
 
 const managed = ["install", "update", "status", "lanes", "trust", "uninstall", "workers", "rules", "sync", "mode"];
 const standalone = ["prune", "ops", "escalate", "share", "decide", "triage"];
@@ -32,7 +34,7 @@ Commands:
   ops        Run host operations
   escalate   Prepare an escalation for the Coordinator or Chief PM
   share      Transfer files through a private R2 bucket
-  rules      Evaluate repository policy rules (dry run)
+  rules      List, inspect, or dry-run policy rules
   decide     Evaluate an advisory decision from JSON on stdin
   sync       Fetch and validate the Ostrom lane roster snapshot
   mode       Set lane identity mode (legacy or shadow)
@@ -175,10 +177,10 @@ function status(home, script, parameters, { json, verbose }) {
   return 1;
 }
 
-async function main({ home, explicitHome, skillsCmd, args }) {
+async function main({ home, explicitHome, skillsCmd, args }, operator) {
   const command = args[0] ?? "help";
-  const help = command === "help" || args.includes("--help") || args.includes("-h");
-  const topic = command === "help" ? args[1] : command;
+  const help = operator ? operator.kind === "help" : command === "help" || args.includes("--help") || args.includes("-h");
+  const topic = operator?.kind === "help" ? operator.topic : command === "help" ? args[1] : command;
   if (help && topic === "setup") {
     console.log(`Usage: awb setup [options]
 
@@ -241,6 +243,10 @@ Options:
     }
     return runDecide(explicitHome ? home : undefined);
   }
+  if (help && operator && topic) {
+    console.log(`Usage: awb ${topic} [--home HOME]\n\n${usage}`);
+    return 0;
+  }
   if (command === "help" || command === "--help" || command === "-h" || (command === "status" && help)) {
     console.log(usage);
     return 0;
@@ -250,14 +256,25 @@ Options:
   return 2;
 }
 
-let parsed;
-try { parsed = options(process.argv.slice(2)); }
-catch (error) {
-  console.error(`awb: ${error.message}`);
-  process.exit(2);
-}
-try { process.exitCode = await main(parsed); }
-catch (error) {
-  console.error(`awb: ${error.message}`);
-  process.exitCode = 1;
+const argv = process.argv.slice(2);
+const operator = interpretWorkbenchCommand(argv);
+if (operator?.kind === "invalid") {
+  console.error(invalidWorkbenchCommand);
+  process.exitCode = 2;
+} else if (operator?.kind === "inventory") {
+  process.exitCode = runRulesInventory({ ...operator, home: operator.home ?? realHome });
+} else if (operator?.topic === "rules" || operator?.topic === "rules test") {
+  console.log(operator.topic === "rules" ? rulesInventoryHelp : rulesTestHelp);
+} else {
+  let parsed;
+  try { parsed = options(argv); }
+  catch (error) {
+    console.error(`awb: ${error.message}`);
+    process.exit(2);
+  }
+  try { process.exitCode = await main(parsed, operator); }
+  catch (error) {
+    console.error(`awb: ${error.message}`);
+    process.exitCode = 1;
+  }
 }

@@ -9,6 +9,7 @@ import { isDeepStrictEqual } from "node:util";
 import { denialModel } from "./denial-metadata.mjs";
 import { approvalReference, createHookAudit, readMetadataPrefix } from "./hook-audit.mjs";
 import { expandHome, protectedPolicyPaths } from "./protected-paths.mjs";
+import { mentionsWorkbenchInvocation, workbenchInvocation } from "./operator-invocation.mjs";
 import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3ScheduleSnapshot, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
 import { decodeRosterSnapshot, readBoundedRosterState, readIdentityMode,
@@ -58,6 +59,7 @@ const RULE = {
   wbMsgFooter: "wb-msg-footer",
   antigravityAskQuestion: "antigravity-ask-question",
   ostromConnect: "ostrom-connect",
+  operatorCommand: "operator-command", operatorCommandError: "operator-command-error",
   ostromCheckpoint: "ostrom-checkpoint",
   threadObservation: "thread-observation",
 };
@@ -3253,6 +3255,53 @@ function githubJqAccess(words) {
   });
 }
 
+const OPERATOR_COMMAND_REASON = "Only an operator may change AWB policy, trust, or the installed runtime.";
+const OPERATOR_COMMAND_ERROR = "Could not verify the AWB command. Use literal AWB arguments and separate npm exec arguments with --.";
+const WORKBENCH_READ = new RegExp(String.raw`^[ \t]*(?:awb|agent-workbench)(?:\.(?:cmd|exe|ps1))?(?:[ \t]+${WINDOWS_LITERAL_WORD})*[ \t]*(?![\s\S])`, "i");
+
+async function workbenchShellPolicy(shell, nativeWindows) {
+  const candidate = (kind, reason) => ({ kind, violation: [reason, RULE.operatorCommand] });
+  let statements;
+  let result;
+  try {
+    statements = shellStatements(shell, nativeWindows);
+    for (const statement of statements) {
+      const call = workbenchInvocation(withoutSudo(commandWords(statement.words)));
+      if (call) {
+        let kind = call.kind;
+        if (!kind) {
+          try {
+            const { interpretWorkbenchCommand } = await import("../../workbench-setup/scripts/operator-command.mjs");
+            const interpreted = interpretWorkbenchCommand(call.argv);
+            kind = interpreted?.kind;
+            if (!kind && /^[\$`%]/.test(call.argv[0] ?? "")) kind = "invalid";
+            if (kind && call.unidentifiedPackage) {
+              kind = kind === "help" && interpreted.topic === undefined ? undefined : "invalid";
+            }
+          } catch {
+            kind = "invalid";
+          }
+        }
+        if (kind === "invalid") return candidate("error", OPERATOR_COMMAND_ERROR);
+        if (kind === "mutation") result = candidate("mutation", OPERATOR_COMMAND_REASON);
+        if (kind && !result && statements.length === 1 && WORKBENCH_READ.test(shell.source)) result = { kind: "read" };
+      }
+      for (const body of shellBodies(statement)) {
+        const nested = await workbenchShellPolicy(shellSource(body, false), false);
+        if (nested?.kind === "error") return nested;
+        if (nested?.violation) result = nested;
+      }
+    }
+  } catch {
+    if (mentionsWorkbenchInvocation(shell.source)) return candidate("error", OPERATOR_COMMAND_ERROR);
+  }
+  return result;
+}
+
+function recordOperatorError(audit) {
+  audit.rule({ rule: RULE.operatorCommandError, group: "hard", outcome: "error" });
+}
+
 function someShellCommand(shell, nativeWindows, match, onParseError) {
   let commands;
   try {
@@ -3322,7 +3371,7 @@ function emit(value) {
   process.stdout.write(JSON.stringify(value) + "\n");
 }
 
-function copilotPreToolUse(audit) {
+async function copilotPreToolUse(audit) {
   try {
     const event = JSON.parse(fs.readFileSync(0, "utf8"));
     if (!isDict(event)) throw new TypeError();
@@ -3339,8 +3388,16 @@ function copilotPreToolUse(audit) {
         typeof event.cwd !== "string" || !event.cwd) throw new TypeError();
     const cwd = (args.workdir ?? event.cwd) || process.cwd();
     const nativeWindows = tool === "powershell" || (claudeFormat && windows);
-    const violation = protectedBranchGit(shellSource(args.command, nativeWindows), cwd, nativeWindows,
-      (rule, group) => audit.advisory(rule, group));
+    const shell = shellSource(args.command, nativeWindows);
+    const workbench = await workbenchShellPolicy(shell, nativeWindows);
+    if (workbench?.kind === "error") recordOperatorError(audit);
+    let violation = workbench?.violation;
+    try {
+      const git = protectedBranchGit(shell, cwd, nativeWindows, (rule, group) => audit.advisory(rule, group));
+      violation ??= git;
+    } catch (error) {
+      if (!violation) throw error;
+    }
     // No output leaves the tool in Copilot's normal permission flow.
     if (violation) {
       const [reason, rule] = violation;
@@ -3368,7 +3425,7 @@ async function main() {
         exec: process.execPath,
         args: [fileURLToPath(import.meta.url), "--host", "copilot"],
       }] } });
-    } else copilotPreToolUse(createHookAudit(host, appendPolicyEvents, { t3Environment: () => t3Identity()?.[0] }));
+    } else await copilotPreToolUse(createHookAudit(host, appendPolicyEvents, { t3Environment: () => t3Identity()?.[0] }));
     return;
   }
   const workers = compiledWorkers(workersArgument(argv));
@@ -3647,10 +3704,25 @@ async function main() {
     const suppliedCwd = shellInput.workdir ?? shellInput.Cwd ?? event.cwd;
     const callCwd = typeof suppliedCwd === "string" ? suppliedCwd : process.cwd();
     const commands = rawCommands.map((value) => shellSource(value, nativeWindowsShell));
+    const workbenchWindows = nativeWindowsShell || (windows && agy && tool === "run_command");
+    const workbench = await Promise.all(commands.map((value, index) => workbenchShellPolicy(
+      workbenchWindows === nativeWindowsShell ? value : shellSource(rawCommands[index], workbenchWindows), workbenchWindows)));
+    const operatorError = workbench.some((result) => result?.kind === "error");
+    const operatorViolation = workbench.find((result) => result?.violation)?.violation;
+    if (operatorError) recordOperatorError(audit);
+    if (operatorViolation) {
+      for (const [index, value] of commands.entries()) {
+        classifyBash(value, callCwd, nativeWindowsShell, (id, ...details) => {
+          if (id !== RULE.policyError || workbench[index]?.kind !== "error") observe(id, ...details);
+        });
+      }
+      emitPreToolUse("deny", ...operatorViolation);
+      return;
+    }
     const codexInvocationsByCommand = commands.map((parsed) => readCodexExecCalls(parsed, nativeWindowsShell, callCwd));
     const codexInvocations = codexInvocationsByCommand.flat();
     const codexCall = codexInvocations.find((call) => call.dispatch && !call.info);
-    const windowsBookkeepingShell = nativeWindowsShell || (windows && agy && tool === "run_command");
+    const windowsBookkeepingShell = workbenchWindows;
     const shellPolicy = (index, useDefaultShell) => {
       const command = rawCommands[index] ?? "";
       const invocations = codexInvocationsByCommand[index];
@@ -3672,6 +3744,7 @@ async function main() {
       const githubRead = shellTool && isOneShotGithubRead(command, windows || nativeWindowsShell, useDefaultShell);
       const shellWrite = shellTool && !codexReview && !codexHelp && !literalHelp && (nativeWindowsShell
         ? !WINDOWS_READS.has(standaloneProgram) && !isReadOnlyWorkbenchCommand(command, nativeWindowsShell) &&
+          !(useDefaultShell && workbench[index]?.kind === "read") &&
           !((GITHUB_API_PREFIX.test(command) || /^[ \t]*gh[ \t]+(?:pr|issue|run)[ \t]/.test(command)) && githubRead)
         : mutatingBash(commands[index], false, useDefaultShell));
       return { codexReview, literalHelp, checkpoint, escalation, bookkeeping, standaloneProgram, githubRead, shellWrite };

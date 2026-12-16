@@ -120,6 +120,21 @@ function installedCli(tmp, tarball, env) {
     }
   }
   assert.match(run(process.execPath, [entry, "--home", home, "help", "share"], options), /Usage: awb share put/);
+  for (const alias of ["awb", "agent-workbench"]) {
+    const aliasPath = path.join(project, "node_modules", ".bin", launcherName(alias));
+    const inventory = runLauncher(aliasPath, ["rules", "show", "operator-command", "--json"], { ...options, encoding: "utf8" });
+    assert.equal(inventory.status, 0, inventory.stderr);
+    assert.equal(JSON.parse(inventory.stdout).id, "operator-command");
+    const help = runLauncher(aliasPath, ["rules", "--help"], { ...options, encoding: "utf8" });
+    assert.equal(help.status, 0, help.stderr);
+    assert.match(help.stdout, /rules list/);
+  }
+  const npmRead = npm("npm", ["exec", "--offline", "--yes", "false", "--package", "@onsager/awb", "--",
+    "awb", "rules", "show", "operator-command", "--json"], options);
+  const npxRead = npm("npx", ["--offline", "--package", "@onsager/awb", "--",
+    "agent-workbench", "rules", "show", "operator-command", "--json"], options);
+  assert.deepEqual(JSON.parse(npmRead), JSON.parse(npxRead));
+  assert.equal(JSON.parse(npmRead).id, "operator-command");
   assert.match(run(process.execPath, [entry, "--home", home, "triage", "report"], {
     ...options, env: { ...env, AGENT_WORKBENCH_STATE_HOME: path.join(home, ".local", "state") },
   }), /No drop candidates/);
@@ -648,10 +663,12 @@ if (check === "tests") {
         "skills/workbench-setup/scripts/lanes.mjs",
         "skills/workbench-setup/scripts/decide.mjs",
         "skills/workbench-setup/scripts/config-source.mjs",
+        "skills/workbench-setup/scripts/operator-command.mjs",
         "skills/workbench-setup/scripts/policy-exceptions.mjs",
         "skills/workbench-setup/scripts/policy-resolver.mjs",
         "skills/workbench-setup/scripts/repository-config.mjs",
         "skills/workbench-setup/scripts/rule-dependencies.mjs",
+        "skills/workbench-setup/scripts/rules-inventory.mjs",
         "skills/workbench-setup/scripts/rules-test.mjs",
         "skills/workbench-setup/scripts/run-once.mjs",
         "skills/workbench-setup/scripts/shared-config.mjs",
