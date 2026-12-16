@@ -14,7 +14,7 @@ import { runShare } from "../skills/workbench-setup/scripts/share.mjs";
 import { readUserConfig, selectedPersonalSkill, userConfigDirectory } from "../skills/workbench-setup/scripts/config-source.mjs";
 import { runDecide } from "../skills/workbench-setup/scripts/decide.mjs";
 import { runTriageReport } from "../skills/workbench-setup/scripts/prompt-triage.mjs";
-import { interpretWorkbenchCommand, invalidWorkbenchCommand, rulesTestHelp } from "../skills/workbench-setup/scripts/operator-command.mjs";
+import { interpretWorkbenchCommand, invalidWorkbenchCommand, modeHelp, rulesTestHelp } from "../skills/workbench-setup/scripts/operator-command.mjs";
 import { rulesInventoryHelp, runRulesInventory } from "../skills/workbench-setup/scripts/rules-inventory.mjs";
 
 const managed = ["install", "update", "status", "lanes", "trust", "uninstall", "workers", "rules", "sync", "mode"];
@@ -259,10 +259,14 @@ Options:
 const argv = process.argv.slice(2);
 const operator = interpretWorkbenchCommand(argv);
 if (operator?.kind === "invalid") {
-  console.error(invalidWorkbenchCommand);
+  console.error(invalidWorkbenchCommand(operator));
   process.exitCode = 2;
 } else if (operator?.kind === "inventory") {
   process.exitCode = runRulesInventory({ ...operator, home: operator.home ?? realHome });
+} else if (operator?.kind === "help" && operator.topic === undefined) {
+  console.log(usage);
+} else if (operator?.topic === "mode") {
+  console.log(modeHelp);
 } else if (operator?.topic === "rules" || operator?.topic === "rules test") {
   console.log(operator.topic === "rules" ? rulesInventoryHelp : rulesTestHelp);
 } else {

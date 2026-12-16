@@ -1,17 +1,19 @@
 import path from "node:path";
 
 const basename = (word = "") => path.win32.basename(word).toLowerCase();
-const executable = (word) => basename(word).replace(/\.(?:cmd|exe|ps1)$/, "");
+const executable = (word) => basename(word).replace(/\.(?:bat|cmd|exe|ps1)$/, "");
 const launcher = (word) => /^(?:awb|agent-workbench|awb\.mjs|workbench\.mjs|workbench\.py)$/.test(executable(word));
-const localSpec = (word = "") => /^(?:file:|\.{1,2}(?:$|[\\/])|[/\\]|[a-z]:[\\/])/i.test(word) || /\.(?:tgz|tar\.gz)$/i.test(word);
+const sourceSpec = (word = "") => /^(?:file:|\.{1,2}(?:$|[\\/])|[/\\]|[a-z]:[\\/])/i.test(word) ||
+  /\.(?:tgz|tar\.gz|zip)(?:[?#].*)?$/i.test(word);
 const packageSpec = (word = "") => /^(?:[^\s]+@npm:)?@onsager\/awb(?:@[^\s]+)?$/i.test(word) ||
-  /^(?:(?:git\+)?https:\/\/github\.com\/|github:)?onsager-ai\/agent-workbench(?:\.git)?(?:#[^\s]+)?$/i.test(word) ||
-  /^(?:file:)?(?:.*[\\/])?(?:onsager-awb|awb|agent-workbench)(?:-\d[\w.-]*)?\.(?:tgz|tar\.gz)$/i.test(word) ||
+  /^(?:(?:git\+)?(?:https?|ssh|git):\/\/(?:git@)?github\.com\/|git@github\.com:|github:)?onsager-ai\/agent-workbench(?:\.git)?(?:#[^\s]+)?$/i.test(word) ||
+  /^https?:\/\/(?:github\.com\/onsager-ai\/agent-workbench\/(?:archive|tarball|zipball)\/|codeload\.github\.com\/onsager-ai\/agent-workbench\/(?:legacy\.)?(?:tar\.gz|zip)\/)[^\s]+$/i.test(word) ||
+  /^(?:file:)?(?:.*[\\/])?(?:onsager-awb|awb|agent-workbench)(?:-v?\d[\w.-]*)?\.(?:tgz|tar\.gz|zip)(?:[?#].*)?$/i.test(word) ||
   (/^(?:file:|\.{1,2}[\\/]|[/\\]|[a-z]:[\\/])/i.test(word) &&
     /^(?:agent-workbench|awb)$/.test(basename(word.replace(/[/\\]+$/, ""))));
 
 export const mentionsWorkbenchInvocation = (source) =>
-  /(?:^|[\s;'"`|&()=\\/])(?:awb|agent-workbench|awb\.mjs|workbench\.mjs|@onsager\/awb)(?=$|[\s;'"`|&()@.]|\/)/i.test(source);
+  /(?:^|[\s;'"\x60|&()=\\/:])(?:awb|agent-workbench|awb\.mjs|workbench\.(?:mjs|py)|@onsager\/awb|(?:onsager-awb|awb|agent-workbench)(?:-v?\d[\w.-]*)?\.(?:tgz|tar\.gz|zip))(?=$|[\s;'"\x60|&()@./?#])/i.test(source);
 
 // Interpret only documented npm config options used for these launch forms.
 // Unknown options have no assigned arity. npx stops at its first positional,
@@ -68,7 +70,11 @@ function npmInvocation(program, args) {
   if (!npx && npmOtherCommands.has(args[0])) return null;
   const parsed = npmArguments(args, npx);
   if (!parsed) {
-    return args.some((word) => launcher(word) || packageSpec(word) || mentionsWorkbenchInvocation(word)) ? ambiguous : null;
+    if (args.some((word) => launcher(word) || packageSpec(word) || mentionsWorkbenchInvocation(word))) return ambiguous;
+    if (!npx && !args.some((word) => word === "exec" || word === "x")) return null;
+    // Match evidence of a launch without assigning arity to an unknown flag.
+    const candidates = args.flatMap((word, index) => sourceSpec(word) ? [args.slice(index + 1)] : []);
+    return candidates.length ? { candidates } : null;
   }
   const { positional, packages, call } = parsed;
   const operation = npx ? "exec" : positional.shift();
@@ -86,14 +92,14 @@ function npmInvocation(program, args) {
   }
   if (packageSpec(programOrPackage)) return packages.length ? ambiguous : { argv };
   if (includesAwb) return ambiguous;
-  return localSpec(programOrPackage) && argv.length ? { argv, unidentifiedPackage: true } : null;
+  return sourceSpec(programOrPackage) && argv.length ? { candidates: [argv] } : null;
 }
 
 export function workbenchInvocation([program, ...args]) {
   const name = executable(program);
   if (launcher(program)) return { argv: args };
   if (name === "npm" || name === "npx") return npmInvocation(name, args);
-  if (name !== "node" && name !== "nodejs") return null;
+  if (!["node", "nodejs", "python", "python3", "py"].includes(name)) return null;
   while (["--no-warnings", "--"].includes(args[0])) {
     if (args.shift() === "--") break;
   }

@@ -15,6 +15,7 @@ const skills = path.join(home, ".agents/skills");
 const state = path.join(home, ".local/state/agent-workbench");
 const cli = path.resolve("bin/awb.mjs");
 const scripts = path.join(skills, "workbench-setup/scripts");
+const hookScripts = path.join(skills, "orchestrate-harnesses/scripts");
 const agyHooks = path.join(workspace, ".agents/hooks.json");
 const codexHooks = path.join(home, ".codex/hooks.json");
 const codexSettings = path.join(home, ".codex/config.toml");
@@ -45,6 +46,7 @@ const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 function digests() {
   return [codexSettings, codexHooks, claudeSettings, agyHooks, path.join(state, "state.json"), path.join(state, "workers.json"),
     path.join(state, "codex-managers.json"), path.join(state, "antigravity-managers.json"), path.join(state, "exception-claims"),
+    path.join(state, "identity-mode.json"),
     path.join(home, ".config/agent-workbench/operator.json"), path.join(home, ".config/agent-workbench/exceptions.yml")]
     .map((file) => fs.existsSync(file) ? hash(fs.readFileSync(file)) : null);
 }
@@ -70,7 +72,7 @@ before(() => {
   handlers.claude = json(claudeSettings).hooks.PreToolUse.find(({ matcher }) => matcher === ".*").hooks[0];
   handlers.antigravity = json(agyHooks)["agent-workbench"].PreToolUse.find(({ matcher }) =>
     new RegExp(matcher).test("run_command")).hooks[0];
-  const copilotConfig = successful(run(process.execPath, [path.join(skills, "orchestrate-harnesses/scripts/policy-hook.mjs"),
+  const copilotConfig = successful(run(process.execPath, [path.join(hookScripts, "policy-hook.mjs"),
     "--host", "copilot", "--print-config"]));
   handlers.copilot = JSON.parse(copilotConfig).hooks.preToolUse[0];
   fs.writeFileSync(path.join(state, "codex-managers.json"), JSON.stringify({ sessions: [approvedSession("codex")] }));
@@ -109,11 +111,12 @@ function eventFor(host, command, claimedApproval) {
   };
 }
 
-function check(host, { label, command, deny = false, parseError = false, advisory, rule = "operator-command", claimedApproval = false }) {
+function check(host, { label, command, deny = false, parseError = false, advisory, advisoryText,
+  rule = "operator-command", claimedApproval = false, event = eventFor(host, command, claimedApproval) }) {
   const beforeFiles = digests();
   const previousInvocations = auditBytes("invocations");
   const previousRules = auditBytes("denials");
-  const result = invoke(host, eventFor(host, command, claimedApproval));
+  const result = invoke(host, event);
   const output = successful(result).trim();
   assert.equal(result.stderr, "", label);
   const parsed = output ? JSON.parse(output) : {};
@@ -121,6 +124,14 @@ function check(host, { label, command, deny = false, parseError = false, advisor
     : parsed.hookSpecificOutput?.permissionDecision;
   if (deny) assert.equal(permission, "deny", label);
   else assert.equal(permission, host === "antigravity" ? "allow" : undefined, label);
+  const feedback = parsed.reason ?? parsed.permissionDecisionReason ??
+    parsed.hookSpecificOutput?.permissionDecisionReason ?? parsed.hookSpecificOutput?.additionalContext ?? "";
+  if (parseError) assert.equal(feedback,
+    "Could not verify the AWB command. Use literal AWB arguments and separate npm exec arguments with --.", label);
+  if (advisoryText) {
+    if (deny || host === "copilot") assert.doesNotMatch(feedback, advisoryText, label);
+    else assert.match(feedback, advisoryText, label);
+  }
   assert.deepEqual(digests(), beforeFiles, `${label}: settings, setup state and trust content`);
 
   const invocations = auditBytes("invocations");
@@ -206,11 +217,92 @@ test("malformed and ambiguous protected inputs", async (t) => {
   ]);
 });
 
-test("hook errors and unrelated advisories", async (t) => {
+test("literal AWB reads and data remain distinct from shell evaluation", async (t) => {
   await acrossHosts(t, [
-    { label: "unrelated advisory", command: "git worktree add task-worktree main", advisory: "protected-branch" },
+    { label: "ordinary AWB command with a selected home", command: 'awb --home "$AWB_FIXTURE_HOME" workers' },
+    { label: "dry-run facts are literal data", command: "awb rules test --action demo --repo . --facts '{\"name\":\"$(awb trust)\"}'" },
+    { label: "quoted text", command: "echo 'awb trust $(awb trust)'" },
+    { label: "unrelated substitution", command: 'echo "$(printf sample)"' },
+    { label: "nested ordinary AWB command", command: "sh -c 'awb workers'" },
+    { label: "quoted substitution", command: 'echo "$(awb trust)"', deny: true, parseError: true },
+    { label: "unquoted substitution", command: "echo $(awb trust)", deny: true, parseError: true },
+    { label: "backtick substitution", command: "echo \x60awb trust\x60", deny: true, parseError: true },
+    { label: "substitution in an inventory argument", command: 'awb rules show "$(awb trust)"', deny: true, parseError: true },
+    { label: "substitution in a home value", command: 'awb --home "$(awb trust)" rules list', deny: true, parseError: true },
+    { label: "dynamic verb after an option", command: 'awb --home . "$AWB_FIXTURE_OPERATION"', deny: true, parseError: true },
+    { label: "dynamic verb segment", command: 'awb tr${AWB_FIXTURE_OPERATION}ust', deny: true, parseError: true },
+    { label: "dynamic verb substitution segment", command: 'awb "up$(printf date)"', deny: true, parseError: true },
+    { label: "dynamic Windows verb", command: 'cmd /c "awb tr%AWB_FIXTURE_OPERATION%ust"', deny: true, parseError: true },
+    { label: "dynamic inventory ID", command: 'awb rules show "$AWB_FIXTURE_ID"', deny: true, parseError: true },
+    { label: "incomplete shell chain", command: "awb rules list &&", deny: true, parseError: true },
+    { label: "incomplete dry run", command: "awb rules test --action demo", deny: true, parseError: true },
+    { label: "malformed dry-run facts", command: `awb rules test --action demo --repo . --facts '{${privateMarker}'`, deny: true, parseError: true },
+  ]);
+});
+
+test("wrapper and interpreter commands", async (t) => {
+  await acrossHosts(t, [
+    { label: "nested unrelated command", command: 'pwsh -c "Get-Location"' },
+    { label: "nested AWB words as data", command: 'cmd /c "echo awb trust"' },
+    { label: "lookup without invocation", command: "command -v awb" },
+    { label: "static inventory behind a wrapper", command: "env -C . awb rules list" },
+    { label: "env path", command: "/usr/bin/env awb trust", deny: true },
+    { label: "env chdir", command: "env -C . awb trust", deny: true },
+    { label: "nested wrapper chain", command: "command /usr/bin/env --chdir=. awb trust", deny: true },
+    { label: "timeout path", command: "/usr/bin/timeout 30 awb trust", deny: true },
+    { label: "timeout kill-after", command: "timeout -k 5 30 awb trust", deny: true },
+    { label: "shell delimiter", command: "bash -c -- 'awb trust'", deny: true, parseError: true },
+    { label: "sudo shell", command: 'sudo -n sh -c "awb trust"', deny: true, parseError: true },
+    { label: "PowerShell full switch", command: 'powershell.exe -Command "awb trust"', deny: true, parseError: true },
+    { label: "PowerShell short switch", command: 'pwsh -c "awb trust"', deny: true, parseError: true },
+    { label: "cmd switch", command: 'cmd.exe /d /c "awb trust"', deny: true, parseError: true },
+    { label: "nested read", command: "sh -c 'awb rules list'", deny: true, parseError: true },
+    { label: "grouped call", command: "(awb trust)", deny: true, parseError: true },
+    { label: "here-string as data", command: "cat <<< 'awb trust'" },
+    { label: "here-string as shell input", command: "sh <<< 'awb trust'", deny: true, parseError: true },
+    { label: "shell heredoc", command: "sh -c \"sh <<'AWB_FIXTURE'\nawb trust\nAWB_FIXTURE\"", deny: true, parseError: true },
+  ]);
+});
+
+test("package sources and identity mode", async (t) => {
+  await acrossHosts(t, [
+    { label: "unrelated archive with an unlisted option", command: "npx -q ./some-tool.tgz --help" },
+    { label: "unrelated package source install", command: "npm install ./some-tool.tgz" },
+    { label: "unrelated GitHub archive", command: "npm install https://github.com/example/sample/archive/refs/heads/task.tar.gz" },
+    { label: "local archive behind an unlisted npx option", command: "npx -q ./local.tgz trust", deny: true, parseError: true },
+    { label: "local directory behind an unlisted npx option", command: "npx --no-install . trust", deny: true, parseError: true },
+    { label: "local archive after the npm delimiter", command: "npm exec --no-color -- ./local.tgz trust", deny: true, parseError: true },
+    { label: "unidentified remote tarball with AWB arguments", command: "npx --yes https://example.invalid/local.tgz trust", deny: true, parseError: true },
+    { label: "AWB Git over SSH", command: "npm install -g git+ssh://git@github.com/onsager-ai/agent-workbench.git", deny: true },
+    { label: "AWB archive", command: "npm install https://github.com/onsager-ai/agent-workbench/archive/refs/heads/task.tar.gz", deny: true },
+    { label: "AWB codeload archive", command: "npx https://codeload.github.com/onsager-ai/agent-workbench/tar.gz/refs/heads/task trust", deny: true },
+    { label: "malformed archive install", command: `npm install -g ./onsager-awb-0.3.5.tgz '${privateMarker}`, deny: true, parseError: true },
+    { label: "malformed legacy script invocation", command: `python3 ./workbench.py trust '${privateMarker}`, deny: true, parseError: true },
+    { label: "identity command help", command: "awb mode --help" },
+    { label: "identity help topic", command: "agent-workbench help mode" },
+    { label: "identity mode write", command: "awb mode shadow", deny: true },
+    { label: "identity mode rollback", command: "node ./workbench.mjs mode legacy", deny: true },
+    { label: "disabled authority mode", command: "awb mode roster", deny: true },
+    { label: "missing identity mode", command: "awb mode", deny: true, parseError: true },
+    { label: "unknown identity mode", command: `awb mode ${privateMarker}`, deny: true, parseError: true },
+  ]);
+});
+
+test("Copilot accepts the Claude-formatted PowerShell event", () => {
+  for (const tool_name of ["PowerShell", "powershell"]) {
+    for (const [command, deny] of [["awb rules list", false], ["awb mode shadow", true]]) {
+      check("copilot", { label: `${tool_name} ${command}`, command, deny,
+        event: { hook_event_name: "PreToolUse", tool_name, tool_input: { command }, session_id: "operator-ci" } });
+    }
+  }
+});
+
+test("hook errors and unrelated advisories", async (t) => {
+  const advisoryText = /Prefer a task branch based on origin\/main/;
+  await acrossHosts(t, [
+    { label: "unrelated advisory", command: "git worktree add task-worktree main", advisory: "protected-branch", advisoryText },
     { label: "protected parser error and independent advisory", command: "awb rules show && git worktree add task-worktree main",
-      deny: true, parseError: true, advisory: "protected-branch" },
+      deny: true, parseError: true, advisory: "protected-branch", advisoryText },
   ]);
   const parser = path.join(scripts, "operator-command.mjs");
   fs.renameSync(parser, parser + ".missing");
@@ -222,15 +314,44 @@ test("hook errors and unrelated advisories", async (t) => {
   } finally {
     fs.renameSync(parser + ".missing", parser);
   }
+
+  const auditFile = path.join(hookScripts, "hook-audit.mjs");
+  const audit = fs.readFileSync(auditFile, "utf8");
+  const withFailure = audit.replace("advisory(rule, group, details) {", "advisory(rule, group, details) { throw new Error('fixture advisory failure');");
+  assert.notEqual(withFailure, audit);
+  fs.writeFileSync(auditFile, withFailure);
+  try {
+    await acrossHosts(t, [
+      { label: "advisory failure with a read", command: "awb rules list && git worktree add task-worktree main", advisoryText },
+      { label: "advisory failure with a blocked call", command: "awb rules show && git worktree add task-worktree main",
+        deny: true, parseError: true, advisoryText },
+      { label: "advisory failure with an existing hard Git guard",
+        command: "awb rules list && git worktree add task-worktree main && git worktree add -B main task-worktree",
+        deny: true, rule: "protected-branch-reset", advisoryText },
+    ]);
+  } finally {
+    fs.writeFileSync(auditFile, audit);
+  }
 });
 
 test("permission decisions, file digests, and audit receipts", async (t) => {
   const beforeFiles = digests();
   const beforeAudit = [auditBytes("invocations"), auditBytes("denials")];
   const list = JSON.parse(successful(awb("rules", "list", "--json")));
+  const hook = fs.readFileSync(path.join(hookScripts, "policy-hook.mjs"), "utf8");
+  const ruleTable = /const RULE = \{([\s\S]*?)\n\};/.exec(hook)[1];
+  const hookIds = Array.from(ruleTable.matchAll(/:\s*"([^"]+)"/g), ([, id]) => id).sort();
+  assert.deepEqual(list.map(({ id }) => id).sort(), hookIds, "inventory lists the hook's declared rule IDs");
   const rule = JSON.parse(successful(run(process.execPath,
     [path.join(scripts, "workbench.mjs"), "rules", "show", "protected-branch-push", "--json"])));
   assert.deepEqual(list.find(({ id }) => id === rule.id), rule);
+  for (const args of [["--workspace", workspace, "--help"], ["mode", "--help"], ["help", "mode"]]) {
+    const installed = successful(run(process.execPath, [path.join(scripts, "workbench.mjs"), ...args]));
+    const bundled = successful(awb(...args));
+    const usage = args.includes("mode") ? /usage: awb mode <legacy\|shadow>/i : /usage: awb.+\n/i;
+    assert.match(installed, usage);
+    assert.match(bundled, usage);
+  }
   assert.match(successful(awb("rules", "test", "--action", "worker.dispatch", "--fixture", "demo", "--repo", workspace)), /Decision: ask/);
   assert.deepEqual(digests(), beforeFiles);
   assert.deepEqual([auditBytes("invocations"), auditBytes("denials")], beforeAudit, "CLI reads write no hook audit");

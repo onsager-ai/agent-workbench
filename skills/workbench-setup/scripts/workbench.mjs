@@ -19,7 +19,8 @@ import { isChiefRoutingEntry, validateChiefRouting } from "./chief-routing.mjs";
 import { escalateHelp, isEscalationAddress, runEscalate } from "./escalate.mjs";
 import { runShare, shareHelp } from "./share.mjs";
 import { composeSourceRules, runRulesTest } from "./rules-test.mjs";
-import { interpretWorkbenchCommand, invalidWorkbenchCommand, rulesTestHelp, WORKBENCH_VALUE_OPTIONS } from "./operator-command.mjs";
+import { IDENTITY_MODES, interpretWorkbenchCommand, invalidWorkbenchCommand, modeHelp, rulesTestHelp,
+  WORKBENCH_VALUE_OPTIONS } from "./operator-command.mjs";
 import { rulesInventoryHelp, runRulesInventory } from "./rules-inventory.mjs";
 import { CLAUDE_T3_SEND_MATCHER } from "./claude-hook-matchers.mjs";
 import { runDecide } from "./decide.mjs";
@@ -3999,7 +4000,7 @@ function printHelp(command) {
   } else if (command === "sync") {
     console.log("usage: awb sync [--home HOME]\n\nFetch a validated roster snapshot using ostrom roster snapshot.");
   } else if (command === "mode") {
-    console.log("usage: awb mode <legacy|shadow> [--home HOME]");
+    console.log(modeHelp);
   } else if (!command) {
     console.log(`${USAGE}\n\nCommands:`);
     for (const [name, description] of Object.entries(COMMANDS)) console.log(`  ${name.padEnd(10)} ${description}`);
@@ -4021,7 +4022,7 @@ export function cliErrorMessage(error, command) {
 export async function main(argv = process.argv.slice(2)) {
   const operator = interpretWorkbenchCommand(argv);
   if (operator?.kind === "invalid") {
-    console.error(invalidWorkbenchCommand);
+    console.error(invalidWorkbenchCommand(operator));
     return 2;
   }
   if (operator?.kind === "inventory") return runRulesInventory({ ...operator, home: operator.home ?? os.homedir() });
@@ -4040,7 +4041,7 @@ export async function main(argv = process.argv.slice(2)) {
     }
     if (args.command === "mode") {
       const mode = args.subcommandArgs?.[0];
-      if (args.subcommandArgs?.length !== 1 || !["legacy", "shadow", "roster"].includes(mode)) {
+      if (args.subcommandArgs?.length !== 1 || !IDENTITY_MODES.includes(mode)) {
         throw new Conflict("usage: awb mode <legacy|shadow>");
       }
       const setup = new Setup(args.home);
@@ -4059,7 +4060,7 @@ export async function main(argv = process.argv.slice(2)) {
     if (args.command === "rules") {
       const explicitHome = Boolean(args.explicitHome);
       return runRulesTest(args.subcommandArgs.slice(1), (cwd) => new Setup(args.home, { explicitHome }).workerRuleInputs(cwd),
-        { home: explicitHome ? path.resolve(args.home) : undefined });
+        { home: explicitHome ? path.resolve(args.home) : undefined, parsed: operator });
     }
     if (args.command === "decide") return await runDecide(args.explicitHome ? path.resolve(args.home) : undefined);
     if (args.command === "triage") return runTriageReport(args.subcommandArgs, args.home);

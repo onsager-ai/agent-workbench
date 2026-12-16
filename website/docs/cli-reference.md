@@ -25,6 +25,7 @@ Use `awb --help` for the command list and `awb help COMMAND` for command-specifi
 | `awb rules list [--json]` | Lists shipped policy checks and their local modes. |
 | `awb rules show ID [--json]` | Describes the checks for one rule. |
 | `awb rules test` | Evaluates repository policy rules as a dry run. |
+| `awb mode <legacy|shadow>` | Sets the lane identity mode. |
 | [`awb decide`](./decide-config.md) | Reads a JSON item or array on stdin and returns advisory choices as JSON. |
 | `awb escalate` | Team feature for reporting a decision or blocker. |
 | `awb share` | Team feature for transferring files through configured private storage. |
@@ -35,7 +36,7 @@ Place `--home <path>` before the command to select a home directory. The npm lau
 
 Both `awb` and `agent-workbench` can read the rule inventory offline before setup. `--json` returns an array for `list` or a single object for `show`. An unknown ID exits with status `2`. Inventory reads leave installation files and hook audit logs unchanged.
 
-AWB hooks reserve changes to policy, trust, and the installed runtime for the operator. When invoking the CLI through `npm exec`, place `--` before the AWB command and its arguments, as in `npm exec --package @onsager/awb -- awb rules list --json`.
+AWB hooks reserve changes to policy, trust, lane identity mode, and the installed runtime for the operator. Run rule inventory commands and help with literal arguments. When invoking the CLI through `npm exec`, place `--` before the AWB command and its arguments, as in `npm exec --package @onsager/awb -- awb rules list --json`.
 
 ## Cleanup scope {#cleanup-scope}
 

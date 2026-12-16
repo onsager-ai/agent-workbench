@@ -46,7 +46,7 @@ const catalog = [
   ["node-runtime", "Hook startup", "advisory", "Records an unsupported Node.js version when hook startup fails."],
   ["one-shot-job", "Registered one-shot jobs", "deny", "Requires an eligible Worker, a valid assignment, and a standalone foreground call."],
   ["one-shot-state", "One-shot job state", "deny", "Blocks protected changes to one-shot policy, the registry, or claims."],
-  ["operator-command", "AWB shell commands", "deny", "Reserves changes to AWB policy, trust, and the installed runtime for operators."],
+  ["operator-command", "AWB shell commands", "deny", "Reserves changes to AWB policy, trust, identity mode, and the installed runtime for operators. Blocks protected calls the hook cannot verify."],
   ["operator-command-error", "AWB shell commands", "deny", "Records an evaluation error when a protected command cannot be verified and the hook blocks it."],
   ["ostrom-checkpoint", "Ostrom shell commands", "advisory", "Flags checkpoint commands that do not match the approved form."],
   ["ostrom-connect", "Ostrom shell commands", "deny", "Blocks direct Ostrom connection commands identified by the shell check."],
