@@ -3066,7 +3066,8 @@ fs.mkdirSync = (file, ...args) => {
     write({ "delegation-model": "observe" });
     const offset = denialEntries().length;
     const observed = delegate();
-    assert.equal(observed.additionalContext, undefined);
+    assert.doesNotMatch(observed.additionalContext, /Set target\.model/);
+    assert.match(observed.additionalContext, /Worker policy configuration is missing or unreadable/);
     assert.deepEqual(observed.updatedInput, withAdvice.updatedInput);
     assert.equal(denialEntries().slice(offset).find(({ rule }) => rule === "delegation-model").outcome, "warn");
     write({ "manager-edit": "off", "wb-msg-footer": "advisory" });

@@ -30,6 +30,7 @@
     "skills/workbench-setup/scripts/policy-resolver.mjs",
     "skills/workbench-setup/scripts/repository-config.mjs",
     "skills/workbench-setup/scripts/rule-dependencies.mjs",
+    "skills/workbench-setup/scripts/rules-controls-cli.mjs",
     "skills/workbench-setup/scripts/rules-test.mjs",
     "skills/workbench-setup/scripts/run-once.mjs",
     "skills/workbench-setup/scripts/shared-config.mjs",
