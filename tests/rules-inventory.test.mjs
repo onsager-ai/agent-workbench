@@ -149,3 +149,25 @@ test("compiled inbox mode identifies inactive and invalid inputs", (t) => {
   assert.match(invalid.cause, /invalid JSON/);
   assert.match(check('{"base":{"policy":{"chief_pm":true}}}').cause, /invalid inbox destination/);
 });
+
+test("list and show require a Chief address distinct from the Coordinator for compiled intake", (t) => {
+  const f = fixture(t);
+  const coordinator = { environment: "fixture-env", thread: "fixture-coordinator" };
+  for (const [chief, cause] of [
+    [undefined, /without a Chief address/],
+    [{ ...coordinator }, /same address for the Chief and Coordinator/],
+    [{ ...coordinator, thread: "fixture-chief" }],
+    [{ ...coordinator, environment: "fixture-other-env" }],
+  ]) {
+    f.write(workers, JSON.stringify({ base: { policy: { chief_pm: chief, inbox_intake: { coordinator } } } }));
+    for (const entry of f.entries) {
+      const list = JSON.parse(output(f.run(entry, "rules", "list", "--json")));
+      const show = JSON.parse(output(f.run(entry, "rules", "show", "chief-inbox", "--json")));
+      assert.deepEqual(show, list.find(({ id }) => id === "chief-inbox"));
+      const [check] = show.checks;
+      assert.equal(check.effectiveMode, cause ? "unknown" : "advisory");
+      if (cause) assert.match(check.cause, cause);
+      else assert.equal(check.cause, undefined);
+    }
+  }
+});

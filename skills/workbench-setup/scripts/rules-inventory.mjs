@@ -116,9 +116,16 @@ function inboxMode(home) {
   }
   if (!record(policy)) return unknown("Compiled workers.json has no valid base policy.");
   const { chief_pm: chief, inbox_intake: intake } = policy;
+  const coordinator = intake?.coordinator;
   if ((chief !== undefined && !address(chief)) ||
-      (intake !== undefined && intake !== false && !address(intake?.coordinator))) {
+      (intake !== undefined && intake !== false && !address(coordinator))) {
     return unknown("Compiled workers.json has an invalid inbox destination.");
+  }
+  if (intake) {
+    if (!chief) return unknown("Compiled workers.json enables inbox intake without a Chief address.");
+    if (chief.environment === coordinator.environment && chief.thread === coordinator.thread) {
+      return unknown("Compiled workers.json uses the same address for the Chief and Coordinator.");
+    }
   }
   return { effectiveMode: chief || intake ? "advisory" : "inactive" };
 }

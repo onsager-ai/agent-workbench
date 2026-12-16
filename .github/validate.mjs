@@ -3,7 +3,6 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { NATIVE_SKILLS, npmInvocation } from "../skills/workbench-setup/scripts/cli.mjs";
 import { sameFile } from "../skills/workbench-setup/scripts/launchers.mjs";
 import { launcherName, runLauncher } from "../tests/fixtures/executables.mjs";
@@ -295,8 +294,8 @@ async function hookUpgrade(tmp, env, release64, release65) {
   for (const key of ["AGENT_WORKBENCH_STATE_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "T3CODE_HOME", "T3CODE_THREAD_ID"]) {
     delete env[key];
   }
-  const installer = "skills/workbench-setup/scripts/workbench.mjs";
-  const { Setup, RELEASE, codexHookHash, codexHookKey, shellQuote } = await import(pathToFileURL(path.resolve(installer)).href);
+  const { RELEASE } = await import("../skills/workbench-setup/scripts/workbench.mjs");
+  const { Setup, codexHookHash, codexHookKey, shellQuote } = await import("../skills/workbench-setup/scripts/workbench-runtime.mjs");
   assert.notEqual(RELEASE, "0.2.65", "The upgrade fixture needs a new saved release");
   const foreign = { matcher: "^fixture-first$", hooks: [{ type: "command", command: "foreign-first" }] };
   const guide = "Run awb trust to trust awb's Codex hooks.";

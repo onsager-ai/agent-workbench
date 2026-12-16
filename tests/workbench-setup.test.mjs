@@ -121,6 +121,22 @@ class Fixture {
     this.write(path.join(this.home, ".agents/skills/host-ops/SKILL.md"), read(path.join(ROOT, "skills/host-ops/SKILL.md")));
   }
 
+  setRetiredSkillDigest(content, ...names) {
+    const baselines = {
+      "review-storybook": "24414d23c4dd200e8075a4dd3e7de42bdc68ccac82a3c4b46de8cb793eda1cec",
+      "app-build-publish": "99d6b31441c6e25a1a3492674a78ced3ef1a49a1b184a79793a5d90c260e6588",
+    };
+    const digest = hex(`SKILL.md\0${Buffer.byteLength(content)}\0${content}`);
+    const file = path.join(this.skill, "scripts/workbench-runtime.mjs");
+    let runtime = read(file);
+    for (const name of names) {
+      const baseline = baselines[name];
+      assert.equal(count(runtime, baseline), 1, `expected one retired skill digest for ${name}`);
+      runtime = sub(runtime, baseline, digest, true);
+    }
+    fs.writeFileSync(file, runtime);
+  }
+
   personalCommit(commit = "0123456789abcdef0123456789abcdef01234567", sourceType = "github") {
     const lockPath = path.join(this.home, ".agents/.skill-lock.json");
     const lock = exists(lockPath) ? this.json(lockPath) : { version: 3, skills: {} };
@@ -1425,14 +1441,17 @@ fs.symlinkSync(${JSON.stringify(outside)}, staged(${JSON.stringify(nested)}), ${
     const marker = path.join(f.temporary, "fresh-process");
     const template = path.join(f.skill, "assets/AGENTS.md");
     const stateFile = path.join(f.state, "state.json");
-    const freshCode = `{
-      if (process.argv.includes("install")) {
+    const freshCode = `
+      const install = args.command === "install";
+      const failInstall = install && process.env.AWB_TEST_FAIL_INSTALL;
+      if (install) {
+        const { spawnSync } = await import("node:child_process");
         const concurrent = spawnSync(process.execPath, [process.argv[1], "--home", ${JSON.stringify(f.home)}, "trust"], { encoding: "utf8" });
         if (concurrent.status !== 1 || !concurrent.stderr.includes("another awb operation holds the lock")) {
           throw new Error("fixture: concurrent trust acquired the setup lock");
         }
         fs.writeFileSync(${JSON.stringify(marker)}, "fresh");
-        if (process.env.AWB_TEST_FAIL_INSTALL) {
+        if (failInstall) {
           const rename = fs.renameSync;
           fs.renameSync = (source, target) => {
             if (target === ${JSON.stringify(stateFile)}) throw new Error("fixture: cannot publish state");
@@ -1440,22 +1459,29 @@ fs.symlinkSync(${JSON.stringify(outside)}, staged(${JSON.stringify(nested)}), ${
           };
         }
       }
-      process.exitCode = await main();
-      if (process.argv.includes("install") && process.env.AWB_TEST_FAIL_INSTALL && process.exitCode === 1) process.exitCode = 7;
-    }`;
-    const command = f.fakeCommand(
-      'import fs from "node:fs";\n' +
-      `fs.writeFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)));\n` +
-      `fs.writeFileSync(staged(${JSON.stringify(template)}), "new public template\\n");\n` +
-      `let s = fs.readFileSync(staged(${JSON.stringify(f.script)}), "utf8");\n` +
-      `s = s.replace("process.exitCode = await main();", ${JSON.stringify(freshCode)});\n` +
-      `fs.writeFileSync(staged(${JSON.stringify(f.script)}), s);\n`);
+      const status = await runWorkbench(args);
+      return failInstall && status === 1 ? 7 : status;
+    `;
+    const command = f.fakeCommand(`
+import assert from "node:assert/strict";
+import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)));
+fs.writeFileSync(staged(${JSON.stringify(template)}), "new public template\\n");
+const entry = staged(${JSON.stringify(f.script)});
+const original = fs.readFileSync(entry, "utf8");
+const patched = original.replace("return runWorkbench(args);", () => ${JSON.stringify(freshCode)});
+assert.notEqual(patched, original, "expected to replace the installer entry point");
+fs.writeFileSync(entry, patched);
+`);
     const before = f.snapshot({ identity: false });
     const args = ["--skills-cmd", command];
     const failed = f.run("update", args, false, { AWB_TEST_FAIL_INSTALL: "1" });
     assert.equal(failed.status, 7, failed.stderr);
     assert.match(failed.stderr, /fixture: cannot publish state/);
+    assert.match(failed.stderr, /previous skills and lock restored/);
     assert.deepEqual(f.snapshot({ identity: false }), before);
+    assert.equal(read(marker).toString(), "fresh");
+    fs.unlinkSync(marker);
     f.run("update", args);
     assert.deepEqual(f.json(log), ["update", "host-ops", "workbench-setup", "-g", "-y"]);
     assert.equal(read(marker).toString(), "fresh");
@@ -1601,11 +1627,7 @@ fs.writeFileSync(file, JSON.stringify(lock));
     const f = new Fixture();
     f.nativeLock();
     const content = "---\nname: retired\ndescription: fixture\n---\npristine\n";
-    const hash = crypto.createHash("sha256").update("SKILL.md\0" + Buffer.byteLength(content) + "\0" + content).digest("hex");
-    let script = fs.readFileSync(f.script, "utf8");
-    script = script.replace("24414d23c4dd200e8075a4dd3e7de42bdc68ccac82a3c4b46de8cb793eda1cec", hash);
-    script = script.replace("99d6b31441c6e25a1a3492674a78ced3ef1a49a1b184a79793a5d90c260e6588", hash);
-    fs.writeFileSync(f.script, script);
+    f.setRetiredSkillDigest(content, "review-storybook", "app-build-publish");
 
     const lockPath = path.join(f.home, ".agents/.skill-lock.json");
     const lock = f.json(lockPath);
@@ -1668,11 +1690,7 @@ fs.writeFileSync(file, JSON.stringify(lock));
     const f = new Fixture();
     f.nativeLock();
     const content = "---\nname: retired\ndescription: fixture\n---\npristine\n";
-    const hash = crypto.createHash("sha256").update("SKILL.md\0" + Buffer.byteLength(content) + "\0" + content).digest("hex");
-    let script = fs.readFileSync(f.script, "utf8");
-    script = script.replace("24414d23c4dd200e8075a4dd3e7de42bdc68ccac82a3c4b46de8cb793eda1cec", hash);
-    script = script.replace("99d6b31441c6e25a1a3492674a78ced3ef1a49a1b184a79793a5d90c260e6588", hash);
-    fs.writeFileSync(f.script, script);
+    f.setRetiredSkillDigest(content, "review-storybook", "app-build-publish");
     const lockPath = path.join(f.home, ".agents/.skill-lock.json");
     const lock = f.json(lockPath);
     for (const name of ["review-storybook", "app-build-publish"]) {
@@ -1698,10 +1716,7 @@ fs.writeFileSync(file, JSON.stringify(lock));
     f.nativeLock();
     f.run("install");
     const content = "---\nname: retired\ndescription: fixture\n---\npristine\n";
-    const hash = crypto.createHash("sha256").update("SKILL.md\0" + Buffer.byteLength(content) + "\0" + content).digest("hex");
-    let script = fs.readFileSync(f.script, "utf8");
-    script = script.replace("24414d23c4dd200e8075a4dd3e7de42bdc68ccac82a3c4b46de8cb793eda1cec", hash);
-    fs.writeFileSync(f.script, script);
+    f.setRetiredSkillDigest(content, "review-storybook");
     const lockPath = path.join(f.home, ".agents/.skill-lock.json");
     const lock = f.json(lockPath);
     lock.skills["review-storybook"] = { source: "onsager-ai/agent-workbench", sourceType: "github", skillPath: "skills/review-storybook/SKILL.md" };
