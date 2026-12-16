@@ -134,7 +134,7 @@ Each allowed hook execution emits at most one row per `(invocation_id, rule, dec
 - **Claude Code** registers a broad PreToolUse hook, turn setup, a footer reminder at Stop, and selected post-tool checks.
 - **Codex CLI** needs [trusted hooks](./troubleshooting.md#codex-trust). Its PreToolUse matchers cover shell commands, patches, spawning agents, and the registered T3 tools, including wrapped calls. The adapter denies a protected action if it cannot establish the required approval.
 - **Antigravity CLI** needs the opt-in workspace hook. The adapter applies covered shell, native tool and T3 checks, and returns safe argument changes through `overwrite`.
-- **Copilot CLI** offers opt-in protection for recognized shell Git operations and local rule control changes. Malformed hook envelopes remain protocol errors.
+- **Copilot CLI** offers opt-in protection for recognized shell Git operations and local rule control changes. It checks shell commands and native file tools that create, edit, or patch the operator configuration in either hook input format. Malformed hook envelopes remain protocol errors.
 - **Windows** uses PowerShell for supported shell events. A read-only Worker can use a limited group of recognized reads. The share CLI requires POSIX file permissions.
 
 For repository policy experiments and decision provenance, use [the rule dry run](./repository-config.md#dry-run).

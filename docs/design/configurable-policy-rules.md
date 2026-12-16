@@ -107,9 +107,9 @@ before its decision is emitted.
 Two lifecycle blocks currently have no ID. `UserPromptSubmit` uses the
 `manager-turn-reset` family after a failed reset. For `Stop`, propose
 `stop-question` with `turn.stop` facts from the stop-hook state and the
-question classifier result. Copilot emits a shell denial without an ID and
-shares the protected Git classifier. Its malformed-event exit is an adapter
-error.
+question classifier result. Copilot shares the protected Git classifier and
+records `operator-rule-controls` when its shell or file checks block local rule
+changes. Its malformed-event exit is an adapter error.
 [Rule IDs](https://github.com/onsager-ai/agent-workbench/blob/7f093cff1f4e59536a8a610bb8cfd3348c665b7b/skills/orchestrate-harnesses/scripts/policy-hook.mjs#L32-L63)
 [Browser guards](https://github.com/onsager-ai/agent-workbench/blob/7f093cff1f4e59536a8a610bb8cfd3348c665b7b/skills/orchestrate-harnesses/scripts/policy-hook.mjs#L1540-L1575)
 [Lifecycle blocks](https://github.com/onsager-ai/agent-workbench/blob/7f093cff1f4e59536a8a610bb8cfd3348c665b7b/skills/orchestrate-harnesses/scripts/policy-hook.mjs#L2667-L2724)

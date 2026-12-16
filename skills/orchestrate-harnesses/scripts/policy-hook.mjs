@@ -3249,33 +3249,61 @@ function someShellCommand(shell, nativeWindows, match, onParseError) {
 }
 
 const AWB_COMMANDS = new Set(["awb", "agent-workbench"]);
-const NPM_EXEC_VALUE_FLAGS = new Set(["--package", "--workspace", "-w", "--prefix", "--cache", "--userconfig",
-  "--script-shell", "--shell", "--registry"]);
+const NPM_EXEC_SWITCHES = /^(?:--(?:no-[\w-]+|yes|global|workspaces|include-workspace-root|ignore-scripts|dry-run|quiet|silent|verbose|json)|-[ygqsd]+)$/;
 
 function npmExecArguments(words, npx) {
   const args = [];
   let call;
-  let options = true;
+  let help = false;
+  let version = false;
   for (let index = 1; index < words.length; index++) {
     const word = words[index];
-    if (options && word === "--") {
-      options = false;
-    } else if (options && word.startsWith("-")) {
-      const equals = word.indexOf("=");
-      const flag = equals < 0 ? word : word.slice(0, equals);
-      if (flag === "--call" || flag === "-c") {
-        call = equals < 0 ? words[++index] : word.slice(equals + 1);
-      } else if (equals < 0 && (NPM_EXEC_VALUE_FLAGS.has(flag) || (npx && flag === "-p"))) {
-        index++;
-      }
-    } else {
+    if (word === "--") {
+      args.push(...words.slice(index + 1));
+      break;
+    }
+    if (!word.startsWith("-")) {
       args.push(word);
-      // npx passes everything after the first positional argument to that command.
-      if (npx) options = false;
+      if (npx) {
+        // npx forwards every argument after the executable verbatim.
+        args.push(...words.slice(index + 1));
+        break;
+      }
+      continue;
+    }
+    const equals = word.indexOf("=");
+    const flag = equals < 0 ? word : word.slice(0, equals);
+    if (flag === "--call" || flag === "-c") {
+      call = equals < 0 ? words[++index] : word.slice(equals + 1);
+      continue;
+    }
+    const info = /^(?:--(?:no-)?(help|usage|version)|-(h|v))$/.exec(flag);
+    const isSwitch = info || NPM_EXEC_SWITCHES.test(flag) || (flag === "-p" && !npx);
+    const next = words[index + 1];
+    // npm config accepts separate values. Switches leave the next word
+    // in place unless it explicitly sets the boolean value.
+    const separate = equals < 0 && next && !next.startsWith("-") && (!isSwitch || /^(?:true|false)$/.test(next));
+    const value = equals >= 0 ? word.slice(equals + 1) : separate ? words[++index] : undefined;
+    if (info) {
+      const enabled = (value !== "false") !== flag.startsWith("--no-");
+      if (info[1] === "version" || info[2] === "v") version = enabled;
+      else help = enabled;
     }
   }
-  if (!npx && !["exec", "exe", "x"].includes(args.shift())) return;
+  if (help || version || (!npx && !["exec", "exe", "x"].includes(args.shift()))) return;
   return { args, call };
+}
+
+function ruleControlWrite(args) {
+  let index = 0;
+  for (; index < args.length; index++) {
+    const word = args[index];
+    if (/^--(?:home|skills-cmd|cwd|workspace)$/.test(word)) index++;
+    else if (/^--(?:home|skills-cmd|cwd|workspace)=/.test(word) || ["--json", "--verbose", "--antigravity"].includes(word)) continue;
+    else break;
+  }
+  return args[index] === "rules" && ruleControlCommands.includes(args[index + 1]) &&
+    !args.slice(index + 2).some((word) => word === "--help" || word === "-h");
 }
 
 function changesRuleControls(shell, nativeWindows) {
@@ -3294,8 +3322,7 @@ function changesRuleControls(shell, nativeWindows) {
       const binary = executableName(words[0]).replace(/\.(?:cmd|ps1)$/, "");
       if (AWB_COMMANDS.has(binary) || /^@onsager\/awb(?:@.+)?$/.test(words[0])) launcher = 0;
     }
-    return launcher >= 0 && words.some((word, index) =>
-      index > launcher && word === "rules" && ruleControlCommands.includes(words[index + 1]));
+    return launcher >= 0 && ruleControlWrite(words.slice(launcher + 1));
   }, () => {});
 }
 
@@ -3346,6 +3373,9 @@ function emit(value) {
   process.stdout.write(JSON.stringify(value) + "\n");
 }
 
+const COPILOT_SHELL_TOOLS = ["bash", "powershell"];
+const COPILOT_FILE_TOOLS = ["create", "edit", "str_replace_editor", "apply_patch"];
+
 function copilotPreToolUse(audit) {
   try {
     const event = JSON.parse(fs.readFileSync(0, "utf8"));
@@ -3355,19 +3385,34 @@ function copilotPreToolUse(audit) {
     audit.context.ambientThread = process.env.T3CODE_THREAD_ID?.trim();
     const tool = claudeFormat ? event.tool_name : event.toolName;
     if (typeof tool !== "string" || !tool) throw new TypeError();
-    if (!(claudeFormat ? ["Bash"] : ["bash", "powershell"]).includes(tool)) return;
+    const shellTool = claudeFormat ? tool === "Bash" : COPILOT_SHELL_TOOLS.includes(tool);
+    const fileTool = (claudeFormat ? ["Write", "Edit"] : COPILOT_FILE_TOOLS).includes(tool);
+    if (!shellTool && !fileTool) return;
 
     const rawArgs = claudeFormat ? event.tool_input : event.toolArgs;
-    const args = typeof rawArgs === "string" ? JSON.parse(rawArgs) : rawArgs;
-    if (!isDict(args) || typeof args.command !== "string" || !args.command.trim() ||
-        typeof event.cwd !== "string" || !event.cwd) throw new TypeError();
-    const cwd = (args.workdir ?? event.cwd) || process.cwd();
-    const nativeWindows = tool === "powershell" || (claudeFormat && windows);
-    const shell = shellSource(args.command, nativeWindows);
-    const violation = (changesRuleControls(shell, nativeWindows) ||
-      shellWritesProtectedPath(shell, cwd, protectedOperatorPath(os.homedir()), nativeWindows, true))
-      ? [OPERATOR_RULE_REASON, RULE.operatorRuleControls]
-      : protectedBranchGit(shell, cwd, nativeWindows, (rule, group) => audit.advisory(rule, group));
+    const patchTool = tool === "apply_patch" || tool === "Edit";
+    const rawPatch = patchTool && typeof rawArgs === "string" && rawArgs.trimStart().startsWith("*** Begin Patch");
+    const args = typeof rawArgs === "string" && !rawPatch ? JSON.parse(rawArgs) : rawArgs;
+    if (typeof event.cwd !== "string" || !event.cwd) throw new TypeError();
+    const matches = protectedOperatorPath(os.homedir());
+    let violation;
+    if (shellTool) {
+      if (!isDict(args) || typeof args.command !== "string" || !args.command.trim()) throw new TypeError();
+      const cwd = (args.workdir ?? event.cwd) || process.cwd();
+      const nativeWindows = tool === "powershell" || (claudeFormat && windows);
+      const shell = shellSource(args.command, nativeWindows);
+      violation = (changesRuleControls(shell, nativeWindows) ||
+        shellWritesProtectedPath(shell, cwd, matches, nativeWindows, true))
+        ? [OPERATOR_RULE_REASON, RULE.operatorRuleControls]
+        : protectedBranchGit(shell, cwd, nativeWindows, (rule, group) => audit.advisory(rule, group));
+    } else {
+      // PascalCase Edit represents both file edits and patches.
+      const patches = typeof args === "string" ? [args] : [args?.patch, args?.input, args?.command];
+      const paths = patchTool ? patches.flatMap((patch) => patchPaths(patch) ?? []) : [];
+      const editorView = (tool === "Edit" || tool === "str_replace_editor") && args?.command === "view";
+      if (tool !== "apply_patch" && !editorView) paths.push(args?.path, args?.file_path);
+      if (paths.some((file) => matches(file, event.cwd))) violation = [OPERATOR_RULE_REASON, RULE.operatorRuleControls];
+    }
     // No output leaves the tool in Copilot's normal permission flow.
     if (violation) {
       const [reason, rule] = violation;
@@ -3377,7 +3422,7 @@ function copilotPreToolUse(audit) {
     }
   } catch {
     audit.context.outcome = "error";
-    console.error("agent-workbench: Could not evaluate the Copilot preToolUse shell event.");
+    console.error("agent-workbench: Could not evaluate the Copilot preToolUse event.");
     process.exitCode = 2;
   } finally {
     audit.finish();
@@ -3391,7 +3436,7 @@ async function main() {
     if (argv.includes("--print-config")) {
       emit({ version: 1, hooks: { preToolUse: [{
         type: "command",
-        matcher: "bash|powershell",
+        matcher: [...COPILOT_SHELL_TOOLS, ...COPILOT_FILE_TOOLS].join("|"),
         exec: process.execPath,
         args: [fileURLToPath(import.meta.url), "--host", "copilot"],
       }] } });
