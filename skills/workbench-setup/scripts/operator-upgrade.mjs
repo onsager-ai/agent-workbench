@@ -4,6 +4,8 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { checkNativeHomes, Conflict, inspect, isRelativeTo, LIMIT, NATIVE_SKILLS, npmInvocation, present,
   shellSplit, skillsHomeEnvironment, validNativeRefreshEntry } from "./cli.mjs";
+import { planConfigMigration } from "./config-migration.mjs";
+import { readUserConfig } from "./config-source.mjs";
 import { compareReleases, readRuntimeRelease, workbenchScript } from "./launchers.mjs";
 import { RELEASE, Setup } from "./workbench.mjs";
 import { activateUpgrade, entryIdentity, lockUpgrade, pendingUpgrade, prepareUpgrade, recoverUpgrade, sha256,
@@ -223,9 +225,19 @@ function setupPlan(home, work, live, options, command, explicitHome) {
     throw new Conflict("upgrade requires a distinct, user-owned npm prefix and configuration paths within the selected home");
   }
   inspect(prefix, home, { directory: true });
+  for (const file of [live.statePath, live.shared, live.codex, live.claude, live.codexHooks, live.codexSettings,
+    live.claudeSettings, live.gemini, live.launcher, live.awbLauncher, live.workersPath, path.join(live.configDirectory, "config.yml")]) observe(file);
+  const user = readUserConfig(live.configDirectory, home);
+  const migration = planConfigMigration({ home, directory: live.configDirectory, override: live.override, user,
+    observe: (file) => observe(file, isRelativeTo(file, home) ? home : path.dirname(file)) });
+  const personal = migration.user?.data.personal_skill;
+  // Keep the live bootstrap check based on the existing YAML and the selected skill.
+  live.userConfig = user;
+  live.selectPersonal(personal);
+  const [state] = live.preflight({ config: false });
+  if (!state?.release) throw new Conflict("operator upgrade requires an existing applied installation");
   observe(lockFile);
   const native = nativeLock(lockFile, home);
-  const personal = live.personalName;
   if (Boolean(personal) !== Boolean(options["--personal"]) || (personal && publicSkills.includes(personal))) {
     throw new Conflict("supply a separate --personal commit exactly when a personal skill is configured");
   }
@@ -272,7 +284,7 @@ function setupPlan(home, work, live, options, command, explicitHome) {
   const npmHome = npmStage(work, "target-npm", archiveBytes, env);
   const selected = packageManifest(npmHome);
   if (selected.version !== RELEASE || readRuntimeRelease(workbenchScript(staged), staged) !== selected.version ||
-      compareReleases(selected.version, live.load().release) < 0) {
+      compareReleases(selected.version, state.release) < 0) {
     throw new Conflict("the pinned npm package, public Skills, and upgrade command must be from the same compatible release");
   }
   const npmRoot = path.join(prefix, modulePath);
@@ -311,12 +323,7 @@ function setupPlan(home, work, live, options, command, explicitHome) {
   // Compile against the staged inputs while retaining all live paths in registrations, launchers, and state.
   const planner = new Setup(home, { explicitHome, stagedSkills: staged, readWorkerConfig: false });
   planner.stagedLock = stageLock(staged);
-  for (const file of [live.statePath, live.shared, live.codex, live.claude, live.codexHooks, live.codexSettings,
-    live.claudeSettings, live.gemini, live.launcher, live.awbLauncher, live.workersPath, path.join(live.configDirectory, "config.yml")]) observe(file);
-  const setup = planner.install({ operatorPlan: true });
-  for (const file of setup.inputs) {
-    observe(file, isRelativeTo(file, home) ? home : path.dirname(file));
-  }
+  const setup = planner.install({ operatorMigration: migration });
   for (const [file, plan] of setup.plans) {
     observe(file);
     // Setup's atomic writer retains an existing mode when its bytes are unchanged.
@@ -353,12 +360,9 @@ export function runOperatorUpgrade(args, { home, explicitHome, skillsCmd }) {
     return live.withLock(() => {
       if (recoverUpgrade(home)) console.log("Restored the previous installation.");
       if (recoverOnly) return 0;
-      const configured = new Setup(home, { explicitHome });
-      const [state] = configured.preflight({ config: false });
-      if (!state?.release) throw new Conflict("operator upgrade requires an existing applied installation");
       const work = fs.mkdtempSync(path.join(upgradeDirectory(home), "work-"));
       try {
-        const { entries, review, verify } = setupPlan(home, work, configured, options, skillsCmd, explicitHome);
+        const { entries, review, verify } = setupPlan(home, work, live, options, skillsCmd, explicitHome);
         if (!entries.length) { console.log("no-op: pinned upgrade already applied"); return 0; }
         const summary = [
           `Upgrade AWB to v${review.version} in ${home}`,

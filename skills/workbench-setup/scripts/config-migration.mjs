@@ -32,8 +32,9 @@ function mapping(value) {
 
 // The setup lock serializes install and update for this home. A key left by a
 // failed publication can be used by the next attempt after it checks the bytes.
-export function planConfigMigration({ home, directory, override, user }) {
+export function planConfigMigration({ home, directory, override, user, observe }) {
   const marker = migrationMarker(home);
+  observe?.(marker);
   inspect(marker, home);
   if (user) validateLayer(user, "user");
   const current = user?.data ?? {};
@@ -41,7 +42,9 @@ export function planConfigMigration({ home, directory, override, user }) {
   const completed = present(marker);
   const operator = operatorConfigPath(home);
   const legacyDecide = path.join(home, ".config", "agent-workbench", "decide.json");
-  const sources = completed ? [] : [override, operator, legacyDecide].filter(present);
+  const candidates = completed ? [] : [override, operator, legacyDecide];
+  for (const file of candidates) observe?.(file);
+  const sources = candidates.filter(present);
   const configFile = path.join(directory, "config.yml");
   const document = user?.document ?? new Document({ version: 3 });
   let additions = 0;
@@ -62,6 +65,7 @@ export function planConfigMigration({ home, directory, override, user }) {
     const { personalSkill } = readOperatorConfig(home);
     if (personalSkill) additions += importSettings(document, current, { personal_skill: personalSkill }, configFile, operator);
   }
+  if (current.decide || sources.includes(legacyDecide)) observe?.(keyFile);
   if (sources.includes(legacyDecide)) {
     const { apiKey, ...decide } = readLegacyDecisionConfig(legacyDecide, home);
     if (!current.decide) decide.api_key_file = "decide.key";
@@ -83,14 +87,13 @@ export function planConfigMigration({ home, directory, override, user }) {
   if (merged?.data.decide && (!merged.data.decide.endpoint || !merged.data.decide.model)) {
     throw new Conflict(`${configFile}: decide requires endpoint and model; complete the settings and retry`);
   }
-  const inputs = [configFile, marker, override, operator, legacyDecide, ...(current.decide || key ? [keyFile] : [])];
-  if (!sources.length) return { user, inputs };
+  if (!sources.length) return { user };
   const files = new Map([
     ...(key ? [[keyFile, ["file", key, 0o600]]] : []),
     ...(yaml ? [[configFile, ["file", Buffer.from(yaml), 0o600]]] : []),
     [marker, ["file", Buffer.from("1\n"), 0o600]],
   ]);
-  return { user: merged, inputs, files, publish() {
+  return { user: merged, files, publish() {
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     inspectConfigFile(configFile, home);
     const create = (temporary, target) => {

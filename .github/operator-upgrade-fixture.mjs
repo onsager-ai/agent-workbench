@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readConfig } from "../skills/workbench-setup/scripts/config-source.mjs";
 import { shellQuote } from "../skills/workbench-setup/scripts/workbench.mjs";
 
 const tty = fileURLToPath(new URL("./operator-upgrade-tty.py", import.meta.url));
@@ -34,9 +35,12 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, archive, old
   const state = path.join(stateRoot, "state.json");
   const workers = path.join(stateRoot, "workers.json");
   const pending = path.join(stateRoot, "upgrade/pending.json");
+  const migrationMarker = path.join(stateRoot, "config-v3-migrated");
+  const config = path.join(home, ".awb/config.yml");
   const overridePath = path.join(home, ".config/agent-workbench/workers.yml");
+  const operatorConfig = path.join(path.dirname(overridePath), "operator.json");
   const launchers = ["awb", "agent-workbench"];
-  const watched = [state, workers, codex, codexHooks, claude, codexLink, lock, packagePath, runtime,
+  const watched = [state, workers, codex, codexHooks, claude, codexLink, lock, packagePath, runtime, config, migrationMarker,
     ...launchers.flatMap((name) => [path.join(npmBin, name), path.join(managedBin, name)])];
   const current = path.resolve(".");
   const npmArchive = path.resolve(archive);
@@ -59,12 +63,16 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, archive, old
     fs.mkdirSync(path.join(home, directory), { recursive: true });
   }
   const fixtures = {};
-  for (const [commit, instructions] of [[personalOld, "Prior"], [personalNew, "Updated"], [personalNext, "Next"]]) {
+  for (const [commit, instructions, timeout] of [
+    [personalOld, "Prior", 731], [personalNew, "Updated", 732], [personalNext, "Next", 733],
+  ]) {
     const root = path.join(tmp, `personal-${instructions}`);
     const dir = path.join(root, "skills", personal);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${personal}\ndescription: Personal fixture\n---\n`);
     fs.writeFileSync(path.join(dir, "AGENTS.md"), `${instructions} personal instructions.\n`);
+    fs.writeFileSync(path.join(dir, commit === personalOld ? "workers.yml" : "config.yml"),
+      `version: ${commit === personalOld ? 2 : 3}\ndefaults:\n  timeout_s: ${timeout}\n`);
     fixtures[commit] = root;
   }
   const [packed] = JSON.parse(run("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", tmp],
@@ -84,11 +92,14 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, archive, old
   fs.writeFileSync(foreignFile, "Unowned skill fixture.\n");
   const override = "version: 2\npolicy:\n  context:\n    codex_window: 245000\n";
   fs.writeFileSync(overridePath, override);
-  fs.writeFileSync(path.join(path.dirname(overridePath), "operator.json"), JSON.stringify({ personalSkill: personal }));
+  fs.writeFileSync(operatorConfig, JSON.stringify({ personalSkill: personal }));
   fs.writeFileSync(codex, 'model = "fixture-model"\n', { mode: 0o640 });
   fs.writeFileSync(claude, '{"env":{"FIXTURE_SETTING":"keep"}}\n');
   run(process.execPath, [runtime, "install"], options);
   run("python3", [tty, process.execPath, runtime, "trust"], options);
+  assert.equal(fs.existsSync(config), false);
+  assert.equal(fs.existsSync(migrationMarker), false);
+  assert.equal(readJson(workers).base.defaults.timeout_s, 731);
   const initialState = readJson(state);
   const initialCodexHooks = readJson(codexHooks).hooks;
   const oldTrust = initialState.codex_trust;
@@ -100,7 +111,8 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, archive, old
   fs.chmodSync(codex, 0o640);
   const pendingCodex = fs.readFileSync(codex, "utf8");
   const original = snapshot(watched);
-  const unchanged = snapshot([overridePath, foreignFile, codexLink]);
+  const retained = [overridePath, operatorConfig, foreignFile, codexLink];
+  const unchanged = snapshot(retained);
 
   // Supply Native Skills results from the same pinned historical checkouts used by
   // runtime-upgrade, plus synthetic personal releases. No private access in CI.
@@ -130,7 +142,8 @@ fs.writeFileSync(lock, JSON.stringify(native));
   run("npm", ["install", "-g", "--prefix", bootstrap, "--ignore-scripts", "--no-audit", "--no-fund", npmArchive], options);
   const entry = path.join(bootstrap, "bin/awb");
   const upgrade = (personalPin) => ["upgrade", "--npm-prefix", prefix, "--package", npmArchive,
-    "--sha256", digest(npmArchive), "--public", publicNew, "--personal", personalPin, "--previous-package", previousArchive];
+    "--sha256", digest(npmArchive), "--public", publicNew, ...(personalPin ? ["--personal", personalPin] : []),
+    "--previous-package", previousArchive];
   const terminal = (args, extraEnv = {}) => {
     const result = spawnSync("python3", [tty, process.execPath, entry, "--skills-cmd", `${process.execPath} ${updater}`, ...args],
       { ...options, env: { ...options.env, ...extraEnv }, encoding: "utf8", maxBuffer: 3 * 1024 * 1024 });
@@ -142,11 +155,19 @@ fs.writeFileSync(lock, JSON.stringify(native));
   assert.equal(nonInteractive.status, 1);
   assert.match(nonInteractive.stderr, /interactive operator terminal/);
 
+  const unpinned = terminal(upgrade());
+  assert.equal(unpinned.status, 1, unpinned.output);
+  assert.match(unpinned.output, /supply a separate --personal commit/);
+  assert.deepEqual(snapshot(watched), original);
+
   const declined = terminal(upgrade(personalNew), { AWB_FIXTURE_DECLINE: "1" });
   assert.equal(declined.status, 1, declined.output);
   assert.ok(declined.output.includes(`Approve Codex registration ${trusted.key} ${trusted.hash}`), declined.output);
+  assert.ok(declined.output.includes(`Personal Skills ${personalNew}`), declined.output);
+  assert.ok(declined.output.includes(`Apply ${path.dirname(config)}`), declined.output);
   assert.deepEqual(snapshot(watched), original);
   assert.equal(fs.existsSync(pending), false);
+  assert.deepEqual(snapshot(retained), unchanged);
   const invalidated = terminal(upgrade(personalNew), { AWB_FIXTURE_EDIT_AT_REVIEW: codex });
   assert.equal(invalidated.status, 1, invalidated.output);
   assert.match(invalidated.output, /review invalidated by a change/);
@@ -155,26 +176,43 @@ fs.writeFileSync(lock, JSON.stringify(native));
   assert.equal(fs.existsSync(pending), false);
   fs.writeFileSync(codex, pendingCodex);
 
+  const invalidatedMigration = terminal(upgrade(personalNew), { AWB_FIXTURE_EDIT_AT_REVIEW: overridePath });
+  assert.equal(invalidatedMigration.status, 1, invalidatedMigration.output);
+  assert.ok(invalidatedMigration.output.includes(`upgrade review invalidated by a change at ${overridePath}`),
+    invalidatedMigration.output);
+  assert.equal(fs.readFileSync(overridePath, "utf8"), override + "\n# Changed during review\n");
+  assert.equal(fs.existsSync(config), false);
+  assert.equal(fs.existsSync(migrationMarker), false);
+  assert.equal(fs.existsSync(pending), false);
+  fs.writeFileSync(overridePath, override);
+  const afterReview = snapshot(retained);
+
   const fault = path.join(tmp, "interrupt.cjs");
   fs.writeFileSync(fault, `const fs = require("node:fs");
-const rename = fs.renameSync;
-fs.renameSync = (from, to) => {
-  rename(from, to);
-  if (to === process.env.AWB_FIXTURE_INTERRUPT_AFTER_RENAME) process.kill(process.pid, "SIGKILL");
-};\n`);
-  const once = { NODE_OPTIONS: `${options.env.NODE_OPTIONS} --require=${fault}`,
-    AWB_FIXTURE_INTERRUPT_AFTER_RENAME: path.join(managedBin, "awb") };
-  const activation = terminal(upgrade(personalNew), once);
+for (const method of ["renameSync", "linkSync"]) {
+  const publish = fs[method];
+  fs[method] = (from, to) => {
+    publish(from, to);
+    if (to === process.env.AWB_FIXTURE_INTERRUPT_AFTER_WRITE) process.kill(process.pid, "SIGKILL");
+  };
+}\n`);
+  const interruptAfter = (file) => ({ NODE_OPTIONS: `${options.env.NODE_OPTIONS} --require=${fault}`,
+    AWB_FIXTURE_INTERRUPT_AFTER_WRITE: file });
+  const activation = terminal(upgrade(personalNew), interruptAfter(migrationMarker));
   assert.equal(activation.status, 137, activation.output);
   assert.ok(fs.existsSync(pending));
   assert.equal(readJson(packagePath).version, version);
   assert.equal(readJson(state).release, "0.3.1");
-  const beforeRollback = fs.readFileSync(path.join(managedBin, "awb"));
-  const rollback = terminal(recover, once);
+  assert.equal(readConfig(config).data.personal_skill, personal);
+  assert.equal(fs.existsSync(migrationMarker), true);
+  const restoredAlias = path.join(managedBin, "awb");
+  const beforeRollback = fs.readFileSync(restoredAlias);
+  const rollback = terminal(recover, interruptAfter(restoredAlias));
   assert.equal(rollback.status, 137, rollback.output);
   assert.ok(fs.existsSync(pending));
-  const restoredAlias = path.join(managedBin, "awb");
   assert.notDeepEqual(fs.readFileSync(restoredAlias), beforeRollback);
+  assert.equal(fs.existsSync(path.dirname(config)), false);
+  assert.equal(fs.existsSync(migrationMarker), false);
   const restored = snapshot([restoredAlias, state, codexLink]);
 
   const packageOutput = fs.readFileSync(packagePath);
@@ -192,18 +230,24 @@ fs.renameSync = (from, to) => {
   assert.equal(fs.existsSync(pending), false);
   assert.deepEqual(snapshot([restoredAlias, state, codexLink]), restored);
   assert.deepEqual(ownedContents(snapshot(watched)), ownedContents(original));
-  assert.equal(fs.existsSync(path.join(home, ".awb/config.yml")), false);
+  assert.deepEqual(snapshot(retained), afterReview);
 
   const applied = terminal(upgrade(personalNew));
   assert.equal(applied.status, 0, applied.output);
   assert.match(applied.output, /Upgraded AWB/);
-  assert.deepEqual(snapshot([overridePath, foreignFile, codexLink]), unchanged);
+  assert.deepEqual(snapshot(retained), afterReview);
+  assert.deepEqual(readConfig(config).data, { version: 3, personal_skill: personal, policy: { context: { codex_window: 245000 } } });
+  assert.equal(fs.readFileSync(migrationMarker, "utf8"), "1\n");
   assert.equal(readJson(state).personal.commit, personalNew);
   assert.match(fs.readFileSync(path.join(home, ".agents/AGENTS.md"), "utf8"), /Updated personal instructions/);
-  assert.equal(readJson(workers).base.policy.context.codex_window, 245000);
+  const appliedWorkers = readJson(workers);
+  assert.equal(appliedWorkers.base.policy.context.codex_window, 245000);
+  assert.equal(appliedWorkers.base.defaults.timeout_s, 732);
+  assert.ok(appliedWorkers.personalPolicyPaths.includes(path.join(skills, personal, "config.yml")));
   assert.match(fs.readFileSync(codex, "utf8"), /^model = "fixture-model"$/m);
   assert.equal(readJson(claude).env.FIXTURE_SETTING, "keep");
   for (const record of oldTrust) assert.ok(fs.readFileSync(codex, "utf8").includes(record.text));
+  assert.equal(readJson(lock).skills["workbench-setup"].commit, publicNew);
   assert.equal(readJson(lock).skills[personal].commit, personalNew);
   assert.equal(readJson(lock).skills["foreign-skill"].source, "example/foreign");
   const registrations = readJson(codexHooks).hooks.PreToolUse;
@@ -217,6 +261,8 @@ fs.renameSync = (from, to) => {
       const report = JSON.parse(run(name, ["status", "--json"], execution));
       assert.equal(report.installed_release, version);
       assert.equal(report.setup_state, "current");
+      assert.equal(report.resolved_workers, "applied");
+      assert.equal(report.personal.local_match, true);
       assert.equal(report.codex_hooks[matcher], "applied");
       assert.equal(Object.values(report.codex_trust).every((item) => item === "trusted"), true);
       const probe = (command) => run("/bin/sh", ["-c", registered], { ...execution, timeout: 30_000,
@@ -234,6 +280,8 @@ fs.renameSync = (from, to) => {
   assert.equal(personalOnly.status, 0, personalOnly.output);
   assert.doesNotMatch(personalOnly.output, /Approve Codex registration/);
   assert.deepEqual(snapshot([codex, codexHooks, claude]), settingsAndTrust);
+  assert.equal(readJson(state).personal.commit, personalNext);
+  assert.equal(readJson(workers).base.defaults.timeout_s, 733);
   const beforeNoop = snapshot(watched);
   const noOp = terminal(upgrade(personalNext));
   assert.equal(noOp.status, 0, noOp.output);

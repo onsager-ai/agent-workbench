@@ -2760,8 +2760,9 @@ export class Setup {
     }
   }
 
-  install({ workspace, fromSetup = false, rulesReference, operatorPlan = false } = {}) {
-    this.preflight({ config: false });
+  install({ workspace, fromSetup = false, rulesReference, operatorMigration } = {}) {
+    const operatorPlan = Boolean(operatorMigration);
+    if (!operatorPlan) this.preflight({ config: false });
     let changed = false;
     let desired;
     let needsTrust = false;
@@ -2770,10 +2771,10 @@ export class Setup {
     let preserveCodex;
     let dependencyWarnings;
     const prepare = () => {
-      const migration = planConfigMigration({ home: this.home, directory: this.configDirectory, override: this.override,
+      const migration = operatorMigration ?? planConfigMigration({ home: this.home, directory: this.configDirectory, override: this.override,
         user: readUserConfig(this.configDirectory, this.home) });
       this.userConfig = migration.user;
-      this.selectPersonal(selectedPersonalSkill(this.home, this.userConfig));
+      this.selectPersonal(this.userConfig?.data.personal_skill);
       const [state, oldBlock, private_] = this.preflight();
       if (state?.release && compareReleases(RELEASE, state.release) < 0) {
         throw new Conflict(`cannot apply older setup v${RELEASE} over v${state.release}; restore matching or newer skills, or uninstall before downgrading`);
@@ -2995,7 +2996,6 @@ export class Setup {
         plans.set(this.statePath, statePlan);
         const handler = trustChanges.length && this.codexPolicyHandler();
         return { plans, trustChanges: trustChanges.map((item) => ({ ...item, command: handler.command, timeout: handler.timeout })),
-          inputs: [...migration.inputs, this.codexHooks, this.codexSettings, this.claudeSettings],
           hookRuntime, notes };
       }
       let publishedAside;
