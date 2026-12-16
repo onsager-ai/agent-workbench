@@ -484,7 +484,8 @@ fs.writeFileSync(lock, JSON.stringify(native));
   }
 }
 
-function runtimeUpgrade(tmp, env, tarball, oldSkills, oldNpm) {
+async function runtimeUpgrade(tmp, env, tarball, oldSkills, oldNpm, interruptedRelease) {
+  const { shellQuote } = await import("../skills/workbench-setup/scripts/workbench.mjs");
   const home = path.join(tmp, "home");
   const homeBin = path.join(home, ".local/bin");
   const intendedPrefix = path.join(tmp, "intended-npm");
@@ -494,7 +495,11 @@ function runtimeUpgrade(tmp, env, tarball, oldSkills, oldNpm) {
   const installed = path.join(home, ".agents/skills");
   const lock = path.join(home, ".agents/.skill-lock.json");
   const script = path.join(installed, "workbench-setup/scripts/workbench.mjs");
-  const state = path.join(home, ".local/state/agent-workbench/state.json");
+  const stateDir = path.join(home, ".local/state/agent-workbench");
+  const state = path.join(stateDir, "state.json");
+  const codexConfig = path.join(home, ".codex/config.toml");
+  const codexHooks = path.join(home, ".codex/hooks.json");
+  const claudeSettings = path.join(home, ".claude/settings.json");
   const names = ["awb", "agent-workbench"];
   const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
   const { version } = readJson("package.json");
@@ -520,16 +525,24 @@ function runtimeUpgrade(tmp, env, tarball, oldSkills, oldNpm) {
   };
   const installNpm = (prefix, archive) => npm("npm", ["install", "-g", "--prefix", prefix,
     "--ignore-scripts", "--no-audit", "--no-fund", archive], options());
+  const packCheckout = (checkout) => {
+    const [packed] = JSON.parse(npm("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", tmp],
+      { ...options(), cwd: checkout }));
+    return path.join(tmp, packed.filename);
+  };
 
   fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
-  const [packedOld] = JSON.parse(npm("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", tmp],
-    { ...options(), cwd: oldNpm }));
-  const oldTarball = path.join(tmp, packedOld.filename);
+  fs.mkdirSync(path.join(home, ".claude"));
+  fs.writeFileSync(codexConfig, 'model = "fixture-model"\n');
+  fs.writeFileSync(claudeSettings, '{"env":{"FIXTURE_SETTING":"keep"}}\n');
+  const oldTarball = packCheckout(oldNpm);
   installNpm(intendedPrefix, oldTarball);
   installNpm(otherPrefix, oldTarball);
   stage(oldSkills);
   assert.match(canonical("install"), /^installed$/m);
   assert.equal(readJson(state).release, "0.3.1");
+  assert.match(fs.readFileSync(codexConfig, "utf8"), /^model = "fixture-model"$/m);
+  assert.equal(readJson(claudeSettings).env.FIXTURE_SETTING, "keep");
   for (const [order, expected] of [
     [[intendedBin, homeBin], "0.3.2"],
     [[homeBin, intendedBin], "0.3.1"],
@@ -549,6 +562,69 @@ function runtimeUpgrade(tmp, env, tarball, oldSkills, oldNpm) {
   const managedFiles = [state, ...names.map((name) => path.join(homeBin, name))];
   const oldManaged = managedFiles.map((file) => fs.readFileSync(file));
   const oldLock = fs.readFileSync(lock);
+
+  const appliedFiles = [...managedFiles, codexConfig, codexHooks, claudeSettings, path.join(stateDir, "workers.json")];
+  const appliedBytes = appliedFiles.map((file) => fs.readFileSync(file));
+  const rollbackConfig = path.join(tmp, "config.toml.previous");
+  const rollbackScript = path.join(tmp, "workbench.mjs.previous");
+  fs.copyFileSync(codexConfig, rollbackConfig);
+  fs.copyFileSync(script, rollbackScript);
+  const matcher = "^exec_command$";
+  const handler = readJson(codexHooks).hooks.PreToolUse.find((entry) => entry.matcher === matcher)?.hooks[0];
+  assert.ok(handler?.command, "Expected the installed Codex shell hook");
+  const probe = (command) => run("/bin/sh", ["-c", handler.command], {
+    ...options(intendedBin, homeBin), timeout: 30_000,
+    input: JSON.stringify({
+      hook_event_name: "PreToolUse", tool_name: "exec_command", tool_input: { command },
+      cwd: home, session_id: "upgrade-fixture", turn_id: "fixture-turn",
+    }),
+  });
+
+  // Leave applied setup in place after refreshing the pinned Skills checkout and npm prefix.
+  const interruptedTarball = packCheckout(interruptedRelease);
+  stage(interruptedRelease);
+  const refreshedLock = fs.readFileSync(lock);
+  const refreshedScript = fs.readFileSync(script);
+  assert.notDeepEqual(refreshedLock, oldLock);
+  assert.notDeepEqual(refreshedScript, fs.readFileSync(rollbackScript));
+  for (const [phase, archive, npmVersion, writes] of [
+    ["upgrade", interruptedTarball, "0.3.5", [codexConfig, script].map((file) => `printf fixture > ${shellQuote(file)}`)],
+    ["rollback", oldTarball, "0.3.2", [
+      `cp ${shellQuote(rollbackConfig)} ${shellQuote(codexConfig)}`,
+      `cp ${shellQuote(rollbackScript)} ${shellQuote(script)}`,
+    ]],
+  ]) {
+    installNpm(intendedPrefix, archive);
+    assert.equal(readJson(manifest(intendedPrefix)).version, npmVersion);
+    const result = spawnSync("awb", ["status", "--json"], { ...options(intendedBin, homeBin), encoding: "utf8" });
+    if (result.error) throw result.error;
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /instruction update is available/);
+    const status = JSON.parse(result.stdout);
+    assert.equal(status.setup_state, "stale");
+    assert.equal(status.installed_release, "0.3.1");
+    assert.equal(status.available_release, "0.3.5");
+    assert.equal(status.runtime.version, "0.3.5");
+    assert.equal(status.runtime.path, script);
+    assert.equal(status.codex_hooks[matcher], "applied");
+    assert.equal(status.runtime.launchers.awb.path_candidates[0].package_version, npmVersion);
+    for (const name of names) assert.equal(status.runtime.launchers[name].managed_state, "stale");
+
+    assert.equal(probe("pwd").trim(), "");
+    for (const command of writes) {
+      // Only the registered hook runs. The proposed shell write is event data.
+      const decision = JSON.parse(probe(command)).hookSpecificOutput;
+      assert.equal(decision.permissionDecision, "deny", phase);
+      assert.match(decision.permissionDecisionReason, /trusted harness configuration/, phase);
+    }
+    assert.deepEqual(appliedFiles.map((file) => fs.readFileSync(file)), appliedBytes, phase);
+    assert.deepEqual(fs.readFileSync(lock), refreshedLock, phase);
+    assert.deepEqual(fs.readFileSync(script), refreshedScript, phase);
+  }
+  console.log("Reproduced interrupted AWB upgrade: applied 0.3.1, Skills 0.3.5, stale launchers, protected writes denied on upgrade and rollback");
+
+  // Reset the Skills fixture before exercising the existing uninterrupted upgrade.
+  stage(oldSkills);
   installNpm(intendedPrefix, path.resolve(tarball));
   assert.equal(readJson(manifest(intendedPrefix)).version, version);
   assert.deepEqual(managedFiles.map((file) => fs.readFileSync(file)), oldManaged);
@@ -624,7 +700,7 @@ if (check === "tests") {
     if (check === "hook-upgrade") {
       await hookUpgrade(tmp, env, ...process.argv.slice(3));
     } else if (check === "runtime-upgrade") {
-      runtimeUpgrade(tmp, env, ...process.argv.slice(3));
+      await runtimeUpgrade(tmp, env, ...process.argv.slice(3));
     } else if (check === "pack") {
       const destination = path.resolve(process.argv[3]);
       const directory = path.dirname(destination);
