@@ -599,24 +599,30 @@ function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirect
           if (state === " ") state = "a";
           continue;
         }
-        if (next === "\x60") {
-          // A single backtick can escape a character in PowerShell. POSIX
-          // command substitutions require a closing backtick.
-          const end = chars.indexOf("\x60", position);
-          if (end === -1 && !nativeWindows) throw new Error("Unclosed shell substitution");
-          if (end !== -1) {
-            const script = chars.slice(position, end).join("");
+        if (next === "\x60" && !operatorScan.cmdStyle) {
+          if (nativeWindows) {
+            const literal = read();
+            if (!literal) throw new Error("No escaped character");
+            if (literal === "\n") continue;
+            token += literal;
+          } else {
+            let script = "";
+            let character;
+            while ((character = read()) && character !== "\x60") {
+              if (character === "\\") {
+                const escapedCharacter = read();
+                script += escapedCharacter && "\\$\x60".includes(escapedCharacter) ? escapedCharacter : character + escapedCharacter;
+              } else script += character;
+            }
+            if (!character) throw new Error("Unclosed shell substitution");
             operatorScan.scripts.push(script);
             token += "\x60" + script + "\x60";
-            position = end + 1;
-          } else {
-            token += read();
           }
           dynamic = true;
           if (state === " ") state = "a";
           continue;
         }
-        if (nativeWindows && next === "^" && state !== '"' && chars[position]) {
+        if (operatorScan.cmdStyle && next === "^" && state !== '"' && chars[position]) {
           token += read();
           dynamic = true;
           state = "a";
@@ -3411,9 +3417,10 @@ async function workbenchShellPolicy(source, nativeWindows, cmdStyle = false) {
       const last = shell.tokens.at(-1);
       const incomplete = scan.incomplete || (last?.operator && ["&&", "||", "|", "|&"].includes(last.token));
       for (const statement of statements) {
+        if (!statement.tokens) continue;
         const { words, opaque } = operatorCommandWords(statement.words, script.nativeWindows);
         if (opaque && words.slice(1).some(mentionsWorkbenchInvocation)) return operatorError;
-        const dynamic = new Set(statement.tokens?.filter((word) => word.dynamic).map((word) => word.token));
+        const dynamic = new Set(statement.tokens.filter((word) => word.dynamic).map((word) => word.token));
         const kind = await workbenchCommandKind(workbenchInvocation(words), (word) => dynamic.has(word));
         if (kind) {
           if (kind === "invalid" || script.nested || statement.nested || dynamic.size || incomplete) return operatorError;
