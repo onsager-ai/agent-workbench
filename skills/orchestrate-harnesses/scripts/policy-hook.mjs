@@ -548,7 +548,7 @@ function readShellExpansion(open, read) {
   return expansion.slice(0, -1);
 }
 
-function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirects, nativeWindows = false, heredocs) {
+function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirects, nativeWindows = false, heredocs, completePrefix = false) {
   const punctuation = redirects ? PUNCTUATION + "<>" : PUNCTUATION;
   const wordChar = (char) => WORDCHARS.has(char) || (nativeWindows && (char === "\\" || char === ":"));
   const chars = Array.from(text);
@@ -616,7 +616,10 @@ function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirect
         token += shellExpansion();
       } else if (state === "'" || state === '"') {
         quoted = true;
-        if (!next) throw new Error("No closing quotation");
+        if (!next) {
+          if (completePrefix) return tokens;
+          throw new Error("No closing quotation");
+        }
         if (redirects && state === '"' && next === "$" && chars[position] === "(" && chars[position + 1] !== "(") {
           const expansion = shellExpansion();
           substitutionRedirect ||= hasOutputRedirect(shlex(expansion.slice(2, -1), true, true), false);
@@ -633,7 +636,10 @@ function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirect
           state = next;
         } else token += next;
       } else if (state === "\\") {
-        if (!next) throw new Error("No escaped character");
+        if (!next) {
+          if (completePrefix) return tokens;
+          throw new Error("No escaped character");
+        }
         if ((escapedState === "'" || escapedState === '"') && next !== state && next !== escapedState) token += state;
         escaped = true;
         token += next;
@@ -802,9 +808,9 @@ const SHELL_INTERPRETERS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 const CAT_PROGRAMS = new Set(["cat", "/bin/cat", "/usr/bin/cat"]);
 const CODEX_PROGRAMS = new Set(["codex", "/usr/bin/codex", "/usr/local/bin/codex"]);
 
-function shellStatements(shell, nativeWindows = false) {
+function shellStatements(shell, nativeWindows = false, completePrefix = false) {
   if (typeof shell === "string") shell = shellSource(shell, nativeWindows);
-  const tokens = shell.tokens ?? shlex(shell.source, true, false, true, nativeWindows).flatMap((word) => word.operator
+  const tokens = shell.tokens ?? shlex(shell.source, true, false, true, nativeWindows, undefined, completePrefix).flatMap((word) => word.operator
     ? word.token.match(/&&|\|[|&]|./gs).map((token) => ({ token, operator: true })) : [word]);
   const commands = [];
   const control = [];
@@ -2188,68 +2194,112 @@ function mentionsOneShotCall(shell, nativeWindows = false) {
 }
 
 const AWB_COMMANDS = new Set(["awb", "agent-workbench"]);
-const AWB_VALUE_FLAGS = new Set(["--home", "--skills-cmd", "--cwd", "--workspace"]);
-const UPGRADE_VALUE_FLAGS = new Set(["--npm-prefix", "--package", "--sha256", "--public", "--personal", "--previous-package"]);
-const NPM_EXEC_VALUE_FLAGS = new Set(["--package", "--workspace", "-w", "--prefix", "--cache", "--userconfig",
-  "--script-shell", "--shell", "--registry"]);
+const NPM_AWB_VALUE_OPTIONS = new Set(["--home", "--skills-cmd"]);
+const WORKBENCH_GLOBAL_VALUE_OPTIONS = new Set(["--home", "--skills-cmd", "--cwd", "--workspace"]);
+const NPM_EXEC_SWITCHES = /^(?:--(?:no-[\w-]+|yes|global|workspaces|include-workspace-root|ignore-scripts|dry-run|quiet|silent|verbose|json)|-[ygqsd]+)$/;
+const NPM_AWB_SPEC = /^@onsager\/awb(?:@[^\s]+)?$/;
+// npm pack names a scoped package archive <scope>-<name>-<version>.tgz.
+const NPM_AWB_ARCHIVE = /^onsager-awb-\d+\.\d+\.\d+(?:[-+][\da-zA-Z.+-]+)?\.tgz$/;
 
 function npmExecArguments(words, npx) {
   const args = [];
   let call;
-  let options = true;
+  let help = false;
+  let version = false;
   for (let index = 1; index < words.length; index++) {
     const word = words[index];
-    if (options && word === "--") {
-      options = false;
-    } else if (options && word.startsWith("-")) {
-      const equals = word.indexOf("=");
-      const flag = equals < 0 ? word : word.slice(0, equals);
-      if (flag === "--help" || flag === "-h") return;
-      if (flag === "--call" || flag === "-c") {
-        call = equals < 0 ? words[++index] : word.slice(equals + 1);
-      } else if (equals < 0 && (NPM_EXEC_VALUE_FLAGS.has(flag) || (npx && flag === "-p"))) {
-        index++;
-      }
-    } else {
+    if (word === "--") {
+      args.push(...words.slice(index + 1));
+      break;
+    }
+    if (!word.startsWith("-")) {
       args.push(word);
-      // npx passes everything after its first operand to the launched command.
-      if (npx) options = false;
+      if (npx) {
+        // npx forwards every argument after the executable verbatim.
+        args.push(...words.slice(index + 1));
+        break;
+      }
+      continue;
+    }
+    const equals = word.indexOf("=");
+    const flag = equals < 0 ? word : word.slice(0, equals);
+    if (flag === "--call" || flag === "-c") {
+      call = equals < 0 ? words[++index] : word.slice(equals + 1);
+      continue;
+    }
+    const info = /^(?:--(?:no-)?(help|usage|version)|-(h|v))$/.exec(flag);
+    const isSwitch = info || NPM_EXEC_SWITCHES.test(flag) || (flag === "-p" && !npx);
+    const next = words[index + 1];
+    // npm config accepts separate values. Switches leave the next word
+    // in place unless it explicitly sets the boolean value.
+    const separate = equals < 0 && next && !next.startsWith("-") && (!isSwitch || /^(?:true|false)$/.test(next));
+    const value = equals >= 0 ? word.slice(equals + 1) : separate ? words[++index] : undefined;
+    if (info) {
+      const enabled = (value !== "false") !== flag.startsWith("--no-");
+      if (info[1] === "version" || info[2] === "v") version = enabled;
+      else help = enabled;
     }
   }
-  if (!npx && !["exec", "exe", "x"].includes(args.shift())) return;
+  if (help || version || (!npx && !["exec", "exe", "x"].includes(args.shift()))) return;
   return { args, call };
 }
 
-function invokesOperatorCommand(shell, nativeWindows) {
-  return someShellCommand(shell, nativeWindows, (statement) => {
-    let words = withoutSudo(statement);
-    const program = executableName(words[0]).replace(/\.(?:cmd|ps1)$/, "");
-    let launcher = AWB_COMMANDS.has(program) || /^(?:awb|workbench)\.mjs$/.test(program) ? 0 : -1;
-    if (program === "node") {
-      launcher = words.findIndex((word) => /^(?:awb|workbench)\.mjs$/.test(executableName(word)));
-    } else if (program === "npm" || program === "npx") {
-      const invocation = npmExecArguments(words, program === "npx");
-      if (!invocation) return false;
-      const { args, call } = invocation;
-      if (call !== undefined) return args.length === 0 && invokesOperatorCommand(shellSource(call, nativeWindows), nativeWindows);
-      words = args;
-      const binary = executableName(words[0]).replace(/\.(?:cmd|ps1)$/, "");
-      if (AWB_COMMANDS.has(binary) || /^@onsager\/awb(?:@[^\s]+)?$/.test(words[0])) launcher = 0;
-    }
-    if (launcher < 0) return false;
-
-    let command;
-    for (let index = launcher + 1; index < words.length; index++) {
-      const word = words[index];
-      if (AWB_VALUE_FLAGS.has(word) || (command === "upgrade" && UPGRADE_VALUE_FLAGS.has(word))) index++;
-      else if (word === "--help" || word === "-h") return false;
-      else if (!command && !word.startsWith("-")) {
-        if (word !== "trust" && word !== "upgrade") return false;
-        command = word;
+function operatorAction(args, packaged) {
+  let help = false;
+  let command;
+  const valueOptions = packaged ? NPM_AWB_VALUE_OPTIONS : WORKBENCH_GLOBAL_VALUE_OPTIONS;
+  for (let index = 0; index < args.length; index++) {
+    const word = args[index];
+    const [flag] = word.split("=", 1);
+    if (valueOptions.has(flag)) {
+      if (word === flag) index++;
+    } else if (word === "--help" || word === "-h") {
+      help = true;
+    } else if (!command) {
+      if (!packaged && ["--json", "--verbose", "--antigravity"].includes(word)) continue;
+      if (word !== "trust" && word !== "upgrade") return false;
+      command = word;
+      if (!packaged && command === "upgrade") {
+        // The installed script passes the entire upgrade tail to the subcommand.
+        return !help && !(index === args.length - 2 && ["--help", "-h"].includes(args[index + 1]));
       }
     }
-    return command !== undefined;
-  }, () => {});
+  }
+  return !help && command !== undefined;
+}
+
+function invokesOperatorCommand(shell, nativeWindows) {
+  // A malformed trailing word can leave a recognizable operator invocation.
+  return someShellCommand(shell, nativeWindows, (statement) => {
+    const words = withoutSudo(statement);
+    const program = executableName(words[0]).replace(/\.(?:cmd|ps1)$/, "");
+    let entry = words[0];
+    let args = words.slice(1);
+    if (program === "npm" || program === "npx") {
+      const invocation = npmExecArguments(words, program === "npx");
+      if (!invocation) return false;
+      const { call } = invocation;
+      if (call !== undefined) return invocation.args.length === 0 && invokesOperatorCommand(shellSource(call, nativeWindows), nativeWindows);
+      [entry, ...args] = invocation.args;
+      if (entry && (NPM_AWB_SPEC.test(entry) || (!entry.includes("://") &&
+          NPM_AWB_ARCHIVE.test(path.win32.basename(entry.replace(/^file:/, "")))))) return operatorAction(args, true);
+    } else if (program === "node") {
+      let index = 0;
+      while (args[index] !== "-" && args[index]?.startsWith("-")) {
+        const flag = args[index++];
+        if (flag === "--") break;
+        if (["-r", "--require", "--import", "--loader", "--experimental-loader"].includes(flag)) index++;
+        else if (/^(?:-[ep]|--(?:eval|print)(?:=|$))/.test(flag)) return false;
+      }
+      entry = args[index];
+      args = args.slice(index + 1);
+    }
+    const binary = executableName(entry).replace(/\.(?:cmd|ps1)$/, "");
+    if (binary === "awb.mjs") return operatorAction(args, true);
+    if (binary === "workbench.mjs") return operatorAction(args, false);
+    // Either the npm launcher or the installed wrapper can own these names.
+    return program !== "node" && AWB_COMMANDS.has(binary) && (operatorAction(args, true) || operatorAction(args, false));
+  }, () => {}, true);
 }
 
 function hasPrWatchTarget(input) {
@@ -3009,7 +3059,6 @@ function isOneShotGithubRead(command, nativeWindows, defaultShell) {
 }
 
 // A skills-only update can leave an older CLI installed that still sends messages.
-const WORKBENCH_GLOBAL_VALUE_OPTIONS = new Set(["--home", "--skills-cmd", "--cwd", "--workspace"]);
 const WORKBENCH_GLOBAL_BOOLEAN_OPTIONS = new Set(["--json", "--antigravity", "--help", "-h"]);
 const ESCALATION_VALUE_OPTIONS = new Set(["--kind", "--summary", "--option", "--deadline", "--lane", "--source-thread", "--re", "--home", "--to", "--reason"]);
 
@@ -3319,10 +3368,10 @@ function githubJqAccess(words) {
   });
 }
 
-function someShellCommand(shell, nativeWindows, match, onParseError) {
+function someShellCommand(shell, nativeWindows, match, onParseError, completePrefix = false) {
   let commands;
   try {
-    commands = shellStatements(shell, nativeWindows);
+    commands = shellStatements(shell, nativeWindows, completePrefix);
   } catch (error) {
     if (!onParseError) throw error;
     onParseError();
@@ -3332,7 +3381,7 @@ function someShellCommand(shell, nativeWindows, match, onParseError) {
     if (match(commandWords(command.words), command.words)) return true;
     for (const body of shellBodies(command)) {
       try {
-        if (someShellCommand(body, false, match, onParseError)) return true;
+        if (someShellCommand(body, false, match, onParseError, completePrefix)) return true;
       } catch {
         onParseError?.();
       }

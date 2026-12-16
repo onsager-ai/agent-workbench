@@ -78,16 +78,42 @@ test("the registered Copilot hook reserves trust and upgrade for the operator", 
   const registration = invoke(["--print-config"]);
   assert.equal(registration.status, 0, registration.stderr);
   const { exec, args } = JSON.parse(registration.stdout).hooks.preToolUse[0];
-  for (const [command, denied] of [
-    ["awb trust", true], ["npx @onsager/awb upgrade --recover", true], ["agent-workbench.cmd trust -h", false],
+  for (const [command, denied, toolName = "bash"] of [
+    ["awb trust", true, "powershell"],
+    ["agent-workbench.cmd trust -h", false, "powershell"],
+    ["awb trust --skills-cmd --help", true],
+    ["awb --skills-cmd trust status", false],
+    ["awb help upgrade", false],
+    ["node ./bin/awb.mjs upgrade --skills-cmd -h --recover", true],
+    ["node ./bin/awb.mjs upgrade --package --help", false],
+    ["node ./workbench.mjs upgrade --previous-package -h", true],
+    ["node ./workbench.mjs upgrade -h", false],
+    ["node --require ./register.cjs ./workbench.mjs trust", true],
+    ["npx @onsager/awb upgrade --recover", true],
+    ["npx --help ./onsager-awb-0.3.5.tgz upgrade --recover", false],
+    ["npx --help=false ./onsager-awb-0.3.5.tgz upgrade --recover", true],
+    ["npm --loglevel warn exec --yes -- ./onsager-awb-0.3.5.tgz upgrade --recover", true],
+    ["npx --loglevel warn --cache ./cache './release files/onsager-awb-0.3.5.tgz' upgrade --recover", true],
+    ["npx --yes --package ./onsager-awb-0.3.5.tgz awb trust", true],
+    ["npx --yes ./onsager-awb-0.3.5.tgz upgrade --package --help", false],
+    ["npm exec -- ./other-tool-0.3.5.tgz upgrade --recover", false],
+    ["npx --loglevel warn ./onsager-awb-0.3.5.tgz status", false],
+    ["npx --yes --package ./onsager-awb-0.3.5.tgz printf '%s' 'awb upgrade'", false],
+    ["node ./other.mjs ./workbench.mjs trust", false],
+    ["awb upgrade --recover '", true],
+    ["npx --loglevel warn ./onsager-awb-0.3.5.tgz upgrade --recover '", true],
+    [`bash -c "awb trust '"`, true],
+    ["awb trust --help\nprintf '", false],
+    ["printf '%s' 'awb trust' '", false],
+    ["npm exec -- ./other-tool-0.3.5.tgz upgrade '", false],
   ]) {
     const result = spawnSync(exec, args, { encoding: "utf8", env: { ...process.env, AGENT_WORKBENCH_STATE_HOME: cwd },
-      input: JSON.stringify({ toolName: "powershell", toolArgs: { command }, cwd }) });
-    assert.equal(result.status, 0, result.stderr);
+      input: JSON.stringify({ toolName, toolArgs: { command }, cwd }) });
+    assert.equal(result.status, 0, result.stderr || command);
     if (denied) {
       const decision = JSON.parse(result.stdout);
-      assert.equal(decision.permissionDecision, "deny");
-      assert.match(decision.permissionDecisionReason, /separate operator terminal/);
+      assert.equal(decision.permissionDecision, "deny", command);
+      assert.match(decision.permissionDecisionReason, /separate operator terminal/, command);
     } else assert.equal(result.stdout, "", command);
   }
 });
