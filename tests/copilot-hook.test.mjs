@@ -72,6 +72,26 @@ test("Copilot defers unrelated calls to native permissions without granting acce
   }
 });
 
+test("the registered Copilot hook reserves trust and upgrade for the operator", (t) => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "awb-copilot-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const registration = invoke(["--print-config"]);
+  assert.equal(registration.status, 0, registration.stderr);
+  const { exec, args } = JSON.parse(registration.stdout).hooks.preToolUse[0];
+  for (const [command, denied] of [
+    ["awb trust", true], ["npx @onsager/awb upgrade --recover", true], ["agent-workbench.cmd trust -h", false],
+  ]) {
+    const result = spawnSync(exec, args, { encoding: "utf8", env: { ...process.env, AGENT_WORKBENCH_STATE_HOME: cwd },
+      input: JSON.stringify({ toolName: "powershell", toolArgs: { command }, cwd }) });
+    assert.equal(result.status, 0, result.stderr);
+    if (denied) {
+      const decision = JSON.parse(result.stdout);
+      assert.equal(decision.permissionDecision, "deny");
+      assert.match(decision.permissionDecisionReason, /separate operator terminal/);
+    } else assert.equal(result.stdout, "", command);
+  }
+});
+
 test("Copilot checks executable heredocs and trailing commands while leaving data to native permissions", (t) => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "awb-copilot-"));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));

@@ -189,6 +189,23 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
     const decision = JSON.parse(preToolUse("git push origin HEAD:main")).hookSpecificOutput;
     assert.equal(decision.permissionDecision, "deny");
     assert.match(decision.permissionDecisionReason, /task branch/);
+
+    for (const command of [
+      "awb trust", "awb --home --help trust", "agent-workbench upgrade --recover", "node bin/awb.mjs trust",
+      "npx --yes @onsager/awb@1.2.3 upgrade --recover",
+      "npx -p @onsager/awb agent-workbench trust",
+      "npm exec -- @onsager/awb trust",
+      "npm exec --package=@onsager/awb -- awb upgrade --recover",
+      'npm exec --package @onsager/awb --call "agent-workbench trust"',
+    ]) {
+      const outcome = JSON.parse(preToolUse(command)).hookSpecificOutput;
+      assert.equal(outcome.permissionDecision, "deny", command);
+      assert.match(outcome.permissionDecisionReason, /separate operator terminal/, command);
+    }
+    for (const command of [
+      "awb trust --help", "agent-workbench help upgrade", "awb status --home upgrade",
+      "npx @onsager/awb upgrade -h", "npm exec --package @onsager/awb -- awb help trust",
+    ]) assert.equal(preToolUse(command).trim(), "", command);
   }
   verify(claude, ".*", tool);
   const codexMatcher = windows ? "^(PowerShell|powershell)$" : "^exec_command$";

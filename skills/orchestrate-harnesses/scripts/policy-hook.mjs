@@ -31,6 +31,7 @@ const PROTECTED_PUSH_REASON = "Push changes to a task branch and use the reposit
 const PROTECTED_BRANCHES = new Set(["main", "master"]);
 const POLLING = "This command waits on GitHub and may consume API quota. Use the PR watcher when available.";
 const EXCEPTION_WRITE_REASON = "Agent tools cannot change the AWB exception configuration or claims.";
+const OPERATOR_COMMAND_REASON = "Run Workbench trust and upgrade commands from a separate operator terminal.";
 const ONE_SHOT_CALL = /^[ \t]*agent-workbench[ \t]+ops[ \t]+run-once[ \t]+([a-z][a-z0-9-]{0,63})[ \t]*(?![\s\S])/;
 const ONE_SHOT_LAUNCHERS = new Set(["agent-workbench", "awb", "workbench.mjs", "workbench.py", "awb.mjs"]);
 const ONE_SHOT_MENTION = /\b(?:agent-workbench|awb|workbench\.(?:mjs|py))\b[\s\S]*\brun-once\b/;
@@ -2186,15 +2187,68 @@ function mentionsOneShotCall(shell, nativeWindows = false) {
   }
 }
 
-function invokesOperatorUpgrade(shell, nativeWindows) {
-  if (!shell.heredocs.length && !shell.source.includes("upgrade")) return false;
+const AWB_COMMANDS = new Set(["awb", "agent-workbench"]);
+const AWB_VALUE_FLAGS = new Set(["--home", "--skills-cmd", "--cwd", "--workspace"]);
+const UPGRADE_VALUE_FLAGS = new Set(["--npm-prefix", "--package", "--sha256", "--public", "--personal", "--previous-package"]);
+const NPM_EXEC_VALUE_FLAGS = new Set(["--package", "--workspace", "-w", "--prefix", "--cache", "--userconfig",
+  "--script-shell", "--shell", "--registry"]);
+
+function npmExecArguments(words, npx) {
+  const args = [];
+  let call;
+  let options = true;
+  for (let index = 1; index < words.length; index++) {
+    const word = words[index];
+    if (options && word === "--") {
+      options = false;
+    } else if (options && word.startsWith("-")) {
+      const equals = word.indexOf("=");
+      const flag = equals < 0 ? word : word.slice(0, equals);
+      if (flag === "--help" || flag === "-h") return;
+      if (flag === "--call" || flag === "-c") {
+        call = equals < 0 ? words[++index] : word.slice(equals + 1);
+      } else if (equals < 0 && (NPM_EXEC_VALUE_FLAGS.has(flag) || (npx && flag === "-p"))) {
+        index++;
+      }
+    } else {
+      args.push(word);
+      // npx passes everything after its first operand to the launched command.
+      if (npx) options = false;
+    }
+  }
+  if (!npx && !["exec", "exe", "x"].includes(args.shift())) return;
+  return { args, call };
+}
+
+function invokesOperatorCommand(shell, nativeWindows) {
   return someShellCommand(shell, nativeWindows, (statement) => {
-    const program = executableName(statement[0]);
-    const launcher = statement.findIndex((word) => /^(?:awb|agent-workbench|workbench\.mjs|awb\.mjs)(?:\.cmd)?$/.test(executableName(word)) ||
-      /^@onsager\/awb(?:@[^\s]+)?$/.test(word));
-    return (launcher === 0 || (launcher > 0 && /^(?:node|npm|npx)(?:\.cmd)?$/.test(program))) &&
-      statement.indexOf("upgrade", launcher + 1) !== -1 &&
-      !statement.includes("--help") && !statement.includes("-h") && statement[launcher + 1] !== "help";
+    let words = withoutSudo(statement);
+    const program = executableName(words[0]).replace(/\.(?:cmd|ps1)$/, "");
+    let launcher = AWB_COMMANDS.has(program) || /^(?:awb|workbench)\.mjs$/.test(program) ? 0 : -1;
+    if (program === "node") {
+      launcher = words.findIndex((word) => /^(?:awb|workbench)\.mjs$/.test(executableName(word)));
+    } else if (program === "npm" || program === "npx") {
+      const invocation = npmExecArguments(words, program === "npx");
+      if (!invocation) return false;
+      const { args, call } = invocation;
+      if (call !== undefined) return args.length === 0 && invokesOperatorCommand(shellSource(call, nativeWindows), nativeWindows);
+      words = args;
+      const binary = executableName(words[0]).replace(/\.(?:cmd|ps1)$/, "");
+      if (AWB_COMMANDS.has(binary) || /^@onsager\/awb(?:@[^\s]+)?$/.test(words[0])) launcher = 0;
+    }
+    if (launcher < 0) return false;
+
+    let command;
+    for (let index = launcher + 1; index < words.length; index++) {
+      const word = words[index];
+      if (AWB_VALUE_FLAGS.has(word) || (command === "upgrade" && UPGRADE_VALUE_FLAGS.has(word))) index++;
+      else if (word === "--help" || word === "-h") return false;
+      else if (!command && !word.startsWith("-")) {
+        if (word !== "trust" && word !== "upgrade") return false;
+        command = word;
+      }
+    }
+    return command !== undefined;
   }, () => {});
 }
 
@@ -3351,8 +3405,10 @@ function copilotPreToolUse(audit) {
         typeof event.cwd !== "string" || !event.cwd) throw new TypeError();
     const cwd = (args.workdir ?? event.cwd) || process.cwd();
     const nativeWindows = tool === "powershell" || (claudeFormat && windows);
-    const violation = protectedBranchGit(shellSource(args.command, nativeWindows), cwd, nativeWindows,
-      (rule, group) => audit.advisory(rule, group));
+    const shell = shellSource(args.command, nativeWindows);
+    const branchViolation = protectedBranchGit(shell, cwd, nativeWindows, (rule, group) => audit.advisory(rule, group));
+    const violation = invokesOperatorCommand(shell, nativeWindows)
+      ? [OPERATOR_COMMAND_REASON, RULE.protectedConfig] : branchViolation;
     // No output leaves the tool in Copilot's normal permission flow.
     if (violation) {
       const [reason, rule] = violation;
@@ -3782,8 +3838,8 @@ async function main() {
       [decision, reason, rule] = ["deny", "Agent tools cannot change the installed one-shot job policy, registry, or claims.", RULE.oneShotState];
     } else if (writesProtectedPath("config")) {
       [decision, reason, rule] = ["deny", "Agent tools cannot change installed credentials, grants, or trusted harness configuration.", RULE.protectedConfig];
-    } else if (commands.some((command) => invokesOperatorUpgrade(command, nativeWindowsShell))) {
-      [decision, reason, rule] = ["deny", "Run the Workbench upgrade from a separate operator terminal.", RULE.protectedConfig];
+    } else if (commands.some((command) => invokesOperatorCommand(command, nativeWindowsShell))) {
+      [decision, reason, rule] = ["deny", OPERATOR_COMMAND_REASON, RULE.protectedConfig];
     }
     for (const value of commands) {
       const violation = classifyBash(value, callCwd, nativeWindowsShell, observe);

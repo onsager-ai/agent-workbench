@@ -14,9 +14,10 @@ Use `awb --help` for the command list and `awb help COMMAND` for command-specifi
 | `awb setup` | Downloads the public skills and applies user-level setup. |
 | `awb install` | Applies or refreshes setup from already-installed skills. |
 | `awb update` | Refreshes installed skills and reapplies setup. |
+| `awb upgrade` | Reviews and applies a pinned upgrade from a separate interactive operator terminal on Linux. [Upgrade and recovery options](./upgrade-rollback.md#operator-upgrade) |
 | `awb status [--json] [--verbose]` | Reports managed setup, hooks, and Codex trust. |
 | `awb lanes [--cwd PATH] [--json]` | Lists open pull requests and local worktrees. |
-| `awb trust` | Records trust for AWB-installed Codex hooks without a prompt. |
+| `awb trust` | Records trust for AWB-installed Codex hooks without a prompt from a separate operator shell. |
 | `awb uninstall` | Removes managed setup and preserves user-authored content. |
 | `awb workers [--cwd PATH]` | Shows the effective Worker configuration. |
 | `awb prune --repo PATH [--json]` | Previews eligible local worktrees and branches for the selected repository. |
@@ -41,7 +42,7 @@ For any worktree or branch cleanup, including after a merge or across the reposi
 
 `awb status --json` includes `installed_release`, `available_release`, the legacy `installed_version` and `available_version` fields, `codex_hooks`, and `codex_trust`. Older setup state may report `installed_release: null`.
 
-Run `awb trust` to approve AWB-installed hooks in the default Codex home. On failure, the command exits with status `1` and reports the AWB hooks still untrusted and any whose trust it could not verify.
+Run `awb trust` outside agent sessions to approve AWB-installed hooks in the default Codex home. The operator shell may be noninteractive. On failure, the command exits with status `1`. Hook validation errors report the AWB hooks still untrusted and any whose trust it could not verify.
 
 ## Exit codes and Linux thermal operations {#exit-codes}
 

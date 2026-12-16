@@ -11,7 +11,7 @@ import { isDeepStrictEqual } from "node:util";
 import { runOps, opsHelp } from "./ops.mjs";
 import { runOnceCommand, validOneShotJob, validOneShotThermalHosts } from "./run-once.mjs";
 import { showLanes } from "./lanes.mjs";
-import { checkNativeHomes, Conflict, inspect, isExecutable, isRelativeTo, isSymlink, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, present, runFixedCommand, shellSplit, skillsHomeEnvironment, validNativeRefreshEntry, warnLegacyConfig, whichAll, workbenchStateDir } from "./cli.mjs";
+import { checkNativeHomes, Conflict, inspect, isExecutable, isRelativeTo, isSymlink, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, present, requireOperatorCommand, runFixedCommand, shellSplit, skillsHomeEnvironment, validNativeRefreshEntry, warnLegacyConfig, whichAll, workbenchStateDir } from "./cli.mjs";
 import { checkRefreshedRuntime, compareReleases, hasLauncherDiagnostics, hasPathReleaseMismatch, isOwnAwbBin, launcherKind, launcherReport,
   managedLauncher, printIncompleteStatus, printLauncherReport, readRuntimeRelease, sameFile, workbenchScript } from "./launchers.mjs";
 import { runPrune } from "./prune.mjs";
@@ -2716,6 +2716,7 @@ export class Setup {
   }
 
   trust() {
+    requireOperatorCommand("trust");
     let owned;
     const approve = () => {
       const [state] = this.preflight({ status: true, trust: true });
@@ -4073,8 +4074,11 @@ export function cliErrorMessage(error, command) {
 export async function main(argv = process.argv.slice(2)) {
   const args = parseArguments(argv);
   if (args.helpCommand === "upgrade" || args.command === "upgrade") {
-    const { runOperatorUpgrade } = await import("./operator-upgrade.mjs");
     try {
+      const upgradeHelp = args.help || (args.subcommandArgs.length === 1 &&
+        ["--help", "-h"].includes(args.subcommandArgs[0]));
+      if (!upgradeHelp) requireOperatorCommand("upgrade");
+      const { runOperatorUpgrade } = await import("./operator-upgrade.mjs");
       return runOperatorUpgrade(args.help ? ["--help"] : args.subcommandArgs, {
         home: path.resolve(args.home), explicitHome: Boolean(args.explicitHome), skillsCmd: args.skillsCmd,
       });

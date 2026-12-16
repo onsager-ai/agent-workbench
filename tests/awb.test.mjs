@@ -1131,6 +1131,49 @@ test("setup prints one PATH hint when needed and gives non-terminal Codex trust 
   }
 });
 
+test("both CLI entry points reserve Codex trust and upgrade for the operator", (t) => {
+  const f = fixture({ orchestration: true });
+  t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(f.home, ".codex"));
+  const signals = {
+    CODEX_THREAD_ID: "test-session", CLAUDECODE: "1", T3CODE_THREAD_ID: "test-thread",
+    COPILOT_AGENT_SESSION_ID: "test-session", COPILOT_CLI: "1",
+  };
+  const operatorEnv = { ...f.env };
+  for (const key of Object.keys(signals)) delete operatorEnv[key];
+  const uninstalled = run(f.home, ["trust"], { ...operatorEnv, CODEX_THREAD_ID: signals.CODEX_THREAD_ID });
+  assert.equal(uninstalled.status, 1, uninstalled.stdout + uninstalled.stderr);
+  assert.match(uninstalled.stderr, /separate operator terminal/);
+  const installed = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], operatorEnv);
+  assert.equal(installed.status, 0, installed.stderr);
+  const config = path.join(f.home, ".codex", "config.toml");
+  const state = path.join(f.home, ".local", "state", "agent-workbench", "state.json");
+  const before = [config, state].map((file) => fs.readFileSync(file));
+  const runtime = path.join(f.home, ".agents", "skills", "workbench-setup", "scripts", "workbench.mjs");
+
+  for (const entry of [cli, runtime]) {
+    const call = (args, env) => spawnSync(process.execPath, [entry, "--home", f.home, ...args], { encoding: "utf8", env });
+    for (const [key, value] of Object.entries(signals)) {
+      const env = { ...operatorEnv, [key]: value };
+      for (const args of [["trust"], ["upgrade", "--recover"]]) {
+        const result = call(args, env);
+        assert.equal(result.status, 1, result.stdout + result.stderr);
+        assert.match(result.stderr, /separate operator terminal/, `${entry} ${key} ${args[0]}`);
+      }
+    }
+    for (const [command, pattern] of [["trust", /usage: awb trust/i], ["upgrade", /usage: awb upgrade/i]]) {
+      const help = call([command, "--help"], { ...operatorEnv, CODEX_THREAD_ID: signals.CODEX_THREAD_ID });
+      assert.equal(help.status, 0, help.stderr);
+      assert.match(help.stdout, pattern);
+    }
+  }
+
+  assert.deepEqual([config, state].map((file) => fs.readFileSync(file)), before);
+  const trusted = run(f.home, ["trust"], operatorEnv);
+  assert.equal(trusted.status, 0, trusted.stderr);
+  assert.equal(trusted.stdout.trim(), "Codex hooks trusted");
+});
+
 test("setup applies Codex context settings and preserves hook trust bytes even with a TTY", { skip: windows || spawnSync("python3", ["--version"]).status !== 0 && "Python PTY unavailable" }, (t) => {
   const f = fixture();
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
