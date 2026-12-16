@@ -38,6 +38,7 @@ test("Copilot records local Git advice and blocks protected history in both inpu
     [{ hook_event_name: "PreToolUse", session_id: "copilot-compatible-session", tool_name: "Bash",
       tool_use_id: "unsupported-call-id", tool_input: { command: "git push --force origin feature" } }, /history rewrites/],
     [{ toolName: "bash", toolArgs: { command: "git reset --hard HEAD" } }, /discard work/],
+    [{ toolName: "bash", toolArgs: { command: "awb rules set manager-edit off" } }, /operator's terminal/],
   ]) {
     const result = invoke([], JSON.stringify({ ...event, cwd }), cwd);
     assert.equal(result.status, 0, result.stderr);
@@ -53,11 +54,13 @@ test("Copilot records local Git advice and blocks protected history in both inpu
   assert.deepEqual(entries.map(({ event_kind, host, rule, outcome }) => [event_kind, host, rule, outcome]), [
     ["rule", "copilot", "protected-branch", "override"], ["rule", "copilot", "protected-branch-push", "block"],
     ["rule", "copilot", "force-push", "block"], ["rule", "copilot", "protected-branch-reset", "block"],
+    ["rule", "copilot", "operator-rule-controls", "block"],
   ]);
   const invocations = read("invocations");
   assert.deepEqual(invocations.map(({ event_kind, harness_session_id, call_id, outcome }) => [event_kind, harness_session_id, call_id, outcome]), [
     ["invocation", "copilot-native-session", null, "allow"], ["invocation", null, null, "block"],
     ["invocation", "copilot-compatible-session", null, "block"], ["invocation", null, null, "block"],
+    ["invocation", null, null, "block"],
   ]);
 });
 

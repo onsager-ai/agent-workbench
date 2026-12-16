@@ -22,6 +22,9 @@ Use `awb --help` for the command list and `awb help COMMAND` for command-specifi
 | `awb prune --repo PATH [--json]` | Previews eligible local worktrees and branches for the selected repository. |
 | `awb ops thermal` | Shows thermal operations. `now` checks temperature, `gate` runs a command under thermal limits, `status` reports status, and `install` or `uninstall` manages the optional logger. |
 | `awb ops run-once JOB` | Runs a configured operation once on Linux with user systemd and a cgroup v2 CPU quota. |
+| `awb rules list [--json]` / `awb rules show ID [--json]` | Shows the origin, scope, reporting mode, hook effect, and available evidence for local rules. |
+| `awb rules enable ID` / `awb rules disable ID` | Restores the shipped mode or turns reporting off for a supported rule from the operator's terminal. |
+| `awb rules set ID MODE` | Selects one of the modes listed by `awb rules show ID`. |
 | `awb rules test` | Evaluates repository policy rules as a dry run. |
 | [`awb decide`](./decide-config.md) | Reads a JSON item or array on stdin and returns advisory choices as JSON. |
 | `awb escalate` | Team feature for reporting a decision or blocker. |

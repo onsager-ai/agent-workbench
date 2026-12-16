@@ -8,7 +8,8 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { denialModel } from "./denial-metadata.mjs";
 import { approvalReference, createHookAudit, readMetadataPrefix } from "./hook-audit.mjs";
-import { expandHome, protectedPolicyPaths } from "./protected-paths.mjs";
+import { expandHome, policyHome, protectedOperatorPath, protectedPolicyPaths } from "./protected-paths.mjs";
+import { RULE, hookRules, ruleControlCommands, ruleMode, validateRuleModes } from "./rule-controls.mjs";
 import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3ScheduleSnapshot, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
 import { decodeRosterSnapshot, readBoundedRosterState, readIdentityMode,
@@ -19,7 +20,7 @@ const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
   const audit = createHookAudit(hostArgument(process.argv.slice(2)), appendPolicyEvents);
   audit.context.outcome = "error";
-  audit.advisory("node-runtime", "monitored");
+  audit.advisory(RULE.nodeRuntime, "monitored");
   audit.finish();
   console.error("agent-workbench: Node 22.20 or newer is required (found " + process.versions.node + ").");
   process.exit(1);
@@ -31,39 +32,12 @@ const PROTECTED_PUSH_REASON = "Push changes to a task branch and use the reposit
 const PROTECTED_BRANCHES = new Set(["main", "master"]);
 const POLLING = "This command waits on GitHub and may consume API quota. Use the PR watcher when available.";
 const EXCEPTION_WRITE_REASON = "Agent tools cannot change the AWB exception configuration or claims.";
+const OPERATOR_RULE_REASON = "Change local rule controls from the operator's terminal.";
 const ONE_SHOT_CALL = /^[ \t]*agent-workbench[ \t]+ops[ \t]+run-once[ \t]+([a-z][a-z0-9-]{0,63})[ \t]*(?![\s\S])/;
 const ONE_SHOT_LAUNCHERS = new Set(["agent-workbench", "awb", "workbench.mjs", "workbench.py", "awb.mjs"]);
 const ONE_SHOT_MENTION = /\b(?:agent-workbench|awb|workbench\.(?:mjs|py))\b[\s\S]*\brun-once\b/;
-const RULE = {
-  protectedBranch: "protected-branch", protectedPush: "protected-branch-push",
-  protectedReset: "protected-branch-reset", forcePush: "force-push", protectedConfig: "protected-config-write",
-  polling: "github-polling", githubApiShape: "github-api-shape", githubJqSecret: "github-jq-secret",
-  delegationModel: "delegation-model", delegationTier: "delegation-tier",
-  delegationIsolation: "delegation-isolation", reviewerIsolation: "reviewer-isolation", l3Approval: "l3-approval",
-  workerConfig: "worker-config", workerConfigUnavailable: "worker-config-unavailable",
-  workerEffort: "worker-effort", workerSandbox: "worker-sandbox",
-  threadLaunch: "thread-launch", threadLaunchAuthority: "thread-launch-authority",
-  schedule: "schedule", scheduleAuthority: "schedule-authority", browserManager: "browser-manager",
-  scheduleScope: "schedule-scope", scheduleDuplicate: "schedule-duplicate", scheduleLoop: "schedule-loop", scheduleOverlap: "schedule-overlap",
-  managerWorkLimit: "manager-work-limit", managerEdit: "manager-edit", managerShellWrite: "manager-shell-write",
-  managerSharePath: "manager-share-path", shareSafety: "share-safety",
-  modelOverride: "model-override", inheritedModel: "inherited-model",
-  nativeSubagent: "native-subagent", managerTurnGrant: "manager-turn-grant", browserGrant: "browser-grant",
-  readOnlyWorker: "read-only-worker", workerSecret: "worker-secret", prWatchTarget: "pr-watch-target", workerAutomation: "worker-automation",
-  workerPersistentAutomation: "worker-persistent-automation", unknownAutomation: "unknown-automation",
-  workerEnvironmentLink: "worker-environment-link",
-  oneShotJob: "one-shot-job", oneShotState: "one-shot-state", hostJobAdmission: "host-job-admission", policyError: "policy-error",
-  exceptionState: "exception-state",
-  chiefInbox: "chief-inbox", chiefRouting: "chief-routing", chiefFailover: "chief-routing-failover", workerSendMode: "worker-send-mode",
-  wbMsgFooter: "wb-msg-footer",
-  antigravityAskQuestion: "antigravity-ask-question",
-  ostromConnect: "ostrom-connect",
-  ostromCheckpoint: "ostrom-checkpoint",
-  threadObservation: "thread-observation",
-};
 const THREAD_LIMIT_MAXIMA = { list_limit: 25, read_limit: 20, run_limit: 3 };
 const PR_WATCH_STATUS_RULE = {
-  id: "pr-watch-status",
   reason: "Watch only PRs waiting on checks or reviews; mark ready / rebase first.",
   blocked: [
     { state: "CLOSED" },
@@ -1788,8 +1762,6 @@ async function checkT3Schedule(input, caller, ambientThread, runNow, observe) {
   const previous = state.task && JSON.parse(state.task.cadence);
   const effective = requested ?? previous;
   const operation = runNow ? "run-now" : taskId === undefined ? "create" : input.enabled === true ? "enable" : "update";
-  observe(RULE.scheduleAuthority, "monitored", undefined, { schedule_operation: operation,
-    schedule_cadence: TIME_BASED_CADENCES.has(effective?.type) || effective?.type === "webhook" ? effective.type : null });
   if (previous?.type === "webhook" || effective?.type === "webhook") {
     return ["deny", "Manager scheduling supports time-based tasks. Use operator controls for webhook tasks.", RULE.scheduleScope];
   }
@@ -1809,6 +1781,8 @@ async function checkT3Schedule(input, caller, ambientThread, runNow, observe) {
     competes(task) && (task.freshSession === 1) === fresh && isDeepStrictEqual(scheduleCadence(JSON.parse(task.cadence)), effectiveCadence)))) {
     return ["deny", "This schedule already has a task. Use the current thread's inventory and update the existing task by ID.", RULE.scheduleDuplicate];
   }
+  observe(RULE.scheduleAuthority, "monitored", undefined, { schedule_operation: operation,
+    schedule_cadence: TIME_BASED_CADENCES.has(effective?.type) ? effective.type : null });
   return [undefined, undefined, undefined, stableKey];
 }
 
@@ -2357,19 +2331,19 @@ function previewDecision(tool, input, state, stateFile, workers, event, useAppro
 
   const profiles = browserProfiles(workers, event);
   const urls = isProfileId(profile) && Object.hasOwn(profiles, profile) ? profiles[profile]?.urls : null;
-  if (!Array.isArray(urls)) return ["This bot browser profile is not configured.", "browser-profile"];
+  if (!Array.isArray(urls)) return ["This bot browser profile is not configured.", RULE.browserProfile];
   if (!state.approved || !state.browser?.includes(profile)) {
     return ["This bot browser profile needs a Browser task grant in the current approved Manager turn.", RULE.browserGrant];
   }
-  if (tool === "preview_evaluate") return ["Script evaluation is blocked in a bot browser session.", "browser-evaluate"];
+  if (tool === "preview_evaluate") return ["Script evaluation is blocked in a bot browser session.", RULE.browserEvaluate];
   if (open && (input.reuseExistingTab !== false || Object.hasOwn(input, "tabId") || Object.hasOwn(input, "target"))) {
-    return ["Bot session opens require reuseExistingTab: false with no tabId or target.", "browser-tab"];
+    return ["Bot session opens require reuseExistingTab: false with no tabId or target.", RULE.browserTab];
   }
   if ((tool === "preview_navigate" || (open && url !== undefined)) && !matchesBrowserUrl(url, urls)) {
-    return ["The URL is outside this bot browser profile’s allowed HTTPS prefixes.", "browser-url"];
+    return ["The URL is outside this bot browser profile’s allowed HTTPS prefixes.", RULE.browserUrl];
   }
   if (open && !personal) {
-    if (state.botProfile && state.botProfile !== profileId) return ["Use a fresh session to open a different bot browser profile.", "browser-profile-switch"];
+    if (state.botProfile && state.botProfile !== profileId) return ["Use a fresh session to open a different bot browser profile.", RULE.browserProfileSwitch];
     try {
       updateManagerState(stateFile, (current) => {
         if (current.turn !== state.turn || current.invalidBrowser || (current.botProfile && current.botProfile !== profile)) {
@@ -2378,7 +2352,7 @@ function previewDecision(tool, input, state, stateFile, workers, event, useAppro
         return current.botProfile === profile ? current : { ...current, botProfile: profile };
       });
     } catch {
-      return ["Could not record the bot browser profile for this session.", "browser-state"];
+      return ["Could not record the bot browser profile for this session.", RULE.browserState];
     }
   }
   useApproval(RULE.browserGrant, "hard", state.approval_ref);
@@ -3275,6 +3249,19 @@ function someShellCommand(shell, nativeWindows, match, onParseError) {
   return false;
 }
 
+function changesRuleControls(shell, nativeWindows) {
+  return someShellCommand(shell, nativeWindows, (statement) => {
+    const words = withoutSudo(statement);
+    const program = executableName(words[0]).replace(/\.(?:cmd|ps1)$/, "");
+    const launcher = ["awb", "agent-workbench"].includes(program) ? 0
+      : program === "node" ? words.findIndex((word) => /^(?:awb|workbench)\.mjs$/.test(executableName(word)))
+      : program === "npx" || (program === "npm" && words[1] === "exec")
+        ? words.findIndex((word) => /^@onsager\/awb(?:@.+)?$/.test(word)) : -1;
+    return launcher >= 0 && words.some((word, index) =>
+      index > launcher && word === "rules" && ruleControlCommands.includes(words[index + 1]));
+  }, () => {});
+}
+
 function observeGithubPolling(shell, nativeWindows, observe) {
   const polling = pollsGithub(shell.source, nativeWindows);
   if (polling) observe(RULE.polling, "monitored", polling);
@@ -3339,8 +3326,11 @@ function copilotPreToolUse(audit) {
         typeof event.cwd !== "string" || !event.cwd) throw new TypeError();
     const cwd = (args.workdir ?? event.cwd) || process.cwd();
     const nativeWindows = tool === "powershell" || (claudeFormat && windows);
-    const violation = protectedBranchGit(shellSource(args.command, nativeWindows), cwd, nativeWindows,
-      (rule, group) => audit.advisory(rule, group));
+    const shell = shellSource(args.command, nativeWindows);
+    const violation = (changesRuleControls(shell, nativeWindows) ||
+      shellWritesProtectedPath(shell, cwd, protectedOperatorPath(os.homedir()), nativeWindows, true))
+      ? [OPERATOR_RULE_REASON, RULE.operatorRuleControls]
+      : protectedBranchGit(shell, cwd, nativeWindows, (rule, group) => audit.advisory(rule, group));
     // No output leaves the tool in Copilot's normal permission flow.
     if (violation) {
       const [reason, rule] = violation;
@@ -3372,6 +3362,13 @@ async function main() {
     return;
   }
   const workers = compiledWorkers(workersArgument(argv));
+  let modes;
+  try {
+    const { readRuleControls } = await import("../../workbench-setup/scripts/cli.mjs");
+    ({ modes } = readRuleControls(policyHome(workers.file, os.homedir()), validateRuleModes));
+  } catch {
+    // A standalone hook or an unavailable operator copy uses the shipped behavior.
+  }
   const audit = createHookAudit(host, appendPolicyEvents, { policyRevision: workers.revision, t3Environment: () => t3Identity()?.[0] });
   const codex = host === "codex";
   const agy = host === "antigravity";
@@ -3391,8 +3388,15 @@ async function main() {
   let role = "unknown";
   let enrolmentHint;
   const observe = (rule, group, warning, details) => {
+    const mode = ruleMode(rule, modes);
+    if (mode === "off") return false;
+    if (modes?.has(rule) && mode === "observe" && hookRules.get(rule)?.mode === "advisory") {
+      group = "monitored";
+      warning = undefined;
+    }
     audit.advisory(rule, group, details);
     if (warning && !warnings.includes(warning)) warnings.push(warning);
+    return mode !== "observe";
   };
   const emitPreToolUse = (decision, reason, rule) => {
     // Antigravity and Codex cannot present approval prompts for this hook.
@@ -3529,7 +3533,7 @@ async function main() {
         if (CLAUDE_T3_SEND_MATCHER?.test(event.tool_name)) context = sentMessageId(event.tool_input?.message);
       }
       if (context) {
-        if (event.tool_name === "Agent" || event.tool_name === "Task") observe(RULE.inheritedModel, "monitored");
+        if ((event.tool_name === "Agent" || event.tool_name === "Task") && !observe(RULE.inheritedModel, "monitored")) return;
         emit({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: context } });
       }
       return;
@@ -3540,10 +3544,7 @@ async function main() {
         const text = lastAssistantText(event);
         const managerReply = host === "claude" ? event.agent_id == null : codex && codexManager;
         const warning = managerReply && hasFinalWbMsgFooter(text) ? WB_MSG_REPLY_WARNING : undefined;
-        if (warning) {
-          observe(RULE.wbMsgFooter, "default");
-          emit({ systemMessage: warning });
-        }
+        if (warning && observe(RULE.wbMsgFooter, "default")) emit({ systemMessage: warning });
       } catch {
         return;
       }
@@ -3770,6 +3771,8 @@ async function main() {
       [decision, reason, rule] = ["deny", "Agent tools cannot change the installed one-shot job policy, registry, or claims.", RULE.oneShotState];
     } else if (writesProtectedPath("config")) {
       [decision, reason, rule] = ["deny", "Agent tools cannot change installed credentials, grants, or trusted harness configuration.", RULE.protectedConfig];
+    } else if (commands.some((value) => changesRuleControls(value, nativeWindowsShell))) {
+      [decision, reason, rule] = ["deny", OPERATOR_RULE_REASON, RULE.operatorRuleControls];
     }
     for (const value of commands) {
       const violation = classifyBash(value, callCwd, nativeWindowsShell, observe);
@@ -3868,11 +3871,13 @@ async function main() {
             observe(RULE.schedule, "default");
           }
         } else {
-          observe(RULE.scheduleAuthority, "monitored", undefined, { schedule_operation: "local" });
           const state = caller && await t3ScheduleSnapshot(caller.threadId);
           if (caller && !state) [decision, reason, rule] = ["deny", "Could not verify the current T3 run.", RULE.scheduleScope];
           else if (state?.scheduledRun) [decision, reason, rule] = ["deny", SCHEDULE_LOOP_REASON, RULE.scheduleLoop];
-          if (isNativeSchedule) observe(RULE.schedule, "default", "Prefer T3 schedule_task for a reliable wakeup while no turn is active.");
+          else {
+            observe(RULE.scheduleAuthority, "monitored", undefined, { schedule_operation: "local" });
+            if (isNativeSchedule) observe(RULE.schedule, "default", "Prefer T3 schedule_task for a reliable wakeup while no turn is active.");
+          }
         }
       }
       protectedEvaluation = undefined;
@@ -3907,7 +3912,7 @@ async function main() {
     } else if (isPrWatch) {
       if (!hasPrWatchTarget(args)) observe(RULE.prWatchTarget, "default");
       if (workerContext) observe(RULE.workerAutomation, "default");
-      if (matchesPrWatchStatusRule(args)) observe(PR_WATCH_STATUS_RULE.id, "default", PR_WATCH_STATUS_RULE.reason);
+      if (matchesPrWatchStatusRule(args)) observe(RULE.prWatchStatus, "default", PR_WATCH_STATUS_RULE.reason);
     }
     const workLimit = agy ? 8 : 5;
     const wrappedSend = routed?.name === "t3_thread_send" ? routed : undefined;
@@ -3917,7 +3922,8 @@ async function main() {
       topLevelT3Thread(claudeCaller);
     const enrolledSend = Boolean(nativeSend && (agyManager || codexManager || claudeManagerSend));
     const validWrappedSend = wrappedSend && validDeferredSend(wrappedSend.input, enrolledSend);
-    if (!decision && mainLoop && !workerContext && currentTurn(managerState) && typeof tool === "string" &&
+    if (!decision && ruleMode(RULE.managerWorkLimit, modes) !== "off" &&
+        mainLoop && !workerContext && currentTurn(managerState) && typeof tool === "string" &&
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" ? event.cwd : process.cwd(), host) &&
         !isScheduleTask && !validWrappedSend && !COUNT_EXEMPT.test(previewTool ?? (codex ? canonicalTool : tool)) &&
         !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite) &&
@@ -3974,10 +3980,10 @@ async function main() {
           observe(RULE.browserManager, "default");
           if (await assignedReadOnly() || previewTool !== "preview_open") {
             // Implicit tab selection can fall back to another session's tab.
-            [reason, rule] = ["Use a fresh incognito session for public browser work.", "browser-state"];
+            [reason, rule] = ["Use a fresh incognito session for public browser work.", RULE.browserState];
           } else if (input.profileId !== "incognito" || input.reuseExistingTab !== false ||
                      Object.hasOwn(input, "tabId") || Object.hasOwn(input, "target")) {
-            [reason, rule] = ["Use a fresh incognito session for public browser work.", "browser-tab"];
+            [reason, rule] = ["Use a fresh incognito session for public browser work.", RULE.browserTab];
           }
         }
         if (reason) decision = "deny";
@@ -3993,7 +3999,7 @@ async function main() {
       else observe(RULE.managerEdit, "default");
     }
     if (managerShellWrite) {
-      if (!workApproved) observe(RULE.managerShellWrite, "default");
+      if (!workApproved) observe(RULE.managerShellWrite, "monitored");
       else if (!conflictingCommands || (rawCommands.length === 2 && typeof command === "string" &&
         rawCommands.every((value, index) => needsShellApproval(shellPolicy(index, defaultShell), value, managerShellAuthority)))) {
         useManagerApproval(RULE.managerShellWrite, "default");

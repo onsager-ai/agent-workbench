@@ -19,6 +19,7 @@ import { isChiefRoutingEntry, validateChiefRouting } from "./chief-routing.mjs";
 import { escalateHelp, isEscalationAddress, runEscalate } from "./escalate.mjs";
 import { runShare, shareHelp } from "./share.mjs";
 import { composeSourceRules, runRulesTest } from "./rules-test.mjs";
+import { ruleControlsHelp, runRuleControls } from "./rules-controls-cli.mjs";
 import { CLAUDE_T3_SEND_MATCHER } from "./claude-hook-matchers.mjs";
 import { runDecide } from "./decide.mjs";
 import { inspectConfigFile, legacyConfigAvailable, migrationMarker, readConfig, readUserConfig,
@@ -26,7 +27,7 @@ import { inspectConfigFile, legacyConfigAvailable, migrationMarker, readConfig, 
 import { planConfigMigration } from "./config-migration.mjs";
 import { sourceRules, validateLayer } from "./shared-config.mjs";
 import { runTriageReport, triageHelp } from "./prompt-triage.mjs";
-import { validateRules } from "./typed-rules.mjs";
+import { rulesFromPolicy, validateRules } from "./typed-rules.mjs";
 import { readPolicyExceptions } from "./policy-exceptions.mjs";
 import { RepositoryConfigError } from "./repository-config.mjs";
 import { missingRuleDependencies, ruleDependencyWarning } from "./rule-dependencies.mjs";
@@ -141,13 +142,6 @@ function parseWorkersYaml(text) {
 
 const isDict = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const has = (object, key) => Object.hasOwn(object, key);
-
-function rulesFromPolicy(config) {
-  if (!isDict(config) || (has(config, "policy") && !isDict(config.policy))) {
-    throw new TypeError("invalid Worker policy");
-  }
-  return config.policy && has(config.policy, "rules") ? config.policy.rules : [];
-}
 
 function resolveAlias(document, node) {
   return isAlias(node) ? node.resolve(document) : node;
@@ -3906,7 +3900,7 @@ const COMMANDS = {
   ops: "Run host operations",
   escalate: "Prepare an escalation for the Coordinator or Chief PM",
   share: "Transfer files through a private R2 bucket",
-  rules: "Evaluate repository policy rules (dry run)",
+  rules: "Inspect local rules, manage supported reporting modes, or evaluate typed rules",
   decide: "Evaluate a decision from JSON on stdin using the configured System One provider",
   triage: "Report local Claude prompt triage",
   version: "Print the installed Agent Workbench version",
@@ -3988,6 +3982,7 @@ function printHelp(command) {
   } else if (command === "share") {
     console.log(shareHelp);
   } else if (command === "rules") {
+    console.log(ruleControlsHelp + "\n");
     runRulesTest(["--help"]);
   } else if (command === "decide") {
     console.log("usage: awb decide [--home HOME]\n\nRead one JSON item or an array from stdin and print advisory choices as JSON.");
@@ -4048,14 +4043,21 @@ export async function main(argv = process.argv.slice(2)) {
     if (args.command === "share") return runShare(args.subcommandArgs, args.home);
     if (args.command === "rules") {
       const [subcommand, ...testArgs] = args.subcommandArgs;
-      if (["--help", "-h"].includes(subcommand)) { printHelp("rules"); return 0; }
-      if (subcommand !== "test") {
-        console.error("awb: rules requires the 'test' subcommand");
-        return 2;
-      }
+      if ([undefined, "help", "--help", "-h"].includes(subcommand)) { printHelp("rules"); return 0; }
       const explicitHome = Boolean(args.explicitHome);
-      return runRulesTest(testArgs, (cwd) => new Setup(args.home, { explicitHome }).workerRuleInputs(cwd),
-        { home: explicitHome ? path.resolve(args.home) : undefined });
+      const home = path.resolve(args.home);
+      if (subcommand === "test") {
+        return runRulesTest(testArgs, (cwd) => new Setup(home, { explicitHome }).workerRuleInputs(cwd),
+          { home: explicitHome ? home : undefined });
+      }
+      return await runRuleControls(args.subcommandArgs, {
+        home, json: args.json,
+        write(file, contents) {
+          const setup = new Setup(home, { explicitHome, readWorkerConfig: false });
+          inspect(setup.lockPath, home, { directory: true });
+          setup.withLock(() => atomic(file, contents()));
+        },
+      });
     }
     if (args.command === "decide") return await runDecide(args.explicitHome ? path.resolve(args.home) : undefined);
     if (args.command === "triage") return runTriageReport(args.subcommandArgs, args.home);
