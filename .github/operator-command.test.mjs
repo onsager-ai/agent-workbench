@@ -154,7 +154,9 @@ function check(host, { label, command, deny = false, parseError = false, advisor
 
 async function acrossHosts(t, cases) {
   for (const host of hosts) await t.test(host, () => {
-    for (const entry of cases) check(host, entry);
+    for (const { antigravity, ...entry } of cases) {
+      check(host, host === "antigravity" && antigravity ? { ...entry, ...antigravity } : entry);
+    }
   });
 }
 
@@ -267,10 +269,14 @@ test("wrapper and interpreter commands", async (t) => {
 });
 
 test("package sources and identity mode", async (t) => {
+  const unrelatedArchive = "https://github.com/example/sample/archive/refs/heads/task.tar.gz";
+  // The fixture leaves Antigravity's caller unresolved, so its Worker shell policy still blocks installs.
+  const antigravityWorkerDenial = { deny: true, rule: "read-only-worker" };
   await acrossHosts(t, [
     { label: "unrelated archive with an unlisted option", command: "npx -q ./some-tool.tgz --help" },
-    { label: "unrelated package source install", command: "npm install ./some-tool.tgz" },
-    { label: "unrelated GitHub archive", command: "npm install https://github.com/example/sample/archive/refs/heads/task.tar.gz" },
+    { label: "unrelated GitHub archive help", command: `npx --no-install ${unrelatedArchive} --help` },
+    { label: "unrelated package source install", command: "npm install ./some-tool.tgz", antigravity: antigravityWorkerDenial },
+    { label: "unrelated GitHub archive", command: `npm install ${unrelatedArchive}`, antigravity: antigravityWorkerDenial },
     { label: "local archive behind an unlisted npx option", command: "npx -q ./local.tgz trust", deny: true, parseError: true },
     { label: "local directory behind an unlisted npx option", command: "npx --no-install . trust", deny: true, parseError: true },
     { label: "local archive after the npm delimiter", command: "npm exec --no-color -- ./local.tgz trust", deny: true, parseError: true },

@@ -25,7 +25,7 @@ Use `awb --help` for the command list and `awb help COMMAND` for command-specifi
 | `awb rules list [--json]` | Lists shipped policy checks and their local modes. |
 | `awb rules show ID [--json]` | Describes the checks for one rule. |
 | `awb rules test` | Evaluates repository policy rules as a dry run. |
-| `awb mode <legacy|shadow>` | Sets the lane identity mode. |
+| `awb mode legacy` or `awb mode shadow` | Sets the lane identity mode. |
 | [`awb decide`](./decide-config.md) | Reads a JSON item or array on stdin and returns advisory choices as JSON. |
 | `awb escalate` | Team feature for reporting a decision or blocker. |
 | `awb share` | Team feature for transferring files through configured private storage. |
