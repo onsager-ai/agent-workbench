@@ -38,6 +38,9 @@ try:
                 answer = b"decline" if os.environ.get("AWB_FIXTURE_DECLINE") else b"apply " + prompt[1]
                 os.write(terminal, answer + b"\n")
                 answered = True
+            elif b"Trust awb's Codex hooks now? [y/N] " in output:
+                os.write(terminal, b"yes\n")
+                answered = True
     else:
         os.kill(pid, signal.SIGKILL)
         print("upgrade fixture timed out", file=sys.stderr)

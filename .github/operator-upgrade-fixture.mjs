@@ -88,8 +88,9 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, archive, old
   fs.writeFileSync(codex, 'model = "fixture-model"\n', { mode: 0o640 });
   fs.writeFileSync(claude, '{"env":{"FIXTURE_SETTING":"keep"}}\n');
   run(process.execPath, [runtime, "install"], options);
-  run(process.execPath, [runtime, "trust"], options);
+  run("python3", [tty, process.execPath, runtime, "trust"], options);
   const initialState = readJson(state);
+  const initialCodexHooks = readJson(codexHooks).hooks;
   const oldTrust = initialState.codex_trust;
   const [trusted] = oldTrust;
   assert.ok(trusted?.text);
@@ -206,6 +207,7 @@ fs.renameSync = (from, to) => {
   assert.equal(readJson(lock).skills[personal].commit, personalNew);
   assert.equal(readJson(lock).skills["foreign-skill"].source, "example/foreign");
   const registrations = readJson(codexHooks).hooks.PreToolUse;
+  assert.deepEqual(registrations.slice(0, initialCodexHooks.PreToolUse.length), initialCodexHooks.PreToolUse);
   const matcher = "^exec_command$";
   const registered = registrations.find((group) => group.matcher === matcher).hooks[0].command;
   for (const bins of [[npmBin, managedBin], [managedBin, npmBin]]) {

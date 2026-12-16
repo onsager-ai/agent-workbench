@@ -2779,7 +2779,7 @@ export class Setup {
         throw new Conflict(`cannot apply older setup v${RELEASE} over v${state.release}; restore matching or newer skills, or uninstall before downgrading`);
       }
       // Saving the new release completes the one-time transition.
-      preserveCodex = state?.release === "0.2.65" && state.codex_hooks?.length > 0;
+      preserveCodex = !operatorPlan && state?.release === "0.2.65" && state.codex_hooks?.length > 0;
       const codexBefore = windows ? snapshot(this.codex) : null;
       const aliasKind = launcherKind(this.launcher, this.home, state?.launcher_hash);
       if (aliasKind === "foreign") throw new Conflict("agent-workbench launcher changed during setup; resolve the collision, then rerun awb install");

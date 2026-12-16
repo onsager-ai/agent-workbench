@@ -172,14 +172,18 @@ function stageFiles(plans, liveRoot, home, old, next) {
   }
 }
 
-function stagePlacement(plans, home, staged, agent, name) {
+function stagePlacement(plans, observe, home, staged, agent, name) {
   const file = path.join(home, agent, "skills", name);
   const canonical = skillDirectory(home, name);
   const link = (entry, placement) => entry[0] === "link" && path.resolve(path.dirname(placement), entry[1]);
   const parent = path.dirname(file);
   inspect(parent, home, { link: true, directory: true });
   if (fs.lstatSync(parent, { throwIfNoEntry: false })?.isSymbolicLink() &&
-      path.resolve(path.dirname(parent), fs.readlinkSync(parent)) === path.dirname(canonical)) return;
+      path.resolve(path.dirname(parent), fs.readlinkSync(parent)) === path.dirname(canonical)) {
+    observe(parent);
+    return;
+  }
+  observe(file);
   const current = entryIdentity(file, home);
   if (link(current, file) === canonical) return;
   if (current[0] !== "absent") throw new Conflict(`foreign skill placement retained: ${file}`);
@@ -255,7 +259,7 @@ function setupPlan(home, work, live, options, command, explicitHome) {
     if (native.skills[name]?.commit !== stagedEntries[name].commit || native.skills[name]?.ref !== stagedEntries[name].ref || !present(skillDirectory(home, name))) {
       nextLock.skills[name] = stagedEntries[name];
     }
-    for (const agent of [".claude", ".codex"]) stagePlacement(plans, home, staged, agent, name);
+    for (const agent of [".claude", ".codex"]) stagePlacement(plans, observe, home, staged, agent, name);
   }
   if (!isDeepStrictEqual(native, nextLock)) {
     plans.set(lockFile, ["file", Buffer.from(JSON.stringify(nextLock, null, 2) + "\n"), fs.statSync(lockFile).mode & 0o7777]);
@@ -311,7 +315,7 @@ function setupPlan(home, work, live, options, command, explicitHome) {
     live.claudeSettings, live.gemini, live.launcher, live.awbLauncher, live.workersPath, path.join(live.configDirectory, "config.yml")]) observe(file);
   const setup = planner.install({ operatorPlan: true });
   for (const file of setup.inputs) {
-    if (isRelativeTo(file, home)) observe(file);
+    observe(file, isRelativeTo(file, home) ? home : path.dirname(file));
   }
   for (const [file, plan] of setup.plans) {
     observe(file);
