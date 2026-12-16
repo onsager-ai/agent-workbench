@@ -2186,6 +2186,18 @@ function mentionsOneShotCall(shell, nativeWindows = false) {
   }
 }
 
+function invokesOperatorUpgrade(shell, nativeWindows) {
+  if (!shell.heredocs.length && !shell.source.includes("upgrade")) return false;
+  return someShellCommand(shell, nativeWindows, (statement) => {
+    const program = executableName(statement[0]);
+    const launcher = statement.findIndex((word) => /^(?:awb|agent-workbench|workbench\.mjs|awb\.mjs)(?:\.cmd)?$/.test(executableName(word)) ||
+      /^@onsager\/awb(?:@[^\s]+)?$/.test(word));
+    return (launcher === 0 || (launcher > 0 && /^(?:node|npm|npx)(?:\.cmd)?$/.test(program))) &&
+      statement.indexOf("upgrade", launcher + 1) !== -1 &&
+      !statement.includes("--help") && !statement.includes("-h") && statement[launcher + 1] !== "help";
+  }, () => {});
+}
+
 function hasPrWatchTarget(input) {
   if (!isDict(input)) return false;
   if (typeof input.threadId === "string" && input.threadId.trim()) return true;
@@ -3770,6 +3782,8 @@ async function main() {
       [decision, reason, rule] = ["deny", "Agent tools cannot change the installed one-shot job policy, registry, or claims.", RULE.oneShotState];
     } else if (writesProtectedPath("config")) {
       [decision, reason, rule] = ["deny", "Agent tools cannot change installed credentials, grants, or trusted harness configuration.", RULE.protectedConfig];
+    } else if (commands.some((command) => invokesOperatorUpgrade(command, nativeWindowsShell))) {
+      [decision, reason, rule] = ["deny", "Run the Workbench upgrade from a separate operator terminal.", RULE.protectedConfig];
     }
     for (const value of commands) {
       const violation = classifyBash(value, callCwd, nativeWindowsShell, observe);

@@ -625,6 +625,9 @@ if (check === "tests") {
       await hookUpgrade(tmp, env, ...process.argv.slice(3));
     } else if (check === "runtime-upgrade") {
       runtimeUpgrade(tmp, env, ...process.argv.slice(3));
+    } else if (check === "operator-upgrade") {
+      const { operatorUpgradeFixture } = await import("./operator-upgrade-fixture.mjs");
+      operatorUpgradeFixture(tmp, env, skills, run, ...process.argv.slice(3));
     } else if (check === "pack") {
       const destination = path.resolve(process.argv[3]);
       const directory = path.dirname(destination);
@@ -645,6 +648,8 @@ if (check === "tests") {
         "skills/workbench-setup/scripts/config-migration.mjs",
         "skills/workbench-setup/scripts/escalate.mjs",
         "skills/workbench-setup/scripts/launchers.mjs",
+        "skills/workbench-setup/scripts/operator-upgrade.mjs",
+        "skills/workbench-setup/scripts/upgrade-journal.mjs",
         "skills/workbench-setup/scripts/lanes.mjs",
         "skills/workbench-setup/scripts/decide.mjs",
         "skills/workbench-setup/scripts/config-source.mjs",

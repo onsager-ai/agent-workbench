@@ -83,8 +83,14 @@ export function planConfigMigration({ home, directory, override, user }) {
   if (merged?.data.decide && (!merged.data.decide.endpoint || !merged.data.decide.model)) {
     throw new Conflict(`${configFile}: decide requires endpoint and model; complete the settings and retry`);
   }
-  if (!sources.length) return { user };
-  return { user: merged, publish() {
+  const inputs = [configFile, marker, override, operator, legacyDecide, ...(current.decide || key ? [keyFile] : [])];
+  if (!sources.length) return { user, inputs };
+  const files = new Map([
+    ...(key ? [[keyFile, ["file", key, 0o600]]] : []),
+    ...(yaml ? [[configFile, ["file", Buffer.from(yaml), 0o600]]] : []),
+    [marker, ["file", Buffer.from("1\n"), 0o600]],
+  ]);
+  return { user: merged, inputs, files, publish() {
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     inspectConfigFile(configFile, home);
     const create = (temporary, target) => {

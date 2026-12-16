@@ -90,7 +90,7 @@ export function protectedPolicyPaths(workers, realHome, cwd, readWorkers) {
   const t3Home = process.env.T3CODE_HOME || path.join(home, ".t3");
   const awbHome = process.env.AWB_HOME || path.join(home, ".awb");
   const trustInputs = ["codex-managers.json", "antigravity-managers.json", "manager-turns",
-    "workers.json", "one-shot-claims"];
+    "workers.json", "one-shot-claims", "upgrade"];
   const secretPaths = [
     path.join(defaultConfig, "share.json"), customConfig && path.join(customConfig, "share.json"),
     path.join(process.env.GH_CONFIG_DIR || path.join(home, ".config", "gh"), "hosts.yml"),

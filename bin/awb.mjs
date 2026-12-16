@@ -23,6 +23,7 @@ Commands:
   setup      Install Agent Workbench skills and apply global setup
   install    Apply or refresh global setup
   update     Update installed skills and setup
+  upgrade    Review and apply a pinned operator upgrade
   status     Show setup status
   lanes      Show open PRs and local worktrees
   trust      Trust installed Codex policy hooks
@@ -179,6 +180,11 @@ async function main({ home, explicitHome, skillsCmd, args }) {
   const command = args[0] ?? "help";
   const help = command === "help" || args.includes("--help") || args.includes("-h");
   const topic = command === "help" ? args[1] : command;
+  if (topic === "upgrade") {
+    // The selected package also works when a partial activation broke the canonical runtime.
+    const { runOperatorUpgrade } = await import("../skills/workbench-setup/scripts/operator-upgrade.mjs");
+    return runOperatorUpgrade(help ? ["--help"] : args.slice(1), { home, explicitHome, skillsCmd });
+  }
   if (help && topic === "setup") {
     console.log(`Usage: awb setup [options]
 

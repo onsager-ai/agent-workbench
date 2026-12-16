@@ -89,6 +89,9 @@ jobs:
       - name: Verify runtime upgrade across released npm launchers and skills
         if: matrix.os == 'ubuntu-latest'
         run: node .github/validate.mjs runtime-upgrade ci-package/awb.tgz .ci-awb-v0.3.1 .ci-awb-v0.3.2
+      - name: Verify operator upgrade and restart recovery
+        if: matrix.os == 'ubuntu-latest'
+        run: node .github/validate.mjs operator-upgrade ci-package/awb.tgz .ci-awb-v0.3.1 .ci-awb-v0.3.2
       - uses: actions/setup-node@v4
         if: matrix.os == 'ubuntu-latest'
         with:
