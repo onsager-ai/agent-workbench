@@ -49,12 +49,20 @@ function resolveJobPath(file, cwd = process.cwd()) {
   }
 }
 
-export function protectedPolicyPaths(workers, realHome, cwd, readWorkers) {
-  const statePath = path.join(".local", "state", "agent-workbench");
+const statePath = path.join(".local", "state", "agent-workbench");
+const operatorPath = (home) => path.join(home, ".config", "agent-workbench", "operator.json");
+
+export const protectedOperatorPath = (home) => matchProtectedPaths([operatorPath(home)]);
+
+export function policyHome(workers, realHome) {
   const installedWorkers = workers && path.resolve(workers);
   const selectedHome = installedWorkers && path.resolve(path.dirname(installedWorkers), "../../..");
-  const home = selectedHome && path.relative(path.join(selectedHome, statePath, "workers.json"), installedWorkers) === ""
+  return selectedHome && path.relative(path.join(selectedHome, statePath, "workers.json"), installedWorkers) === ""
     ? selectedHome : realHome;
+}
+
+export function protectedPolicyPaths(workers, realHome, cwd, readWorkers) {
+  const home = policyHome(workers, realHome);
   const xdg = process.env.XDG_CONFIG_HOME;
   const defaultConfig = path.join(home, ".config", "agent-workbench");
   const customConfig = xdg && path.isAbsolute(xdg) ? path.join(xdg, "agent-workbench") : null;
@@ -122,7 +130,7 @@ export function protectedPolicyPaths(workers, realHome, cwd, readWorkers) {
     jobs: matchProtectedPaths([workers, path.join(installed, "workers.json"), path.join(installed, "one-shot-claims"),
       path.join(skills, "orchestrate-harnesses", "config.yml"),
       path.join(skills, "orchestrate-harnesses", "workers.yml"), ...personalPolicy,
-      path.join(defaultConfig, "operator.json"), path.join(defaultConfig, "workers.yml"),
+      operatorPath(home), path.join(defaultConfig, "workers.yml"),
       path.relative(home, realHome) === "" && customConfig && path.join(customConfig, "workers.yml")]),
     exceptions: matchProtectedPaths([
       path.join(defaultConfig, "exceptions.yml"),

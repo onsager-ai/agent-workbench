@@ -72,12 +72,12 @@ export function inspect(target, home, { link = false, directory = false } = {}) 
 
 export const warnLegacyConfig = (file) => console.warn(`warning: reading legacy configuration at ${file}`);
 
-export function readOperatorConfig(home) {
+export function readOperatorConfig(home, { warnLegacy = true } = {}) {
   home = path.resolve(home);
   const file = operatorConfigPath(home);
   inspect(file, home);
   if (!present(file)) return {};
-  warnLegacyConfig(file);
+  if (warnLegacy) warnLegacyConfig(file);
   let config;
   try {
     config = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -95,6 +95,15 @@ export function readOperatorConfig(home) {
     throw new Conflict(`move thermalHosts from ${file} to policy.one_shot_thermal_hosts in workers.yml, then refresh with awb install`);
   }
   return config;
+}
+
+export function readRuleControls(home, validateRuleModes) {
+  const config = readOperatorConfig(home, { warnLegacy: false });
+  if (!Object.hasOwn(config, "ruleModes")) return { config, state: "missing" };
+  if (!windows && (fs.statSync(operatorConfigPath(home)).mode & 0o022)) {
+    throw new Conflict("operator.json with ruleModes must be writable only by its owner");
+  }
+  return { config, state: "valid", modes: validateRuleModes(config.ruleModes) };
 }
 
 export function npmInvocation(command, args) {

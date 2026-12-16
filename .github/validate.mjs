@@ -73,6 +73,9 @@ function installedCli(tmp, tarball, env) {
   if (result.error) throw result.error;
   assert.equal(result.status, 0, [launcher, result.stdout, result.stderr].join("\n"));
   assert.equal(result.stdout.trim(), version);
+  // The bundled updater must load before any skills are installed.
+  const bundled = path.join(pkg, "skills/workbench-setup/scripts/workbench.mjs");
+  assert.match(run(process.execPath, [bundled, "help", "rules"], options), /Usage: awb rules list/);
   if (process.platform === "win32") {
     const bin = path.dirname(launcher);
     const homeBin = path.join(home, ".local", "bin");
@@ -150,6 +153,9 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
   awb("install");
   run("git", ["init", "--quiet"], { cwd: project, env });
   assert.match(awb("rules", "test", "--action", "worker.dispatch", "--fixture", "demo", "--repo", project), /Decision: ask/);
+  const { rule: managerEdit } = JSON.parse(awb("rules", "show", "manager-edit", "--json"));
+  assert.equal(managerEdit.id, "manager-edit");
+  assert.equal(managerEdit.mode, "advisory");
   const status = JSON.parse(awb("status", "--json"));
   assert.equal(status.hooks[".*"], "applied");
   assert.equal(status.codex_hooks["^exec_command$"], "applied");
@@ -652,6 +658,7 @@ if (check === "tests") {
         "skills/workbench-setup/scripts/policy-resolver.mjs",
         "skills/workbench-setup/scripts/repository-config.mjs",
         "skills/workbench-setup/scripts/rule-dependencies.mjs",
+        "skills/workbench-setup/scripts/rules-controls-cli.mjs",
         "skills/workbench-setup/scripts/rules-test.mjs",
         "skills/workbench-setup/scripts/run-once.mjs",
         "skills/workbench-setup/scripts/shared-config.mjs",

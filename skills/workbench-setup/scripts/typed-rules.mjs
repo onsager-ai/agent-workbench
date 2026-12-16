@@ -26,6 +26,13 @@ function isRecord(value) {
     [Object.prototype, null].includes(Object.getPrototypeOf(value));
 }
 
+export function rulesFromPolicy(config) {
+  if (!isRecord(config) || (Object.hasOwn(config, "policy") && !isRecord(config.policy))) {
+    throw new TypeError("invalid Worker policy");
+  }
+  return config.policy && Object.hasOwn(config.policy, "rules") ? config.policy.rules : [];
+}
+
 function hasFields(value, fields) {
   return isRecord(value) && Reflect.ownKeys(value).length === fields.length &&
     fields.every((field) => Object.hasOwn(value, field));

@@ -32,7 +32,7 @@ Commands:
   ops        Run host operations
   escalate   Prepare an escalation for the Coordinator or Chief PM
   share      Transfer files through a private R2 bucket
-  rules      Evaluate repository policy rules (dry run)
+  rules      Inspect local rules, change reporting modes, or run a typed dry run
   decide     Evaluate an advisory decision from JSON on stdin
   sync       Fetch and validate the Ostrom lane roster snapshot
   mode       Set lane identity mode (legacy or shadow)

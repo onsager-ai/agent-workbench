@@ -2999,7 +2999,7 @@ fs.mkdirSync = (file, ...args) => {
     }
   });
 
-  test("routine Manager writes record overrides and protected writes still fail", () => {
+  test("routine Manager edits advise, shell writes observe, and protected writes still fail", () => {
     const session = "manager-work-defaults";
     browserPrompt(session, "Update the documentation.");
     const input = { file_path: path.join(directory, "notes.md"), content: "private-argument-fixture" };
@@ -3010,10 +3010,79 @@ fs.mkdirSync = (file, ...args) => {
     assert.equal(attempt.permissionDecision, "deny");
     const events = denialEntries();
     assert.deepEqual(events.map(({ rule, group, outcome }) => [rule, group, outcome]), [
-      ["manager-edit", "default", "override"], ["manager-shell-write", "default", "override"],
+      ["manager-edit", "default", "override"], ["manager-shell-write", "monitored", "warn"],
       ["protected-config-write", "hard", "block"],
     ]);
     assert.doesNotMatch(JSON.stringify(events), /private-argument-fixture|notes\.md|hooks\.json/);
+  });
+
+  test("local reporting modes work offline while hard policy and operator state stay protected", () => {
+    const selected = path.join(directory, "selected");
+    const installed = path.join(selected, ".local", "state", "agent-workbench", "workers.json");
+    const operator = path.join(selected, ".config", "agent-workbench", "operator.json");
+    fs.mkdirSync(path.dirname(operator), { recursive: true });
+    const env = { ...process.env, HOME: directory, USERPROFILE: directory, T3CODE_THREAD_ID: "",
+      AWB_HOME: path.join(directory, "untrusted"),
+      AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
+    const call = (event) => {
+      const result = run(JSON.stringify({ session_id: "offline-rule-controls", cwd: directory, ...event }),
+        { env, args: ["--workers", installed] });
+      return result.stdout ? JSON.parse(result.stdout) : null;
+    };
+    const exec = (command, event = {}) => call({ tool_name: "Bash", tool_input: { command }, ...event })?.hookSpecificOutput;
+    const edit = (file_path) => call({ tool_name: "Write", tool_input: { file_path, content: "fixture" } })?.hookSpecificOutput;
+    const stop = () => call({ hook_event_name: "Stop", last_assistant_message: "Fixture\n\n-- WB_MSG kind=result re=none" });
+    const write = (ruleModes) => fs.writeFileSync(operator, JSON.stringify({ ruleModes }), { mode: 0o600 });
+    const latest = () => denialEntries().at(-1);
+    call({ hook_event_name: "UserPromptSubmit", prompt: "Routine work" });
+    write({ "manager-edit": "off", "manager-shell-write": "off", "manager-work-limit": "off",
+      "wb-msg-footer": "observe", "schedule-authority": "off" });
+    assert.equal(fs.existsSync(installed), false);
+    assert.equal(edit(path.join(directory, "notes.md")), undefined);
+    assert.equal(exec("touch notes.md"), undefined);
+    for (let index = 0; index < 6; index++) assert.equal(call({ tool_name: "Read" }), null);
+    assert.deepEqual(denialEntries(), []);
+    assert.equal(stop(), null);
+    assert.equal(latest().rule, "wb-msg-footer");
+    assert.equal(latest().outcome, "warn");
+    const blocks = [
+      [() => exec("awb rules disable manager-edit"), "operator-rule-controls"],
+      [() => exec("git push --force origin HEAD:feature"), "force-push"],
+      [() => edit(operator), "one-shot-state"],
+      [() => edit(path.join(directory, ".agents", "hooks.json")), "protected-config-write"],
+      [() => exec("true", { tool_name: "CronCreate", agent_id: "worker" }), "worker-automation"],
+    ];
+    // The installed path chooses the operator home even when the Worker bundle is missing.
+    for (const [attempt, id] of blocks) {
+      assert.equal(attempt()?.permissionDecision, "deny", id);
+      assert.equal(latest().rule, id);
+    }
+    assert.equal(exec("awb rules show manager-edit")?.permissionDecision, undefined);
+    assert.equal(exec("printf '%s' awb rules disable manager-edit")?.permissionDecision, undefined);
+    const delegate = () => call({ tool_name: "mcp__t3_code__delegate_task",
+      tool_input: { task: "Fixture", target: {} } }).hookSpecificOutput;
+    const withAdvice = delegate();
+    assert.match(withAdvice.additionalContext, /Set target.model/);
+    write({ "delegation-model": "observe" });
+    const offset = denialEntries().length;
+    const observed = delegate();
+    assert.doesNotMatch(observed.additionalContext, /Set target\.model/);
+    assert.match(observed.additionalContext, /Worker policy configuration is missing or unreadable/);
+    assert.deepEqual(observed.updatedInput, withAdvice.updatedInput);
+    assert.equal(denialEntries().slice(offset).find(({ rule }) => rule === "delegation-model").outcome, "warn");
+    write({ "manager-edit": "off", "wb-msg-footer": "advisory" });
+    assert.match(stop().systemMessage, /WB_MSG footers belong only/);
+    fs.writeFileSync(operator, "{invalid");
+    assert.equal(edit(path.join(directory, "notes.md")), undefined);
+    assert.equal(latest().rule, "manager-edit");
+    fs.rmSync(operator);
+    assert.equal(exec("touch notes.md"), undefined);
+    assert.equal(latest().rule, "manager-shell-write");
+    assert.equal(latest().outcome, "warn");
+    assert.equal(exec("true", { tool_name: "CronCreate", agent_id: "worker" })?.permissionDecision, "deny");
+    write({ "manager-edit": "off", "worker-automation": "off" });
+    assert.equal(edit(path.join(directory, "notes.md")), undefined);
+    assert.equal(latest().rule, "manager-edit");
   });
 
   test("routine bookkeeping accounting still exempts recognized Manager commands", () => {
@@ -3169,7 +3238,7 @@ fs.mkdirSync = (file, ...args) => {
     const manager = "schedule-preference-manager";
     const projectId = "preferences-project";
     const model = "registered-schedule-model";
-    const env = { ...t3Env(manager), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    const env = { ...t3Env(manager), HOME: directory, USERPROFILE: directory, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
     mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, ["schedule-preference"], "claudeAgent", null,
       { projectId, modelSelection: { model } });
     const taskId = "example-task";
@@ -3189,6 +3258,15 @@ fs.mkdirSync = (file, ...args) => {
     assert.equal(call({ scheduledTaskId: taskId, schedule: { ...schedule, everyMs: 60000 } }), null);
     assert.deepEqual(denialEntries().map(({ rule, group }) => [rule, group]),
       [authority, authority, authority, advisory]);
+    const operator = path.join(directory, ".config", "agent-workbench", "operator.json");
+    fs.mkdirSync(path.dirname(operator), { recursive: true });
+    fs.writeFileSync(operator, JSON.stringify({ ruleModes: { "schedule-authority": "off" } }), { mode: 0o600 });
+    const offset = denialEntries().length;
+    assert.equal(call({ scheduledTaskId: taskId, enabled: true }), null);
+    assert.equal(call({ scheduledTaskId: taskId, projectId: "other-project" }).permissionDecision, "deny");
+    assert.deepEqual(denialEntries().slice(offset).map(({ rule, outcome }) => [rule, outcome]), [
+      ["schedule-scope", "block"],
+    ]);
   });
 
   test("T3 schedule safeguards use native tasks and their queued or active runs", () => {

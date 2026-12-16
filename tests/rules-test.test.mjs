@@ -44,6 +44,107 @@ function typed(repo, ...options) {
   return awb(repo.home, "rules", "test", "--action", "inbox.send", "--repo", repo.directory, ...options);
 }
 
+test("local rules report shipped, operator, and compiled typed inputs with unknown live outcomes", (t) => {
+  const { home } = installedRepository(t);
+  const run = (...args) => awb(home, "rules", ...args);
+  const readJson = (...args) => {
+    const result = run(...args, "--json");
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const missing = readJson("show", "chief-inbox");
+  assert.equal(missing.operator_copy, "missing");
+  assert.equal(missing.rule.typed_input, "unknown");
+  const workers = path.join(home, ".local", "state", "agent-workbench", "workers.json");
+  fs.mkdirSync(path.dirname(workers), { recursive: true });
+  const installRules = (...rules) => fs.writeFileSync(workers, JSON.stringify({ base: { policy: { rules } } }));
+  const inboxRule = { id: "chief-inbox", action: "inbox.send", when: { intakeEnabled: true }, decide: "deny", reason: "Use the lane record" };
+  installRules(inboxRule,
+    { id: "schedule-local", action: "schedule.write", when: { senderRole: "worker" }, decide: "deny", reason: "Example" },
+  );
+  const { rules } = readJson("list");
+  assert.equal(rules.filter(({ id }) => id === "chief-inbox").length, 1);
+  assert.equal(rules.find(({ id }) => id === "chief-inbox").typed_input, "compiled distributed policy");
+  assert.equal(rules.find(({ id }) => id === "chief-inbox").typed_decision, "deny");
+  const typedRule = rules.find(({ id }) => id === "schedule-local");
+  assert.equal(typedRule.effect_on_match, "no live hook adapter");
+  assert.equal(typedRule.typed_decision, "deny");
+  assert.equal(typedRule.enforced_outcome, "unknown");
+  assert.deepEqual(rules.find(({ id }) => id === "worker-automation").supported_modes, []);
+  assert.match(run("show", "manager-shell-write").stdout, /host.*observe.*enforced outcome: unknown/);
+  assert.match(run("show", "schedule-authority").stdout, /passes AWB checks.*enforced outcome: unknown/);
+  assert.notEqual(run("show", "no-such-rule").status, 0);
+  for (const rows of [
+    [],
+    [{ ...inboxRule, id: "custom-inbox" }],
+    [{ ...inboxRule, action: "schedule.write", when: { senderRole: "worker" } }],
+    [{ ...inboxRule, decide: "ask" }],
+    [{ ...inboxRule, decide: "allow" }],
+  ]) {
+    installRules(...rows);
+    const { rule } = readJson("show", "chief-inbox");
+    assert.equal(rule.typed_input, "legacy hook fallback");
+    assert.equal(Object.hasOwn(rule, "typed_decision"), false);
+    assert.equal(rule.approval, "unknown");
+    assert.equal(rule.enforced_outcome, "unknown");
+  }
+});
+
+test("local rule mutations preserve settings and reject unsupported or invalid copies", (t) => {
+  const { home } = installedRepository(t);
+  const operator = path.join(home, ".config", "agent-workbench", "operator.json");
+  fs.writeFileSync(operator, JSON.stringify({ personalSkill: "example-team" }), { mode: 0o600 });
+  const run = (...args) => awb(home, "rules", ...args);
+  const readMode = (id) => JSON.parse(run("show", id, "--json").stdout);
+  for (const [args, expected] of [
+    [["disable", "manager-edit"], "off"],
+    [["set", "manager-edit", "observe"], "observe"],
+    [["set", "manager-edit", "advisory"], "advisory"],
+    [["disable", "manager-edit"], "off"],
+    [["enable", "manager-edit"], "advisory"],
+  ]) {
+    const result = run(...args);
+    assert.equal(result.status, 0, result.stderr);
+    const { rule, operator_copy } = readMode("manager-edit");
+    assert.equal(rule.mode, expected);
+    assert.equal(rule.origin, "local operator");
+    assert.equal(rule.approval, "unknown");
+    assert.equal(operator_copy, "valid");
+  }
+  const data = fs.readFileSync(operator, "utf8");
+  assert.equal(JSON.parse(data).personalSkill, "example-team");
+  for (const args of [
+    ["disable", "worker-automation"], ["disable", "one-shot-state"], ["disable", "browser-grant"],
+    ["enable", "nonexistent"], ["set", "manager-edit", "enforce"], ["set", "schedule-authority", "advisory"],
+    ["set", "manager-shell-write", "unknown"],
+  ]) {
+    assert.notEqual(run(...args).status, 0);
+    assert.equal(fs.readFileSync(operator, "utf8"), data);
+  }
+  const signals = { T3CODE_THREAD_ID: "fixture-thread", CLAUDECODE: "1", CODEX_THREAD_ID: "fixture-thread",
+    COPILOT_AGENT_SESSION_ID: "fixture-session", COPILOT_CLI: "1" };
+  const operatorEnv = { ...process.env };
+  for (const key of Object.keys(signals)) delete operatorEnv[key];
+  for (const [key, value] of Object.entries(signals)) {
+    const agent = (...args) => spawnSync(process.execPath, [cli, "--home", home, "rules", ...args],
+      { encoding: "utf8", env: { ...operatorEnv, [key]: value } });
+    const denied = agent("disable", "manager-edit");
+    assert.notEqual(denied.status, 0, key);
+    assert.match(denied.stderr, /operator's terminal/, key);
+    const read = agent("show", "manager-edit", "--json");
+    assert.equal(read.status, 0, read.stderr);
+    assert.equal(JSON.parse(read.stdout).rule.mode, "advisory", key);
+  }
+  assert.equal(fs.readFileSync(operator, "utf8"), data);
+  const invalid = JSON.stringify({ ruleModes: { "manager-edit": "off", "worker-automation": "off" } });
+  fs.writeFileSync(operator, invalid);
+  assert.equal(readMode("manager-edit").operator_copy, "invalid");
+  assert.equal(readMode("manager-edit").rule.mode, "advisory");
+  assert.equal(readMode("worker-automation").rule.mode, "enforce");
+  assert.notEqual(run("disable", "manager-edit").status, 0);
+  assert.equal(fs.readFileSync(operator, "utf8"), invalid);
+});
+
 test("the CLI reports the original demo decision without facts", (t) => {
   const result = run(repository(t));
   assert.equal(result.status, 0, result.stderr);
