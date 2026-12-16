@@ -34,7 +34,7 @@ function fixture(t) {
     return target;
   }
   const installedScripts = "home/.agents/skills/workbench-setup/scripts";
-  for (const name of ["cli.mjs", "rules-inventory.mjs"]) {
+  for (const name of ["chief-routing.mjs", "cli.mjs", "escalate.mjs", "rules-inventory.mjs"]) {
     copy(`${scripts}/${name}`, `pkg/${scripts}/${name}`);
     copy(`${scripts}/${name}`, `${installedScripts}/${name}`);
   }
@@ -150,24 +150,44 @@ test("compiled inbox mode identifies inactive and invalid inputs", (t) => {
   assert.match(check('{"base":{"policy":{"chief_pm":true}}}').cause, /invalid inbox destination/);
 });
 
-test("list and show require a Chief address distinct from the Coordinator for compiled intake", (t) => {
+test("list and show agree on compiled inbox destinations and intake shape", (t) => {
   const f = fixture(t);
-  const coordinator = { environment: "fixture-env", thread: "fixture-coordinator" };
-  for (const [chief, cause] of [
-    [undefined, /without a Chief address/],
-    [{ ...coordinator }, /same address for the Chief and Coordinator/],
-    [{ ...coordinator, thread: "fixture-chief" }],
-    [{ ...coordinator, environment: "fixture-other-env" }],
-  ]) {
-    f.write(workers, JSON.stringify({ base: { policy: { chief_pm: chief, inbox_intake: { coordinator } } } }));
+  const chief = { environment: "-fixture-env", thread: "fixture-chief" };
+  const coordinator = { ...chief, thread: "mcp:launch:fixture-coordinator" };
+  const intake = { coordinator };
+  function assertMode(policy, mode, cause) {
+    f.write(workers, JSON.stringify({ base: { policy } }));
     for (const entry of f.entries) {
       const list = JSON.parse(output(f.run(entry, "rules", "list", "--json")));
       const show = JSON.parse(output(f.run(entry, "rules", "show", "chief-inbox", "--json")));
       assert.deepEqual(show, list.find(({ id }) => id === "chief-inbox"));
       const [check] = show.checks;
-      assert.equal(check.effectiveMode, cause ? "unknown" : "advisory");
+      assert.equal(check.effectiveMode, mode, JSON.stringify(policy));
       if (cause) assert.match(check.cause, cause);
       else assert.equal(check.cause, undefined);
     }
+  }
+
+  assertMode({}, "inactive");
+  assertMode({ chief_pm: chief, inbox_intake: false }, "advisory");
+  assertMode({ chief_pm: chief, inbox_intake: intake }, "advisory");
+  assertMode({ chief_pm: { ...coordinator, environment: "fixture-other-env" }, inbox_intake: intake }, "advisory");
+  assertMode({ inbox_intake: intake }, "unknown", /without a Chief address/);
+  assertMode({ chief_pm: coordinator, inbox_intake: intake }, "unknown", /same address for the Chief and Coordinator/);
+
+  for (const address of [
+    { ...chief, thread: "-fixture-thread" },
+    { ...chief, environment: "fixture\u0000env" },
+    { ...chief, thread: "fixture\u007fthread" },
+    { ...chief, extra: true },
+    { thread: chief.thread },
+    [chief.environment, chief.thread],
+  ]) {
+    assertMode({ chief_pm: address, inbox_intake: intake }, "unknown", /invalid inbox destination in base\.policy\.chief_pm/);
+    assertMode({ chief_pm: chief, inbox_intake: { coordinator: address } }, "unknown",
+      /invalid inbox destination in base\.policy\.inbox_intake\.coordinator/);
+  }
+  for (const invalidIntake of [null, true, [], {}, { ...intake, extra: true }]) {
+    assertMode({ chief_pm: chief, inbox_intake: invalidIntake }, "unknown", /invalid base\.policy\.inbox_intake shape/);
   }
 });

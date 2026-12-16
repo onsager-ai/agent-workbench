@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { inspect, workbenchStateDir } from "./cli.mjs";
+import { isEscalationAddress } from "./escalate.mjs";
 
 const help = `Usage: awb rules list [--json]
        awb rules show <id> [--json]
@@ -97,8 +98,9 @@ const catalog = [
 ];
 
 const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-const address = (value) => record(value) &&
-  [value.environment, value.thread].every((id) => typeof id === "string" && /^\S+$/.test(id));
+const exactKeys = (value, ...keys) => record(value) && Object.keys(value).length === keys.length &&
+  keys.every((key) => Object.hasOwn(value, key));
+const inboxAddress = (value) => exactKeys(value, "environment", "thread") && isEscalationAddress(value);
 
 // The hook reads the base policy for inbox sends. Source YAML, profiles and
 // repository dry-run layers do not establish the installed inbox mode.
@@ -116,18 +118,23 @@ function inboxMode(home) {
   }
   if (!record(policy)) return unknown("Compiled workers.json has no valid base policy.");
   const { chief_pm: chief, inbox_intake: intake } = policy;
-  const coordinator = intake?.coordinator;
-  if ((chief !== undefined && !address(chief)) ||
-      (intake !== undefined && intake !== false && !address(coordinator))) {
-    return unknown("Compiled workers.json has an invalid inbox destination.");
+  if (chief !== undefined && !inboxAddress(chief)) {
+    return unknown("Compiled workers.json has an invalid inbox destination in base.policy.chief_pm.");
   }
-  if (intake) {
+  if (intake !== undefined && intake !== false) {
+    if (!exactKeys(intake, "coordinator")) {
+      return unknown("Compiled workers.json has an invalid base.policy.inbox_intake shape.");
+    }
+    const { coordinator } = intake;
+    if (!inboxAddress(coordinator)) {
+      return unknown("Compiled workers.json has an invalid inbox destination in base.policy.inbox_intake.coordinator.");
+    }
     if (!chief) return unknown("Compiled workers.json enables inbox intake without a Chief address.");
     if (chief.environment === coordinator.environment && chief.thread === coordinator.thread) {
       return unknown("Compiled workers.json uses the same address for the Chief and Coordinator.");
     }
   }
-  return { effectiveMode: chief || intake ? "advisory" : "inactive" };
+  return { effectiveMode: chief ? "advisory" : "inactive" };
 }
 
 function describe(rows, home) {
