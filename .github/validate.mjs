@@ -189,6 +189,23 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
     const decision = JSON.parse(preToolUse("git push origin HEAD:main")).hookSpecificOutput;
     assert.equal(decision.permissionDecision, "deny");
     assert.match(decision.permissionDecisionReason, /task branch/);
+
+    for (const command of [
+      "awb trust", "awb --home --help trust", "agent-workbench upgrade --recover", "node bin/awb.mjs trust",
+      "npx --yes @onsager/awb@1.2.3 upgrade --recover",
+      "npx -p @onsager/awb agent-workbench trust",
+      "npm exec -- @onsager/awb trust",
+      "npm exec --package=@onsager/awb -- awb upgrade --recover",
+      'npm exec --package @onsager/awb --call "agent-workbench trust"',
+    ]) {
+      const outcome = JSON.parse(preToolUse(command)).hookSpecificOutput;
+      assert.equal(outcome.permissionDecision, "deny", command);
+      assert.match(outcome.permissionDecisionReason, /separate operator terminal/, command);
+    }
+    for (const command of [
+      "awb trust --help", "agent-workbench help upgrade", "awb status --home upgrade",
+      "npx @onsager/awb upgrade -h", "npm exec --package @onsager/awb -- awb help trust",
+    ]) assert.equal(preToolUse(command).trim(), "", command);
   }
   verify(claude, ".*", tool);
   const codexMatcher = windows ? "^(PowerShell|powershell)$" : "^exec_command$";
@@ -625,6 +642,9 @@ if (check === "tests") {
       await hookUpgrade(tmp, env, ...process.argv.slice(3));
     } else if (check === "runtime-upgrade") {
       runtimeUpgrade(tmp, env, ...process.argv.slice(3));
+    } else if (check === "operator-upgrade") {
+      const { operatorUpgradeFixture } = await import("./operator-upgrade-fixture.mjs");
+      operatorUpgradeFixture(tmp, env, skills, run, ...process.argv.slice(3));
     } else if (check === "pack") {
       const destination = path.resolve(process.argv[3]);
       const directory = path.dirname(destination);
@@ -645,6 +665,8 @@ if (check === "tests") {
         "skills/workbench-setup/scripts/config-migration.mjs",
         "skills/workbench-setup/scripts/escalate.mjs",
         "skills/workbench-setup/scripts/launchers.mjs",
+        "skills/workbench-setup/scripts/operator-upgrade.mjs",
+        "skills/workbench-setup/scripts/upgrade-journal.mjs",
         "skills/workbench-setup/scripts/lanes.mjs",
         "skills/workbench-setup/scripts/decide.mjs",
         "skills/workbench-setup/scripts/config-source.mjs",

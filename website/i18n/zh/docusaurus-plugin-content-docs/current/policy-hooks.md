@@ -60,7 +60,7 @@ Manager 的回合状态在收到有效的 `Manager work approval:` 行时记录 
 - **Claude Code** 注册通用的 `PreToolUse` 钩子、回合初始化、Stop 页脚提示和部分调用后的检查。
 - **Codex CLI** 需要[信任已安装的钩子](./troubleshooting.md#codex-trust)。覆盖指定的 shell、文件补丁、子代理和 T3 调用。
 - **Antigravity CLI** 需要在工作区启用钩子。适配器通过 `overwrite` 返回参数修订。
-- **Copilot CLI** 可启用受保护 Git 操作的检查。
+- **Copilot CLI** 可启用钩子检查受保护的 Git 操作，并阻止通过 shell 调用 `awb trust` 和 `awb upgrade`。
 - **Windows** 使用客户端支持的 PowerShell 路径。文件传输命令需要 POSIX 文件权限。
 
 如需试算仓库策略，参见[规则试算](./repository-config.md#dry-run)。

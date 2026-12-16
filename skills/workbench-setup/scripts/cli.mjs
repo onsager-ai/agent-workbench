@@ -214,6 +214,13 @@ export function listPullRequests(args, cwd) {
 
 export class Conflict extends Error {}
 
+export function requireOperatorCommand(command) {
+  const { CODEX_THREAD_ID, CLAUDECODE, T3CODE_THREAD_ID, COPILOT_AGENT_SESSION_ID, COPILOT_CLI } = process.env;
+  if (CODEX_THREAD_ID || CLAUDECODE || T3CODE_THREAD_ID || COPILOT_AGENT_SESSION_ID || COPILOT_CLI === "1") {
+    throw new Conflict(`run awb ${command} from a separate operator terminal`);
+  }
+}
+
 // Equivalent of Python shlex.split (POSIX, no comments).
 export function shellSplit(text) {
   const words = [];

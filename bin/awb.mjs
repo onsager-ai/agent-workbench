@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkNativeHomes, Conflict, inspect, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, present, shellSplit, skillsHomeEnvironment, validNativeRefreshEntry } from "../skills/workbench-setup/scripts/cli.mjs";
+import { checkNativeHomes, Conflict, inspect, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, present, requireOperatorCommand, shellSplit, skillsHomeEnvironment, validNativeRefreshEntry } from "../skills/workbench-setup/scripts/cli.mjs";
 import { checkRefreshedRuntime, compareReleases, hasLauncherDiagnostics, hasPathReleaseMismatch, launcherReport, printIncompleteStatus,
   printLauncherReport, readRuntimeRelease, setupRecord, workbenchScript } from "../skills/workbench-setup/scripts/launchers.mjs";
 import { runPrune } from "../skills/workbench-setup/scripts/prune.mjs";
@@ -23,6 +23,7 @@ Commands:
   setup      Install Agent Workbench skills and apply global setup
   install    Apply or refresh global setup
   update     Update installed skills and setup
+  upgrade    Review and apply a pinned operator upgrade
   status     Show setup status
   lanes      Show open PRs and local worktrees
   trust      Trust installed Codex policy hooks
@@ -179,6 +180,12 @@ async function main({ home, explicitHome, skillsCmd, args }) {
   const command = args[0] ?? "help";
   const help = command === "help" || args.includes("--help") || args.includes("-h");
   const topic = command === "help" ? args[1] : command;
+  if (!help && ["trust", "upgrade"].includes(command)) requireOperatorCommand(command);
+  if (topic === "upgrade") {
+    // The selected package also works when a partial activation broke the canonical runtime.
+    const { runOperatorUpgrade } = await import("../skills/workbench-setup/scripts/operator-upgrade.mjs");
+    return runOperatorUpgrade(help ? ["--help"] : args.slice(1), { home, explicitHome, skillsCmd });
+  }
   if (help && topic === "setup") {
     console.log(`Usage: awb setup [options]
 
@@ -206,6 +213,7 @@ Options:
     return status(home, installed ? script : null, parameters(args), { json: args.includes("--json"), verbose: args.includes("--verbose") });
   }
   if (installed) {
+    if (help && topic === "trust") return runWorkbench(["help", "trust"]);
     if (command === "setup") {
       const release = readRuntimeRelease(script, home);
       if (release && compareReleases(release, packageVersion) >= 0) {
