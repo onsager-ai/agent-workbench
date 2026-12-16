@@ -7,13 +7,7 @@ import { fileURLToPath } from "node:url";
 import { checkNativeHomes, Conflict, inspect, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, present, shellSplit, skillsHomeEnvironment, validNativeRefreshEntry } from "../skills/workbench-setup/scripts/cli.mjs";
 import { checkRefreshedRuntime, compareReleases, hasLauncherDiagnostics, hasPathReleaseMismatch, launcherReport, printIncompleteStatus,
   printLauncherReport, readRuntimeRelease, setupRecord, workbenchScript } from "../skills/workbench-setup/scripts/launchers.mjs";
-import { runPrune } from "../skills/workbench-setup/scripts/prune.mjs";
-import { runOps } from "../skills/workbench-setup/scripts/ops.mjs";
-import { runEscalate } from "../skills/workbench-setup/scripts/escalate.mjs";
-import { runShare } from "../skills/workbench-setup/scripts/share.mjs";
-import { readUserConfig, selectedPersonalSkill, userConfigDirectory } from "../skills/workbench-setup/scripts/config-source.mjs";
-import { runDecide } from "../skills/workbench-setup/scripts/decide.mjs";
-import { runTriageReport } from "../skills/workbench-setup/scripts/prompt-triage.mjs";
+import { isRulesTestHelp, runRulesInventory } from "../skills/workbench-setup/scripts/rules-inventory.mjs";
 
 const managed = ["install", "update", "status", "lanes", "trust", "uninstall", "workers", "rules", "sync", "mode"];
 const standalone = ["prune", "ops", "escalate", "share", "decide", "triage"];
@@ -32,7 +26,7 @@ Commands:
   ops        Run host operations
   escalate   Prepare an escalation for the Coordinator or Chief PM
   share      Transfer files through a private R2 bucket
-  rules      Evaluate repository policy rules (dry run)
+  rules      Inspect local policy rules or evaluate them in a dry run
   decide     Evaluate an advisory decision from JSON on stdin
   sync       Fetch and validate the Ostrom lane roster snapshot
   mode       Set lane identity mode (legacy or shadow)
@@ -88,7 +82,7 @@ function nativeLock(file, root) {
   throw new Conflict(`invalid native Skills lock: ${file}; restore it before retrying setup`);
 }
 
-function bootstrap(home, explicitHome, skillsCmd, runWorkbench) {
+async function bootstrap(home, explicitHome, skillsCmd, runWorkbench) {
   const args = skillsCmd ? shellSplit(skillsCmd) : ["npx", "--yes", NATIVE_SKILLS];
   if (!args.length) throw new Conflict("--skills-cmd must name a command");
   const [skills, ...prefix] = args;
@@ -96,6 +90,7 @@ function bootstrap(home, explicitHome, skillsCmd, runWorkbench) {
   const env = skillsHomeEnvironment(home);
   const lockRoot = path.resolve(env.XDG_STATE_HOME || home);
   const lockPath = path.join(lockRoot, env.XDG_STATE_HOME ? "skills/.skill-lock.json" : ".agents/.skill-lock.json");
+  const { readUserConfig, selectedPersonalSkill, userConfigDirectory } = await import("../skills/workbench-setup/scripts/config-source.mjs");
   const personal = selectedPersonalSkill(home, readUserConfig(userConfigDirectory(explicitHome ? home : undefined), home));
   const lock = nativeLock(lockPath, lockRoot);
   const refreshPersonal = personal && Object.hasOwn(lock, personal) && present(path.join(home, ".agents", "skills", personal));
@@ -193,6 +188,10 @@ Options:
     console.log("Usage: awb version\n\nPrint the effective awb version.");
     return 0;
   }
+  if (topic === "rules") {
+    const rulesArgs = command === "help" ? [] : args.slice(1);
+    if (rulesArgs[0] !== "test" || isRulesTestHelp(rulesArgs)) return runRulesInventory(rulesArgs, { home });
+  }
 
   const script = workbenchScript(home);
   const installed = present(script);
@@ -229,17 +228,18 @@ Options:
   }
 
   // Standalone commands remain usable with only the npm package installed.
-  if (topic === "prune") return runPrune(help && command === "help" ? ["--help"] : args.slice(1));
-  if (topic === "escalate") return runEscalate(help && command === "help" ? ["--help"] : args.slice(1), { home });
-  if (topic === "share") return runShare(help && command === "help" ? ["--help"] : args.slice(1), home);
-  if (topic === "triage") return runTriageReport(help && command === "help" ? ["--help"] : args.slice(1), home);
-  if (topic === "ops") return runOps(help && command === "help" ? ["--help"] : args.slice(1), home);
+  const standaloneArgs = help && command === "help" ? ["--help"] : args.slice(1);
+  if (topic === "prune") return (await import("../skills/workbench-setup/scripts/prune.mjs")).runPrune(standaloneArgs);
+  if (topic === "escalate") return (await import("../skills/workbench-setup/scripts/escalate.mjs")).runEscalate(standaloneArgs, { home });
+  if (topic === "share") return (await import("../skills/workbench-setup/scripts/share.mjs")).runShare(standaloneArgs, home);
+  if (topic === "triage") return (await import("../skills/workbench-setup/scripts/prompt-triage.mjs")).runTriageReport(standaloneArgs, home);
+  if (topic === "ops") return (await import("../skills/workbench-setup/scripts/ops.mjs")).runOps(standaloneArgs, home);
   if (command === "decide") {
     if (help) {
       console.log("Usage: awb decide\n\nRead one JSON item or an array from stdin and print advisory choices as JSON.");
       return 0;
     }
-    return runDecide(explicitHome ? home : undefined);
+    return (await import("../skills/workbench-setup/scripts/decide.mjs")).runDecide(explicitHome ? home : undefined);
   }
   if (command === "help" || command === "--help" || command === "-h" || (command === "status" && help)) {
     console.log(usage);

@@ -5,7 +5,7 @@ import path from "node:path";
 import { beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { Conflict, resolveWorkerConfig, workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
+import { Conflict, resolveWorkerConfig, workerBundle } from "../skills/workbench-setup/scripts/workbench-runtime.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const WORKERS = path.join(ROOT, "skills/orchestrate-harnesses/workers.yml");

@@ -14,7 +14,8 @@ import { windows, writeNodeTool } from "./fixtures/executables.mjs";
 import { ROSTER_SHADOW_MAX_BYTES, ROSTER_SHADOW_STOP_BYTES } from "../skills/orchestrate-harnesses/scripts/roster-identity.mjs";
 import { rosterStatus } from "../skills/workbench-setup/scripts/roster-sync.mjs";
 import { warnRepositoryDiscoveryTimeout } from "../skills/workbench-setup/scripts/shared-config.mjs";
-import { RELEASE, workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
+import { RELEASE } from "../skills/workbench-setup/scripts/workbench.mjs";
+import { workerBundle } from "../skills/workbench-setup/scripts/workbench-runtime.mjs";
 
 const sampleMessageRef = (threadSuffix, ordinal) => [threadSuffix, ordinal].join(":");
 const syntheticApprovalThreadSuffix = createHash("sha256").update("synthetic policy-hook receipt").digest("hex").slice(0, 8);
