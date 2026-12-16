@@ -1168,6 +1168,16 @@ test("both CLI entry points reserve Codex trust and upgrade for the operator", (
     }
   }
 
+  if (process.platform === "linux" && spawnSync("python3", ["--version"]).status === 0) {
+    const tty = path.join(root, ".github", "operator-upgrade-tty.py");
+    const recovery = spawnSync("python3", [tty, localBin(f.home, "awb"), "upgrade", "--recover"], {
+      encoding: "utf8", cwd: f.home,
+      env: { HOME: f.home, PATH: [path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter) },
+    });
+    assert.equal(recovery.status, 0, recovery.error?.message ?? recovery.stdout + recovery.stderr);
+    assert.ok(fs.existsSync(path.join(path.dirname(state), "upgrade", "lock")));
+  }
+
   assert.deepEqual([config, state].map((file) => fs.readFileSync(file)), before);
   const trusted = run(f.home, ["trust"], operatorEnv);
   assert.equal(trusted.status, 0, trusted.stderr);

@@ -30,6 +30,8 @@ import { validateRules } from "./typed-rules.mjs";
 import { readPolicyExceptions } from "./policy-exceptions.mjs";
 import { RepositoryConfigError } from "./repository-config.mjs";
 import { missingRuleDependencies, ruleDependencyWarning } from "./rule-dependencies.mjs";
+// Load before main runs. The upgrade command reads Setup and RELEASE only when called.
+import { runOperatorUpgrade } from "./operator-upgrade.mjs";
 import { pendingUpgrade } from "./upgrade-journal.mjs";
 import { isMergeKey } from "../vendor/yaml/dist/schema/yaml-1.1/merge.js";
 
@@ -4078,7 +4080,6 @@ export async function main(argv = process.argv.slice(2)) {
       const upgradeHelp = args.help || (args.subcommandArgs.length === 1 &&
         ["--help", "-h"].includes(args.subcommandArgs[0]));
       if (!upgradeHelp) requireOperatorCommand("upgrade");
-      const { runOperatorUpgrade } = await import("./operator-upgrade.mjs");
       return runOperatorUpgrade(args.help ? ["--help"] : args.subcommandArgs, {
         home: path.resolve(args.home), explicitHome: Boolean(args.explicitHome), skillsCmd: args.skillsCmd,
       });
