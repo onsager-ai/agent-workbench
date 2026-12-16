@@ -9,21 +9,32 @@ Update AWB's skills and managed setup, or remove the installation while keeping 
 
 On Linux, an operator can upgrade the npm package, both managed launchers, the public Skills and optional personal skill, the generated Workers, and the harness settings in one reviewed operation. Close active harness sessions and pause other setup or Skills commands for this home before starting. Run the command from a separate interactive terminal.
 
-Keep the target release's npm archive and its independently verified SHA-256 on hand. Use the same release for the upgrade command, the archive, and the public Skills commit. If the selected npm prefix contains an older release, keep its original npm archive too. The existing Native Skills lock must identify the installed commits so the upgrade can verify ownership against them. A configured personal skill uses its existing GitHub source and needs its own full commit pin.
+Get the upgrade-capable target archive and its independently verified SHA-256. Its runtime files must match the pinned public Skills commit. Keep the original archive for the npm package currently installed in the selected prefix, even if it reports the same version as the target. For example, the published v0.3.5 package predates `upgrade`.
+
+Verify the target archive before installing it in a separate prefix. Use that prefix's executable for the upgrade and any recovery.
 
 ```sh
-npx --yes @onsager/awb@VERSION upgrade \
+target=/path/to/target.tgz
+target_sha256=ARCHIVE_SHA256
+bootstrap="$(mktemp -d)"
+printf '%s  %s\n' "$target_sha256" "$target" | sha256sum --check &&
+  npm install --global --prefix "$bootstrap" --ignore-scripts "$target" &&
+  "$bootstrap/bin/awb" upgrade \
   --npm-prefix "$HOME/.npm-global" \
-  --package "/path/to/target.tgz" --sha256 ARCHIVE_SHA256 \
+  --package "$target" --sha256 "$target_sha256" \
   --public PUBLIC_COMMIT --personal PERSONAL_COMMIT \
   --previous-package "/path/to/previous.tgz"
 ```
 
-Omit `--personal` when no personal skill is configured. Omit `--previous-package` when the prefix is empty or already contains the exact target. Choose a prefix under your home on the same filesystem as AWB's state. The prefix's npm launchers and AWB's managed launchers must have distinct paths. The command requires the default Codex and Claude settings locations and Linux `flock`.
+Omit `--previous-package` when the destination prefix is empty or contains the exact target. A configured personal skill uses the GitHub repository already recorded in the Native Skills lock and needs its own full commit pin. Omit `--personal` when no personal skill is configured.
 
-AWB prepares the upgrade before showing the archive digest, commit pins, affected files, and any new Codex approvals. The prompt's digest covers the prepared files and their previous identities. Type the displayed `apply` command once after reviewing the plan. Edits made during review invalidate the plan. Existing matching approvals and unrelated settings are preserved. An ownership conflict within a managed tree stops the upgrade and identifies the file to reconcile.
+If the installed Native Skills lock records only a folder hash or floating ref, add `--previous-public COMMIT` or `--previous-personal COMMIT` for the affected source. Use the full SHA of the commit originally installed, from a trusted rollout record or checkout. AWB checks the installed files against that commit before replacement. Private Skills staging uses your existing Git credentials. If authentication fails, verify repository access and configure your Git credential helper before retrying.
 
-If the process stops after activation starts, use the same pinned npm command with `upgrade --recover`. AWB checks the pending record under the setup lock and restores previous files, permissions, and links. If an entry changed independently, AWB keeps the edit and reports the path to reconcile. The private recovery record and backups are under `~/.local/state/agent-workbench/upgrade/` until recovery verifies the previous installation. Keep the archive and this directory available while resolving recovery.
+Choose a destination prefix under your home on the same filesystem as AWB's state. The prefix's npm launchers and AWB's managed launchers must have distinct paths. The command requires the default Codex and Claude settings locations and Linux `flock`.
+
+AWB prepares the upgrade before showing the archive digest, commit pins, affected files, and any new Codex approvals. The prompt's digest covers the prepared files and their previous identities. Type the displayed `apply` command once after reviewing the plan. Edits made during planning or review invalidate the plan. Existing matching approvals and unrelated settings are preserved. An ownership conflict within a managed tree stops the upgrade and identifies the file to reconcile.
+
+If the process stops after activation starts, run `"$bootstrap/bin/awb" upgrade --recover` from the same separate installation. AWB checks the pending record under the setup lock and restores previous files, permissions, and links. If an entry changed independently, AWB keeps the edit and reports the path to reconcile. The private recovery record and backups are under `~/.local/state/agent-workbench/upgrade/` until recovery verifies the previous installation. Keep the archive and this directory available while resolving recovery.
 
 AWB publishes individual filesystem entries atomically. Keep harness sessions closed until the upgrade or recovery finishes, then reopen them to load the verified settings. The operator upgrade covers global setup. Existing Antigravity workspace registrations use their usual workspace setup command.
 

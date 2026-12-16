@@ -2359,10 +2359,11 @@ export class Setup {
     return { [this.claudeSettings]: "claude_settings", [this.codexSettings]: "codex_settings", [this.codexHooks]: "codex_hooks" }[file];
   }
 
-  checkAgents(state, desired = []) {
+  checkAgents(state, desired = [], observe) {
     const owned = state ? state.agents : {};
     for (const name of [...new Set([...Object.keys(owned), ...desired])].sort()) {
       const file = this.agentPath(name);
+      observe?.(file);
       inspect(file, this.home);
       if (!present(file)) continue;
       if (!has(owned, name)) throw new Conflict(`foreign Claude agent file; left unchanged: ${file}; move it aside or remove it before rerunning awb install`);
@@ -2763,7 +2764,7 @@ export class Setup {
     }
   }
 
-  install({ workspace, fromSetup = false, rulesReference, operatorMigration } = {}) {
+  install({ workspace, fromSetup = false, rulesReference, operatorMigration, observeAgent } = {}) {
     const operatorPlan = Boolean(operatorMigration);
     if (!operatorPlan) this.preflight({ config: false });
     let changed = false;
@@ -2774,8 +2775,7 @@ export class Setup {
     let preserveCodex;
     let dependencyWarnings;
     const prepare = () => {
-      const migration = operatorMigration ?? planConfigMigration({ home: this.home, directory: this.configDirectory, override: this.override,
-        user: readUserConfig(this.configDirectory, this.home) });
+      const migration = operatorMigration ?? planConfigMigration({ home: this.home, directory: this.configDirectory, override: this.override });
       this.userConfig = migration.user;
       this.selectPersonal(this.userConfig?.data.personal_skill);
       const [state, oldBlock, private_] = this.preflight();
@@ -2884,7 +2884,7 @@ export class Setup {
       const layout = present(this.models) ? this.personalWorkerLayout() : null;
       const bundle = this.workersBundle({ layout });
       desired = this.desiredAgents({ bundle });
-      this.checkAgents(state, Object.keys(desired));
+      this.checkAgents(state, Object.keys(desired), observeAgent);
       dependencyWarnings = missingRuleDependencies(bundle?.base.policy);
       const workersBytes = bundle ? serializeWorkers(bundle) : null;
       const currentWorkers = present(this.workersPath) ? read(this.workersPath) : null;

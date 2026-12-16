@@ -89,9 +89,16 @@ jobs:
       - name: Verify runtime upgrade across released npm launchers and skills
         if: matrix.os == 'ubuntu-latest'
         run: node .github/validate.mjs runtime-upgrade ci-package/awb.tgz .ci-awb-v0.3.1 .ci-awb-v0.3.2
+      - uses: actions/checkout@v4
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          repository: onsager-ai/agent-workbench
+          ref: 4bd27872d558920a1c79d35927c89e52b8a2a091 # published v0.3.5
+          path: .ci-awb-v0.3.5
+          persist-credentials: false
       - name: Verify operator upgrade and restart recovery
         if: matrix.os == 'ubuntu-latest'
-        run: node .github/validate.mjs operator-upgrade ci-package/awb.tgz .ci-awb-v0.3.1 .ci-awb-v0.3.2
+        run: node .github/validate.mjs operator-upgrade ci-package/awb.tgz .ci-awb-v0.3.1 .ci-awb-v0.3.2 .ci-awb-v0.3.5
       - uses: actions/setup-node@v4
         if: matrix.os == 'ubuntu-latest'
         with:

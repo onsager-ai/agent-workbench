@@ -3,7 +3,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { Document } from "../vendor/yaml/index.js";
 import { Conflict, inspect, operatorConfigPath, present, readOperatorConfig, warnLegacyConfig } from "./cli.mjs";
-import { checkDecisionKey, decisionKeyPath, inspectConfigFile, migrationMarker, parseConfig } from "./config-source.mjs";
+import { checkDecisionKey, decisionKeyPath, inspectConfigFile, migrationMarker, parseConfig, readUserConfig } from "./config-source.mjs";
 import { readLegacyDecisionConfig } from "./decide.mjs";
 import { validateLayer } from "./shared-config.mjs";
 import { atomic, readWorkerRuleSource } from "./workbench.mjs";
@@ -32,20 +32,23 @@ function mapping(value) {
 
 // The setup lock serializes install and update for this home. A key left by a
 // failed publication can be used by the next attempt after it checks the bytes.
-export function planConfigMigration({ home, directory, override, user, observe }) {
+export function planConfigMigration({ home, directory, override, observe }) {
   const marker = migrationMarker(home);
   observe?.(marker);
   inspect(marker, home);
-  if (user) validateLayer(user, "user");
-  const current = user?.data ?? {};
-  const keyFile = decisionKeyPath(directory, current.decide);
+  const configFile = path.join(directory, "config.yml");
+  observe?.(configFile);
   const completed = present(marker);
   const operator = operatorConfigPath(home);
   const legacyDecide = path.join(home, ".config", "agent-workbench", "decide.json");
   const candidates = completed ? [] : [override, operator, legacyDecide];
   for (const file of candidates) observe?.(file);
   const sources = candidates.filter(present);
-  const configFile = path.join(directory, "config.yml");
+  const user = readUserConfig(directory, home);
+  const current = user?.data ?? {};
+  const keyFile = decisionKeyPath(directory, current.decide);
+  if (current.decide || sources.includes(legacyDecide)) observe?.(keyFile, { followLink: true });
+  if (user) validateLayer(user, "user");
   const document = user?.document ?? new Document({ version: 3 });
   let additions = 0;
   let key;
@@ -65,7 +68,6 @@ export function planConfigMigration({ home, directory, override, user, observe }
     const { personalSkill } = readOperatorConfig(home);
     if (personalSkill) additions += importSettings(document, current, { personal_skill: personalSkill }, configFile, operator);
   }
-  if (current.decide || sources.includes(legacyDecide)) observe?.(keyFile);
   if (sources.includes(legacyDecide)) {
     const { apiKey, ...decide } = readLegacyDecisionConfig(legacyDecide, home);
     if (!current.decide) decide.api_key_file = "decide.key";
@@ -87,13 +89,13 @@ export function planConfigMigration({ home, directory, override, user, observe }
   if (merged?.data.decide && (!merged.data.decide.endpoint || !merged.data.decide.model)) {
     throw new Conflict(`${configFile}: decide requires endpoint and model; complete the settings and retry`);
   }
-  if (!sources.length) return { user };
+  if (!sources.length) return { user, previousUser: user };
   const files = new Map([
     ...(key ? [[keyFile, ["file", key, 0o600]]] : []),
     ...(yaml ? [[configFile, ["file", Buffer.from(yaml), 0o600]]] : []),
     [marker, ["file", Buffer.from("1\n"), 0o600]],
   ]);
-  return { user: merged, files, publish() {
+  return { user: merged, previousUser: user, files, publish() {
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     inspectConfigFile(configFile, home);
     const create = (temporary, target) => {

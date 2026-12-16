@@ -5,37 +5,40 @@ import { isDeepStrictEqual } from "node:util";
 import { checkNativeHomes, Conflict, inspect, isRelativeTo, LIMIT, NATIVE_SKILLS, npmInvocation, present,
   shellSplit, skillsHomeEnvironment, validNativeRefreshEntry } from "./cli.mjs";
 import { planConfigMigration } from "./config-migration.mjs";
-import { readUserConfig } from "./config-source.mjs";
 import { compareReleases, readRuntimeRelease, workbenchScript } from "./launchers.mjs";
 import { RELEASE, Setup } from "./workbench.mjs";
 import { activateUpgrade, entryIdentity, lockUpgrade, pendingUpgrade, prepareUpgrade, recoverUpgrade, sha256,
   upgradeDirectory } from "./upgrade-journal.mjs";
 
 const source = "onsager-ai/agent-workbench";
-const publicSkills = ["host-ops", "manage-lane", "orchestrate-harnesses", "prompt-for-decisions", "workbench-setup"];
+export const PUBLIC_SKILLS = ["host-ops", "manage-lane", "orchestrate-harnesses", "prompt-for-decisions", "workbench-setup"];
 const aliases = ["awb", "agent-workbench"];
 const modulePath = "lib/node_modules/@onsager/awb";
 const commit = /^[a-f0-9]{40}$/;
+const pins = ["--public", "--personal", "--previous-public", "--previous-personal"];
 const usage = `Usage: awb upgrade --npm-prefix PATH --package ARCHIVE --sha256 SHA256
                    --public COMMIT [--personal COMMIT] [--previous-package ARCHIVE]
+                   [--previous-public COMMIT] [--previous-personal COMMIT]
        awb upgrade --recover
 
-Run from an operator terminal on Linux. The archive must be the exact release of
-this upgrade command. Use full Git commit pins. An existing older npm package
-requires its original archive to verify which files the upgrade may replace.`;
+Run the verified target archive's upgrade command from an operator terminal on
+Linux. Supply the original npm archive when the installed package's files differ
+from the target. Use full Git commit pins. Supply a previous Skills commit for
+each installed source whose lock lacks an immutable commit.`;
 
 function parseOptions(args) {
   const values = {};
   for (let index = 0; index < args.length; index += 2) {
     const flag = args[index];
-    if (!["--npm-prefix", "--package", "--sha256", "--public", "--personal", "--previous-package"].includes(flag) ||
+    if (!["--npm-prefix", "--package", "--sha256", "--previous-package", ...pins].includes(flag) ||
         !args[index + 1] || args[index + 1].startsWith("--") || Object.hasOwn(values, flag)) {
       throw new Conflict(usage);
     }
     values[flag] = args[index + 1];
   }
   if (!values["--npm-prefix"] || !values["--package"] || !/^[a-f0-9]{64}$/.test(values["--sha256"] ?? "") ||
-      !commit.test(values["--public"] ?? "") || (values["--personal"] && !commit.test(values["--personal"]))) {
+      !values["--public"] || pins.some((flag) => values[flag] && !commit.test(values[flag])) ||
+      (values["--previous-personal"] && !values["--personal"])) {
     throw new Conflict(usage);
   }
   return values;
@@ -110,19 +113,28 @@ function stageSkills(home, liveHome, command, requests) {
   for (const key of ["AUTOHAND_HOME", "FLATPAK_XDG_CONFIG_HOME", "GROK_HOME", "HERMES_HOME", "REASONIX_HOME",
     "SARVAM_HOME", "VIBE_HOME", "XDG_DATA_HOME"]) delete env[key];
   const config = process.env.XDG_CONFIG_HOME || path.join(liveHome, ".config");
+  // Reference the operator's existing authentication configuration by path.
   env.GH_CONFIG_DIR ??= path.join(config, "gh");
   env.GIT_CONFIG_GLOBAL ??= present(path.join(liveHome, ".gitconfig")) ? path.join(liveHome, ".gitconfig") : path.join(config, "git/config");
   env.npm_config_userconfig ??= path.join(liveHome, ".npmrc");
   const grouped = new Map();
   for (const [name, { repository, pin }] of requests) {
-    const url = `https://github.com/${repository}#${pin}`;
-    if (!grouped.has(url)) grouped.set(url, []);
-    grouped.get(url).push(name);
+    const revision = `${repository}/tree/${pin}`;
+    if (!grouped.has(revision)) grouped.set(revision, { repository, names: [] });
+    grouped.get(revision).names.push(name);
   }
   const [executable, ...prefix] = command ? shellSplit(command) : ["npx", "--yes", NATIVE_SKILLS];
   if (!executable) throw new Conflict("empty Skills command");
-  for (const [url, names] of grouped) run(executable, [...prefix, "add", url, "-g", "-a", "codex", "-a", "claude-code",
-    "--skill", ...names, "-y"], env, home);
+  for (const [revision, { repository, names }] of grouped) {
+    try {
+      run(executable, [...prefix, "add", `https://github.com/${revision}`, "-g", "-a", "codex", "-a", "claude-code",
+        "--skill", ...names, "-y"], env, home);
+    } catch (error) {
+      const guidance = repository === source ? "" :
+        " Verify repository read access and the commit using your existing Git credential helper. For GitHub CLI credentials, check gh auth status -h github.com and configure Git to use that helper.";
+      throw new Conflict(`could not stage ${revision}: ${error.message}.${guidance}`);
+    }
+  }
   if (!requests.size) return {};
   const { skills } = nativeLock(stageLock(home), home);
   for (const [name, { repository, pin, skillPath }] of requests) {
@@ -161,10 +173,14 @@ function sameFile(a, b) {
   return a && b && a.data.equals(b.data) && ((a.mode ^ b.mode) & 0o111) === 0;
 }
 
-function stageFiles(plans, liveRoot, home, old, next) {
-  const live = treeFiles(liveRoot, home);
+function stageFiles(plans, liveRoot, live, old, next, { requireComplete = false } = {}) {
   for (const [name, current] of live) {
     if (!sameFile(old.get(name), current)) throw new Conflict(`local or foreign file retained: ${path.join(liveRoot, name)}`);
+  }
+  if (requireComplete) {
+    for (const name of old.keys()) {
+      if (!live.has(name)) throw new Conflict(`previous distribution file is missing: ${path.join(liveRoot, name)}`);
+    }
   }
   for (const name of new Set([...live.keys(), ...next.keys()])) {
     const after = next.get(name);
@@ -174,26 +190,27 @@ function stageFiles(plans, liveRoot, home, old, next) {
   }
 }
 
-function stagePlacement(plans, observe, home, staged, agent, name) {
+function placementInput(home, agent, name) {
   const file = path.join(home, agent, "skills", name);
-  const canonical = skillDirectory(home, name);
-  const link = (entry, placement) => entry[0] === "link" && path.resolve(path.dirname(placement), entry[1]);
   const parent = path.dirname(file);
   inspect(parent, home, { link: true, directory: true });
   if (fs.lstatSync(parent, { throwIfNoEntry: false })?.isSymbolicLink() &&
-      path.resolve(path.dirname(parent), fs.readlinkSync(parent)) === path.dirname(canonical)) {
-    observe(parent);
-    return;
+      path.resolve(path.dirname(parent), fs.readlinkSync(parent)) === path.dirname(skillDirectory(home, name))) {
+    return parent;
   }
-  observe(file);
-  const current = entryIdentity(file, home);
+  return file;
+}
+
+function stagePlacement(plans, home, staged, { agent, name, file, current }) {
+  const canonical = skillDirectory(home, name);
+  const link = (entry, placement) => entry[0] === "link" && path.resolve(path.dirname(placement), entry[1]);
   if (link(current, file) === canonical) return;
   if (current[0] !== "absent") throw new Conflict(`foreign skill placement retained: ${file}`);
   const other = path.join(staged, agent, "skills", name);
   const candidate = entryIdentity(other, staged);
   if (candidate[0] === "absent") return;
   if (link(candidate, other) !== skillDirectory(staged, name)) throw new Conflict(`unsupported staged skill placement: ${other}`);
-  plans.set(file, ["link", path.relative(parent, canonical)]);
+  plans.set(file, ["link", path.relative(path.dirname(file), canonical)]);
 }
 
 function readApproval(summary, digest) {
@@ -210,76 +227,97 @@ function readApproval(summary, digest) {
 function setupPlan(home, work, live, options, command, explicitHome) {
   const plans = new Map();
   const inputs = new Map();
-  const observe = (file, root = home) => {
-    if (!inputs.has(file)) inputs.set(file, { root, identity: entryIdentity(file, root) });
+  const inputRoot = (file) => isRelativeTo(file, home) ? home : path.dirname(file);
+  const identify = (file, followLink) => {
+    const identity = entryIdentity(file, inputRoot(file));
+    if (!followLink || identity[0] !== "link") return identity;
+    const target = fs.realpathSync(file);
+    return [...identity, target, entryIdentity(target, inputRoot(target))];
+  };
+  const observe = (file, { followLink = false } = {}) => {
+    if (!inputs.has(file)) inputs.set(file, { followLink, identity: identify(file, followLink) });
+    return inputs.get(file).identity;
   };
   const verifyInputs = () => {
-    for (const [file, { root, identity }] of inputs) {
-      if (!isDeepStrictEqual(entryIdentity(file, root), identity)) throw new Conflict(`upgrade review invalidated by a change at ${file}`);
+    for (const [file, { followLink, identity }] of inputs) {
+      if (!isDeepStrictEqual(identify(file, followLink), identity)) throw new Conflict(`upgrade review invalidated by a change at ${file}`);
     }
   };
   const lockFile = live.nativeLockPath();
   const prefix = path.resolve(options["--npm-prefix"]);
+  const npmRoot = path.join(prefix, modulePath);
   if (!isRelativeTo(prefix, home) || !isRelativeTo(lockFile, home) || !isRelativeTo(live.configDirectory, home) ||
       !isRelativeTo(live.override, home) || [live.awbLauncher, live.launcher].some((file) => path.dirname(file) === path.join(prefix, "bin"))) {
     throw new Conflict("upgrade requires a distinct, user-owned npm prefix and configuration paths within the selected home");
   }
   inspect(prefix, home, { directory: true });
   for (const file of [live.statePath, live.shared, live.codex, live.claude, live.codexHooks, live.codexSettings,
-    live.claudeSettings, live.gemini, live.launcher, live.awbLauncher, live.workersPath, path.join(live.configDirectory, "config.yml")]) observe(file);
-  const user = readUserConfig(live.configDirectory, home);
-  const migration = planConfigMigration({ home, directory: live.configDirectory, override: live.override, user,
-    observe: (file) => observe(file, isRelativeTo(file, home) ? home : path.dirname(file)) });
-  const personal = migration.user?.data.personal_skill;
-  // Keep the live bootstrap check based on the existing YAML and the selected skill.
-  live.userConfig = user;
-  live.selectPersonal(personal);
-  const [state] = live.preflight({ config: false });
+    live.claudeSettings, live.gemini, live.launcher, live.awbLauncher, live.workersPath, lockFile, npmRoot,
+    path.join(home, ".codex/AGENTS.override.md"), ...aliases.map((name) => path.join(prefix, "bin", name)),
+    ...PUBLIC_SKILLS.map((name) => skillDirectory(home, name))]) observe(file);
+  const state = live.load();
   if (!state?.release) throw new Conflict("operator upgrade requires an existing applied installation");
-  observe(lockFile);
-  const native = nativeLock(lockFile, home);
-  if (Boolean(personal) !== Boolean(options["--personal"]) || (personal && publicSkills.includes(personal))) {
+  for (const name of Object.keys(state.agents)) observe(live.agentPath(name));
+  const migration = planConfigMigration({ home, directory: live.configDirectory, override: live.override, observe });
+  const personal = migration.user?.data.personal_skill;
+  if (Boolean(personal) !== Boolean(options["--personal"]) || PUBLIC_SKILLS.includes(personal)) {
     throw new Conflict("supply a separate --personal commit exactly when a personal skill is configured");
   }
+  const native = nativeLock(lockFile, home);
   const previous = new Map();
   const requested = new Map();
-  for (const name of [...publicSkills, ...(personal ? [personal] : [])]) {
+  const placements = [];
+  for (const name of [...PUBLIC_SKILLS, ...(personal ? [personal] : [])]) {
     const directory = skillDirectory(home, name);
-    observe(directory);
-    const entry = Object.hasOwn(native.skills, name) ? sourceEntry(native.skills[name], name, name === personal ? null : source) : null;
-    if (!entry && (name === personal || present(directory))) throw new Conflict(`no native Skills ownership for ${name}`);
-    const pin = entry?.commit ?? entry?.ref;
-    const repository = name === personal ? entry.source : source;
-    const skillPath = name === personal ? entry.skillPath : `skills/${name}/SKILL.md`;
-    const target = options[name === personal ? "--personal" : "--public"];
-    if (entry && present(directory)) {
-      if (!commit.test(pin ?? "")) throw new Conflict(`cannot verify the previously installed commit for ${name}`);
-      previous.set(name, { repository, skillPath, pin });
+    const [kind] = observe(directory);
+    const isPersonal = name === personal;
+    const entry = Object.hasOwn(native.skills, name) ? sourceEntry(native.skills[name], name, isPersonal ? null : source) : null;
+    if (!entry && (isPersonal || kind !== "absent")) throw new Conflict(`no native Skills ownership for ${name}`);
+    const repository = isPersonal ? entry.source : source;
+    const skillPath = isPersonal ? entry.skillPath : `skills/${name}/SKILL.md`;
+    if (entry && entry.skillPath !== skillPath) throw new Conflict(`unexpected installed Skills path for ${name}: ${entry.skillPath}`);
+    const target = options[isPersonal ? "--personal" : "--public"];
+    if (entry && kind !== "absent") {
+      const lockedPin = [entry.commit, entry.ref].find((value) => commit.test(value ?? ""));
+      const flag = isPersonal ? "--previous-personal" : "--previous-public";
+      const pin = lockedPin ?? options[flag];
+      if (!pin) throw new Conflict(`the installed Skills lock has no commit for ${name}; supply ${flag} with its original full Git commit`);
+      previous.set(name, { repository, skillPath, pin, supplied: !lockedPin });
     }
     requested.set(name, { repository, skillPath, pin: target });
+    for (const agent of [".claude", ".codex"]) {
+      const file = placementInput(home, agent, name);
+      const current = observe(file);
+      if (file !== path.join(home, agent, "skills")) placements.push({ agent, name, file, current });
+    }
   }
+  // Check the existing bootstrap with the original user config and selected skill.
+  live.userConfig = migration.previousUser;
+  live.selectPersonal(personal);
+  live.preflight({ config: false });
   const staged = path.join(work, "target-skills");
   const oldHome = path.join(work, "prior-skills");
   const stagedEntries = stageSkills(staged, home, command, requested);
-  const missingBaselines = new Map([...previous].filter(([name, entry]) => entry.pin !== requested.get(name).pin));
-  if (missingBaselines.size) stageSkills(oldHome, home, command, missingBaselines);
+  const priorStages = new Map([...previous].filter(([name, entry]) => entry.pin !== requested.get(name).pin));
+  if (priorStages.size) stageSkills(oldHome, home, command, priorStages);
   const nextLock = { ...native, skills: { ...native.skills } };
   for (const [name] of requested) {
     const next = treeFiles(skillDirectory(staged, name), staged);
-    const old = !previous.has(name) ? new Map() : missingBaselines.has(name) ? treeFiles(skillDirectory(oldHome, name), oldHome) : next;
-    stageFiles(plans, skillDirectory(home, name), home, old, next);
-    if (native.skills[name]?.commit !== stagedEntries[name].commit || native.skills[name]?.ref !== stagedEntries[name].ref || !present(skillDirectory(home, name))) {
+    const prior = previous.get(name);
+    const old = !prior ? new Map() : priorStages.has(name) ? treeFiles(skillDirectory(oldHome, name), oldHome) : next;
+    const directory = skillDirectory(home, name);
+    stageFiles(plans, directory, treeFiles(directory, home), old, next, { requireComplete: prior?.supplied });
+    if (native.skills[name]?.commit !== stagedEntries[name].commit || native.skills[name]?.ref !== stagedEntries[name].ref || !prior) {
       nextLock.skills[name] = stagedEntries[name];
     }
-    for (const agent of [".claude", ".codex"]) stagePlacement(plans, observe, home, staged, agent, name);
   }
+  for (const placement of placements) stagePlacement(plans, home, staged, placement);
   if (!isDeepStrictEqual(native, nextLock)) {
     plans.set(lockFile, ["file", Buffer.from(JSON.stringify(nextLock, null, 2) + "\n"), fs.statSync(lockFile).mode & 0o7777]);
   }
   const archive = path.resolve(options["--package"]);
   const oldArchive = options["--previous-package"] && path.resolve(options["--previous-package"]);
   const archiveBytes = readArchive(archive, options["--sha256"]);
-  const priorBytes = oldArchive ? readArchive(oldArchive) : null;
   const env = { ...process.env, npm_config_cache: path.join(work, "npm-cache"), npm_config_update_notifier: "false" };
   const npmHome = npmStage(work, "target-npm", archiveBytes, env);
   const selected = packageManifest(npmHome);
@@ -287,8 +325,6 @@ function setupPlan(home, work, live, options, command, explicitHome) {
       compareReleases(selected.version, state.release) < 0) {
     throw new Conflict("the pinned npm package, public Skills, and upgrade command must be from the same compatible release");
   }
-  const npmRoot = path.join(prefix, modulePath);
-  observe(npmRoot);
   const nextNpm = treeFiles(path.join(npmHome, modulePath), npmHome);
   const runtimeFiles = [...nextNpm.keys()].filter((file) => file.startsWith("skills/workbench-setup/"));
   const runtimeEntry = "skills/workbench-setup/scripts/workbench.mjs";
@@ -305,15 +341,21 @@ function setupPlan(home, work, live, options, command, explicitHome) {
   }
   const previousNpm = present(npmRoot) ? packageManifest(prefix) : null;
   if (previousNpm && compareReleases(selected.version, previousNpm.version) < 0) throw new Conflict("operator upgrade cannot downgrade the npm package");
-  const oldVersion = previousNpm && previousNpm.version !== selected.version;
-  if (oldVersion && !priorBytes) throw new Conflict("supply --previous-package for the currently installed npm package");
-  const oldNpm = oldVersion ? npmStage(work, "prior-npm", priorBytes, env) : null;
-  if (oldNpm && packageManifest(oldNpm).version !== previousNpm.version) throw new Conflict("--previous-package version does not match the installed npm package");
-  stageFiles(plans, npmRoot, home, oldNpm ? treeFiles(path.join(oldNpm, modulePath), oldNpm) : previousNpm ? nextNpm : new Map(), nextNpm);
+  const liveNpm = treeFiles(npmRoot, home);
+  const exactTarget = liveNpm.size === nextNpm.size && [...liveNpm].every(([name, current]) => sameFile(nextNpm.get(name), current));
+  let priorBytes;
+  if (previousNpm && !exactTarget) {
+    if (!oldArchive) throw new Conflict("the installed npm package differs from the target; supply --previous-package with its original archive");
+    priorBytes = readArchive(oldArchive);
+    const oldNpm = npmStage(work, "prior-npm", priorBytes, env);
+    if (packageManifest(oldNpm).version !== previousNpm.version) throw new Conflict("--previous-package version does not match the installed npm package");
+    stageFiles(plans, npmRoot, liveNpm, treeFiles(path.join(oldNpm, modulePath), oldNpm), nextNpm, { requireComplete: true });
+  } else if (!previousNpm) {
+    stageFiles(plans, npmRoot, liveNpm, new Map(), nextNpm);
+  }
   for (const name of aliases) {
     const file = path.join(prefix, "bin", name);
-    observe(file);
-    const installed = entryIdentity(file, home);
+    const installed = observe(file);
     const from = path.join(npmHome, "bin", name);
     const [, link] = entryIdentity(from, npmHome);
     if (installed[0] === "link" && path.resolve(path.dirname(file), installed[1]) === path.join(npmRoot, "bin/awb.mjs") && previousNpm) continue;
@@ -323,9 +365,8 @@ function setupPlan(home, work, live, options, command, explicitHome) {
   // Compile against the staged inputs while retaining all live paths in registrations, launchers, and state.
   const planner = new Setup(home, { explicitHome, stagedSkills: staged, readWorkerConfig: false });
   planner.stagedLock = stageLock(staged);
-  const setup = planner.install({ operatorMigration: migration });
+  const setup = planner.install({ operatorMigration: migration, observeAgent: observe });
   for (const [file, plan] of setup.plans) {
-    observe(file);
     // Setup's atomic writer retains an existing mode when its bytes are unchanged.
     const identity = inputs.get(file).identity;
     if (plan[0] === "file" && identity[0] === "file" && identity[1] === sha256(plan[1])) continue;
@@ -335,13 +376,15 @@ function setupPlan(home, work, live, options, command, explicitHome) {
   verifyInputs();
   const review = {
     version: selected.version, archiveSha256: options["--sha256"], prefix, public: options["--public"],
+    priorArchiveSha256: priorBytes ? sha256(priorBytes) : null,
+    priorSkills: [...new Set([...previous.values()].filter(({ supplied }) => supplied).map(({ repository, pin }) => `${repository}@${pin}`))],
     personal: options["--personal"] ?? null, hooks: setup.hookRuntime, trust: setup.trustChanges, entries,
     inputs: [...inputs].map(([file, { identity }]) => [file, identity]),
   };
   return { entries, review, verify() {
     verifyInputs();
     readArchive(archive, options["--sha256"]);
-    if (oldArchive) readArchive(oldArchive, sha256(priorBytes));
+    if (priorBytes) readArchive(oldArchive, review.priorArchiveSha256);
   } };
 }
 
@@ -367,8 +410,10 @@ export function runOperatorUpgrade(args, { home, explicitHome, skillsCmd }) {
         const summary = [
           `Upgrade AWB to v${review.version} in ${home}`,
           `npm prefix ${review.prefix} (SHA-256 ${review.archiveSha256})`,
+          ...(review.priorArchiveSha256 ? [`Previous npm archive SHA-256 ${review.priorArchiveSha256}`] : []),
           `Public Skills ${review.public}`,
           ...(review.personal ? [`Personal Skills ${review.personal}`] : []),
+          ...review.priorSkills.map((skill) => `Previous Skills ${skill}`),
           ...review.hooks.map(({ path: file, sha256: hash }) => `Policy hook ${file} SHA-256 ${hash}`),
           ...review.trust.flatMap(({ key, hash, label, command, timeout }) => [
             `Approve Codex registration ${key} ${hash}`,
