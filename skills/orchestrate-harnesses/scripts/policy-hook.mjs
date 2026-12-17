@@ -83,6 +83,7 @@ const READ_ONLY_STAMP = "This Worker is read-only: no file writes or edits (incl
   "Use native read tools or simple read-only commands. Return drafted text or reports in your reply without writing them to disk.";
 const BROWSER_TOOL = /^mcp__t3_code(?:_direct)?__(preview_.+|t3_preview_.+)$/;
 const NATIVE_EDITS = new Set(["Edit", "Write", "NotebookEdit", "MultiEdit"]);
+const OPENCODE_EDITS = new Set(["write", "edit", "patch"]);
 const AGY_TARGET_FILE_EDITS = new Set(["write_to_file", "replace_file_content", "multi_replace_file_content"]);
 const AGY_EDITS = new Set([
   ...AGY_TARGET_FILE_EDITS, "generate_image", "write_file", "edit_file", "create_file", "delete_file", "file_delete", "client_edit_file",
@@ -3578,9 +3579,64 @@ async function copilotPreToolUse(audit) {
   }
 }
 
+function openCodeToolUse(audit, reviewer) {
+  try {
+    const event = JSON.parse(fs.readFileSync(0, "utf8"));
+    if (!isDict(event) || !["PreToolUse", "PostToolUse"].includes(event.hook_event_name) ||
+        !path.isAbsolute(event.cwd ?? "") || !event.tool_name || !event.session_id || !event.tool_use_id ||
+        ![event.tool_name, event.session_id, event.tool_use_id].every((value) => typeof value === "string")) {
+      throw new TypeError();
+    }
+    audit.capture(event);
+    if (event.hook_event_name === "PostToolUse") return;
+
+    let violation;
+    if (reviewer && (event.tool_name === "shell" || OPENCODE_EDITS.has(event.tool_name))) {
+      violation = [event.tool_name === "shell" ? "AWB OpenCode reviewers cannot run shell commands." : READ_ONLY_WRITE_REASON,
+        RULE.readOnlyWorker];
+    } else if (event.tool_name === "shell") {
+      const { command, workdir } = event.tool_input ?? {};
+      if (typeof command !== "string" || !command.trim() || Buffer.byteLength(command) > 256 * 1024 ||
+          (workdir !== undefined && (typeof workdir !== "string" || !workdir || workdir.includes("\0")))) {
+        throw new TypeError();
+      }
+      const directory = workdir === undefined ? event.cwd : expandHome(workdir);
+      // OpenCode also accepts machine-qualified paths. This hook evaluates local Git state only.
+      if (!path.isAbsolute(directory) && /^[^/\\]+:/.test(directory)) throw new TypeError();
+      const cwd = path.resolve(event.cwd, directory);
+      let failed = false;
+      violation = classifyBash(shellSource(command, windows), cwd, windows, (rule, group) => {
+        if (rule === RULE.policyError) failed = true;
+        audit.advisory(rule, group);
+      });
+      if (!violation && failed) throw new Error();
+    } else {
+      throw new TypeError();
+    }
+    if (violation) {
+      const [reason, rule] = violation;
+      audit.context.outcome = "block";
+      audit.rule({ rule, group: "hard", outcome: "block", role: reviewer ? "worker" : "unknown", model: null });
+      emit({ decision: "deny", reason });
+    } else {
+      emit({ decision: "allow" });
+    }
+  } catch {
+    audit.context.outcome = "error";
+    console.error("agent-workbench: Could not evaluate the OpenCode tool event.");
+    process.exitCode = 2;
+  } finally {
+    audit.finish();
+  }
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   const host = hostArgument(argv);
+  if (host === "opencode") {
+    openCodeToolUse(createHookAudit(host, appendPolicyEvents), argv.includes("--reviewer"));
+    return;
+  }
   if (host === "copilot") {
     if (argv.includes("--print-config")) {
       emit({ version: 1, hooks: { preToolUse: [{

@@ -112,6 +112,8 @@ See the [hook rules and client coverage](website/docs/policy-hooks.md).
 
 An opt-in preview for the local GitHub Copilot CLI checks protected-branch shell commands. It is off by default and has not been tested with a live Copilot CLI; see the [preview guide](docs/reference.md#local-github-copilot-cli-preview) for its limits and manual setup.
 
+The [local OpenCode v2 preview](docs/reference.md#local-opencode-v2-preview) adds an opt-in policy bridge. OpenCode reviewer routing remains instructions only pending T3 enforcement and independent acceptance.
+
 ## Skills
 
 The skills are published on [skills.sh](https://skills.sh/onsager-ai/agent-workbench). A skills-only install copies the skill files and leaves hooks and global instructions for you to apply. Run `npx --yes @onsager/awb@latest setup` to install the skills and apply both, or run `awb install` if you already have the launcher and skill files.

@@ -68,7 +68,7 @@ function release() {
 }
 
 export function createHookAudit(host, append, { policyRevision = () => null, t3Environment = () => null } = {}) {
-  const harness = ["claude", "codex", "antigravity", "copilot"].includes(host) ? host : "unknown";
+  const harness = ["claude", "codex", "antigravity", "copilot", "opencode"].includes(host) ? host : "unknown";
   const invocationId = randomUUID();
   const time = new Date().toISOString();
   const pending = [];
