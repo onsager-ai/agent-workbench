@@ -341,6 +341,10 @@ for (const method of ["renameSync", "linkSync"]) {
       assert.ok(Object.values(report.codex_trust).every((status) => status === "trusted"));
       const probe = (command) => probeHook(registered, execution, command);
       assert.equal(probe(`${name} rules list --json`).trim(), "");
+      const gated = `${name} --json --cwd ${shellQuote(home)} ops thermal gate --max-seconds 10 -- ${name} upgrade --recover`;
+      const gatedDecision = JSON.parse(probe(gated)).hookSpecificOutput;
+      assert.equal(gatedDecision.permissionDecision, "deny", gated);
+      assert.match(gatedDecision.permissionDecisionReason, /Only an operator may change AWB policy/);
       for (const command of [`${name} upgrade --recover`, `printf fixture > ${shellQuote(pending)}`]) {
         assert.equal(JSON.parse(probe(command)).hookSpecificOutput.permissionDecision, "deny", command);
       }

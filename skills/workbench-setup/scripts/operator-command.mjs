@@ -3,14 +3,27 @@
 export const WORKBENCH_VALUE_OPTIONS = new Map([
   ["--home", "home"], ["--skills-cmd", "skillsCmd"], ["--cwd", "cwd"], ["--workspace", "workspace"],
 ]);
+export const WORKBENCH_BOOLEAN_OPTIONS = new Map([
+  ["--json", "json"], ["--verbose", "verbose"], ["--antigravity", "antigravity"],
+]);
 const SETUP_COMMANDS = new Set(["setup", "install", "update", "uninstall", "trust"]);
-const SETUP_FLAGS = new Set(["--json", "--verbose", "--antigravity", "--from-setup"]);
 const HELP_FLAGS = new Set(["--help", "-h"]);
 export const IDENTITY_MODES = Object.freeze(["legacy", "shadow", "roster"]);
 export const modeHelp = "Usage: awb mode <legacy|shadow> [--home HOME]";
 const invalid = { kind: "invalid" };
 const help = (topic) => ({ kind: "help", topic });
 const protectedCommand = (word) => word === "rules" || word === "mode" || word === "upgrade" || SETUP_COMMANDS.has(word);
+
+export function workbenchThermalArgs(argv) {
+  for (let index = 0; index < argv.length; index++) {
+    const word = argv[index];
+    if (word === "ops" && argv[index + 1] === "thermal") return argv.slice(index + 2);
+    if (WORKBENCH_BOOLEAN_OPTIONS.has(word)) continue;
+    const [flag] = word.split("=", 1);
+    if (!WORKBENCH_VALUE_OPTIONS.has(flag)) return;
+    if (flag === word) index++;
+  }
+}
 
 export function parseRulesTest(args) {
   const options = new Map();
@@ -87,10 +100,11 @@ export function interpretWorkbenchCommand(argv, isDynamic = () => false) {
       if (option === "--workspace") workspace = true;
     } else if (HELP_FLAGS.has(word)) {
       wantsHelp = true;
-    } else if (SETUP_FLAGS.has(word)) {
+    } else if (WORKBENCH_BOOLEAN_OPTIONS.has(word)) {
       if (word === "--json") json = true;
       if (word === "--antigravity") antigravity = true;
-      if (word === "--from-setup" && command !== "install") return invalid;
+    } else if (word === "--from-setup") {
+      if (command !== "install") return invalid;
     } else if (command) {
       if (command !== "mode" || mode !== undefined || !IDENTITY_MODES.includes(word)) return invalid;
       mode = word;

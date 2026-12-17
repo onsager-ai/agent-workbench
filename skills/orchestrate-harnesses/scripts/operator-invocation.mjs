@@ -3,6 +3,7 @@ import path from "node:path";
 const basename = (word = "") => path.win32.basename(word).toLowerCase();
 const executable = (word) => basename(word).replace(/\.(?:bat|cmd|exe|ps1)$/, "");
 const launcher = (word) => /^(?:awb|agent-workbench|awb\.mjs|workbench\.mjs|workbench\.py)$/.test(executable(word));
+const thermalScript = /(?:^|[\\/])workbench-setup[\\/]scripts[\\/]thermal$/i;
 const sourceSpec = (word = "") => /^(?:file:|\.{1,2}(?:$|[\\/])|[/\\]|[a-z]:[\\/])/i.test(word) ||
   /\.(?:tgz|tar\.gz|zip)(?:[?#].*)?$/i.test(word);
 const packageSpec = (word = "") => /^(?:[^\s]+@npm:)?@onsager\/awb(?:@[^\s]+)?$/i.test(word) ||
@@ -95,10 +96,13 @@ function npmInvocation(program, args) {
   return sourceSpec(programOrPackage) && argv.length ? { candidates: [argv] } : null;
 }
 
-export function workbenchInvocation([program, ...args]) {
+export function workbenchInvocation(words) {
+  const [program, ...args] = words;
   const name = executable(program);
   if (launcher(program)) return { argv: args };
   if (name === "npm" || name === "npx") return npmInvocation(name, args);
+  const script = name === "sh" ? (args[0] === "--" ? 2 : 1) : 0;
+  if (thermalScript.test(words[script] ?? "") && words[script + 1] === "gate") return { gate: words.slice(script + 1) };
   if (!["node", "nodejs", "python", "python3", "py"].includes(name)) return null;
   while (["--no-warnings", "--"].includes(args[0])) {
     if (args.shift() === "--") break;
@@ -108,12 +112,8 @@ export function workbenchInvocation([program, ...args]) {
 }
 
 export function thermalGateCommand(argv = []) {
-  let index = 0;
-  while (/^--(?:home|skills-cmd)(?:=|$)/.test(argv[index] ?? "")) {
-    index += argv[index].includes("=") ? 1 : 2;
-  }
-  if (argv[index] !== "ops" || argv[index + 1] !== "thermal" || argv[index + 2] !== "gate") return;
-  let separator = index + 3;
+  if (argv[0] !== "gate") return;
+  let separator = 1;
   while (argv[separator] === "--max-seconds") separator += 2;
   if (argv[separator] === "--" && argv.length > separator + 1) return argv.slice(separator + 1);
 }

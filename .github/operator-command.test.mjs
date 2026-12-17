@@ -193,12 +193,32 @@ test("aliases and genuine help", async (t) => {
 });
 
 test("thermal gate preserves operator command policy", async (t) => {
+  const thermal = "./.agents/skills/workbench-setup/scripts/thermal";
   await acrossHosts(t, [
     { label: "gated inventory", command: "awb ops thermal gate -- awb rules list" },
     { label: "gated operator mutation", command: "awb ops thermal gate -- awb trust", deny: true },
     { label: "gated operator help with time limit", command: "agent-workbench ops thermal gate --max-seconds 10 -- awb upgrade --help" },
     { label: "gated recovery with time limit", command: "agent-workbench ops thermal gate --max-seconds 10 -- awb upgrade --recover", deny: true },
-    { label: "gated upgrade with selected home", command: "awb --home ./fixture ops thermal gate -- awb upgrade --recover", deny: true },
+    ...[
+      ["global booleans", "awb --json --verbose --antigravity ops thermal gate"],
+      ["separate and inline global values", "awb --home ./fixture --skills-cmd=-h --cwd . ops thermal gate --max-seconds 10"],
+      ["workspace value", "awb --workspace=./fixture ops thermal gate"],
+      ["known npm package", "npm exec -- @onsager/awb --json ops thermal gate"],
+      ["installed script", `${thermal} gate`],
+      ["installed script via sh", `/bin/sh ${thermal} gate --max-seconds 10`],
+    ].flatMap(([label, gate]) => [
+      { label: `${label} read`, command: `${gate} -- awb rules list` },
+      { label: `${label} mutation`, command: `${gate} -- awb upgrade --recover`, deny: true },
+    ]),
+    { label: "unidentified package with an unrelated gated read", command: "npx ./local.tgz --cwd=. ops thermal gate -- pwd" },
+    { label: "unidentified package with a gated mutation", command: "npx ./local.tgz --cwd=. ops thermal gate -- awb trust",
+      deny: true, parseError: true },
+    { label: "unidentified package with a gated policy read", command: "npx ./local.tgz --cwd=. ops thermal gate -- awb rules list",
+      deny: true, parseError: true },
+    { label: "unverifiable gate limit", command: 'awb --json ops thermal gate --max-seconds "$AWB_FIXTURE_SECONDS" -- awb trust',
+      deny: true, parseError: true },
+    { label: "unrelated thermal script", command: "sh ./scripts/thermal gate -- awb trust" },
+    { label: "gate words as data", command: `printf '%s' ${thermal} gate -- awb trust` },
   ]);
 });
 

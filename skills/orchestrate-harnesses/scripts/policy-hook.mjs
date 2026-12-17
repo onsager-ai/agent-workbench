@@ -3358,10 +3358,7 @@ function operatorCommandWords(words, nativeWindows) {
     } else if (name === "time" || name === "nohup" || (nativeWindows && name === "call")) {
       next = words.slice(words[1] === "--" || (name === "time" && words[1] === "-p") ? 2 : 1);
     } else if (ASSIGNMENT.test(words[0])) next = words.slice(1);
-    else {
-      next = thermalGateCommand(workbenchInvocation(words)?.argv);
-      if (!next) return { words };
-    }
+    else return { words };
     if (next.length === words.length) return { words, opaque: name === "timeout" };
     words = next;
   }
@@ -3392,19 +3389,39 @@ function* operatorShellBodies(statement, words, nativeWindows) {
   }
 }
 
-async function workbenchCommandKind(call, isDynamic) {
-  if (!call || call.kind) return call?.kind;
-  try {
-    const { interpretWorkbenchCommand } = await import("../../workbench-setup/scripts/operator-command.mjs");
-    if (call.candidates) {
-      return call.candidates.some((argv) => {
-        const result = interpretWorkbenchCommand(argv, isDynamic);
-        return result && !(result.kind === "help" && result.topic === undefined);
-      }) ? "invalid" : undefined;
+async function* operatorCommandLeaves(command, nativeWindows, isDynamic) {
+  const pending = [{ command, candidate: false }];
+  while (pending.length) {
+    const current = pending.pop();
+    const { words, opaque } = operatorCommandWords(current.command, nativeWindows);
+    if (opaque && words.slice(1).some(mentionsWorkbenchInvocation)) {
+      yield { words, kind: "invalid" };
+      continue;
     }
-    return interpretWorkbenchCommand(call.argv, isDynamic)?.kind;
-  } catch {
-    return "invalid";
+    const call = workbenchInvocation(words);
+    if (!call || call.kind) {
+      yield { words, kind: current.candidate && call?.kind ? "invalid" : call?.kind };
+      continue;
+    }
+    try {
+      const { interpretWorkbenchCommand, workbenchThermalArgs } = await import("../../workbench-setup/scripts/operator-command.mjs");
+      if (call.candidates) {
+        // Check each possible AWB argv without treating the package as a known launcher.
+        for (const argv of call.candidates) pending.push({ command: ["awb", ...argv], candidate: true });
+        continue;
+      }
+      const child = thermalGateCommand(call.gate ?? workbenchThermalArgs(call.argv));
+      if (child) {
+        pending.push({ command: child, candidate: current.candidate });
+        continue;
+      }
+      const parsed = call.argv && interpretWorkbenchCommand(call.argv, isDynamic);
+      let kind = parsed?.kind;
+      if (current.candidate && kind) kind = kind === "help" && parsed.topic === undefined ? undefined : "invalid";
+      yield { words, kind };
+    } catch {
+      yield { words, kind: "invalid" };
+    }
   }
 }
 
@@ -3421,21 +3438,22 @@ async function workbenchShellPolicy(source, nativeWindows, cmdStyle = false) {
       const incomplete = scan.incomplete || (last?.operator && ["&&", "||", "|", "|&"].includes(last.token));
       for (const statement of statements) {
         if (!statement.tokens) continue;
-        const { words, opaque } = operatorCommandWords(statement.words, script.nativeWindows);
-        if (opaque && words.slice(1).some(mentionsWorkbenchInvocation)) return operatorError;
         const dynamic = new Set(statement.tokens.filter((word) => word.dynamic).map((word) => word.token));
-        const kind = await workbenchCommandKind(workbenchInvocation(words), (word) => dynamic.has(word));
-        if (kind) {
-          if (kind === "invalid" || script.nested || statement.nested || dynamic.size || incomplete) return operatorError;
-          if (kind === "mutation") result = operatorMutation;
-          else if (!result && statements.length === 1 && WORKBENCH_READ.test(source)) result = { kind: "read" };
+        for await (const { words, kind } of operatorCommandLeaves(statement.words, script.nativeWindows, (word) => dynamic.has(word))) {
+          if (kind) {
+            if (kind === "invalid" || script.nested || statement.nested || dynamic.size || incomplete) return operatorError;
+            if (kind === "mutation") result = operatorMutation;
+            else if (!result && statements.length === 1 && WORKBENCH_READ.test(source)) result = { kind: "read" };
+          }
+          for (const body of operatorShellBodies(statement, words, script.nativeWindows)) pending.push({ ...body, nested: true });
         }
-        for (const body of operatorShellBodies(statement, words, script.nativeWindows)) pending.push({ ...body, nested: true });
       }
     } catch {
       if (mentionsWorkbenchInvocation(script.source)) return operatorError;
-      const { words } = operatorCommandWords(scan.words.filter((word) => !word.operator).map((word) => word.token), script.nativeWindows);
-      if (await workbenchCommandKind(workbenchInvocation(words), () => false)) return operatorError;
+      const words = scan.words.filter((word) => !word.operator).map((word) => word.token);
+      for await (const { kind } of operatorCommandLeaves(words, script.nativeWindows, () => false)) {
+        if (kind) return operatorError;
+      }
     }
     for (const body of scan.scripts) pending.push({ ...script, source: body, nested: true });
   }

@@ -20,7 +20,7 @@ import { escalateHelp, isEscalationAddress, runEscalate } from "./escalate.mjs";
 import { runShare, shareHelp } from "./share.mjs";
 import { composeSourceRules, runRulesTest } from "./rules-test.mjs";
 import { IDENTITY_MODES, interpretWorkbenchCommand, invalidWorkbenchCommand, modeHelp, rulesTestHelp,
-  WORKBENCH_VALUE_OPTIONS } from "./operator-command.mjs";
+  WORKBENCH_BOOLEAN_OPTIONS, WORKBENCH_VALUE_OPTIONS } from "./operator-command.mjs";
 import { rulesInventoryHelp, runRulesInventory } from "./rules-inventory.mjs";
 import { CLAUDE_T3_SEND_MATCHER } from "./claude-hook-matchers.mjs";
 import { runDecide } from "./decide.mjs";
@@ -3986,10 +3986,9 @@ function parseArguments(argv) {
       if (options.command) options.helpCommand = options.command;
       continue;
     }
-    if (argv[index] === "--json") { options.json = true; continue; }
-    if (argv[index] === "--verbose") { options.verbose = true; continue; }
+    const booleanOption = WORKBENCH_BOOLEAN_OPTIONS.get(argv[index]);
+    if (booleanOption) { options[booleanOption] = true; continue; }
     if (argv[index] === "--from-setup" && options.command === "install") { options.fromSetup = true; continue; }
-    if (argv[index] === "--antigravity") { options.antigravity = true; continue; }
     if (argv[index] === "--version" && options.command === undefined) { options.command = "version"; continue; }
     const [flag, inline] = argv[index].startsWith("--") && argv[index].includes("=") ?
       [argv[index].slice(0, argv[index].indexOf("=")), argv[index].slice(argv[index].indexOf("=") + 1)] : [argv[index]];
