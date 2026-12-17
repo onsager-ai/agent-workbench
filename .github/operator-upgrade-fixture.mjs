@@ -72,6 +72,12 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, archive, bas
     NODE_OPTIONS: "--no-experimental-fetch", npm_config_offline: "true", npm_config_cache: env.npm_config_cache,
   });
   const options = { cwd: home, env: ciEnv(npmBin, managedBin) };
+  const pathOrders = [[npmBin, managedBin], [managedBin, npmBin]];
+  const matcher = "^exec_command$";
+  const registeredHook = () => readJson(codexHooks).hooks.PreToolUse.find((group) => group.matcher === matcher).hooks[0].command;
+  const probeHook = (registered, execution, command) => run("/bin/sh", ["-c", registered], { ...execution, timeout: 30_000,
+    input: JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "exec_command", tool_input: { command },
+      cwd: home, session_id: "operator-upgrade-fixture", turn_id: "fixture-turn" }) });
   for (const directory of [".codex", ".claude/agents", ".agents/skills", ".config/agent-workbench", ".gemini", ".awb"]) {
     fs.mkdirSync(path.join(home, directory), { recursive: true });
   }
@@ -136,6 +142,41 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, archive, bas
   const original = snapshot(watched);
   const originalPackage = tree(npmRoot);
   const originalSkills = tree(skills);
+  const priorTrust = Object.fromEntries([needsTrust, ...trusted].map(({ key, hash }) =>
+    [key, [hash, key === needsTrust.key ? "untrusted" : "trusted"]]));
+  const priorBehavior = () => {
+    const launchers = pathOrders.flatMap((bins) => {
+      const execution = { ...options, env: ciEnv(...bins) };
+      return aliases.map((name) => {
+        const cliVersion = run(name, ["--version"], execution).trim();
+        const report = JSON.parse(run(name, ["status", "--json"], execution));
+        const context = `${name} with ${bins[0]} first on PATH`;
+        assert.equal(cliVersion, "0.3.5", context);
+        assert.equal(report.installed_release, cliVersion, context);
+        assert.equal(report.runtime.version, cliVersion, context);
+        assert.equal(report.runtime.path, runtime, context);
+        assert.deepEqual(report.runtime.launchers[name].path_candidates.map(({ path: file, shadowed }) => [file, shadowed]),
+          [[path.join(bins[0], name), false], [path.join(bins[1], name), true]], context);
+        assert.equal(report.codex_hooks[matcher], "applied", context);
+        const trust = Object.fromEntries(report.codex_hook_identity.map(({ key, hash, label }) =>
+          [key, [hash, report.codex_trust[label]]]));
+        assert.deepEqual(trust, priorTrust, context);
+        return { name, cliVersion, setupState: report.setup_state, runtime: report.runtime,
+          resolvedWorkers: report.resolved_workers, nativeSettings: report.native_settings,
+          personal: report.personal, codexHooks: report.codex_hooks, trust };
+      });
+    });
+
+    // Only the registered hook runs. The commands are fixture input, and hook audit logs live outside the watched files.
+    const registered = registeredHook();
+    const allowed = probeHook(registered, options, `cat ${shellQuote(config)}`).trim();
+    assert.equal(allowed, "");
+    const denied = JSON.parse(probeHook(registered, options, `printf fixture > ${shellQuote(config)}`)).hookSpecificOutput;
+    assert.equal(denied.permissionDecision, "deny");
+    assert.match(denied.permissionDecisionReason, /cannot change installed credentials, grants, or trusted harness configuration/);
+    return { launchers, registered, allowed, denied };
+  };
+  const originalBehavior = priorBehavior();
 
   // Keep distribution inputs local and deterministic, including the private-skill response.
   const updater = path.join(tmp, "skills-fixture.mjs");
@@ -253,6 +294,7 @@ for (const method of ["renameSync", "linkSync"]) {
   failed(restarted, /operator upgrade declined/);
   assert.match(restarted.output, /Restored the previous installation/);
   assert.equal(fs.existsSync(pending), false);
+  assert.deepEqual(priorBehavior(), originalBehavior);
   assert.deepEqual(contents(snapshot(watched)), contents(original));
   assert.deepEqual(tree(npmRoot), originalPackage);
   assert.deepEqual(tree(skills), originalSkills);
@@ -281,9 +323,8 @@ for (const method of ["renameSync", "linkSync"]) {
   assert.equal(readJson(lock).skills[personal].commit, personalNew);
   assert.deepEqual(readJson(lock).skills["foreign-skill"], foreignEntry);
 
-  const matcher = "^exec_command$";
-  const registered = readJson(codexHooks).hooks.PreToolUse.find((group) => group.matcher === matcher).hooks[0].command;
-  for (const bins of [[npmBin, managedBin], [managedBin, npmBin]]) {
+  const registered = registeredHook();
+  for (const bins of pathOrders) {
     const execution = { ...options, env: ciEnv(...bins) };
     for (const name of aliases) {
       assert.equal(run(name, ["--version"], execution).trim(), version);
@@ -298,9 +339,7 @@ for (const method of ["renameSync", "linkSync"]) {
       assert.equal(report.personal.local_match, true);
       assert.equal(report.codex_hooks[matcher], "applied");
       assert.ok(Object.values(report.codex_trust).every((status) => status === "trusted"));
-      const probe = (command) => run("/bin/sh", ["-c", registered], { ...execution, timeout: 30_000,
-        input: JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "exec_command", tool_input: { command },
-          cwd: home, session_id: "operator-upgrade-fixture", turn_id: "fixture-turn" }) });
+      const probe = (command) => probeHook(registered, execution, command);
       assert.equal(probe(`${name} rules list --json`).trim(), "");
       for (const command of [`${name} upgrade --recover`, `printf fixture > ${shellQuote(pending)}`]) {
         assert.equal(JSON.parse(probe(command)).hookSpecificOutput.permissionDecision, "deny", command);
