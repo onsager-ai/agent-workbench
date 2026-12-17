@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { checkNativeHomes, Conflict, inspect, isRelativeTo, LIMIT, NATIVE_SKILLS, npmInvocation, present, PUBLIC_SKILLS,
   shellSplit, skillsHomeEnvironment, validNativeRefreshEntry, whichAll } from "./cli.mjs";
 import { compareReleases, launcherNames as aliases, managedLauncher, readRuntimeRelease, sha256, workbenchScript } from "./launchers.mjs";
-import { activateUpgrade, entryIdentity, lockUpgrade, pendingUpgrade, prepareUpgrade, recoverUpgrade,
+import { activateUpgrade, assertUpgradeComplete, entryIdentity, lockUpgrade, pendingUpgrade, prepareUpgrade, recoverUpgrade,
   upgradeDirectory } from "./upgrade-journal.mjs";
 
 const source = "onsager-ai/agent-workbench";
@@ -14,7 +14,7 @@ const modulePath = "lib/node_modules/@onsager/awb";
 const runningPackage = fileURLToPath(new URL("../../../", import.meta.url));
 const commit = /^[a-f0-9]{40}$/;
 const pins = ["--public", "--personal", "--previous-public", "--previous-personal"];
-export const operatorUpgradeHelp = `Usage: awb upgrade --npm-prefix PATH --package ARCHIVE --sha256 SHA256
+export const operatorUpgradeHelp = `Usage: awb upgrade [--plan] --npm-prefix PATH --package ARCHIVE --sha256 SHA256
                    --public COMMIT [--personal COMMIT] [--previous-package ARCHIVE]
                    [--previous-public COMMIT] [--previous-personal COMMIT]
        awb upgrade --recover
@@ -22,7 +22,8 @@ export const operatorUpgradeHelp = `Usage: awb upgrade --npm-prefix PATH --packa
 Run the verified target package from a separate prefix in an operator terminal
 on Linux. Supply the original npm archive when the installed package differs
 from the target. Use full Git commit pins, including the previous pin for each
-installed Skills source whose lock lacks an immutable commit.`;
+installed Skills source whose lock lacks an immutable commit.
+Put --plan first to show the proposed changes without applying them.`;
 
 function parseOptions(args) {
   const values = {};
@@ -218,8 +219,7 @@ function stagePlacement(plans, home, staged, { agent, name, file, current }) {
   plans.set(file, ["link", path.relative(path.dirname(file), canonical)]);
 }
 
-function readApproval(summary, digest) {
-  for (const line of summary) console.log(line);
+function readApproval(digest) {
   console.log(`Type apply ${digest} to approve this plan.`);
   const fd = fs.openSync("/dev/tty", "r");
   try {
@@ -296,7 +296,7 @@ function setupPlan(home, work, live, options, { Setup, release, planConfigMigrat
       const flag = isPersonal ? "--previous-personal" : "--previous-public";
       const pin = lockedPin ?? options[flag];
       if (!pin) throw new Conflict(`the installed Skills lock has no commit for ${name}; supply ${flag} with its original full Git commit`);
-      previous.set(name, { repository, skillPath, pin, supplied: !lockedPin });
+      previous.set(name, { repository, skillPath, pin });
     }
     requested.set(name, { repository, skillPath, pin: target });
     for (const agent of [".claude", ".codex"]) {
@@ -393,10 +393,11 @@ function setupPlan(home, work, live, options, { Setup, release, planConfigMigrat
   const entries = prepareUpgrade(home, work, plans);
   verifyInputs();
   const review = {
-    version: selected.version, archiveSha256: options["--sha256"], prefix, public: options["--public"],
+    version: selected.version, installedRelease: state.release, archiveSha256: options["--sha256"], prefix,
+    public: { repository: source, pin: options["--public"] },
     priorArchiveSha256: priorBytes ? sha256(priorBytes) : null,
-    priorSkills: [...new Set([...previous.values()].filter(({ supplied }) => supplied).map(({ repository, pin }) => `${repository}@${pin}`))],
-    personal: options["--personal"] ?? null, hooks: setup.hookRuntime, trust: setup.trustChanges, entries,
+    priorSkills: [...new Set([...previous.values()].map(({ repository, pin }) => `${repository}@${pin}`))],
+    personal: personal ? requested.get(personal) : null, hooks: setup.hookRuntime, trust: setup.trustChanges, entries,
     inputs: [...inputs].map(([file, { identity }]) => [file, identity]),
   };
   return { entries, review, verify() {
@@ -416,23 +417,26 @@ export function runOperatorUpgrade(args, context) {
   }
   checkNativeHomes(home);
   const recoverOnly = args.length === 1 && args[0] === "--recover";
-  const options = recoverOnly ? null : parseOptions(args);
+  const planOnly = args[0] === "--plan";
+  const options = recoverOnly ? null : parseOptions(planOnly ? args.slice(1) : args);
   const unlock = lockUpgrade(home);
   try {
     const live = new Setup(home, { explicitHome, readWorkerConfig: false });
     return live.withLock(() => {
-      if (recoverUpgrade(home)) console.log("Restored the previous installation.");
+      if (planOnly) assertUpgradeComplete(home);
+      else if (recoverUpgrade(home)) console.log("Restored the previous installation.");
       if (recoverOnly) return 0;
       const work = fs.mkdtempSync(path.join(upgradeDirectory(home), "work-"));
       try {
         const { entries, review, verify } = setupPlan(home, work, live, options, context);
+        if (planOnly) verify();
         if (!entries.length) { console.log("no-op: pinned upgrade already applied"); return 0; }
         const summary = [
-          `Upgrade AWB to v${review.version} in ${home}`,
+          `Upgrade AWB from v${review.installedRelease} to v${review.version} in ${home}`,
           `npm prefix ${review.prefix} (SHA-256 ${review.archiveSha256})`,
           ...(review.priorArchiveSha256 ? [`Previous npm archive SHA-256 ${review.priorArchiveSha256}`] : []),
-          `Public Skills ${review.public}`,
-          ...(review.personal ? [`Personal Skills ${review.personal}`] : []),
+          `Public Skills ${review.public.repository}@${review.public.pin}`,
+          ...(review.personal ? [`Personal Skills ${review.personal.repository}@${review.personal.pin} ${review.personal.skillPath}`] : []),
           ...review.priorSkills.map((skill) => `Previous Skills ${skill}`),
           ...review.hooks.map(({ path: file, sha256: hash }) => `Policy hook ${file} SHA-256 ${hash}`),
           ...review.trust.flatMap(({ key, hash, label, command, timeout }) => [
@@ -442,7 +446,14 @@ export function runOperatorUpgrade(args, context) {
           ...entries.map(({ target, before, after }) =>
             `${after[0] === "absent" ? "Remove" : "Apply"} ${JSON.stringify(target)} ${JSON.stringify(before)} -> ${JSON.stringify(after)}`),
         ];
-        readApproval(summary, sha256(Buffer.from(JSON.stringify(review))));
+        const digest = sha256(Buffer.from(JSON.stringify(review)));
+        for (const line of summary) console.log(line);
+        if (planOnly) {
+          console.log(`Plan SHA-256 ${digest}`);
+          console.log("Preflight complete. Run the upgrade in the operator terminal to review and approve a fresh plan.");
+          return 0;
+        }
+        readApproval(digest);
         activateUpgrade(home, work, entries, verify);
         console.log(`Upgraded AWB to v${review.version}.`);
         return 0;
