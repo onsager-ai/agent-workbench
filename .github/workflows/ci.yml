@@ -12,6 +12,43 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  operator-command:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.20'
+      - name: Verify operator policy through the four installed hook entry points
+        run: node --test .github/operator-command.test.mjs
+  operator-upgrade:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.20'
+      - uses: actions/checkout@v4
+        with:
+          repository: onsager-ai/agent-workbench
+          ref: 4bd27872d558920a1c79d35927c89e52b8a2a091 # published v0.3.5
+          path: .ci-awb-v0.3.5
+          persist-credentials: false
+      - name: Verify staged upgrade and interrupted rollback from published v0.3.5
+        env:
+          AWB_EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/awb-0.3.5.tgz" \
+            https://registry.npmjs.org/@onsager/awb/-/awb-0.3.5.tgz
+          node .github/validate.mjs pack "$RUNNER_TEMP/awb-target.tgz"
+          node .github/validate.mjs operator-upgrade "$RUNNER_TEMP/awb-target.tgz" .ci-awb-v0.3.5 "$RUNNER_TEMP/awb-0.3.5.tgz"
   validate:
     strategy:
       fail-fast: false

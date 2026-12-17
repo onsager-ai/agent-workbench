@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkNativeHomes, Conflict, inspect, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, present, shellSplit, skillsHomeEnvironment, validNativeRefreshEntry } from "../skills/workbench-setup/scripts/cli.mjs";
+import { checkNativeHomes, Conflict, inspect, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, present, PUBLIC_SKILLS, shellSplit, skillsHomeEnvironment, validNativeRefreshEntry } from "../skills/workbench-setup/scripts/cli.mjs";
 import { checkRefreshedRuntime, compareReleases, hasLauncherDiagnostics, hasPathReleaseMismatch, launcherReport, printIncompleteStatus,
   printLauncherReport, readRuntimeRelease, setupRecord, workbenchScript } from "../skills/workbench-setup/scripts/launchers.mjs";
 import { runPrune } from "../skills/workbench-setup/scripts/prune.mjs";
@@ -14,6 +14,9 @@ import { runShare } from "../skills/workbench-setup/scripts/share.mjs";
 import { readUserConfig, selectedPersonalSkill, userConfigDirectory } from "../skills/workbench-setup/scripts/config-source.mjs";
 import { runDecide } from "../skills/workbench-setup/scripts/decide.mjs";
 import { runTriageReport } from "../skills/workbench-setup/scripts/prompt-triage.mjs";
+import { interpretWorkbenchCommand, invalidWorkbenchCommand, modeHelp, rulesTestHelp } from "../skills/workbench-setup/scripts/operator-command.mjs";
+import { rulesInventoryHelp, runRulesInventory } from "../skills/workbench-setup/scripts/rules-inventory.mjs";
+import { assertUpgradeComplete } from "../skills/workbench-setup/scripts/upgrade-journal.mjs";
 
 const managed = ["install", "update", "status", "lanes", "trust", "uninstall", "workers", "rules", "sync", "mode"];
 const standalone = ["prune", "ops", "escalate", "share", "decide", "triage"];
@@ -23,6 +26,7 @@ Commands:
   setup      Install Agent Workbench skills and apply global setup
   install    Apply or refresh global setup
   update     Update installed skills and setup
+  upgrade    Review and apply a pinned operator upgrade
   status     Show setup status
   lanes      Show open PRs and local worktrees
   trust      Trust installed Codex policy hooks
@@ -32,7 +36,7 @@ Commands:
   ops        Run host operations
   escalate   Prepare an escalation for the Coordinator or Chief PM
   share      Transfer files through a private R2 bucket
-  rules      Evaluate repository policy rules (dry run)
+  rules      List, inspect, or dry-run policy rules
   decide     Evaluate an advisory decision from JSON on stdin
   sync       Fetch and validate the Ostrom lane roster snapshot
   mode       Set lane identity mode (legacy or shadow)
@@ -45,7 +49,6 @@ const bundledWorkbench = fileURLToPath(new URL("../skills/workbench-setup/script
 const realHome = path.resolve(os.homedir());
 const executable = process.argv[1];
 const invocationEnv = { ...process.env, AWB_INVOKED_AS: executable, AWB_PACKAGE_VERSION: packageVersion };
-const publicSkills = ["host-ops", "manage-lane", "orchestrate-harnesses", "prompt-for-decisions", "workbench-setup"];
 const source = "onsager-ai/agent-workbench";
 
 function options(argv) {
@@ -55,7 +58,7 @@ function options(argv) {
   const args = [];
   for (let i = 0; i < argv.length; i += 1) {
     const match = /^(--home|--skills-cmd)(?:=(.*))?$/.exec(argv[i]);
-    if (!args.length && ["ops", "rules", "prune", "escalate", "share", "triage"].includes(argv[i])) {
+    if (!args.length && ["ops", "rules", "prune", "escalate", "share", "triage", "upgrade"].includes(argv[i])) {
       args.push(...argv.slice(i));
       break;
     }
@@ -102,7 +105,7 @@ function bootstrap(home, explicitHome, skillsCmd, runWorkbench) {
   if (refreshPersonal && !validNativeRefreshEntry(lock[personal])) {
     throw new Conflict(`invalid native Skills lock entry for ${personal}; restore it before retrying setup`);
   }
-  const missing = publicSkills.filter((name) => {
+  const missing = PUBLIC_SKILLS.filter((name) => {
     const folder = path.join(home, ".agents", "skills", name);
     inspect(folder, home, { directory: true });
     const entry = lock[name];
@@ -117,7 +120,7 @@ function bootstrap(home, explicitHome, skillsCmd, runWorkbench) {
   });
   const runSkills = (parameters) => run(...npmInvocation(skills, [...prefix, ...parameters]), env);
   const result = runSkills(["add", source, "-g", "-a", "codex", "-a", "claude-code", "--skill",
-    ...(missing.length === publicSkills.length ? ["*"] : missing), "-y"]);
+    ...(missing.length === PUBLIC_SKILLS.length ? ["*"] : missing), "-y"]);
   if (result !== 0) return result;
   checkRefreshedRuntime(workbenchScript(home), home, packageVersion);
   if (refreshPersonal) {
@@ -175,10 +178,16 @@ function status(home, script, parameters, { json, verbose }) {
   return 1;
 }
 
-async function main({ home, explicitHome, skillsCmd, args }) {
+async function main({ home, explicitHome, skillsCmd, args }, operator) {
   const command = args[0] ?? "help";
-  const help = command === "help" || args.includes("--help") || args.includes("-h");
-  const topic = command === "help" ? args[1] : command;
+  const help = operator ? operator.kind === "help" : command === "help" || args.includes("--help") || args.includes("-h");
+  const topic = operator?.kind === "help" ? operator.topic : command === "help" ? args[1] : command;
+  if (operator?.topic === "upgrade") {
+    // Recovery must still start if either active launcher or its imports were interrupted.
+    const { main: bundledMain } = await import("../skills/workbench-setup/scripts/workbench.mjs");
+    return bundledMain(process.argv.slice(2));
+  }
+  if (!help && ["setup", "install", "update", "uninstall", "trust"].includes(command)) assertUpgradeComplete(home);
   if (help && topic === "setup") {
     console.log(`Usage: awb setup [options]
 
@@ -241,6 +250,10 @@ Options:
     }
     return runDecide(explicitHome ? home : undefined);
   }
+  if (help && operator && topic) {
+    console.log(`Usage: awb ${topic} [--home HOME]\n\n${usage}`);
+    return 0;
+  }
   if (command === "help" || command === "--help" || command === "-h" || (command === "status" && help)) {
     console.log(usage);
     return 0;
@@ -250,14 +263,29 @@ Options:
   return 2;
 }
 
-let parsed;
-try { parsed = options(process.argv.slice(2)); }
-catch (error) {
-  console.error(`awb: ${error.message}`);
-  process.exit(2);
-}
-try { process.exitCode = await main(parsed); }
-catch (error) {
-  console.error(`awb: ${error.message}`);
-  process.exitCode = 1;
+const argv = process.argv.slice(2);
+const operator = interpretWorkbenchCommand(argv);
+if (operator?.kind === "invalid") {
+  console.error(invalidWorkbenchCommand(operator));
+  process.exitCode = 2;
+} else if (operator?.kind === "inventory") {
+  process.exitCode = runRulesInventory({ ...operator, home: operator.home ?? realHome });
+} else if (operator?.kind === "help" && operator.topic === undefined) {
+  console.log(usage);
+} else if (operator?.topic === "mode") {
+  console.log(modeHelp);
+} else if (operator?.topic === "rules" || operator?.topic === "rules test") {
+  console.log(operator.topic === "rules" ? rulesInventoryHelp : rulesTestHelp);
+} else {
+  let parsed;
+  try { parsed = options(argv); }
+  catch (error) {
+    console.error(`awb: ${error.message}`);
+    process.exit(2);
+  }
+  try { process.exitCode = await main(parsed, operator); }
+  catch (error) {
+    console.error(`awb: ${error.message}`);
+    process.exitCode = 1;
+  }
 }

@@ -2,19 +2,7 @@ import { resolveRepositoryPolicy } from "./policy-resolver.mjs";
 import { RepositoryConfigError } from "./repository-config.mjs";
 import { composeRepositoryRules, loadRepositoryLayer } from "./shared-config.mjs";
 import { composeRules, evaluateRules, ruleEffect } from "./typed-rules.mjs";
-
-export const rulesTestHelp = `Usage: awb rules test --action <name> --repo <path> [--facts <json-object>] [--show-origin]
-       awb rules test --action <name> --fixture demo --repo <path>
-
-Evaluate one action against the installed distributed rules, local user rules,
-and optional .awb/config.yml at the supplied repository root. This is a dry run only.
-
-Options:
-  --action <name>   One exact harness-neutral action name
-  --fixture demo    Use the built-in trusted demonstration user layer
-  --repo <path>     Git worktree root containing the optional .awb/config.yml
-  --facts <json>    Fact object for the typed rules (default: {})
-  --show-origin     Show winning rule locations and their full shadow chains`;
+import { parseRulesTest, rulesTestHelp } from "./operator-command.mjs";
 
 const dryRunNotice = "Dry run only: this result does not authorize or enforce an action.";
 
@@ -60,13 +48,7 @@ export function composeSourceRules(layers) {
   }
 }
 
-function runSourceRulesTest(action, repositoryRoot, options, loadLayers, home) {
-  let facts;
-  try {
-    facts = JSON.parse(options.get("--facts") ?? "{}");
-  } catch {
-    throw new Error("--facts must contain a JSON object");
-  }
+function runSourceRulesTest(action, repositoryRoot, options, facts, loadLayers, home) {
   const { layers, policy } = loadLayers(repositoryRoot);
   const upstream = composeSourceRules(layers);
   const repository = loadRepositoryLayer(repositoryRoot, { ...policy, rules: upstream.rules }, { home });
@@ -91,31 +73,16 @@ function runSourceRulesTest(action, repositoryRoot, options, loadLayers, home) {
   return 0;
 }
 
-export function runRulesTest(args, loadLayers, { home } = {}) {
+export function runRulesTest(args, loadLayers, { home, parsed } = {}) {
   if (args.length === 1 && ["--help", "-h"].includes(args[0])) {
     console.log(rulesTestHelp);
     return 0;
   }
   try {
-    const options = new Map();
-    for (let index = 0; index < args.length; index += 1) {
-      const flag = args[index];
-      if (!["--action", "--fixture", "--repo", "--facts", "--show-origin"].includes(flag)) throw new Error(`unknown option ${flag}`);
-      if (options.has(flag)) throw new Error(`${flag} may be supplied only once`);
-      if (flag === "--show-origin") {
-        options.set(flag, true);
-        continue;
-      }
-      if (!args[index + 1] || args[index + 1].startsWith("--")) throw new Error(`${flag} requires a value`);
-      options.set(flag, args[++index]);
-    }
+    const { options, facts } = parsed ?? parseRulesTest(args);
     const action = options.get("--action");
-    if (!action) throw new Error("--action is required");
     const repositoryRoot = options.get("--repo");
-    if (!repositoryRoot) throw new Error("--repo is required");
-    if (!options.has("--fixture")) return runSourceRulesTest(action, repositoryRoot, options, loadLayers, home);
-    if (options.get("--fixture") !== "demo") throw new Error("--fixture must be demo");
-    if (options.has("--facts") || options.has("--show-origin")) throw new Error("--facts and --show-origin apply only to typed rules");
+    if (!options.has("--fixture")) return runSourceRulesTest(action, repositoryRoot, options, facts, loadLayers, home);
 
     const result = evaluateActionAtRepository(repositoryRoot, action, { home });
     if (!result.matched) {

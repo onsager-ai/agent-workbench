@@ -89,9 +89,11 @@ export function protectedPolicyPaths(workers, realHome, cwd, readWorkers) {
   const runtimeState = stateRoot ? path.join(stateRoot, "agent-workbench") : installed;
   const t3Home = process.env.T3CODE_HOME || path.join(home, ".t3");
   const awbHome = process.env.AWB_HOME || path.join(home, ".awb");
+  const upgrade = path.join(installed, "upgrade");
   const trustInputs = ["codex-managers.json", "antigravity-managers.json", "manager-turns",
     "workers.json", "one-shot-claims"];
   const secretPaths = [
+    upgrade,
     path.join(defaultConfig, "share.json"), customConfig && path.join(customConfig, "share.json"),
     path.join(process.env.GH_CONFIG_DIR || path.join(home, ".config", "gh"), "hosts.yml"),
     path.join(codex, "auth.json"), path.join(claude, ".credentials.json"),

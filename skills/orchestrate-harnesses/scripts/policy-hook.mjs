@@ -9,21 +9,13 @@ import { isDeepStrictEqual } from "node:util";
 import { denialModel } from "./denial-metadata.mjs";
 import { approvalReference, createHookAudit, readMetadataPrefix } from "./hook-audit.mjs";
 import { expandHome, protectedPolicyPaths } from "./protected-paths.mjs";
+import { mentionsWorkbenchInvocation, thermalGateCommand, workbenchInvocation } from "./operator-invocation.mjs";
 import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3ScheduleSnapshot, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
 import { decodeRosterSnapshot, readBoundedRosterState, readIdentityMode,
   ROSTER_SHADOW_MAX_ROW_BYTES, ROSTER_SHADOW_STOP_BYTES } from "./roster-identity.mjs";
 
 const windows = process.platform === "win32";
-const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
-if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
-  const audit = createHookAudit(hostArgument(process.argv.slice(2)), appendPolicyEvents);
-  audit.context.outcome = "error";
-  audit.advisory("node-runtime", "monitored");
-  audit.finish();
-  console.error("agent-workbench: Node 22.20 or newer is required (found " + process.versions.node + ").");
-  process.exit(1);
-}
 
 const APPROVAL = "L3 Opus Worker needs the user's approval for this task (orchestrate-harnesses Worker ladder).";
 const PROTECTED_BRANCH_REASON = "Prefer a task branch based on origin/main.";
@@ -49,6 +41,9 @@ const RULE = {
   managerSharePath: "manager-share-path", shareSafety: "share-safety",
   modelOverride: "model-override", inheritedModel: "inherited-model",
   nativeSubagent: "native-subagent", managerTurnGrant: "manager-turn-grant", browserGrant: "browser-grant",
+  browserEvaluate: "browser-evaluate", browserProfile: "browser-profile", browserProfileSwitch: "browser-profile-switch",
+  browserState: "browser-state", browserTab: "browser-tab", browserUrl: "browser-url",
+  nodeRuntime: "node-runtime", prWatchStatus: "pr-watch-status",
   readOnlyWorker: "read-only-worker", workerSecret: "worker-secret", prWatchTarget: "pr-watch-target", workerAutomation: "worker-automation",
   workerPersistentAutomation: "worker-persistent-automation", unknownAutomation: "unknown-automation",
   workerEnvironmentLink: "worker-environment-link",
@@ -58,12 +53,22 @@ const RULE = {
   wbMsgFooter: "wb-msg-footer",
   antigravityAskQuestion: "antigravity-ask-question",
   ostromConnect: "ostrom-connect",
+  operatorCommand: "operator-command", operatorCommandError: "operator-command-error",
   ostromCheckpoint: "ostrom-checkpoint",
   threadObservation: "thread-observation",
 };
+const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
+if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
+  const audit = createHookAudit(hostArgument(process.argv.slice(2)), appendPolicyEvents);
+  audit.context.outcome = "error";
+  audit.advisory(RULE.nodeRuntime, "monitored");
+  audit.finish();
+  console.error("agent-workbench: Node 22.20 or newer is required (found " + process.versions.node + ").");
+  process.exit(1);
+}
 const THREAD_LIMIT_MAXIMA = { list_limit: 25, read_limit: 20, run_limit: 3 };
 const PR_WATCH_STATUS_RULE = {
-  id: "pr-watch-status",
+  id: RULE.prWatchStatus,
   reason: "Watch only PRs waiting on checks or reviews; mark ready / rebase first.",
   blocked: [
     { state: "CLOSED" },
@@ -547,8 +552,8 @@ function readShellExpansion(open, read) {
   return expansion.slice(0, -1);
 }
 
-function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirects, nativeWindows = false, heredocs) {
-  const punctuation = redirects ? PUNCTUATION + "<>" : PUNCTUATION;
+function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirects, nativeWindows = false, heredocs, operatorScan) {
+  const punctuation = (redirects ? PUNCTUATION + "<>" : PUNCTUATION) + (operatorScan && nativeWindows ? "{}" : "");
   const wordChar = (char) => WORDCHARS.has(char) || (nativeWindows && (char === "\\" || char === ":"));
   const chars = Array.from(text);
   const pushback = [];
@@ -581,8 +586,50 @@ function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirect
     let leadingTilde = false;
     let escaped = false;
     let substitutionRedirect = false;
+    let dynamic = false;
     for (;;) {
       const next = read();
+      if (operatorScan && next && [" ", "a", '"'].includes(state)) {
+        if (next === "$") {
+          dynamic = true;
+          const expansion = shellExpansion();
+          if (expansion.startsWith("$(") && !expansion.startsWith("$((")) operatorScan.scripts.push(expansion.slice(2, -1));
+          else if (expansion.length > 1) operatorScan.scripts.push(...heredocExpansions(expansion.slice(2, -1)));
+          token += expansion;
+          if (state === " ") state = "a";
+          continue;
+        }
+        if (next === "\x60" && !operatorScan.cmdStyle) {
+          if (nativeWindows) {
+            const literal = read();
+            if (!literal) throw new Error("No escaped character");
+            if (literal === "\n") continue;
+            token += literal;
+          } else {
+            let script = "";
+            let character;
+            while ((character = read()) && character !== "\x60") {
+              if (character === "\\") {
+                const escapedCharacter = read();
+                script += escapedCharacter && "\\$\x60".includes(escapedCharacter) ? escapedCharacter : character + escapedCharacter;
+              } else script += character;
+            }
+            if (!character) throw new Error("Unclosed shell substitution");
+            operatorScan.scripts.push(script);
+            token += "\x60" + script + "\x60";
+          }
+          dynamic = true;
+          if (state === " ") state = "a";
+          continue;
+        }
+        if (operatorScan.cmdStyle && next === "^" && state !== '"' && chars[position]) {
+          token += read();
+          dynamic = true;
+          state = "a";
+          continue;
+        }
+        if ((state !== '"' && "*?[".includes(next)) || (nativeWindows && "%!".includes(next))) dynamic = true;
+      }
       if (state === " ") {
         if (!next) { eof = true; break; }
         if (WHITESPACE.includes(next)) {
@@ -602,7 +649,7 @@ function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirect
           operator = true;
           attachedFd = /[<>]/.test(next) && /[0-9]/.test(chars[position - pushback.length - 2] ?? "");
           if (heredocs && next === "\n") break;
-        } else if (next === "'" || next === '"') {
+        } else if ((next === "'" && !operatorScan?.cmdStyle) || next === '"') {
           state = next;
         } else if (whitespaceSplit) {
           token = next;
@@ -633,6 +680,10 @@ function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirect
         } else token += next;
       } else if (state === "\\") {
         if (!next) throw new Error("No escaped character");
+        if (operatorScan && next === "\n") {
+          state = token || escapedState === '"' ? escapedState : " ";
+          continue;
+        }
         if ((escapedState === "'" || escapedState === '"') && next !== state && next !== escapedState) token += state;
         escaped = true;
         token += next;
@@ -652,7 +703,7 @@ function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirect
             pushback.push(next);
             break;
           }
-        } else if (next === "'" || next === '"') {
+        } else if ((next === "'" && !operatorScan?.cmdStyle) || next === '"') {
           state = next;
         } else if (next === "\\" && !nativeWindows) {
           escapedState = "a";
@@ -666,10 +717,17 @@ function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirect
         }
       }
     }
-    if (eof && !token && !quoted) return tokens;
+    if (eof && !token && !quoted) {
+      if (operatorScan && pendingHeredocs.length) operatorScan.incomplete = true;
+      return tokens;
+    }
     const word = { token, operator, quoted, leadingTilde, escaped, substitutionRedirect, attachedFd };
+    if (operatorScan) {
+      word.dynamic = dynamic;
+      operatorScan.words.push(word);
+    }
     tokens.push(withMetadata ? word : token);
-    if (heredocs) {
+    if (heredocs && !nativeWindows) {
       if (heredocOperator && !operator) pendingHeredocs.push({ redirect: heredocOperator, delimiter: token, quoted: quoted || escaped });
       heredocOperator = operator && (token === "<<" || token === "<<-") ? word : undefined;
       if (operator && token === "\n" && pendingHeredocs.length) {
@@ -692,23 +750,28 @@ function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirect
             heredocs.push(redirect.heredoc);
             break;
           }
+          if (operatorScan && !redirect.heredoc) operatorScan.incomplete = true;
         }
       }
     }
-    if (eof) return tokens;
+    if (eof) {
+      if (operatorScan && pendingHeredocs.length) operatorScan.incomplete = true;
+      return tokens;
+    }
   }
 }
 
-function shellSource(command, nativeWindows) {
-  if (nativeWindows || !command.includes("<<")) return { source: command, heredocs: [] };
+function shellSource(command, nativeWindows, operatorScan) {
+  if (!operatorScan && (nativeWindows || !command.includes("<<"))) return { source: command, heredocs: [] };
   const heredocs = [];
   let tokens;
   try {
-    tokens = shlex(command, true, true, true, false, heredocs);
-  } catch {
+    tokens = shlex(command, true, true, true, nativeWindows, heredocs, operatorScan);
+  } catch (error) {
+    if (operatorScan) throw error;
     // Keep completed documents available when a later statement has a parse error.
   }
-  if (!heredocs.length) return { source: command, heredocs };
+  if (!heredocs.length) return { source: command, heredocs, tokens };
   const chars = Array.from(command);
   const source = [];
   let start = 0;
@@ -801,7 +864,7 @@ const SHELL_INTERPRETERS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 const CAT_PROGRAMS = new Set(["cat", "/bin/cat", "/usr/bin/cat"]);
 const CODEX_PROGRAMS = new Set(["codex", "/usr/bin/codex", "/usr/local/bin/codex"]);
 
-function shellStatements(shell, nativeWindows = false) {
+function shellStatements(shell, nativeWindows = false, operatorScan) {
   if (typeof shell === "string") shell = shellSource(shell, nativeWindows);
   const tokens = shell.tokens ?? shlex(shell.source, true, false, true, nativeWindows).flatMap((word) => word.operator
     ? word.token.match(/&&|\|[|&]|./gs).map((token) => ({ token, operator: true })) : [word]);
@@ -809,12 +872,16 @@ function shellStatements(shell, nativeWindows = false) {
   const control = [];
   let current = [];
   let documents = [];
+  let hereStrings = [];
+  let depth = 0;
   let before;
   const finish = (after) => {
     if (current.length || documents.length) commands.push({ words: current.map(({ token }) => token),
-      documents, before, after, controlled: control.some(({ conditional }) => conditional) });
+      documents, before, after, controlled: control.some(({ conditional }) => conditional),
+      ...(operatorScan && { tokens: current, hereStrings, nested: depth > 0 }) });
     current = [];
     documents = [];
+    hereStrings = [];
   };
   for (let index = 0; index < tokens.length; index++) {
     const word = tokens[index];
@@ -823,6 +890,10 @@ function shellStatements(shell, nativeWindows = false) {
       const fd = current.at(-1);
       if (word.attachedFd && fd && !fd.quoted && !fd.escaped && /^\d+$/.test(fd.token)) current.pop();
       if (word.heredoc) documents.push(word.heredoc);
+      if (operatorScan && token === "<<<" && !tokens[index + 1]?.operator && tokens[index + 1]) {
+        hereStrings.push(tokens[index + 1].token);
+      }
+      if (operatorScan && (!tokens[index + 1] || tokens[index + 1].operator)) operatorScan.incomplete = true;
       if (tokens[index + 1] && !tokens[index + 1].operator) index++;
       continue;
     }
@@ -842,6 +913,8 @@ function shellStatements(shell, nativeWindows = false) {
     if (operator) {
       const continuation = !current.length && !documents.length && ["&&", "||", "|", "|&"].includes(before);
       finish(token);
+      if (operatorScan && (token === "(" || (nativeWindows && token === "{"))) depth++;
+      if (operatorScan && (token === ")" || (nativeWindows && token === "}"))) depth--;
       if (token === "(" || token === ")") commands.push({ words: [], after: token });
       if (token !== "\n" || !continuation) before = token;
     } else current.push(word);
@@ -1832,7 +1905,7 @@ function literalShellBody(words) {
   if (name === "eval") return args.join(" ");
   if (!SHELL_INTERPRETERS.has(name)) return undefined;
   const flag = args.findIndex((arg) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(arg));
-  return flag === -1 ? undefined : args[flag + 1];
+  return flag === -1 ? undefined : args[flag + (args[flag + 1] === "--" ? 2 : 1)];
 }
 
 // Unquoted documents expand substitutions in the outer shell. Quotes inside
@@ -2073,7 +2146,7 @@ function codexExecDispatch(call, workers, event, observe, useApproval) {
 const SUDO_VALUE_OPTIONS = new Set(["-C", "-D", "-g", "-h", "-p", "-R", "-r", "-t", "-T", "-u",
   "--chdir", "--chroot", "--close-from", "--command-timeout", "--group", "--host", "--prompt", "--role", "--type", "--user"]);
 
-function withoutSudo(words) {
+function withoutSudo(words, normalize = commandWords) {
   if (executableName(words[0]) !== "sudo") return words;
   let index = 1;
   while (words[index]?.startsWith("-")) {
@@ -2082,7 +2155,7 @@ function withoutSudo(words) {
     if (["-l", "--list", "-v", "--validate", "-K", "--remove-timestamp"].includes(flag)) return [];
     if (SUDO_VALUE_OPTIONS.has(flag) || /^-[nSEk]+[CDghpRrtTu]$/.test(flag)) index++;
   }
-  return commandWords(words.slice(index));
+  return normalize(words.slice(index));
 }
 
 const SYSTEMCTL_VALUE_OPTIONS = new Set([
@@ -2357,19 +2430,19 @@ function previewDecision(tool, input, state, stateFile, workers, event, useAppro
 
   const profiles = browserProfiles(workers, event);
   const urls = isProfileId(profile) && Object.hasOwn(profiles, profile) ? profiles[profile]?.urls : null;
-  if (!Array.isArray(urls)) return ["This bot browser profile is not configured.", "browser-profile"];
+  if (!Array.isArray(urls)) return ["This bot browser profile is not configured.", RULE.browserProfile];
   if (!state.approved || !state.browser?.includes(profile)) {
     return ["This bot browser profile needs a Browser task grant in the current approved Manager turn.", RULE.browserGrant];
   }
-  if (tool === "preview_evaluate") return ["Script evaluation is blocked in a bot browser session.", "browser-evaluate"];
+  if (tool === "preview_evaluate") return ["Script evaluation is blocked in a bot browser session.", RULE.browserEvaluate];
   if (open && (input.reuseExistingTab !== false || Object.hasOwn(input, "tabId") || Object.hasOwn(input, "target"))) {
-    return ["Bot session opens require reuseExistingTab: false with no tabId or target.", "browser-tab"];
+    return ["Bot session opens require reuseExistingTab: false with no tabId or target.", RULE.browserTab];
   }
   if ((tool === "preview_navigate" || (open && url !== undefined)) && !matchesBrowserUrl(url, urls)) {
-    return ["The URL is outside this bot browser profile’s allowed HTTPS prefixes.", "browser-url"];
+    return ["The URL is outside this bot browser profile’s allowed HTTPS prefixes.", RULE.browserUrl];
   }
   if (open && !personal) {
-    if (state.botProfile && state.botProfile !== profileId) return ["Use a fresh session to open a different bot browser profile.", "browser-profile-switch"];
+    if (state.botProfile && state.botProfile !== profileId) return ["Use a fresh session to open a different bot browser profile.", RULE.browserProfileSwitch];
     try {
       updateManagerState(stateFile, (current) => {
         if (current.turn !== state.turn || current.invalidBrowser || (current.botProfile && current.botProfile !== profile)) {
@@ -2378,7 +2451,7 @@ function previewDecision(tool, input, state, stateFile, workers, event, useAppro
         return current.botProfile === profile ? current : { ...current, botProfile: profile };
       });
     } catch {
-      return ["Could not record the bot browser profile for this session.", "browser-state"];
+      return ["Could not record the bot browser profile for this session.", RULE.browserState];
     }
   }
   useApproval(RULE.browserGrant, "hard", state.approval_ref);
@@ -3253,6 +3326,144 @@ function githubJqAccess(words) {
   });
 }
 
+const OPERATOR_COMMAND_REASON = "Only an operator may change AWB policy, trust, identity mode, or the installed runtime.";
+const OPERATOR_COMMAND_ERROR = "Could not verify the AWB command. Use literal AWB arguments and separate npm exec arguments with --.";
+const WORKBENCH_READ = new RegExp(String.raw`^[ \t]*(?:awb|agent-workbench)(?:\.(?:bat|cmd|exe|ps1))?(?:[ \t]+${WINDOWS_LITERAL_WORD})*[ \t]*(?![\s\S])`, "i");
+const operatorError = { kind: "error", violation: [OPERATOR_COMMAND_ERROR, RULE.operatorCommand] };
+const operatorMutation = { kind: "mutation", violation: [OPERATOR_COMMAND_REASON, RULE.operatorCommand] };
+
+function operatorCommandWords(words, nativeWindows) {
+  while (words.length) {
+    const name = executableName(words[0]);
+    let next;
+    if (name === "env") {
+      let index = 1;
+      while (words[index]?.startsWith("-")) {
+        const flag = words[index++];
+        if (flag === "--") break;
+        if (ENV_UNSET.has(flag) || flag === "-C" || flag === "--chdir") index++;
+        else if (!changesEnvironment(flag) && !/^(?:--chdir=.+|-C.+|-u.+)$/.test(flag)) return { words, opaque: true };
+      }
+      next = words.slice(index);
+    } else if (name === "sudo") next = withoutSudo(words, (args) => args);
+    else if (name === "timeout") next = withoutTimeout(words);
+    else if (name === "command") {
+      if (["-v", "-V"].includes(words[1])) return { words };
+      const index = words[1] === "-p" ? 2 : 1;
+      next = words.slice(index + (words[index] === "--" ? 1 : 0));
+    } else if (name === "exec") {
+      let index = 1;
+      while (["-a", "-c", "-l"].includes(words[index])) index += words[index] === "-a" ? 2 : 1;
+      next = words.slice(index + (words[index] === "--" ? 1 : 0));
+    } else if (name === "time" || name === "nohup" || (nativeWindows && name === "call")) {
+      next = words.slice(words[1] === "--" || (name === "time" && words[1] === "-p") ? 2 : 1);
+    } else if (ASSIGNMENT.test(words[0])) next = words.slice(1);
+    else return { words };
+    if (next.length === words.length) return { words, opaque: name === "timeout" };
+    words = next;
+  }
+  return { words };
+}
+
+const WINDOWS_INTERPRETERS = new Set(["cmd", "powershell", "pwsh"]);
+
+function* operatorShellBodies(statement, words, nativeWindows) {
+  const [program, ...args] = words;
+  const name = executableName(program);
+  if (WINDOWS_INTERPRETERS.has(name)) {
+    const flag = args.findIndex((arg) => (name === "cmd" ? /^\/[ck]$/i : /^-(?:c|command|commandwithargs)$/i).test(arg));
+    if (flag !== -1) yield { source: args.slice(flag + 1).join(" "), nativeWindows: true, cmdStyle: name === "cmd" };
+  } else {
+    const inline = literalShellBody(words);
+    if (inline) yield { source: inline, nativeWindows: name === "eval" && nativeWindows };
+  }
+  const readsShellInput = SHELL_INTERPRETERS.has(name) || WINDOWS_INTERPRETERS.has(name) || statement.dataInput === false;
+  for (const doc of statement.documents) {
+    if (!doc.quoted) {
+      for (const source of heredocExpansions(doc.body)) yield { source, nativeWindows: false };
+    }
+    if (readsShellInput) yield { source: doc.body, nativeWindows: WINDOWS_INTERPRETERS.has(name) };
+  }
+  if (readsShellInput) {
+    for (const source of statement.hereStrings) yield { source, nativeWindows: WINDOWS_INTERPRETERS.has(name) };
+  }
+}
+
+async function* operatorCommandLeaves(command, nativeWindows, isDynamic) {
+  const pending = [{ command, candidate: false }];
+  while (pending.length) {
+    const current = pending.pop();
+    const { words, opaque } = operatorCommandWords(current.command, nativeWindows);
+    if (opaque && words.slice(1).some(mentionsWorkbenchInvocation)) {
+      yield { words, kind: "invalid" };
+      continue;
+    }
+    const call = workbenchInvocation(words);
+    if (!call || call.kind) {
+      yield { words, kind: current.candidate && call?.kind ? "invalid" : call?.kind };
+      continue;
+    }
+    try {
+      const { interpretWorkbenchCommand, workbenchThermalArgs } = await import("../../workbench-setup/scripts/operator-command.mjs");
+      if (call.candidates) {
+        // Check each possible AWB argv without treating the package as a known launcher.
+        for (const argv of call.candidates) pending.push({ command: ["awb", ...argv], candidate: true });
+        continue;
+      }
+      const child = thermalGateCommand(call.gate ?? workbenchThermalArgs(call.argv));
+      if (child) {
+        pending.push({ command: child, candidate: current.candidate });
+        continue;
+      }
+      const parsed = call.argv && interpretWorkbenchCommand(call.argv, isDynamic);
+      let kind = parsed?.kind;
+      if (current.candidate && kind) kind = kind === "help" && parsed.topic === undefined ? undefined : "invalid";
+      yield { words, kind };
+    } catch {
+      yield { words, kind: "invalid" };
+    }
+  }
+}
+
+async function workbenchShellPolicy(source, nativeWindows, cmdStyle = false) {
+  const pending = [{ source, nativeWindows, cmdStyle, nested: false }];
+  let result;
+  while (pending.length) {
+    const script = pending.pop();
+    const scan = { scripts: [], words: [], cmdStyle: script.cmdStyle };
+    try {
+      const shell = shellSource(script.source, script.nativeWindows, scan);
+      const statements = shellStatements(shell, script.nativeWindows, scan);
+      const last = shell.tokens.at(-1);
+      const incomplete = scan.incomplete || (last?.operator && ["&&", "||", "|", "|&"].includes(last.token));
+      for (const statement of statements) {
+        if (!statement.tokens) continue;
+        const dynamic = new Set(statement.tokens.filter((word) => word.dynamic).map((word) => word.token));
+        for await (const { words, kind } of operatorCommandLeaves(statement.words, script.nativeWindows, (word) => dynamic.has(word))) {
+          if (kind) {
+            if (kind === "invalid" || script.nested || statement.nested || dynamic.size || incomplete) return operatorError;
+            if (kind === "mutation") result = operatorMutation;
+            else if (!result && statements.length === 1 && WORKBENCH_READ.test(source)) result = { kind: "read" };
+          }
+          for (const body of operatorShellBodies(statement, words, script.nativeWindows)) pending.push({ ...body, nested: true });
+        }
+      }
+    } catch {
+      if (mentionsWorkbenchInvocation(script.source)) return operatorError;
+      const words = scan.words.filter((word) => !word.operator).map((word) => word.token);
+      for await (const { kind } of operatorCommandLeaves(words, script.nativeWindows, () => false)) {
+        if (kind) return operatorError;
+      }
+    }
+    for (const body of scan.scripts) pending.push({ ...script, source: body, nested: true });
+  }
+  return result;
+}
+
+function recordOperatorError(audit) {
+  audit.rule({ rule: RULE.operatorCommandError, group: "hard", outcome: "error" });
+}
+
 function someShellCommand(shell, nativeWindows, match, onParseError) {
   let commands;
   try {
@@ -3322,7 +3533,7 @@ function emit(value) {
   process.stdout.write(JSON.stringify(value) + "\n");
 }
 
-function copilotPreToolUse(audit) {
+async function copilotPreToolUse(audit) {
   try {
     const event = JSON.parse(fs.readFileSync(0, "utf8"));
     if (!isDict(event)) throw new TypeError();
@@ -3331,16 +3542,26 @@ function copilotPreToolUse(audit) {
     audit.context.ambientThread = process.env.T3CODE_THREAD_ID?.trim();
     const tool = claudeFormat ? event.tool_name : event.toolName;
     if (typeof tool !== "string" || !tool) throw new TypeError();
-    if (!(claudeFormat ? ["Bash"] : ["bash", "powershell"]).includes(tool)) return;
+    const powerShell = tool.toLowerCase() === "powershell";
+    if (!powerShell && tool !== (claudeFormat ? "Bash" : "bash")) return;
 
     const rawArgs = claudeFormat ? event.tool_input : event.toolArgs;
     const args = typeof rawArgs === "string" ? JSON.parse(rawArgs) : rawArgs;
     if (!isDict(args) || typeof args.command !== "string" || !args.command.trim() ||
         typeof event.cwd !== "string" || !event.cwd) throw new TypeError();
     const cwd = (args.workdir ?? event.cwd) || process.cwd();
-    const nativeWindows = tool === "powershell" || (claudeFormat && windows);
-    const violation = protectedBranchGit(shellSource(args.command, nativeWindows), cwd, nativeWindows,
-      (rule, group) => audit.advisory(rule, group));
+    const nativeWindows = powerShell || (claudeFormat && windows);
+    const workbench = await workbenchShellPolicy(args.command, nativeWindows);
+    if (workbench?.kind === "error") recordOperatorError(audit);
+    let violation = workbench?.violation;
+    try {
+      const git = protectedBranchGit(shellSource(args.command, nativeWindows), cwd, nativeWindows, (rule, group) => {
+        try { audit.advisory(rule, group); } catch {} // Advice must leave the hard decision intact.
+      });
+      violation ??= git;
+    } catch (error) {
+      if (!violation) throw error;
+    }
     // No output leaves the tool in Copilot's normal permission flow.
     if (violation) {
       const [reason, rule] = violation;
@@ -3368,7 +3589,7 @@ async function main() {
         exec: process.execPath,
         args: [fileURLToPath(import.meta.url), "--host", "copilot"],
       }] } });
-    } else copilotPreToolUse(createHookAudit(host, appendPolicyEvents, { t3Environment: () => t3Identity()?.[0] }));
+    } else await copilotPreToolUse(createHookAudit(host, appendPolicyEvents, { t3Environment: () => t3Identity()?.[0] }));
     return;
   }
   const workers = compiledWorkers(workersArgument(argv));
@@ -3391,7 +3612,7 @@ async function main() {
   let role = "unknown";
   let enrolmentHint;
   const observe = (rule, group, warning, details) => {
-    audit.advisory(rule, group, details);
+    try { audit.advisory(rule, group, details); } catch {} // Advice must leave the hard decision intact.
     if (warning && !warnings.includes(warning)) warnings.push(warning);
   };
   const emitPreToolUse = (decision, reason, rule) => {
@@ -3404,7 +3625,7 @@ async function main() {
     if (decision === "deny") {
       const model = denialModelForEvent(logModel, workers, event);
       audit.rule({ rule, group: "hard", outcome: "block", role, model });
-      if (enrolmentHint) reason += ` ${enrolmentHint}`;
+      if (enrolmentHint && rule !== RULE.operatorCommand) reason += ` ${enrolmentHint}`;
     }
     const additionalContext = decision === "deny" ? "" : warnings.join(" ");
     emit(agy ? { decision, ...((reason || additionalContext) ? { reason: reason || additionalContext } : {}) } : additionalContext ? {
@@ -3559,6 +3780,31 @@ async function main() {
     const auditedRoute = AUDITED_T3_ROUTES.has(routed?.name);
     const tool = routed ? `mcp__t3_code__${routed.name}` : outerTool;
     const args = routed ? routed.input : outerArgs;
+    const powerShell = tool === "PowerShell" || tool === "powershell";
+    const nativeWindowsShell = powerShell || (windows && codex && tool === "exec_command");
+    const isShell = powerShell || (agy ? tool === "run_command" : tool === "Bash" || (codexManager && tool === "exec_command"));
+    const shellTool = isShell || (codex && tool === "exec_command");
+    const shellInput = isDict(args) ? args : {};
+    const command = agy && !powerShell ? shellInput.CommandLine
+      : codex && tool === "exec_command" ? shellInput.command ?? shellInput.cmd : shellInput.command;
+    const shellCommand = typeof command === "string" ? command : "";
+    const conflictingCommands = codex && tool === "exec_command" && shellInput.command != null &&
+      shellInput.cmd != null && shellInput.command !== shellInput.cmd;
+    const rawCommands = shellTool
+      ? [shellCommand, ...(conflictingCommands && typeof shellInput.cmd === "string" ? [shellInput.cmd] : [])] : [];
+    const suppliedCwd = shellInput.workdir ?? shellInput.Cwd ?? event.cwd;
+    const callCwd = typeof suppliedCwd === "string" ? suppliedCwd : process.cwd();
+    const workbenchWindows = nativeWindowsShell || (windows && agy && tool === "run_command");
+    const explicitShell = typeof shellInput.shell === "string" ? executableName(shellInput.shell) : undefined;
+    const operatorWindows = WINDOWS_INTERPRETERS.has(explicitShell) || (!SHELL_INTERPRETERS.has(explicitShell) && workbenchWindows);
+    const workbench = await Promise.all(rawCommands.map((source) => workbenchShellPolicy(source, operatorWindows, explicitShell === "cmd")));
+    const operatorFailure = workbench.find((result) => result?.kind === "error");
+    const operatorViolation = (operatorFailure ?? workbench.find((result) => result?.violation))?.violation;
+    if (operatorViolation) {
+      [decision, reason, rule] = ["deny", ...operatorViolation];
+      if (operatorFailure) recordOperatorError(audit);
+    }
+
     const useApproval = (rule, group, reference) => audit.approvalUsed(rule, group, reference, auditedRoute ? tool : undefined);
     const emitRoutedUpdate = (input, overwrite) => {
       if (routed) {
@@ -3585,6 +3831,16 @@ async function main() {
     // takes the Worker path; prompt text and partial native role markers cannot grant Manager status.
     const workerContext = (agy && !agyManager) || codexWorker || managerState.worker ||
       event.agent_id != null || event.agent_type != null || (codex && !codexManager);
+    if (!agy) role = workerContext ? "worker" : mainLoop ? "manager" : "unknown";
+    if (operatorViolation) {
+      for (const [index, source] of rawCommands.entries()) {
+        classifyBash(shellSource(source, nativeWindowsShell), callCwd, nativeWindowsShell, (id, ...details) => {
+          if (id !== RULE.policyError || workbench[index]?.kind !== "error") observe(id, ...details);
+        });
+      }
+      emitPreToolUse(decision, reason, rule);
+      return;
+    }
     let shadow;
     try {
       const stateDirectory = policyStateDirectory();
@@ -3608,7 +3864,6 @@ async function main() {
     } catch {
       // Shadow comparison and recording are best-effort; continue through the live rules.
     }
-    if (!agy) role = workerContext ? "worker" : mainLoop ? "manager" : "unknown";
     const observationTool = typeof tool === "string" ? tool.replaceAll("-", "_") : "";
     const observationDenial = threadObservationDenial(observationTool, args, workers, event);
     if (observationDenial) observe(RULE.threadObservation, "default", observationDenial);
@@ -3629,28 +3884,14 @@ async function main() {
     const expectedTurn = agyManager ? agyTurn : managerState.turn;
     const currentTurn = (state) => typeof expectedTurn === "string" && expectedTurn.length > 0 &&
       state.turn === expectedTurn && (!codexManager || expectedTurn === event.turn_id);
-    const powerShell = tool === "PowerShell" || tool === "powershell";
-    const nativeWindowsShell = powerShell || (windows && codex && tool === "exec_command");
-    const isShell = powerShell || (agy ? tool === "run_command" : tool === "Bash" || (codexManager && tool === "exec_command"));
-    const shellTool = isShell || (codex && tool === "exec_command");
-    const shellInput = isDict(args) ? args : {};
-    const command = agy && !powerShell ? shellInput.CommandLine
-      : codex && tool === "exec_command" ? shellInput.command ?? shellInput.cmd : shellInput.command;
-    const shellCommand = typeof command === "string" ? command : "";
     const defaultShell = shellInput.shell === undefined && shellInput.login === undefined;
     const defaultPosix = !windows && !nativeWindowsShell && defaultShell;
-    const conflictingCommands = codex && tool === "exec_command" && shellInput.command != null &&
-      shellInput.cmd != null && shellInput.command !== shellInput.cmd;
-    const rawCommands = shellTool
-      ? [shellCommand, ...(conflictingCommands && typeof shellInput.cmd === "string" ? [shellInput.cmd] : [])] : [];
     const githubDefaultShell = defaultShell && !conflictingCommands;
-    const suppliedCwd = shellInput.workdir ?? shellInput.Cwd ?? event.cwd;
-    const callCwd = typeof suppliedCwd === "string" ? suppliedCwd : process.cwd();
     const commands = rawCommands.map((value) => shellSource(value, nativeWindowsShell));
     const codexInvocationsByCommand = commands.map((parsed) => readCodexExecCalls(parsed, nativeWindowsShell, callCwd));
     const codexInvocations = codexInvocationsByCommand.flat();
     const codexCall = codexInvocations.find((call) => call.dispatch && !call.info);
-    const windowsBookkeepingShell = nativeWindowsShell || (windows && agy && tool === "run_command");
+    const windowsBookkeepingShell = workbenchWindows;
     const shellPolicy = (index, useDefaultShell) => {
       const command = rawCommands[index] ?? "";
       const invocations = codexInvocationsByCommand[index];
@@ -3672,6 +3913,7 @@ async function main() {
       const githubRead = shellTool && isOneShotGithubRead(command, windows || nativeWindowsShell, useDefaultShell);
       const shellWrite = shellTool && !codexReview && !codexHelp && !literalHelp && (nativeWindowsShell
         ? !WINDOWS_READS.has(standaloneProgram) && !isReadOnlyWorkbenchCommand(command, nativeWindowsShell) &&
+          !(useDefaultShell && workbench[index]?.kind === "read") &&
           !((GITHUB_API_PREFIX.test(command) || /^[ \t]*gh[ \t]+(?:pr|issue|run)[ \t]/.test(command)) && githubRead)
         : mutatingBash(commands[index], false, useDefaultShell));
       return { codexReview, literalHelp, checkpoint, escalation, bookkeeping, standaloneProgram, githubRead, shellWrite };
@@ -3974,10 +4216,10 @@ async function main() {
           observe(RULE.browserManager, "default");
           if (await assignedReadOnly() || previewTool !== "preview_open") {
             // Implicit tab selection can fall back to another session's tab.
-            [reason, rule] = ["Use a fresh incognito session for public browser work.", "browser-state"];
+            [reason, rule] = ["Use a fresh incognito session for public browser work.", RULE.browserState];
           } else if (input.profileId !== "incognito" || input.reuseExistingTab !== false ||
                      Object.hasOwn(input, "tabId") || Object.hasOwn(input, "target")) {
-            [reason, rule] = ["Use a fresh incognito session for public browser work.", "browser-tab"];
+            [reason, rule] = ["Use a fresh incognito session for public browser work.", RULE.browserTab];
           }
         }
         if (reason) decision = "deny";
@@ -4177,6 +4419,10 @@ async function main() {
     else if (decision || agy || warnings.length) emitPreToolUse(decision ?? "allow", reason, rule);
   } catch (error) {
     approvalsEvaluated = false;
+    if (rule === RULE.operatorCommand && decision === "deny") {
+      emitPreToolUse(decision, reason, rule);
+      return;
+    }
     audit.context.outcome = "error";
     if (!(error instanceof SyntaxError) || event) {
       observe(RULE.policyError, "monitored", "Could not evaluate part of the AWB policy.");

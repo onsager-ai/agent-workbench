@@ -19,6 +19,9 @@ import { isChiefRoutingEntry, validateChiefRouting } from "./chief-routing.mjs";
 import { escalateHelp, isEscalationAddress, runEscalate } from "./escalate.mjs";
 import { runShare, shareHelp } from "./share.mjs";
 import { composeSourceRules, runRulesTest } from "./rules-test.mjs";
+import { IDENTITY_MODES, interpretWorkbenchCommand, invalidWorkbenchCommand, modeHelp, rulesTestHelp,
+  WORKBENCH_BOOLEAN_OPTIONS, WORKBENCH_VALUE_OPTIONS } from "./operator-command.mjs";
+import { rulesInventoryHelp, runRulesInventory } from "./rules-inventory.mjs";
 import { CLAUDE_T3_SEND_MATCHER } from "./claude-hook-matchers.mjs";
 import { runDecide } from "./decide.mjs";
 import { inspectConfigFile, legacyConfigAvailable, migrationMarker, readConfig, readUserConfig,
@@ -30,6 +33,8 @@ import { validateRules } from "./typed-rules.mjs";
 import { readPolicyExceptions } from "./policy-exceptions.mjs";
 import { RepositoryConfigError } from "./repository-config.mjs";
 import { missingRuleDependencies, ruleDependencyWarning } from "./rule-dependencies.mjs";
+import { operatorUpgradeHelp, runOperatorUpgrade } from "./operator-upgrade.mjs";
+import { assertUpgradeComplete } from "./upgrade-journal.mjs";
 import { isMergeKey } from "../vendor/yaml/dist/schema/yaml-1.1/merge.js";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
@@ -1401,7 +1406,7 @@ function claudeSettingParent(settings, segments, { create = false } = {}) {
 }
 
 export class Setup {
-  constructor(home, { antigravity = false, explicitHome = true, readWorkerConfig = true } = {}) {
+  constructor(home, { antigravity = false, explicitHome = true, readWorkerConfig = true, stagedSkills } = {}) {
     this.home = path.resolve(home);
     this.explicitHome = explicitHome;
     this.isRealHome = path.relative(this.home, os.homedir()) === "";
@@ -1418,10 +1423,12 @@ export class Setup {
     this.rosterModule = undefined;
     this.statePath = path.join(this.root, "state.json");
     this.script = workbenchScript(this.home);
-    this.template = path.join(path.dirname(this.script), "../assets/AGENTS.md");
+    this.assetHome = stagedSkills ?? this.home;
+    this.assetScript = workbenchScript(this.assetHome);
+    this.template = path.join(path.dirname(this.assetScript), "../assets/AGENTS.md");
     this.target = "../.agents/AGENTS.md";
     this.agents = at(".claude/agents");
-    const orchestration = at(".agents", "skills", RULES_SKILL);
+    const orchestration = path.join(this.assetHome, ".agents", "skills", RULES_SKILL);
     this.claudeSettings = at(".claude/settings.json");
     this.codexSettings = at(".codex/config.toml");
     this.codexHooks = at(".codex/hooks.json");
@@ -1433,8 +1440,9 @@ export class Setup {
     this.gemini = at(".gemini/AGENTS.md");
     this.workersPath = path.join(this.root, "workers.json");
     this.worker = path.join(orchestration, "references/worker.md");
-    this.policyHook = path.join(orchestration, "scripts/policy-hook");
+    this.policyHook = at(".agents", "skills", RULES_SKILL, "scripts/policy-hook");
     this.nativePolicyHook = windows ? this.policyHook + ".mjs" : this.policyHook;
+    this.nativeHookAsset = path.join(this.assetHome, path.relative(this.home, this.nativePolicyHook));
     this.lockPath = path.join(this.root, "lock.d");
     const xdg = process.env.XDG_CONFIG_HOME ?? "";
     const config = this.isRealHome && xdg && path.isAbsolute(xdg) ? xdg : at(".config");
@@ -1443,7 +1451,7 @@ export class Setup {
 
   selectPersonal(name) {
     this.personalName = name;
-    this.personal = name ? path.join(this.home, ".agents", "skills", name) : undefined;
+    this.personal = name ? path.join(this.assetHome, ".agents", "skills", name) : undefined;
     this.personalInstructions = this.personal ? path.join(this.personal, "AGENTS.md") : undefined;
   }
 
@@ -1471,10 +1479,11 @@ export class Setup {
   hookRuntimeFiles() {
     const files = [...new Set([this.nativePolicyHook, this.policyHook + ".mjs"])];
     return files.map((file) => {
-      inspect(file, this.home);
-      const exists = present(file);
-      return { path: file, sha256: exists ? digest(read(file)) : null,
-        ...(!windows && file === this.nativePolicyHook ? { executable: exists && isExecutable(file) } : {}) };
+      const asset = path.join(this.assetHome, path.relative(this.home, file));
+      inspect(asset, this.assetHome);
+      const exists = present(asset);
+      return { path: file, sha256: exists ? digest(read(asset)) : null,
+        ...(!windows && file === this.nativePolicyHook ? { executable: exists && isExecutable(asset) } : {}) };
     });
   }
 
@@ -1522,15 +1531,15 @@ export class Setup {
       const stem = modern ? "config" : "workers";
       const file = path.join(this.personal, stem + ".yml");
       const dir = path.join(this.personal, stem + ".d");
-      inspect(file, this.home);
-      inspect(dir, this.home, { directory: true });
+      inspect(file, this.assetHome);
+      inspect(dir, this.assetHome, { directory: true });
       const fragments = present(dir) ? fs.readdirSync(dir, { withFileTypes: true })
         .filter((entry) => entry.name.endsWith(".yml") && !entry.isDirectory())
         .map((entry) => path.join(dir, entry.name)).sort() : [];
       const files = present(file) ? [file, ...fragments] : fragments;
       const load = () => {
         if (!modern) for (const source of files) warnLegacyConfig(source);
-        for (const fragment of fragments) inspect(fragment, this.home);
+        for (const fragment of fragments) inspect(fragment, this.assetHome);
         const { version, ...base } = present(file) ? loadWorkerConfig(file, { modern }) : {};
         return mergePersonalWorkerFragments(base, file, fragments,
           (source) => loadWorkerConfig(source, { fragment: true, modern }));
@@ -1548,9 +1557,9 @@ export class Setup {
   }
 
   inspectWorkerRuleSources() {
-    inspect(this.models, this.home);
+    inspect(this.models, this.assetHome);
     if (this.models !== this.legacyModels && present(this.legacyModels)) {
-      inspect(this.legacyModels, this.home);
+      inspect(this.legacyModels, this.assetHome);
       warnLegacyConfig(this.legacyModels);
       const { version: oldVersion, ...legacy } = loadWorkerConfig(this.legacyModels, { distributedBase: true });
       const { version: newVersion, ...modern } = loadWorkerConfig(this.models, { distributedBase: true, modern: true });
@@ -1591,7 +1600,8 @@ export class Setup {
       modernBase: this.models !== this.legacyModels,
     });
     bundle.personalPolicyPaths = layout ? [layout.file, layout.dir,
-      path.join(this.personal, "automations.yml"), path.join(this.personal, "automations.d")] : [];
+      path.join(this.personal, "automations.yml"), path.join(this.personal, "automations.d")]
+      .map((file) => path.join(this.home, path.relative(this.assetHome, file))) : [];
     return bundle;
   }
 
@@ -1611,7 +1621,7 @@ export class Setup {
   personalCommit() {
     if (!this.personalName || !this.personal) return null;
     try {
-      const lock = JSON.parse(utf8(read(this.nativeLockPath())));
+      const lock = JSON.parse(utf8(read(this.stagedLock ?? this.nativeLockPath())));
       const entry = lock.version === 3 && isDict(lock.skills) ? lock.skills[this.personalName] : null;
       return isDict(entry) && ["github", "git"].includes(entry.sourceType) && /^[a-f0-9]{40}$/i.test(entry.commit ?? "")
         ? entry.commit.toLowerCase() : null;
@@ -1624,7 +1634,7 @@ export class Setup {
     if (!this.personalName || !this.personal) return null;
     const identity = { name: this.personalName };
     try {
-      const lock = JSON.parse(utf8(read(this.nativeLockPath())));
+      const lock = JSON.parse(utf8(read(this.stagedLock ?? this.nativeLockPath())));
       const entry = lock.version === 3 && isDict(lock.skills) ? lock.skills[this.personalName] : null;
       if (isDict(entry)) Object.assign(identity, Object.fromEntries(["source", "sourceType", "skillPath"]
         .filter((key) => typeof entry[key] === "string").map((key) => [key, entry[key]])));
@@ -1634,7 +1644,7 @@ export class Setup {
 
   installedRulesCommit() {
     try {
-      const lock = JSON.parse(utf8(read(this.nativeLockPath())));
+      const lock = JSON.parse(utf8(read(this.stagedLock ?? this.nativeLockPath())));
       const entry = lock.version === 3 && lock.skills?.[RULES_SKILL];
       // Native Skills records the checked-out commit separately from ref and skillFolderHash.
       if (entry?.source === SOURCE && entry.sourceType === "github" &&
@@ -1762,7 +1772,7 @@ export class Setup {
 
   // Render the union of tiers routable from Claude across all profiles.
   desiredAgents({ warn = true, config = true, bundle = this.workersBundle({ config }) } = {}) {
-    inspect(this.worker, this.home);
+    inspect(this.worker, this.assetHome);
     if (bundle === null || !present(this.worker)) return {};
     const body = utf8(read(this.worker));
     const workerWindow = bundle.base.policy.context.worker_window;
@@ -2014,8 +2024,8 @@ export class Setup {
     }
     let command = null;
     if (!uninstall && present(this.models) && present(this.worker)) {
-      inspect(this.nativePolicyHook, this.home);
-      if (!isFile(this.nativePolicyHook)) {
+      inspect(this.nativeHookAsset, this.assetHome);
+      if (!isFile(this.nativeHookAsset)) {
         throw new Conflict("missing canonical policy hook; distribute orchestrate-harnesses first, then rerun awb install");
       }
       const args = [this.nativePolicyHook, "--workers", this.workersPath];
@@ -2058,8 +2068,8 @@ export class Setup {
   }
 
   codexPolicyHandler(nodePath = process.execPath) {
-    inspect(this.nativePolicyHook, this.home);
-    if (!isFile(this.nativePolicyHook)) {
+    inspect(this.nativeHookAsset, this.assetHome);
+    if (!isFile(this.nativeHookAsset)) {
       throw new Conflict("missing canonical policy hook; distribute orchestrate-harnesses first, then rerun awb install");
     }
     const args = [this.nativePolicyHook, "--host", "codex", "--workers", this.workersPath];
@@ -2240,7 +2250,9 @@ export class Setup {
 
   // Append only absent entries. The native writer also persists trust under hooks.state.
   codexTrustPlans(state, plans, items, mode) {
-    const [data, config] = this.nativeConfig("codex");
+    const [current, currentConfig] = this.nativeConfig("codex");
+    const data = plans.get(this.codexSettings)?.[1] ?? current;
+    const config = data === current ? currentConfig : parseCodexToml(data.toString("utf8"));
     const owned = state.codex_trust ?? [];
     if (data === null || (!present(this.codexSettings) && (owned.length || Object.keys(state.native.codex ?? {}).length))) {
       throw new Conflict(`Codex config is missing: ${this.codexSettings}; restore the file, then rerun awb trust`);
@@ -2349,10 +2361,11 @@ export class Setup {
     return { [this.claudeSettings]: "claude_settings", [this.codexSettings]: "codex_settings", [this.codexHooks]: "codex_hooks" }[file];
   }
 
-  checkAgents(state, desired = []) {
+  checkAgents(state, desired = [], observe) {
     const owned = state ? state.agents : {};
     for (const name of [...new Set([...Object.keys(owned), ...desired])].sort()) {
       const file = this.agentPath(name);
+      observe?.(file);
       inspect(file, this.home);
       if (!present(file)) continue;
       if (!has(owned, name)) throw new Conflict(`foreign Claude agent file; left unchanged: ${file}; move it aside or remove it before rerunning awb install`);
@@ -2584,17 +2597,17 @@ export class Setup {
     if (!uninstall) {
       if (!status) this.checkPersonalBootstrap(state);
       if (!trust) this.desiredAgents({ warn: false, config });
-      inspect(this.script, this.home);
-      inspect(this.template, this.home);
-      if (!isFile(this.script) || !isFile(this.template)) {
+      inspect(this.assetScript, this.assetHome);
+      inspect(this.template, this.assetHome);
+      if (!isFile(this.assetScript) || !isFile(this.template)) {
         throw new Conflict("missing canonical setup resources; distribute workbench-setup globally first, then rerun awb install");
       }
       const template = read(this.template);
       utf8(template);
       if (MARKERS.some((marker) => template.includes(marker))) throw new Conflict("template must not contain managed markers; remove those markers from the distributed template");
       if (this.personal) {
-        inspect(this.personal, this.home, { directory: true });
-        inspect(this.personalInstructions, this.home);
+        inspect(this.personal, this.assetHome, { directory: true });
+        inspect(this.personalInstructions, this.assetHome);
         const personal = read(this.personalInstructions);
         utf8(personal);
         if (MARKERS.some((marker) => personal.includes(marker))) throw new Conflict("personal instructions must not contain managed markers; remove those markers from the personal instructions file");
@@ -2604,7 +2617,11 @@ export class Setup {
   }
 
   // Atomic mkdir lock holding the owner pid. A lock whose owner is gone is stale and removed.
-  withLock(action, lockPath = this.lockPath) {
+  withLock(action, lockPath = this.lockPath, { operatorUpgrade = false } = {}) {
+    const checkPending = () => {
+      if (lockPath === this.lockPath && !operatorUpgrade) assertUpgradeComplete(this.home);
+    };
+    checkPending();
     if (lockPath === this.refreshLock) {
       // The update parent keeps its lock while the fresh installer applies the staged skills.
       const owner = path.join(lockPath, "pid");
@@ -2614,7 +2631,8 @@ export class Setup {
       }
       return action();
     }
-    mkdirLeaf(path.dirname(lockPath), 0o700);
+    if (operatorUpgrade) inspect(lockPath, this.home, { directory: true });
+    else mkdirLeaf(path.dirname(lockPath), 0o700);
     for (let attempt = 0; ; attempt++) {
       try {
         fs.mkdirSync(lockPath, { mode: 0o700 });
@@ -2628,6 +2646,7 @@ export class Setup {
     }
     try {
       fs.writeFileSync(path.join(lockPath, "pid"), String(process.pid));
+      checkPending();
       return action();
     } finally {
       releaseLock(lockPath);
@@ -2745,8 +2764,9 @@ export class Setup {
     }
   }
 
-  install({ workspace, fromSetup = false, rulesReference } = {}) {
-    this.preflight({ config: false });
+  install({ workspace, fromSetup = false, rulesReference, operatorMigration, observeAgent } = {}) {
+    const operatorPlan = Boolean(operatorMigration);
+    if (!operatorPlan) this.preflight({ config: false });
     let changed = false;
     let desired;
     let needsTrust = false;
@@ -2754,23 +2774,25 @@ export class Setup {
     let workersAside;
     let preserveCodex;
     let dependencyWarnings;
-    const adoptionNotes = this.withLock(() => {
-      const migration = planConfigMigration({ home: this.home, directory: this.configDirectory, override: this.override,
-        user: readUserConfig(this.configDirectory, this.home) });
+    const prepare = () => {
+      const migration = operatorMigration ?? planConfigMigration({ home: this.home, directory: this.configDirectory, override: this.override });
       this.userConfig = migration.user;
-      this.selectPersonal(selectedPersonalSkill(this.home, this.userConfig));
+      this.selectPersonal(operatorPlan ? this.userConfig?.data.personal_skill : selectedPersonalSkill(this.home, this.userConfig));
       const [state, oldBlock, private_] = this.preflight();
       if (state?.release && compareReleases(RELEASE, state.release) < 0) {
         throw new Conflict(`cannot apply older setup v${RELEASE} over v${state.release}; restore matching or newer skills, or uninstall before downgrading`);
       }
       // Saving the new release completes the one-time transition.
-      preserveCodex = state?.release === "0.2.65" && state.codex_hooks?.length > 0;
+      preserveCodex = !operatorPlan && state?.release === "0.2.65" && state.codex_hooks?.length > 0;
       const codexBefore = windows ? snapshot(this.codex) : null;
       const aliasKind = launcherKind(this.launcher, this.home, state?.launcher_hash);
       if (aliasKind === "foreign") throw new Conflict("agent-workbench launcher changed during setup; resolve the collision, then rerun awb install");
       const maintainAlias = aliasKind !== "npm";
       const awbKind = this.awbLauncherKind(state);
-      collision = this.awbCollision(awbKind);
+      if (operatorPlan && ![aliasKind, awbKind].every((kind) => ["managed", "missing"].includes(kind))) {
+        throw new Conflict("operator upgrade requires both managed launcher paths to be owned or absent");
+      }
+      collision = operatorPlan ? undefined : this.awbCollision(awbKind);
       const installAwb = !collision && ["managed", "missing"].includes(awbKind);
       const removeAwb = collision && awbKind === "managed";
       let privateText = private_;
@@ -2831,25 +2853,42 @@ export class Setup {
       const [hookRecord] = this.hookPlans(state, nativePlans);
       let codexHookRecord = state?.codex_hooks ?? [];
       let codexTrustRecord = state?.codex_trust ?? [];
+      let trustChanges = [];
       if (!preserveCodex) {
-        const [owned, , lists] = this.codexHookPlans(state, nativePlans);
+        const [owned, , lists, handler] = this.codexHookPlans(state, nativePlans, { trust: operatorPlan });
         codexHookRecord = owned;
-        const trustItems = this.codexTrustItems(owned, lists);
-        needsTrust = trustItems.length > 0 &&
+        const trustItems = this.codexTrustItems(owned, lists, operatorPlan ? handler : undefined);
+        needsTrust = !operatorPlan && trustItems.length > 0 &&
           this.codexTrustStatuses(trustItems, { validate: false }).some(([, status]) => status !== "trusted");
         const staleTrust = codexTrustRecord.filter((entry) =>
           !trustItems.some((item) => item.key === entry.key && item.hash === entry.hash));
         const removed = this.removeCodexTrust(staleTrust, nativePlans);
         codexTrustRecord = codexTrustRecord.filter((entry) => !removed.includes(entry));
+        if (operatorPlan && trustItems.length) {
+          const plannedConfig = nativePlans.get(this.codexSettings)?.[1];
+          const config = plannedConfig ? parseCodexToml(utf8(plannedConfig)) : this.nativeConfig("codex")[1];
+          const states = this.codexHookStates(config, { validate: true });
+          const aliases = codexTrustAliases(states);
+          trustChanges = trustItems.filter((item) => codexTrustStatus(item, states, aliases) !== "trusted");
+          if (trustChanges.length) {
+            codexTrustRecord = this.codexTrustPlans({ ...state, codex_trust: codexTrustRecord }, nativePlans,
+              trustChanges, snapshot(this.codexSettings)[2] ?? 0o600);
+          }
+        }
       }
       const layout = present(this.models) ? this.personalWorkerLayout() : null;
       const bundle = this.workersBundle({ layout });
       desired = this.desiredAgents({ bundle });
-      this.checkAgents(state, Object.keys(desired));
+      this.checkAgents(state, Object.keys(desired), observeAgent);
       dependencyWarnings = missingRuleDependencies(bundle?.base.policy);
       const workersBytes = bundle ? serializeWorkers(bundle) : null;
       const currentWorkers = present(this.workersPath) ? read(this.workersPath) : null;
       let reference = state?.policy_rules_reference;
+      if (operatorPlan && bundle) {
+        const commit = this.installedRulesCommit();
+        const rules = rulesFromPolicy(parseWorkersYaml(utf8(read(this.models))));
+        reference = commit && isDeepStrictEqual(rulesFromPolicy(bundle.base), rules) ? { commit, rules } : null;
+      }
       if (bundle && rulesReference && rulesReference.commit === this.installedRulesCommit() &&
           isDeepStrictEqual(rulesFromPolicy(bundle.base), rulesReference.rules)) reference = rulesReference;
       const workersDrift = this.resolvedWorkersDrift(state, currentWorkers);
@@ -2857,13 +2896,16 @@ export class Setup {
         throw new Conflict(`resolved Worker configuration is ${workersDrift}: ${this.workersPath}; ${WORKERS_SOURCE_MISSING}`);
       }
       if (workersDrift === "edited") {
+        if (operatorPlan) throw new Conflict(`resolved Worker configuration was edited: ${this.workersPath}; reconcile it before upgrading`);
         const timestamp = new Date().toISOString();
         workersAside = `${this.workersPath}.edited-${windows ? timestamp.replaceAll(":", "-") : timestamp}`;
       }
       const workspacePlan = workspace === undefined ? undefined : planAntigravityWorkspace(workspace, this);
-      for (const name of ["shared", "codex", "claude", "launcher"]) this.backup(name, this[name]);
-      if (installAwb) this.backup("awb_launcher", this.awbLauncher);
-      for (const file of nativePlans.keys()) this.backup(this.backupName(file), file);
+      if (!operatorPlan) {
+        for (const name of ["shared", "codex", "claude", "launcher"]) this.backup(name, this[name]);
+        if (installAwb) this.backup("awb_launcher", this.awbLauncher);
+        for (const file of nativePlans.keys()) this.backup(this.backupName(file), file);
+      }
       const launcher = this.launcherBytes();
       const hookRuntime = hookRecord.length || codexHookRecord.length ? this.hookRuntimeFiles() : [];
       const record = {
@@ -2895,7 +2937,7 @@ export class Setup {
         try {
           personalCommit = this.personalCommit();
           personalIdentity = this.personalIdentity();
-          if (personalCommit) personalManifest = personalManifestFor(this.personal, this.home);
+          if (personalCommit) personalManifest = personalManifestFor(this.personal, this.assetHome);
         } catch {
           personalCommit = null;
           personalManifest = null;
@@ -2946,6 +2988,19 @@ export class Setup {
       for (const [file, plan] of agents) plans.set(file, plan);
       for (const [file, plan] of nativePlans) plans.set(file, plan);
       if (workspacePlan) for (const [file, plan] of workspacePlan.plans) plans.set(file, plan);
+      if (operatorPlan) {
+        if (this.personal && !personalManifest) throw new Conflict("cannot record the staged personal skill's pinned identity");
+        if (!workersBytes || !hookRuntime.length || hookRuntime.some(({ sha256, executable }) => !sha256 || executable === false)) {
+          throw new Conflict("operator upgrade requires compiled Workers and a complete executable policy hook");
+        }
+        for (const [file, plan] of migration.files ?? []) plans.set(file, plan);
+        plans.delete(this.statePath);
+        statePlan[1] = Buffer.from(dumps(record, { indent: 2, sortKeys: true }) + "\n");
+        plans.set(this.statePath, statePlan);
+        const handler = trustChanges.length && this.codexPolicyHandler();
+        return { plans, trustChanges: trustChanges.map((item) => ({ ...item, command: handler.command, timeout: handler.timeout })),
+          hookRuntime, notes };
+      }
       let publishedAside;
       if (workersAside) plans.set(workersAside, ["file", currentWorkers, 0o600, () => {
         if (!publishedAside) return false;
@@ -3044,7 +3099,9 @@ export class Setup {
         catch (error) { console.warn(`warning: could not retire old AWB skills: ${error.message}`); }
       }
       return notes;
-    });
+    };
+    if (operatorPlan) return prepare();
+    const adoptionNotes = this.withLock(prepare);
     if (workersAside) console.log(`Regenerated resolved Worker configuration and saved the previous file to ${workersAside}`);
     console.log(changed ? "installed" : "no-op: already installed");
     const names = Object.keys(desired).sort();
@@ -3897,6 +3954,7 @@ const COMMANDS = {
   setup: "Apply distributed setup or refresh an existing installation",
   install: "Apply shared instructions, hooks and settings and regenerate missing or edited workers.json (use --antigravity to include instructions in Antigravity)",
   update: "Update distributed skills, then apply them and regenerate missing or edited workers.json",
+  upgrade: "Review and apply a pinned operator upgrade",
   status: "Check setup status (supports --json and --verbose)",
   lanes: "Show open PRs and local worktrees (supports --cwd and --json)",
   trust: "Trust installed Codex policy hooks",
@@ -3906,7 +3964,7 @@ const COMMANDS = {
   ops: "Run host operations",
   escalate: "Prepare an escalation for the Coordinator or Chief PM",
   share: "Transfer files through a private R2 bucket",
-  rules: "Evaluate repository policy rules (dry run)",
+  rules: "List, inspect, or dry-run policy rules",
   decide: "Evaluate a decision from JSON on stdin using the configured System One provider",
   triage: "Report local Claude prompt triage",
   version: "Print the installed Agent Workbench version",
@@ -3922,30 +3980,28 @@ function parseArguments(argv) {
     console.error(`${USAGE}\nawb: error: ${message}`);
     process.exit(2);
   };
-  const flags = { "--home": "home", "--skills-cmd": "skillsCmd", "--cwd": "cwd", "--workspace": "workspace" };
   for (let index = 0; index < argv.length; index++) {
     if (argv[index] === "--help" || argv[index] === "-h") {
       options.help = true;
       if (options.command) options.helpCommand = options.command;
       continue;
     }
-    if (argv[index] === "--json") { options.json = true; continue; }
-    if (argv[index] === "--verbose") { options.verbose = true; continue; }
+    const booleanOption = WORKBENCH_BOOLEAN_OPTIONS.get(argv[index]);
+    if (booleanOption) { options[booleanOption] = true; continue; }
     if (argv[index] === "--from-setup" && options.command === "install") { options.fromSetup = true; continue; }
-    if (argv[index] === "--antigravity") { options.antigravity = true; continue; }
     if (argv[index] === "--version" && options.command === undefined) { options.command = "version"; continue; }
     const [flag, inline] = argv[index].startsWith("--") && argv[index].includes("=") ?
       [argv[index].slice(0, argv[index].indexOf("=")), argv[index].slice(argv[index].indexOf("=") + 1)] : [argv[index]];
-    if (has(flags, flag)) {
+    if (WORKBENCH_VALUE_OPTIONS.has(flag)) {
       const value = inline ?? argv[++index];
       if (value === undefined) fail(`argument ${flag}: expected one argument`);
-      options[flags[flag]] = value;
+      options[WORKBENCH_VALUE_OPTIONS.get(flag)] = value;
       if (flag === "--home") options.explicitHome = true;
     } else if (flag.startsWith("-")) {
       fail(`unrecognized arguments: ${argv[index]}`);
     } else if (options.command === undefined) {
       options.command = flag;
-      if (["ops", "prune", "escalate", "share", "rules", "decide", "triage"].includes(flag)) {
+      if (["ops", "prune", "escalate", "share", "rules", "decide", "triage", "upgrade"].includes(flag)) {
         options.subcommandArgs = argv.slice(index + 1);
         if (flag === "decide" && options.subcommandArgs.some((arg) => arg === "--help" || arg === "-h")) {
           options.help = true;
@@ -3988,7 +4044,9 @@ function printHelp(command) {
   } else if (command === "share") {
     console.log(shareHelp);
   } else if (command === "rules") {
-    runRulesTest(["--help"]);
+    console.log(rulesInventoryHelp);
+  } else if (command === "rules test") {
+    console.log(rulesTestHelp);
   } else if (command === "decide") {
     console.log("usage: awb decide [--home HOME]\n\nRead one JSON item or an array from stdin and print advisory choices as JSON.");
   } else if (command === "triage") {
@@ -3996,7 +4054,9 @@ function printHelp(command) {
   } else if (command === "sync") {
     console.log("usage: awb sync [--home HOME]\n\nFetch a validated roster snapshot using ostrom roster snapshot.");
   } else if (command === "mode") {
-    console.log("usage: awb mode <legacy|shadow> [--home HOME]");
+    console.log(modeHelp);
+  } else if (command === "upgrade") {
+    console.log(operatorUpgradeHelp);
   } else if (!command) {
     console.log(`${USAGE}\n\nCommands:`);
     for (const [name, description] of Object.entries(COMMANDS)) console.log(`  ${name.padEnd(10)} ${description}`);
@@ -4016,9 +4076,23 @@ export function cliErrorMessage(error, command) {
 }
 
 export async function main(argv = process.argv.slice(2)) {
+  const operator = interpretWorkbenchCommand(argv);
+  if (operator?.kind === "invalid") {
+    console.error(invalidWorkbenchCommand(operator));
+    return 2;
+  }
+  if (operator?.kind === "inventory") return runRulesInventory({ ...operator, home: operator.home ?? os.homedir() });
+  if (operator?.kind === "help" && argv.length) { printHelp(operator.topic); return 0; }
   const args = parseArguments(argv);
   if (args.help) { printHelp(args.helpCommand ?? (args.command === "help" ? undefined : args.command)); return 0; }
   try {
+    if (args.command === "upgrade") {
+      return runOperatorUpgrade(args.subcommandArgs, {
+        home: path.resolve(args.home), explicitHome: Boolean(args.explicitHome), skillsCmd: args.skillsCmd,
+        Setup, release: RELEASE, planConfigMigration,
+      });
+    }
+    if (["setup", "install", "update", "uninstall", "trust"].includes(args.command)) assertUpgradeComplete(path.resolve(args.home));
     if (args.command === "version") { console.log(RELEASE); return 0; }
     if (args.command === "sync") {
       const setup = new Setup(args.home);
@@ -4030,7 +4104,7 @@ export async function main(argv = process.argv.slice(2)) {
     }
     if (args.command === "mode") {
       const mode = args.subcommandArgs?.[0];
-      if (args.subcommandArgs?.length !== 1 || !["legacy", "shadow", "roster"].includes(mode)) {
+      if (args.subcommandArgs?.length !== 1 || !IDENTITY_MODES.includes(mode)) {
         throw new Conflict("usage: awb mode <legacy|shadow>");
       }
       const setup = new Setup(args.home);
@@ -4047,15 +4121,9 @@ export async function main(argv = process.argv.slice(2)) {
     if (args.command === "escalate") return runEscalate(args.subcommandArgs, { home: args.home });
     if (args.command === "share") return runShare(args.subcommandArgs, args.home);
     if (args.command === "rules") {
-      const [subcommand, ...testArgs] = args.subcommandArgs;
-      if (["--help", "-h"].includes(subcommand)) { printHelp("rules"); return 0; }
-      if (subcommand !== "test") {
-        console.error("awb: rules requires the 'test' subcommand");
-        return 2;
-      }
       const explicitHome = Boolean(args.explicitHome);
-      return runRulesTest(testArgs, (cwd) => new Setup(args.home, { explicitHome }).workerRuleInputs(cwd),
-        { home: explicitHome ? path.resolve(args.home) : undefined });
+      return runRulesTest(args.subcommandArgs.slice(1), (cwd) => new Setup(args.home, { explicitHome }).workerRuleInputs(cwd),
+        { home: explicitHome ? path.resolve(args.home) : undefined, parsed: operator });
     }
     if (args.command === "decide") return await runDecide(args.explicitHome ? path.resolve(args.home) : undefined);
     if (args.command === "triage") return runTriageReport(args.subcommandArgs, args.home);

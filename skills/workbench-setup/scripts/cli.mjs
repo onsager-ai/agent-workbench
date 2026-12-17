@@ -10,6 +10,7 @@ export const notInstalled = (home) =>
 
 export const LIMIT = 10 * 1024 * 1024;
 export const NATIVE_SKILLS = "skills@1.10.1";
+export const PUBLIC_SKILLS = ["host-ops", "manage-lane", "orchestrate-harnesses", "prompt-for-decisions", "workbench-setup"];
 
 export const workbenchStateDir = (home) => path.resolve(home, ".local/state/agent-workbench");
 
