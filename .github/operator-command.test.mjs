@@ -167,7 +167,9 @@ test("inventory reads and operator mutations", async (t) => {
     { label: "dry run", command: "awb rules test --action worker.dispatch --fixture demo --repo ." },
     { label: "rule edit", command: "awb rules set protected-branch-push allow", deny: true, parseError: true },
     { label: "trust", command: "awb trust", deny: true },
-    { label: "upgrade", command: "awb update", deny: true },
+    { label: "update", command: "awb update", deny: true },
+    { label: "pinned upgrade", command: "awb upgrade --package ./candidate.tgz", deny: true },
+    { label: "operator recovery", command: "agent-workbench upgrade --recover", deny: true },
     { label: "reinstall", command: "awb install", deny: true },
     { label: "setup", command: "awb setup", deny: true },
     { label: "uninstall", command: "awb uninstall", deny: true },
@@ -181,11 +183,22 @@ test("aliases and genuine help", async (t) => {
     { label: "inventory operation help", command: "awb rules show --help" },
     { label: "rules test help", command: "awb rules test -h" },
     { label: "operator help", command: "agent-workbench update --help" },
+    { label: "pinned upgrade help", command: "agent-workbench upgrade --help" },
     { label: "installed runtime help", command: "node ./workbench.mjs trust --help" },
     { label: "long alias mutation", command: "agent-workbench trust", deny: true },
     { label: "installed runtime mutation", command: "node ./workbench.mjs trust", deny: true },
     { label: "help as home value", command: "agent-workbench trust --home --help", deny: true },
     { label: "help as skills command value", command: "awb update --skills-cmd -h", deny: true },
+  ]);
+});
+
+test("thermal gate preserves operator command policy", async (t) => {
+  await acrossHosts(t, [
+    { label: "gated inventory", command: "awb ops thermal gate -- awb rules list" },
+    { label: "gated operator mutation", command: "awb ops thermal gate -- awb trust", deny: true },
+    { label: "gated operator help with time limit", command: "agent-workbench ops thermal gate --max-seconds 10 -- awb upgrade --help" },
+    { label: "gated recovery with time limit", command: "agent-workbench ops thermal gate --max-seconds 10 -- awb upgrade --recover", deny: true },
+    { label: "gated upgrade with selected home", command: "awb --home ./fixture ops thermal gate -- awb upgrade --recover", deny: true },
   ]);
 });
 

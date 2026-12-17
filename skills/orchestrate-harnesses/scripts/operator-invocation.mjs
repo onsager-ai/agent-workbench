@@ -106,3 +106,14 @@ export function workbenchInvocation([program, ...args]) {
   if (launcher(args[0])) return { argv: args.slice(1) };
   return args[0]?.startsWith("-") && args.some(launcher) ? ambiguous : null;
 }
+
+export function thermalGateCommand(argv = []) {
+  let index = 0;
+  while (/^--(?:home|skills-cmd)(?:=|$)/.test(argv[index] ?? "")) {
+    index += argv[index].includes("=") ? 1 : 2;
+  }
+  if (argv[index] !== "ops" || argv[index + 1] !== "thermal" || argv[index + 2] !== "gate") return;
+  let separator = index + 3;
+  while (argv[separator] === "--max-seconds") separator += 2;
+  if (argv[separator] === "--" && argv.length > separator + 1) return argv.slice(separator + 1);
+}

@@ -9,7 +9,7 @@ import { isDeepStrictEqual } from "node:util";
 import { denialModel } from "./denial-metadata.mjs";
 import { approvalReference, createHookAudit, readMetadataPrefix } from "./hook-audit.mjs";
 import { expandHome, protectedPolicyPaths } from "./protected-paths.mjs";
-import { mentionsWorkbenchInvocation, workbenchInvocation } from "./operator-invocation.mjs";
+import { mentionsWorkbenchInvocation, thermalGateCommand, workbenchInvocation } from "./operator-invocation.mjs";
 import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3ScheduleSnapshot, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
 import { decodeRosterSnapshot, readBoundedRosterState, readIdentityMode,
@@ -3358,7 +3358,10 @@ function operatorCommandWords(words, nativeWindows) {
     } else if (name === "time" || name === "nohup" || (nativeWindows && name === "call")) {
       next = words.slice(words[1] === "--" || (name === "time" && words[1] === "-p") ? 2 : 1);
     } else if (ASSIGNMENT.test(words[0])) next = words.slice(1);
-    else return { words };
+    else {
+      next = thermalGateCommand(workbenchInvocation(words)?.argv);
+      if (!next) return { words };
+    }
     if (next.length === words.length) return { words, opaque: name === "timeout" };
     words = next;
   }

@@ -640,6 +640,9 @@ if (check === "tests") {
       await hookUpgrade(tmp, env, ...process.argv.slice(3));
     } else if (check === "runtime-upgrade") {
       runtimeUpgrade(tmp, env, ...process.argv.slice(3));
+    } else if (check === "operator-upgrade") {
+      const { operatorUpgradeFixture } = await import("./operator-upgrade-fixture.mjs");
+      operatorUpgradeFixture(tmp, env, skills, run, ...process.argv.slice(3));
     } else if (check === "pack") {
       const destination = path.resolve(process.argv[3]);
       const directory = path.dirname(destination);
@@ -664,6 +667,7 @@ if (check === "tests") {
         "skills/workbench-setup/scripts/decide.mjs",
         "skills/workbench-setup/scripts/config-source.mjs",
         "skills/workbench-setup/scripts/operator-command.mjs",
+        "skills/workbench-setup/scripts/operator-upgrade.mjs",
         "skills/workbench-setup/scripts/policy-exceptions.mjs",
         "skills/workbench-setup/scripts/policy-resolver.mjs",
         "skills/workbench-setup/scripts/repository-config.mjs",
@@ -673,6 +677,7 @@ if (check === "tests") {
         "skills/workbench-setup/scripts/run-once.mjs",
         "skills/workbench-setup/scripts/shared-config.mjs",
         "skills/workbench-setup/scripts/typed-rules.mjs",
+        "skills/workbench-setup/scripts/upgrade-journal.mjs",
         "skills/workbench-setup/scripts/workbench.mjs",
         "skills/workbench-setup/scripts/prompt-triage.mjs",
         "skills/workbench-setup/scripts/share.mjs",

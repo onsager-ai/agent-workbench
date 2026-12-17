@@ -41,6 +41,27 @@ node "$HOME/.agents/skills/workbench-setup/scripts/workbench.mjs" status --verbo
 
 The two `node` commands also work in PowerShell. Run `install` after staging succeeds. It applies the staged files without refreshing skills and updates the managed launchers. The direct `status` command shows the installed and applied versions and the commands on PATH, even when an older npm launcher comes first. `setup` and `update` refresh skills through the native lock on an existing setup. A fresh npm bootstrap uses the public repository's default ref. The npm package version sets the minimum runtime release for npm `setup`. If a refresh cannot reach that release, npm `setup` reports the mismatch before applying managed setup.
 
+## Upgrade an existing Linux installation with review and recovery {#operator-upgrade}
+
+Use a verified target npm archive that includes `awb upgrade`, the full commit for its matching public skills, and the full commit for any configured personal skill. Run from a separate operator terminal using the installed account. Close agent sessions and pause other setup or configuration changes until the upgrade or recovery completes. The active npm prefix and managed files must be user-owned, within the selected home, and on the journal's filesystem. Use a distinct npm prefix from `~/.local` and keep third-party launchers out of the selected PATH.
+
+Install the verified archive into a temporary bootstrap prefix outside the active paths. Keep that prefix until the result is confirmed so recovery can start even if an active launcher was interrupted. Set `TARGET_ARCHIVE`, `TARGET_SHA256`, `ACTIVE_PREFIX`, and `PUBLIC_COMMIT` to the verified archive, its independently obtained checksum, the active npm prefix, and the target public commit.
+
+```sh
+bootstrap=$(mktemp -d)
+printf '%s  %s\n' "$TARGET_SHA256" "$TARGET_ARCHIVE" | sha256sum --check
+# Continue once the checksum matches.
+npm install -g --prefix "$bootstrap" --ignore-scripts "$TARGET_ARCHIVE"
+"$bootstrap/bin/awb" upgrade --npm-prefix "$ACTIVE_PREFIX" \
+  --package "$TARGET_ARCHIVE" --sha256 "$TARGET_SHA256" --public "$PUBLIC_COMMIT"
+```
+
+Pass `--previous-package` with the original archive if the active npm package differs from the target. For example, use the published v0.3.5 archive when upgrading that version. Pass `--personal` with the configured personal skill's target commit. When the installed Skills lock lacks an immutable commit, supply `--previous-public` or `--previous-personal` with the corresponding installed revision. Private skills use your existing Git access.
+
+Review the pinned inputs, proposed file changes, and any Codex approvals before typing the displayed `apply` command. The plan reuses verified approvals for unchanged Codex registrations. Drift invalidates the plan. Repeating an already applied plan reports a no-op. Use `awb status --verbose` to check the applied runtime, launchers, and hooks before starting new sessions.
+
+After an interruption, run `"$bootstrap/bin/awb" upgrade --recover` from the operator terminal. The next upgrade also recovers first. If recovery finds an edited file, it leaves the edit and the private backups in place and reports the conflict. Keep a copy of the edit, reconcile the reported entry against the recorded versions, and rerun recovery before attempting another upgrade.
+
 ## Migrate older configuration {#config-migration}
 
 With the default Codex home, `awb install` and `awb update` migrate user-owned settings to [the user config directory](./workers-config.md#files), normally `~/.awb`. For the selected home, they look for these files.

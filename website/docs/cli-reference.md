@@ -14,6 +14,7 @@ Use `awb --help` for the command list and `awb help COMMAND` for command-specifi
 | `awb setup` | Downloads the public skills and applies user-level setup. |
 | `awb install` | Applies or refreshes setup from already-installed skills. |
 | `awb update` | Refreshes installed skills and reapplies setup. |
+| `awb upgrade` | Reviews and applies a pinned upgrade to an existing Linux installation. |
 | `awb status [--json] [--verbose]` | Reports managed setup, hooks, and Codex trust. |
 | `awb lanes [--cwd PATH] [--json]` | Lists open pull requests and local worktrees. |
 | `awb trust` | Records trust for AWB-installed Codex hooks without a prompt. |

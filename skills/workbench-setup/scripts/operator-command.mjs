@@ -10,7 +10,7 @@ export const IDENTITY_MODES = Object.freeze(["legacy", "shadow", "roster"]);
 export const modeHelp = "Usage: awb mode <legacy|shadow> [--home HOME]";
 const invalid = { kind: "invalid" };
 const help = (topic) => ({ kind: "help", topic });
-const protectedCommand = (word) => word === "rules" || word === "mode" || SETUP_COMMANDS.has(word);
+const protectedCommand = (word) => word === "rules" || word === "mode" || word === "upgrade" || SETUP_COMMANDS.has(word);
 
 export function parseRulesTest(args) {
   const options = new Map();
@@ -104,6 +104,12 @@ export function interpretWorkbenchCommand(argv, isDynamic = () => false) {
     } else if (word === "rules") {
       if (wantsHelp) return index === argv.length - 1 ? help("rules") : invalid;
       return rulesCommand(argv.slice(index + 1), home, json);
+    } else if (word === "upgrade") {
+      const args = argv.slice(index + 1);
+      if (json || workspace || antigravity || args.some(isDynamic)) return invalid;
+      if (wantsHelp) return args.length ? invalid : help("upgrade");
+      if (args.length === 1 && HELP_FLAGS.has(args[0])) return help("upgrade");
+      return { kind: "mutation", topic: "upgrade" };
     } else if (protectedCommand(word)) {
       command = word;
     } else if (word.startsWith("-")) {
