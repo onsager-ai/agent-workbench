@@ -14,7 +14,8 @@ Options:
   --lane <name>          Lane name (defaults to the current directory name)
   --source-thread <id>   Sender thread (defaults to T3CODE_THREAD_ID, then T3_THREAD_ID)
   --re <id>              Related WB_MSG ID (defaults to "none")
-  --to chief             Select Chief PM explicitly
+  --scope ops            Classify a routine operations request for the Coordinator
+  --to <chief|coordinator>  Select a destination (reserved requests require Chief PM)
   --failover             Mark an intentional audited failover to Chief PM
   --reason <text>        Required with --failover (one line, up to 300 characters)
   --home <path>          Use a selected home directory for formatting
@@ -23,9 +24,11 @@ Options:
 
 The summary must contain 1–300 characters. Summaries and labels must be
 single-line text without control characters. Decisions require options.
-Use the configured Coordinator by default for routine and non-routine requests.
-Without a Coordinator the default is the configured Chief PM. Selecting --to chief
-grants no send authority. For audited failover use --to chief --failover --reason <text>.
+Owner-only and Chief-authority requests use policy.chief_pm. Routine operations
+requests use policy.inbox_intake.coordinator when --scope ops is supplied, and
+fall back to policy.chief_pm when no Coordinator is configured. Without --scope
+ops, requests use policy.chief_pm. Selecting --to coordinator requires --scope ops.
+For audited failover use --to chief --failover --reason <text>.
 Use --json and pass target.environmentId, target.threadId, and message to MCP t3_thread_send.`;
 
 const footerKinds = new Map([
@@ -53,6 +56,7 @@ function parseEscalation(args) {
     lane: { type: "string", default: path.basename(process.cwd()) || "unknown" },
     "source-thread": { type: "string" },
     re: { type: "string", default: "none" },
+    scope: { type: "string" },
     to: { type: "string" },
     failover: { type: "boolean" },
     reason: { type: "string" },
@@ -77,7 +81,13 @@ function parseEscalation(args) {
     }
   }
   const { values } = parseArgs({ args: normalizedArgs, options });
-  if (values.to !== undefined && values.to !== "chief") throw new Error("--to must be chief");
+  if (values.scope !== undefined && values.scope !== "ops") throw new Error("--scope must be ops");
+  if (values.to !== undefined && !["chief", "coordinator"].includes(values.to)) {
+    throw new Error("--to must be chief or coordinator");
+  }
+  if (values.to === "coordinator" && values.scope !== "ops") {
+    throw new Error("--to coordinator requires --scope ops; reserved requests must use the configured Chief PM");
+  }
   if (values.failover && (values.to !== "chief" || !validFailoverReason(values.reason?.trim()) ||
       controlCharacters.test(values.reason))) {
     throw new Error("--failover requires --to chief and a single-line --reason of 1–300 characters");
@@ -136,7 +146,7 @@ function buildEscalation(flags, environment) {
   return { payload, message };
 }
 
-function escalationTarget(home, to) {
+function escalationTarget(home, scope, to) {
   const file = path.join(workbenchStateDir(home), "workers.json");
   let config;
   try {
@@ -145,7 +155,11 @@ function escalationTarget(home, to) {
     throw new Error("cannot read installed workers.json; configure an escalation address and run awb install");
   }
   const policy = config?.base?.policy;
-  const useCoordinator = to !== "chief" && policy?.inbox_intake != null && policy.inbox_intake !== false;
+  const coordinatorConfigured = policy?.inbox_intake != null && policy.inbox_intake !== false;
+  const useCoordinator = to === "coordinator" || (scope === "ops" && to !== "chief" && coordinatorConfigured);
+  if (useCoordinator && !coordinatorConfigured) {
+    throw new Error("policy.inbox_intake.coordinator is not configured; run awb install");
+  }
   const key = useCoordinator ? "policy.inbox_intake.coordinator" : "policy.chief_pm";
   const address = useCoordinator ? policy.inbox_intake.coordinator : policy?.chief_pm;
   if (!isEscalationAddress(address)) {
@@ -176,7 +190,7 @@ export function runEscalate(args, { home } = {}) {
     const selectedHome = path.resolve(flags.home ?? home ?? os.homedir());
     const environment = localT3Environment();
     const { payload, message } = buildEscalation(flags, environment);
-    const { target, recipient } = escalationTarget(selectedHome, flags.to);
+    const { target, recipient } = escalationTarget(selectedHome, flags.scope, flags.to);
     if (flags.json) console.log(JSON.stringify({ target, payload, message }, null, 2));
     else console.log(`${recipient} target: environmentId=${target.environmentId} threadId=${target.threadId}\n\n${message}`);
     return 0;
