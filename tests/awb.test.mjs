@@ -688,7 +688,7 @@ test("both launcher names converge across installation order, PATH order and npm
     assert.equal(report.runtime.launchers.awb.path_candidates[1].shadowed, true);
     assert.equal(report.installed_release, "0.3.1");
     assert.ok(report.codex_hook_identity.length > 0);
-    assert.ok(Object.values(report.codex_trust).every((entry) => entry === "untrusted"));
+    assert.ok(Object.values(report.codex_trust).every((entry) => entry === "trusted"));
     assert.equal(report.hook_runtime.state, "current");
 
     success(invoke(homeBin, "agent-workbench", ["trust"]));
@@ -956,10 +956,9 @@ test("setup finds a later foreign awb and points to the compatibility launcher",
   assert.equal(fs.existsSync(localBin(f.home, "awb")), false);
   fs.accessSync(localBin(f.home, "agent-workbench"), fs.constants.X_OK);
   assert.match(setup.stdout, /Add agent-workbench to PATH/);
-  assertCodexTrustHint(setup.stdout, "agent-workbench");
   const status = run(f.home, ["status"], env);
   assert.equal(status.status, 0, status.stderr);
-  assert.match(status.stdout, /untrusted; run .*agent-workbench.* trust/);
+  assert.doesNotMatch(status.stdout, /untrusted; run .*agent-workbench.* trust/);
 });
 
 test("setup rejects a foreign compatibility command after the npm alias on PATH", (t) => {
@@ -1114,14 +1113,13 @@ test("setup prints one PATH hint when needed and gives non-terminal Codex trust 
     } else {
       assert.doesNotMatch(setup.stdout, /Add awb to PATH/);
     }
-    assertCodexTrustHint(setup.stdout);
     const config = fs.readFileSync(path.join(f.home, ".codex", "config.toml"), "utf8");
     assert.match(config, /^model_auto_compact_token_limit = 300000$/m);
-    assert.doesNotMatch(config, /^\[hooks\.state\./m);
+    assert.match(config, /^\[hooks\.state\./m);
     if (!hint) {
       const first = run(f.home, ["trust"], env);
       assert.equal(first.status, 0, first.stderr);
-      assert.equal(first.stdout.trim(), "Codex hooks trusted");
+      assert.equal(first.stdout.trim(), "Codex hooks already trusted");
       const trusted = fs.readFileSync(path.join(f.home, ".codex", "config.toml"), "utf8");
       assert.match(trusted, /^\[hooks\.state\./m);
       const second = run(f.home, ["trust"], env);
@@ -1167,7 +1165,6 @@ test("setup applies Codex context settings and preserves hook trust bytes even w
   const result = spawnSync("python3", ["-c", runner, ...command], { encoding: "utf8", timeout: 15_000, env: f.env });
   const stdout = result.stdout ?? "";
   assert.equal(result.status, 0, stdout + (result.stderr ?? ""));
-  assertCodexTrustHint(stdout);
   assert.doesNotMatch(stdout, /Trust awb's Codex hooks now|Codex hooks trusted/);
   const after = fs.readFileSync(config, "latin1");
   assert.match(after, /^model_auto_compact_token_limit = 300000$/m);

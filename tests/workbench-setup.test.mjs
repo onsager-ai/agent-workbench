@@ -3363,6 +3363,7 @@ process.stdout.write(${JSON.stringify(stdout)});
   CODEX_MATCHERS.push(codexEnvironmentMatcher, ...codexWakeMatchers, codexDeleteMatcher);
   const CODEX_LABELS = [...CODEX_MATCHERS, "Stop", "UserPromptSubmit"];
   const codexStatuses = (status) => Object.fromEntries(CODEX_LABELS.map((label) => [label, status]));
+  const withoutCodexTrust = (text) => text.replace(/\n\[hooks\.state\.[\s\S]*$/, "\n");
 
   test("codex hooks install, status and uninstall preserve foreign entries", () => {
     const f = new Fixture();
@@ -3452,11 +3453,11 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(f.json(f.codexHooksPath).hooks.PreToolUse, [...existing, appended]);
     const { codex_trust: trust } = JSON.parse(f.run("status").stdout);
     for (const { matcher } of existing) assert.equal(trust[matcher], "trusted", matcher);
-    assert.equal(trust[codexDeleteMatcher], "untrusted");
+    assert.equal(trust[codexDeleteMatcher], "trusted");
     const config = path.join(f.home, ".codex/config.toml");
     const configBefore = read(config);
     const recordsBefore = f.stateJson().codex_trust;
-    assert.equal(f.run("trust").stdout.trim(), "Codex hooks trusted");
+    assert.equal(f.run("trust").stdout.trim(), "Codex hooks already trusted");
     assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("trusted"));
     assert.deepEqual(f.stateJson().codex_trust.slice(0, -1), recordsBefore);
     assert.equal(f.stateJson().codex_trust.length, recordsBefore.length + 1);
@@ -3593,7 +3594,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("install");
     const before = read(f.codexHooksPath);
     assert.match(before.toString("utf8"), /"timeout": 18446744073709551615/);
-    assert.equal(f.run("trust").stdout.trim(), "Codex hooks trusted");
+    assert.equal(f.run("trust").stdout.trim(), "Codex hooks already trusted");
     assert.deepEqual(read(f.codexHooksPath), before);
     const { codex_trust: trust } = JSON.parse(f.run("status").stdout);
     assert.deepEqual(trust, codexStatuses("trusted"));
@@ -3676,7 +3677,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.equal(failed.status, 1);
     assert.equal(failed.stdout, "");
     assert.match(failed.stderr, /owned Codex hook Bash is missing or changed/);
-    assert.ok(failed.stderr.split("\n").includes(`AWB Codex hooks left untrusted: ${CODEX_LABELS.join(", ")}`));
+    assert.ok(failed.stderr.includes("AWB Codex hooks left untrusted:"));
     assert.doesNotMatch(failed.stderr, /private-worker-|private-foreign-hook/);
     assert.deepEqual(f.snapshot(), before);
 
@@ -3684,7 +3685,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     const invalidUser = 'version: 3\ndecide: {secret: "private-user-token"\n';
     f.write(f.userConfig, invalidUser);
     const trusted = f.run("trust");
-    assert.equal(trusted.stdout.trim(), "Codex hooks trusted");
+    assert.equal(trusted.stdout.trim(), "Codex hooks already trusted");
     assert.equal(trusted.stderr, "");
     assert.deepEqual(read(f.codexHooksPath), original);
     assert.equal(read(legacy).toString("utf8"), invalidWorkers);
@@ -3702,9 +3703,9 @@ process.stdout.write(${JSON.stringify(stdout)});
     const hooks = f.json(f.codexHooksPath).hooks;
     const handler = hooks.PreToolUse[1].hooks[0];
     const key = `${f.codexHooksPath}:pre_tool_use:1:0`;
-    assert.ok(!read(config).toString("utf8").includes("hooks.state"));
-    assert.equal(f.stateJson().codex_trust.length, 0);
-    assert.equal(f.run("trust").stdout.trim(), "Codex hooks trusted");
+    assert.ok(read(config).toString("utf8").includes("hooks.state"));
+    assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length);
+    assert.equal(f.run("trust").stdout.trim(), "Codex hooks already trusted");
     const toml = read(config).toString("utf8");
     assert.ok(toml.includes(`[hooks.state.${JSON.stringify(key)}]\ntrusted_hash = "${codexHookHash("PreToolUse", "Bash", handler)}"\n`));
     assert.ok(toml.includes(JSON.stringify(`${f.codexHooksPath}:stop:0:0`)));
@@ -3736,7 +3737,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.write(config, adopted);
     f.write(f.userConfig, JSON.stringify({ policy: { context: { codex_compact_tokens: 370000 } } }));
     assert.match(f.run("install").stdout, /^Adopted managed codex setting "model_auto_compact_token_limit"$/m);
-    assert.equal(read(config).toString(), adopted);
+    assert.equal(withoutCodexTrust(read(config).toString()), adopted + "\n");
     f.run("trust");
     assert.ok(f.stateJson().codex_trust[0].text.startsWith("\n\n[hooks.state."));
 
@@ -4108,21 +4109,21 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.write(f.userConfig, JSON.stringify({ policy: { context: { max_tokens, codex_compact_tokens, codex_window } } }));
     f.write(codex, configuration(375000));
     assert.match(f.run("install", [], false).stderr, /edited codex setting: model_auto_compact_token_limit/);
-    assert.equal(read(codex).toString(), configuration(375000));
+    assert.equal(withoutCodexTrust(read(codex).toString()), configuration(375000));
     assert.equal(f.stateJson().native.codex[key], max_tokens);
 
     const matching = configuration("+370_000");
     f.write(codex, matching);
     assert.equal(JSON.parse(f.run("status").stdout).native_settings.codex[key], "applied");
     assert.match(f.run("install").stdout, /^Adopted managed codex setting "model_auto_compact_token_limit"$/m);
-    assert.equal(read(codex).toString(), matching);
+    assert.equal(withoutCodexTrust(read(codex).toString()), matching);
     assert.equal(f.stateJson().native.codex[key], codex_compact_tokens);
     assert.equal(f.json(claude).autoCompactWindow, max_tokens);
     assert.match(f.run("install").stdout, /no-op/);
 
     f.write(f.userConfig, JSON.stringify({ policy: { context: { max_tokens, codex_compact_tokens: null, codex_window } } }));
     assert.doesNotMatch(f.run("install").stdout, /Adopted managed/);
-    assert.equal(read(codex).toString(), configuration(max_tokens));
+    assert.equal(withoutCodexTrust(read(codex).toString()), configuration(max_tokens));
     assert.equal(f.stateJson().native.codex[key], max_tokens);
     assert.equal(f.json(claude).autoCompactWindow, max_tokens);
   });
@@ -4140,7 +4141,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     const setContext = (context) => f.write(f.userConfig, JSON.stringify({ policy: { context } }));
     const assertConfig = (rootLines, compact, size) => {
       const text = read(codex).toString("utf8");
-      assert.equal(text, before + rootLines + after);
+      assert.equal(withoutCodexTrust(text), before + rootLines + after);
       const parsed = parseToml(text);
       assert.equal(parsed[limit], compact);
       assert.equal(parsed[window], size);
@@ -4185,7 +4186,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("install");
     assert.deepEqual(status(), { [limit]: "applied", [window]: "applied" });
     assert.match(f.run("install").stdout, /no-op/);
-    assert.equal(read(codex).toString(), integers);
+    assert.equal(withoutCodexTrust(read(codex).toString()), integers);
     const owned = f.stateJson().native.codex;
 
     const assertConflict = (contents, key) => {
@@ -4194,7 +4195,7 @@ process.stdout.write(${JSON.stringify(stdout)});
       const failed = f.run("install", [], false);
       assert.match(failed.stderr, new RegExp(`edited codex setting: ${key}`));
       assert.doesNotMatch(failed.stdout, /Adopted managed/);
-      assert.equal(read(codex).toString(), contents);
+      assert.equal(withoutCodexTrust(read(codex).toString()), contents);
       assert.deepEqual(f.stateJson().native.codex, owned);
     };
     assertConflict(config("400000.0", "0xc_3500"), limit);
@@ -4206,13 +4207,13 @@ process.stdout.write(${JSON.stringify(stdout)});
     setContext(410000, Number.MAX_SAFE_INTEGER + 1);
     f.write(codex, integers);
     assert.match(f.run("install", [], false).stderr, /must be a safe integer/);
-    assert.equal(read(codex).toString(), integers);
+    assert.equal(withoutCodexTrust(read(codex).toString()), integers);
     assert.deepEqual(f.stateJson().native.codex, owned);
 
     const floats = config("400000.0", "8e5");
     f.write(codex, floats);
     f.run("uninstall");
-    assert.equal(read(codex).toString(), floats);
+    assert.equal(withoutCodexTrust(read(codex).toString()), floats);
   });
 
   test("install reports each adopted context setting once after publishing ownership", () => {
@@ -4248,7 +4249,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(notes(failed), []);
     assert.deepEqual(f.stateJson().native, oldState);
     assert.equal(read(claude).toString(), claudeBytes);
-    assert.equal(read(codex).toString(), codexText);
+    assert.equal(withoutCodexTrust(read(codex).toString()), codexText);
     f.write(hooks, hooksBytes);
 
     assert.deepEqual(notes(f.run("install")), [
@@ -4304,7 +4305,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.match(failed.stderr, /invalid Antigravity hooks configuration/);
     assert.doesNotMatch(failed.stdout, /Adopted managed/);
     assert.deepEqual(read(stateFile), priorState);
-    assert.equal(read(codex).toString(), live);
+    assert.equal(withoutCodexTrust(read(codex).toString()), live);
     assert.equal(read(hooksFile).toString(), "{broken");
 
     const foreign = { other: { enabled: true } };
@@ -4323,14 +4324,14 @@ process.stdout.write(${JSON.stringify(stdout)});
     }
     assert.deepEqual(read(stateFile), priorState);
     assert.deepEqual(read(claude), priorClaude);
-    assert.equal(read(codex).toString(), live);
+    assert.equal(withoutCodexTrust(read(codex).toString()), live);
     assert.equal(read(hooksFile).toString(), hooks);
     assert.deepEqual(fs.readdirSync(ownershipDir), []);
 
     const retried = f.run("install", args);
     assert.equal(count(retried.stdout, `Adopted managed codex setting "${key}"`), 1);
     assert.equal(f.stateJson().native.codex[key], 400000);
-    assert.equal(read(codex).toString(), live);
+    assert.equal(withoutCodexTrust(read(codex).toString()), live);
     assert.deepEqual(f.json(hooksFile), { ...foreign, "agent-workbench": antigravityGroup(f) });
     const repeated = f.run("install", args);
     assert.match(repeated.stdout, /no-op/);

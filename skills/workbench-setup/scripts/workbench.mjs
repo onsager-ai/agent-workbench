@@ -2860,8 +2860,10 @@ export class Setup {
         const [owned, , lists, handler] = this.codexHookPlans(state, nativePlans, { trust: operatorPlan });
         codexHookRecord = owned;
         const trustItems = this.codexTrustItems(owned, lists, operatorPlan ? handler : undefined);
+        const trustStatuses = this.codexTrustStatuses(trustItems, { validate: false });
         needsTrust = !operatorPlan && trustItems.length > 0 &&
-          this.codexTrustStatuses(trustItems, { validate: false }).some(([, status]) => status !== "trusted");
+          trustStatuses.every(([, status]) => status !== "modified") &&
+          trustStatuses.some(([, status]) => status !== "trusted");
         const staleTrust = codexTrustRecord.filter((entry) =>
           !trustItems.some((item) => item.key === entry.key && item.hash === entry.hash));
         const removed = this.removeCodexTrust(staleTrust, nativePlans);
@@ -3115,7 +3117,7 @@ export class Setup {
     const { command, onPath } = this.launcherHint(name);
     if (this.isRealHome && !onPath) this.printPathHint(name);
     refreshAntigravityWorkspaces(this, { skipWorkspace: workspace });
-    if (needsTrust || preserveCodex) this.trust();
+    if (needsTrust) this.trust();
     for (const note of adoptionNotes) console.log(note);
     return command;
   }
