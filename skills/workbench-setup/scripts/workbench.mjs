@@ -2787,7 +2787,6 @@ export class Setup {
       const codexBefore = windows ? snapshot(this.codex) : null;
       const aliasKind = launcherKind(this.launcher, this.home, state?.launcher_hash);
       if (aliasKind === "foreign") throw new Conflict("agent-workbench launcher changed during setup; resolve the collision, then rerun awb install");
-      const maintainAlias = aliasKind !== "npm";
       const awbKind = this.awbLauncherKind(state);
       if (operatorPlan && ![aliasKind, awbKind].every((kind) => ["managed", "missing"].includes(kind))) {
         throw new Conflict("operator upgrade requires both managed launcher paths to be owned or absent");
@@ -2795,8 +2794,13 @@ export class Setup {
       collision = operatorPlan ? undefined : this.awbCollision(awbKind);
       const npmAwb = whichAll("awb").some((candidate) =>
         isOwnAwbBin(candidate) && !/_npx\/[^/]+\/node_modules\/\.bin$/.test(path.dirname(candidate).split(path.sep).join("/")));
+      const npmAlias = whichAll("agent-workbench").some((candidate) =>
+        isOwnAwbBin(candidate) && !sameFile(candidate, this.launcher) &&
+        !/_npx\/[^/]+\/node_modules\/\.bin$/.test(path.dirname(candidate).split(path.sep).join("/")));
+      const maintainAlias = aliasKind !== "npm" && !npmAlias;
       const installAwb = !collision && !npmAwb && ["managed", "missing"].includes(awbKind);
       const removeAwb = npmAwb && awbKind === "managed";
+      const removeAlias = npmAlias && aliasKind === "managed";
       let privateText = private_;
       const template = read(this.template);
       const block = Buffer.concat([BEGIN, Buffer.from("\n"), stripTrailingNewlines(template), Buffer.from("\n"), END, Buffer.from("\n")]);
@@ -2982,6 +2986,7 @@ export class Setup {
         } : null]);
       }
       if (removeAwb) plans.set(this.awbLauncher, ["absent", null, null]);
+      if (removeAlias) plans.set(this.launcher, ["absent", null, null]);
       if (agySelected || agyOwned || state?.antigravity_import?.owned) plans.set(this.gemini, ["file", gemini, 0o600]);
       const agents = new Map();
       for (const name of new Set([...Object.keys(state ? state.agents : {}), ...Object.keys(desired)])) {
@@ -3075,6 +3080,14 @@ export class Setup {
           else {
             fs.unlinkSync(this.awbLauncher);
             syncDir(path.dirname(this.awbLauncher));
+            changed = true;
+          }
+        }
+        if (removeAlias) {
+          if (launcherKind(this.launcher, this.home, state?.launcher_hash) !== "managed") keepForeignLauncher(this.launcher);
+          else {
+            fs.unlinkSync(this.launcher);
+            syncDir(path.dirname(this.launcher));
             changed = true;
           }
         }
