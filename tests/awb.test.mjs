@@ -704,7 +704,8 @@ test("both launcher names converge across installation order, PATH order and npm
       assert.deepEqual(fs.readFileSync(stateFile), before);
       assert.deepEqual(fs.readFileSync(config), trusted);
     }
-    success(invoke(pathOrder[0], "agent-workbench", setupArgs, withPath(...pathOrder)));
+    const setupBin = fs.existsSync(path.join(pathOrder[0], launcherName("agent-workbench"))) ? pathOrder[0] : npmBin;
+    success(invoke(setupBin, "agent-workbench", setupArgs, withPath(...pathOrder)));
     assert.deepEqual(fs.readFileSync(config), trusted);
     for (const order of [[homeBin, otherBin, npmBin], [otherBin, npmBin, homeBin]]) {
       for (const name of names) {
