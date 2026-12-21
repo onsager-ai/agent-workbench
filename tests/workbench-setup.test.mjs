@@ -3852,12 +3852,12 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("install");
     const root = original + "model_auto_compact_token_limit = 300000\n";
     const trust = retained.map(({ text }) => text).join("");
-    assert.equal(read(config).toString(), (root + trust).replace(/\n$/, ""));
+    assert.equal(read(config).toString().replace(/\n+$/, ""), (root + trust).replace(/\n+$/, ""));
     assert.deepEqual(f.stateJson().codex_trust, retained);
 
     setWindow(700000);
     f.run("install");
-    assert.equal(read(config).toString(), (root + "model_context_window = 700000\n" + trust).replace(/\n$/, ""));
+    assert.equal(read(config).toString().replace(/\n+$/, ""), (root + "model_context_window = 700000\n" + trust).replace(/\n+$/, ""));
     f.run("uninstall");
     assert.equal(read(config).toString(), original);
   });

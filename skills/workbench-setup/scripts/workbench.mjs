@@ -2525,7 +2525,8 @@ export class Setup {
   preflight({ uninstall = false, status = false, config = true, trust = false } = {}) {
     const state = this.load();
     for (const file of [this.shared, this.claude]) inspect(file, this.home);
-    if (!status) inspect(this.launcher, this.home, { link: true });
+    const npmOwnsAgentWorkbench = whichAll("agent-workbench").some((candidate) => isOwnAwbBin(candidate));
+    if (!status && !(npmOwnsAgentWorkbench && !present(this.launcher))) inspect(this.launcher, this.home, { link: true });
     inspect(this.codex, this.home, { link: !windows });
     if (this.antigravity || state?.antigravity_import?.selected || state?.antigravity_import?.owned) inspect(this.gemini, this.home);
     inspect(this.lockPath, this.home, { directory: true });
