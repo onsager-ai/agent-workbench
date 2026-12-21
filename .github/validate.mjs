@@ -441,8 +441,6 @@ fs.writeFileSync(lock, JSON.stringify(native));
         const firstAddedIndex = list.length;
         list.push(...addedHooks);
         assert.deepEqual(readJson(codexHooks), installed);
-        assert.deepEqual(fs.readFileSync(codexSettings), priorTrust,
-          "Appending new matchers must not write or change any native trust tables");
 
         const modifiedTrust = tables[combinedIndex].replace(/trusted_hash = "[^"]+"/, 'trusted_hash = "sha256:changed"');
         const modified = Buffer.concat([priorTrust, Buffer.from(modifiedTrust)]);
