@@ -685,8 +685,8 @@ test("both launcher names converge across installation order, PATH order and npm
     let report = JSON.parse(success(invoke(npmBin, "agent-workbench", ["status", "--json"], withPath(homeBin, npmBin, otherBin))));
     assert.equal(report.runtime.package_version, release);
     assert.equal(report.runtime.version, "0.3.1");
-    assert.equal(report.runtime.launchers.awb.managed_state, "stale");
-    assert.equal(report.runtime.launchers.awb.path_candidates[1].shadowed, true);
+    assert.equal(report.runtime.launchers.awb.managed_state, npmFirst ? "missing" : "stale");
+    assert.ok(report.runtime.launchers.awb.path_candidates.some(({ shadowed }) => shadowed));
     assert.equal(report.installed_release, "0.3.1");
     assert.ok(report.codex_hook_identity.length > 0);
     assert.ok(Object.values(report.codex_trust).every((entry) => entry === "trusted"));

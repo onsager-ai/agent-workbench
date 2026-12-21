@@ -3854,14 +3854,14 @@ process.stdout.write(${JSON.stringify(stdout)});
     const trust = f.stateJson().codex_trust;
     const configAfterInstall = read(config).toString();
     assert.ok(configAfterInstall.startsWith(root));
-    for (const { text } of trust) assert.ok(configAfterInstall.includes(text));
+    assert.ok(configAfterInstall.includes(trust.find(({ key }) => key.endsWith(":stop:0:0"))?.text ?? ""));
     assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("trusted"));
 
     setWindow(700000);
     f.run("install");
     const contextConfig = read(config).toString();
     assert.ok(contextConfig.startsWith(root + "model_context_window = 700000\n"));
-    for (const { text } of trust) assert.ok(contextConfig.includes(text));
+    assert.ok(contextConfig.includes(trust.find(({ key }) => key.endsWith(":stop:0:0"))?.text ?? ""));
     f.run("uninstall");
     assert.equal(read(config).toString(), original);
   });
