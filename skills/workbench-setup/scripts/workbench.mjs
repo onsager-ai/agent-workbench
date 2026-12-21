@@ -2865,9 +2865,12 @@ export class Setup {
         codexHookRecord = owned;
         const trustItems = this.codexTrustItems(owned, lists, operatorPlan ? handler : undefined);
         let trustStatuses = [];
-        try { trustStatuses = this.codexTrustStatuses(trustItems, { validate: false }); }
-        catch { trustStatuses = []; }
-        needsTrust = !operatorPlan && trustItems.length > 0 &&
+        let trustConfigValid = true;
+        try {
+          if (!operatorPlan) this.readCodexHooks({ trust: true });
+          trustStatuses = this.codexTrustStatuses(trustItems, { validate: false });
+        } catch { trustConfigValid = false; }
+        needsTrust = !operatorPlan && trustConfigValid && trustItems.length > 0 &&
           trustStatuses.every(([, status]) => status !== "modified") &&
           trustStatuses.some(([, status]) => status !== "trusted");
         const staleTrust = codexTrustRecord.filter((entry) =>

@@ -713,10 +713,10 @@ test("both launcher names converge across installation order, PATH order and npm
         report = JSON.parse(success(invoke(commandBin, name, ["status", "--json"], withPath(...order))));
         assert.equal(report.runtime.version, release);
         assert.equal(report.installed_release, release);
-        assert.equal(report.setup_state, order[0] === homeBin ? "current" : "stale");
+        assert.equal(report.setup_state, "stale");
         assert.equal(report.runtime.launchers[name].path_candidates[0].path, path.join(firstPath, launcherName(name)));
         assert.equal(report.runtime.launchers[name].path_release_mismatches?.[0].package_version,
-          order[0] === homeBin ? undefined : "0.3.0");
+          "0.3.0");
         assert.ok(Object.values(report.codex_trust).every((entry) => entry === "trusted"));
       }
     }
