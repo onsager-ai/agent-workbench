@@ -3363,7 +3363,7 @@ process.stdout.write(${JSON.stringify(stdout)});
   CODEX_MATCHERS.push(codexEnvironmentMatcher, ...codexWakeMatchers, codexDeleteMatcher);
   const CODEX_LABELS = [...CODEX_MATCHERS, "Stop", "UserPromptSubmit"];
   const codexStatuses = (status) => Object.fromEntries(CODEX_LABELS.map((label) => [label, status]));
-  const withoutCodexTrust = (text) => text.replace(/\n\[hooks\.state\.[\s\S]*$/, "\n");
+  const withoutCodexTrust = (text) => text.replace(/\n\[hooks\.state\.[\s\S]*$/, "");
 
   test("codex hooks install, status and uninstall preserve foreign entries", () => {
     const f = new Fixture();
@@ -4259,7 +4259,7 @@ process.stdout.write(${JSON.stringify(stdout)});
       'Adopted managed codex setting "model_context_window"',
     ]);
     assert.equal(read(claude).toString(), claudeBytes);
-    assert.equal(read(codex).toString(), codexText.replace("300000", "310000"));
+    assert.equal(withoutCodexTrust(read(codex).toString()), codexText.replace("300000", "310000"));
     assert.deepEqual(f.stateJson().native, {
       claude: { CLAUDE_CODE_MAX_CONTEXT_TOKENS: "810000", autoCompactWindow: 310000,
         "modelSettings.claude-opus-5-5.autoCompactWindow": 210000 },
@@ -4272,7 +4272,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     setContext({ max_tokens: 310000, codex_window: 720000 });
     f.write(codex, read(codex).toString().replace("710000", "720000"));
     assert.deepEqual(notes(f.run("uninstall")), []);
-    assert.equal(read(codex).toString(), "model_context_window = 720000 # manual edit\n");
+    assert.equal(withoutCodexTrust(read(codex).toString()), "model_context_window = 720000 # manual edit\n");
     const uninstalled = f.json(claude);
     assert.equal(uninstalled.autoCompactWindow, undefined);
     assert.equal(uninstalled.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, undefined);

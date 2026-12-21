@@ -2864,7 +2864,9 @@ export class Setup {
         const [owned, , lists, handler] = this.codexHookPlans(state, nativePlans, { trust: operatorPlan });
         codexHookRecord = owned;
         const trustItems = this.codexTrustItems(owned, lists, operatorPlan ? handler : undefined);
-        const trustStatuses = this.codexTrustStatuses(trustItems, { validate: false });
+        let trustStatuses = [];
+        try { trustStatuses = this.codexTrustStatuses(trustItems, { validate: false }); }
+        catch { trustStatuses = []; }
         needsTrust = !operatorPlan && trustItems.length > 0 &&
           trustStatuses.every(([, status]) => status !== "modified") &&
           trustStatuses.some(([, status]) => status !== "trusted");

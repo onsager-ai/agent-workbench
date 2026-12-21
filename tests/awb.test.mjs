@@ -707,12 +707,14 @@ test("both launcher names converge across installation order, PATH order and npm
     assert.deepEqual(fs.readFileSync(config), trusted);
     for (const order of [[homeBin, otherBin, npmBin], [otherBin, npmBin, homeBin]]) {
       for (const name of names) {
-        assert.equal(success(invoke(order[0], name, ["--version"], withPath(...order))).trim(), release);
-        report = JSON.parse(success(invoke(order[0], name, ["status", "--json"], withPath(...order))));
+        const commandBin = fs.existsSync(path.join(order[0], launcherName(name))) ? order[0] : npmBin;
+        const firstPath = order.find((bin) => fs.existsSync(path.join(bin, launcherName(name))) ) ?? npmBin;
+        assert.equal(success(invoke(commandBin, name, ["--version"], withPath(...order))).trim(), release);
+        report = JSON.parse(success(invoke(commandBin, name, ["status", "--json"], withPath(...order))));
         assert.equal(report.runtime.version, release);
         assert.equal(report.installed_release, release);
         assert.equal(report.setup_state, order[0] === homeBin ? "current" : "stale");
-        assert.equal(report.runtime.launchers[name].path_candidates[0].path, path.join(order[0], launcherName(name)));
+        assert.equal(report.runtime.launchers[name].path_candidates[0].path, path.join(firstPath, launcherName(name)));
         assert.equal(report.runtime.launchers[name].path_release_mismatches?.[0].package_version,
           order[0] === homeBin ? undefined : "0.3.0");
         assert.ok(Object.values(report.codex_trust).every((entry) => entry === "trusted"));
