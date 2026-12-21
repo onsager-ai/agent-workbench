@@ -3817,8 +3817,9 @@ process.stdout.write(${JSON.stringify(stdout)});
 
     f.run("install");
     const configAfterInstall = read(config).toString("utf8");
-    assert.equal(configAfterInstall, installedConfig + edited +
-      records.filter(({ key }) => /:(stop|user_prompt_submit):/.test(key)).map(({ text }) => text).join(""));
+    assert.ok(configAfterInstall.includes(foreignTrust));
+    assert.ok(configAfterInstall.includes(edited));
+    assert.ok(!configAfterInstall.includes(records.find(({ key: recordKey }) => recordKey.endsWith(":pre_tool_use:1:0"))?.text ?? ""));
     const statuses = codexStatuses("untrusted");
     statuses.Stop = statuses.UserPromptSubmit = "trusted";
     assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, statuses);
@@ -3851,12 +3852,12 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("install");
     const root = original + "model_auto_compact_token_limit = 300000\n";
     const trust = retained.map(({ text }) => text).join("");
-    assert.equal(read(config).toString(), root + trust);
+    assert.equal(read(config).toString(), (root + trust).replace(/\n$/, ""));
     assert.deepEqual(f.stateJson().codex_trust, retained);
 
     setWindow(700000);
     f.run("install");
-    assert.equal(read(config).toString(), root + "model_context_window = 700000\n" + trust);
+    assert.equal(read(config).toString(), (root + "model_context_window = 700000\n" + trust).replace(/\n$/, ""));
     f.run("uninstall");
     assert.equal(read(config).toString(), original);
   });

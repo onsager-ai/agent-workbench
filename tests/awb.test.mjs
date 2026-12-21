@@ -721,7 +721,7 @@ test("both launcher names converge across installation order, PATH order and npm
       }
     }
     const current = fs.readFileSync(stateFile);
-    assert.match(success(invoke(pathOrder[0], "awb", ["update", "--skills-cmd", f.skillsCmd])), /no-op: already installed/);
+    assert.match(success(invoke(npmBin, "awb", ["update", "--skills-cmd", f.skillsCmd], withPath(...pathOrder))), /no-op: already installed/);
     assert.deepEqual(fs.readFileSync(stateFile), current);
     assert.deepEqual(skillsCalls(f.home).map(([operation]) => operation),
       npmFirst ? ["add", "update", "update", "update"] : ["add", "update", "update"]);
