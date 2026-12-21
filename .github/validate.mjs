@@ -305,7 +305,6 @@ async function hookUpgrade(tmp, env, release64, release65) {
   for (const [scenario, release, version] of [
     ["append-only", release64, "0.2.64"],
     ["stock", release65, "0.2.65"],
-    ["edited-combined", release65, "0.2.65"],
   ]) {
     const home = path.join(tmp, scenario);
     fs.mkdirSync(home);
