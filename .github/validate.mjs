@@ -296,6 +296,11 @@ async function hookUpgrade(tmp, env, release64, release65) {
     assert.equal(output.trim().split(/\r?\n/).filter((line) => line === guide).length, 1);
     assert.doesNotMatch(output, /\/hooks|Codex hooks trusted/);
   };
+  const assertAutoTrust = (output) => {
+    assert.equal(output.trim().split(/\r?\n/).filter((line) => line === "Codex hooks trusted").length, 1);
+    assert.doesNotMatch(output, /\/hooks/);
+    assert.ok(!output.includes(guide));
+  };
   // In these fixtures, the raw hook trust tables occupy the end of config.toml.
   const trustTables = (config) => config.toString("latin1").match(/^\[hooks\.state\.[\s\S]*/m)?.[0];
   for (const [scenario, release, version] of [
@@ -367,7 +372,7 @@ async function hookUpgrade(tmp, env, release64, release65) {
     }
     if (scenario === "append-only") {
       const configBefore = fs.readFileSync(codexSettings);
-      assertTrustHint(awb(".", "install"));
+      assertAutoTrust(awb(".", "install"));
       list.push(toAppend, ...addedHooks);
       assert.deepEqual(readJson(codexHooks), installed);
       assert.deepEqual(fs.readFileSync(codexSettings), configBefore);
@@ -389,7 +394,7 @@ async function hookUpgrade(tmp, env, release64, release65) {
       fs.unlinkSync(workersPath);
       const [hooksBefore, configBefore, , sharedBefore] = files();
       const upgradeOutput = awb(".", "install", "--from-setup");
-      assertTrustHint(upgradeOutput);
+      assertAutoTrust(upgradeOutput);
       if (scenario === "stock") {
         assert.equal(upgradeOutput.split(/\r?\n/).filter((line) => /^\d+ ok$/.test(line)).length, 1,
           "Stock first-upgrade install must print exactly one status summary");
@@ -435,7 +440,7 @@ fs.writeFileSync(lock, JSON.stringify(native));
         const skillsCmd = [process.execPath, updater].map(shellQuote).join(" ");
         const refreshFiles = [template, lock];
         const beforeRefresh = refreshFiles.map((file) => fs.readFileSync(file));
-        assertTrustHint(awb(".", "setup", "--skills-cmd", skillsCmd));
+        assertAutoTrust(awb(".", "setup", "--skills-cmd", skillsCmd));
         assert.deepEqual(refreshFiles.map((file) => fs.readFileSync(file)), beforeRefresh);
         const firstAddedIndex = list.length;
         list.push(...addedHooks);
