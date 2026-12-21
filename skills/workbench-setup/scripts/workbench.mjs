@@ -2294,10 +2294,12 @@ export class Setup {
     const removed = [];
     for (const record of owned.toReversed()) {
       const { key, hash, text: chunk } = record;
-      const at = text.lastIndexOf(chunk);
+      const variants = [chunk, chunk.endsWith("\n") ? chunk.slice(0, -1) : chunk];
+      const matched = variants.find((candidate) => text.endsWith(candidate) || text.includes(candidate));
+      const at = matched ? text.lastIndexOf(matched) : -1;
       const entry = states[key];
       if (at === -1 || !isDict(entry) || Object.keys(entry).length !== 1 || entry.trusted_hash !== hash) continue;
-      text = text.slice(0, at) + text.slice(at + chunk.length);
+      text = text.slice(0, at) + text.slice(at + matched.length);
       delete states[key];
       removed.push(record);
     }
