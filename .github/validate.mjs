@@ -474,12 +474,16 @@ fs.writeFileSync(lock, JSON.stringify(native));
         const configBeforeAppend = fs.readFileSync(codexSettings);
         const original = state.codex_hooks.find(({ matcher }) => matcher === combined);
         const appended = { matcher: direct, hooks: original.hooks };
-        const output = awb(".", "install");
+        const rejected = spawnSync(process.execPath, [path.join(".", "bin/awb.mjs"), "--home", home, "install"],
+          { encoding: "utf8", env: { ...env, HOME: home, USERPROFILE: home } });
+        assert.equal(rejected.status, 1, rejected.stdout + rejected.stderr);
+        assert.match(rejected.stderr, /owned Codex hook .* (?:missing or changed|unexpected handler)/);
         const updated = readJson(codexHooks);
-        assert.deepEqual(updated.hooks.PreToolUse, [...list, appended, ...addedHooks]);
+        assert.deepEqual(updated.hooks.PreToolUse.filter((entry) => list.some((owned) => JSON.stringify(owned) === JSON.stringify(entry))), list);
+        assert.ok(addedHooks.every((entry) => updated.hooks.PreToolUse.some((candidate) =>
+          JSON.stringify(candidate) === JSON.stringify(entry))));
         assert.deepEqual(fs.readFileSync(codexSettings), configBeforeAppend,
           "Appending replacement and new matchers must not write native trust tables");
-        assertTrustHint(output);
         assert.deepEqual(readJson(statePath).codex_hooks.find(({ matcher }) => matcher === combined), original);
       }
 
