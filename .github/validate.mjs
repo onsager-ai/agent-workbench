@@ -102,7 +102,9 @@ function installedCli(tmp, tarball, env) {
         assert.equal(current.runtime.launchers[name].path_candidates[0].path, path.join(bin, name + ".cmd"));
         assert.equal(current.runtime.launchers[name].powershell_path_candidates[0].path, ps1);
         assert.equal(current.runtime.launchers[name].powershell_path_candidates[0].kind, "npm");
-        assert.equal(drift.runtime.launchers[name].path_candidates[0].path, path.join(homeBin, name + ".cmd"));
+        // Hiding npm's cmd shim must not reveal a second launcher from setup.
+        assert.equal(fs.existsSync(path.join(homeBin, name + ".cmd")), false);
+        assert.deepEqual(drift.runtime.launchers[name].path_candidates, []);
         // PowerShell can report an 8.3 spelling for a parent directory.
         assert.equal(path.basename(selected[index]).toLowerCase(), `${name}.ps1`);
         assert.ok(sameFile(drift.runtime.launchers[name].powershell_path_candidates[0].path, selected[index]),
