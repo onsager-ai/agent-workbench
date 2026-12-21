@@ -563,7 +563,7 @@ function runtimeUpgrade(tmp, env, tarball, oldSkills, oldNpm) {
   const foreignFiles = [manifest(otherPrefix), otherEntry];
   const foreignBytes = foreignFiles.map((file) => fs.readFileSync(file));
   const foreignLinks = names.map((name) => fs.readlinkSync(path.join(otherBin, name)));
-  const managedFiles = [state, ...names.map((name) => path.join(homeBin, name))];
+  const managedFiles = [state, ...names.map((name) => path.join(homeBin, name))].filter((file) => fs.existsSync(file));
   const oldManaged = managedFiles.map((file) => fs.readFileSync(file));
   const oldLock = fs.readFileSync(lock);
   installNpm(intendedPrefix, path.resolve(tarball));
