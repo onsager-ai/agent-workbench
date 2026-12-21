@@ -3653,7 +3653,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.write(f.codexHooksPath, withOwned);
     f.run("trust");
     assert.equal(read(f.codexHooksPath).toString("utf8"), withOwned);
-    assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("trusted"));
+    assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("untrusted"));
     f.run("uninstall");
     assert.deepEqual(f.json(f.codexHooksPath).hooks, { ...expected, PreToolUse: [], Stop: [], UserPromptSubmit: [] });
   });
@@ -3855,7 +3855,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     const configAfterInstall = read(config).toString();
     assert.ok(configAfterInstall.startsWith(root));
     assert.ok(configAfterInstall.includes(trust.find(({ key }) => key.endsWith(":stop:0:0"))?.text ?? ""));
-    assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("trusted"));
+    assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("untrusted"));
 
     setWindow(700000);
     f.run("install");

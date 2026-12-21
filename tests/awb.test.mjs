@@ -692,7 +692,7 @@ test("both launcher names converge across installation order, PATH order and npm
     assert.ok(Object.values(report.codex_trust).every((entry) => entry === "trusted"));
     assert.equal(report.hook_runtime.state, "current");
 
-    success(invoke(homeBin, "agent-workbench", ["trust"]));
+    success(invoke(npmBin, "agent-workbench", ["trust"], withPath(npmBin, homeBin, otherBin)));
     const config = path.join(f.home, ".codex/config.toml");
     const trusted = fs.readFileSync(config);
     const pathOrder = npmFirst ? [npmBin, homeBin, otherBin] : [homeBin, otherBin, npmBin];
