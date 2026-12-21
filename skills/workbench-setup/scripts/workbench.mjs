@@ -3272,7 +3272,7 @@ export class Setup {
       errors.push(new Conflict(report.update_error));
     }
     const { awb, "agent-workbench": alias } = report.runtime.launchers;
-    const launcherPartial = ["foreign", "missing"].includes(alias.managed_state) ||
+    const launcherPartial = (state.launcher_hash && ["foreign", "missing"].includes(alias.managed_state)) ||
       (state.awb_launcher_hash && ["missing", "foreign"].includes(awb.managed_state));
     const hookPartial = ["missing", "invalid", "not-executable"].includes(report.hook_runtime.state) ||
       [hookStatus, codexHookStatus].some((hooks) => Object.values(hooks).includes("missing"));
