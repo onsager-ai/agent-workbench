@@ -564,11 +564,12 @@ function runtimeUpgrade(tmp, env, tarball, oldSkills, oldNpm) {
   const foreignBytes = foreignFiles.map((file) => fs.readFileSync(file));
   const foreignLinks = names.map((name) => fs.readlinkSync(path.join(otherBin, name)));
   const managedFiles = [state, ...names.map((name) => path.join(homeBin, name))].filter((file) => fs.existsSync(file));
-  const oldManaged = managedFiles.map((file) => fs.readFileSync(file));
+  const readManaged = (file) => fs.existsSync(file) ? fs.readFileSync(file) : null;
+  const oldManaged = managedFiles.map(readManaged);
   const oldLock = fs.readFileSync(lock);
   installNpm(intendedPrefix, path.resolve(tarball));
   assert.equal(readJson(manifest(intendedPrefix)).version, version);
-  assert.deepEqual(managedFiles.map((file) => fs.readFileSync(file)), oldManaged);
+  assert.deepEqual(managedFiles.map(readManaged), oldManaged);
   assert.deepEqual(fs.readFileSync(lock), oldLock);
   for (const name of names) {
     assert.equal(run(name, ["--version"], options(intendedBin, homeBin)).trim(), "0.3.1");
@@ -578,7 +579,7 @@ function runtimeUpgrade(tmp, env, tarball, oldSkills, oldNpm) {
   const stagedLock = fs.readFileSync(lock);
   assert.match(canonical("install"), /^installed$/m);
   assert.equal(readJson(state).release, version);
-  for (const [index, file] of managedFiles.entries()) assert.notDeepEqual(fs.readFileSync(file), oldManaged[index]);
+  for (const [index, file] of managedFiles.entries()) assert.notDeepEqual(readManaged(file), oldManaged[index]);
   for (const [order, kind] of [
     [[intendedBin, homeBin, otherBin], "npm"],
     [[homeBin, intendedBin, otherBin], "managed"],
@@ -618,9 +619,9 @@ function runtimeUpgrade(tmp, env, tarball, oldSkills, oldNpm) {
     assert.match(mismatch.action, /first on PATH/);
     assert.ok(verbose.includes(`${name} on PATH: ${path.join(otherBin, name)} (npm, npm v0.3.2 (package older))`));
   }
-  const currentManaged = managedFiles.map((file) => fs.readFileSync(file));
+  const currentManaged = managedFiles.map(readManaged);
   assert.match(canonical("install"), /^no-op: already installed$/m);
-  assert.deepEqual(managedFiles.map((file) => fs.readFileSync(file)), currentManaged);
+  assert.deepEqual(managedFiles.map(readManaged), currentManaged);
   assert.deepEqual(fs.readFileSync(lock), stagedLock);
   assert.deepEqual(foreignFiles.map((file) => fs.readFileSync(file)), foreignBytes);
   assert.deepEqual(names.map((name) => fs.readlinkSync(path.join(otherBin, name))), foreignLinks);
