@@ -445,7 +445,7 @@ fs.writeFileSync(lock, JSON.stringify(native));
         const modifiedTrust = tables[combinedIndex].replace(/trusted_hash = "[^"]+"/, 'trusted_hash = "sha256:changed"');
         const modified = Buffer.concat([priorTrust, Buffer.from(modifiedTrust)]);
         fs.writeFileSync(codexSettings, modified);
-        assertTrustHint(awb(".", "install", "--from-setup"));
+        assert.doesNotMatch(awb(".", "install", "--from-setup"), /Codex hooks trusted|\/hooks/);
         assert.deepEqual(fs.readFileSync(codexSettings), modified);
         assert.deepEqual(readJson(codexHooks), installed);
         const conflicted = files();
