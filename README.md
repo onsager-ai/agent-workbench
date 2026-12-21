@@ -14,7 +14,8 @@ Think of AI coding tools like Claude Code or Codex as factories. They run the AI
 AWB’s managed `setup`, `install`, `status`, `trust`, `update`, and `uninstall` commands require the default Codex home (`~/.codex`). If `CODEX_HOME` points elsewhere, stop before running these commands and keep your current setting. In a Codex session using the custom home, `/hooks` can only show hooks already registered there.
 
 ```sh
-npx --yes @onsager/awb@latest setup
+npm install -g @onsager/awb
+awb setup
 ```
 
 CLI skills and policy hooks for Claude Code and Codex.
@@ -58,25 +59,18 @@ You’ll need Linux, macOS, or Windows, Node.js 22.20 or newer, Git, and Claude 
 
 Use the default Codex home (`~/.codex`) for the steps below. If `CODEX_HOME` points elsewhere, stop here and keep that setting.
 
-1. Install the skills and apply the shared setup.
+1. Install the npm CLI, then apply the shared setup.
 
    ```sh
-   npx --yes @onsager/awb@latest setup
+   npm install -g @onsager/awb
+   awb setup
    ```
 
-   Follow any PATH hint and open a new shell. Use `agent-workbench` for subsequent commands if another tool owns `awb`. An optional global npm install provides the launcher. Setup distributes the home runtime and applies instructions and hooks.
+   npm installs the `awb` command. Setup distributes the skills, applies instructions and hooks, and automatically trusts the AWB-managed Codex hooks. Follow any PATH hint and open a new shell. Use `agent-workbench` for subsequent commands if another tool owns `awb`.
 
-   To upgrade, rerun `npx --yes @onsager/awb@latest setup` or run `awb update` from an installed Workbench launcher. See the [upgrade and recovery guide](https://awb.onsager.ai/docs/upgrade-rollback).
+   To upgrade, run `npm install -g @onsager/awb@latest` followed by `awb update`. See the [upgrade and recovery guide](https://awb.onsager.ai/docs/upgrade-rollback).
 
-2. If you use Codex, explicitly trust the hooks that AWB installed.
-
-   ```sh
-   awb trust
-   ```
-
-   Running `awb trust` explicitly approves the AWB-managed hooks in `~/.codex` without an interactive prompt. If it prints `No AWB Codex hooks are installed`, make sure Codex has initialized `~/.codex`, rerun setup, then run `awb trust` again.
-
-3. Check the setup.
+2. Check the setup.
 
    ```sh
    awb status --verbose
@@ -100,7 +94,7 @@ For provider-specific setup with Claude Pro/Max, ChatGPT Plus/Pro, or DeepSeek A
 
 ## What setup changes
 
-Setup writes to your home directory. It installs the skills and launcher, adds shared instructions while preserving your own text, and registers the policy hook. It configures a default 300,000-token compaction target for Claude Code and for Codex when its config directory exists. The first upgrade from v0.2.65 with managed Codex hooks preserves the existing Codex config. Setup adds Haiku, Sonnet, and Opus Worker definitions for Claude Code. Setup never writes Codex hook trust. See the [list of files and settings](docs/reference.md#apply-shared-global-instructions).
+Setup writes to your home directory. It applies the installed skills, adds shared instructions while preserving your own text, and registers the policy hook. The npm package installs the `awb` launcher. It configures a default 300,000-token compaction target for Claude Code and for Codex when its config directory exists. The first upgrade from v0.2.65 with managed Codex hooks preserves the existing Codex config. Setup adds Haiku, Sonnet, and Opus Worker definitions for Claude Code. Setup automatically records trust for AWB-owned Codex hooks. See the [list of files and settings](docs/reference.md#apply-shared-global-instructions).
 
 ## What the policy hook checks
 
@@ -114,7 +108,7 @@ An opt-in preview for the local GitHub Copilot CLI checks protected-branch shell
 
 ## Skills
 
-The skills are published on [skills.sh](https://skills.sh/onsager-ai/agent-workbench). A skills-only install copies the skill files and leaves hooks and global instructions for you to apply. Run `npx --yes @onsager/awb@latest setup` to install the skills and apply both, or run `awb install` if you already have the launcher and skill files.
+The skills are published on [skills.sh](https://skills.sh/onsager-ai/agent-workbench). A skills-only install copies the skill files and leaves hooks and global instructions for you to apply. Run `awb setup` after installing the npm CLI, or run `awb install` if you already have the launcher and skill files.
 
 - **manage-lane** keeps track of the task, what you approved, and handovers.
 - **orchestrate-harnesses** coordinates Workers and Managers.

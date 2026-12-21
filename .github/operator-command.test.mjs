@@ -63,10 +63,10 @@ before(() => {
   fs.cpSync("skills", skills, { recursive: true });
   successful(run("git", ["init", "--quiet", "-b", "task-branch"]));
   successful(awb("install", "--antigravity", "--workspace", workspace));
-  // The operator can apply trust in this fixture. Hook calls below must leave it intact.
+  // Install already applies trust. An explicit trust command is idempotent.
   const beforeTrust = digests();
   successful(awb("trust"));
-  assert.notDeepEqual(digests(), beforeTrust, "fixture trust must write the installed trust state");
+  assert.deepEqual(digests(), beforeTrust, "fixture trust must preserve the installed trust state");
 
   handlers.codex = json(codexHooks).hooks.PreToolUse.find(({ matcher }) => matcher === "^exec_command$").hooks[0];
   handlers.claude = json(claudeSettings).hooks.PreToolUse.find(({ matcher }) => matcher === ".*").hooks[0];

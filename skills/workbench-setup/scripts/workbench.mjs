@@ -48,7 +48,7 @@ const parseCodexToml = (text, onStatement) => parseToml(text, { integersAsBigInt
 
 export const VERSION = "1";
 // Agent Workbench release; tests keep it equal to package.json.
-export const RELEASE = "0.3.6";
+export const RELEASE = "0.3.7";
 const SOURCE = "onsager-ai/agent-workbench";
 const RETIRED_PUBLIC_SKILLS = {
   "review-storybook": {
@@ -2787,14 +2787,20 @@ export class Setup {
       const codexBefore = windows ? snapshot(this.codex) : null;
       const aliasKind = launcherKind(this.launcher, this.home, state?.launcher_hash);
       if (aliasKind === "foreign") throw new Conflict("agent-workbench launcher changed during setup; resolve the collision, then rerun awb install");
-      const maintainAlias = aliasKind !== "npm";
       const awbKind = this.awbLauncherKind(state);
       if (operatorPlan && ![aliasKind, awbKind].every((kind) => ["managed", "missing"].includes(kind))) {
         throw new Conflict("operator upgrade requires both managed launcher paths to be owned or absent");
       }
       collision = operatorPlan ? undefined : this.awbCollision(awbKind);
-      const installAwb = !collision && ["managed", "missing"].includes(awbKind);
-      const removeAwb = collision && awbKind === "managed";
+      const npmAwb = whichAll("awb").some((candidate) =>
+        isOwnAwbBin(candidate) && !/_npx\/[^/]+\/node_modules\/\.bin$/.test(path.dirname(candidate).split(path.sep).join("/")));
+      const npmAlias = whichAll("agent-workbench").some((candidate) =>
+        isOwnAwbBin(candidate) && !sameFile(candidate, this.launcher) &&
+        !/_npx\/[^/]+\/node_modules\/\.bin$/.test(path.dirname(candidate).split(path.sep).join("/")));
+      const maintainAlias = aliasKind !== "npm" && !npmAlias;
+      const installAwb = !collision && !npmAwb && ["managed", "missing"].includes(awbKind);
+      const removeAwb = npmAwb && awbKind === "managed";
+      const removeAlias = npmAlias && aliasKind === "managed";
       let privateText = private_;
       const template = read(this.template);
       const block = Buffer.concat([BEGIN, Buffer.from("\n"), stripTrailingNewlines(template), Buffer.from("\n"), END, Buffer.from("\n")]);
@@ -2858,8 +2864,10 @@ export class Setup {
         const [owned, , lists, handler] = this.codexHookPlans(state, nativePlans, { trust: operatorPlan });
         codexHookRecord = owned;
         const trustItems = this.codexTrustItems(owned, lists, operatorPlan ? handler : undefined);
+        const trustStatuses = this.codexTrustStatuses(trustItems, { validate: false });
         needsTrust = !operatorPlan && trustItems.length > 0 &&
-          this.codexTrustStatuses(trustItems, { validate: false }).some(([, status]) => status !== "trusted");
+          trustStatuses.every(([, status]) => status !== "modified") &&
+          trustStatuses.some(([, status]) => status !== "trusted");
         const staleTrust = codexTrustRecord.filter((entry) =>
           !trustItems.some((item) => item.key === entry.key && item.hash === entry.hash));
         const removed = this.removeCodexTrust(staleTrust, nativePlans);
@@ -2978,6 +2986,7 @@ export class Setup {
         } : null]);
       }
       if (removeAwb) plans.set(this.awbLauncher, ["absent", null, null]);
+      if (removeAlias) plans.set(this.launcher, ["absent", null, null]);
       if (agySelected || agyOwned || state?.antigravity_import?.owned) plans.set(this.gemini, ["file", gemini, 0o600]);
       const agents = new Map();
       for (const name of new Set([...Object.keys(state ? state.agents : {}), ...Object.keys(desired)])) {
@@ -3074,6 +3083,14 @@ export class Setup {
             changed = true;
           }
         }
+        if (removeAlias) {
+          if (launcherKind(this.launcher, this.home, state?.launcher_hash) !== "managed") keepForeignLauncher(this.launcher);
+          else {
+            fs.unlinkSync(this.launcher);
+            syncDir(path.dirname(this.launcher));
+            changed = true;
+          }
+        }
         if (personalCommit && personalManifest && (this.personalCommit() !== personalCommit ||
             !personalIdentityMatches(personalIdentity, this.personalIdentity()) ||
             !isDeepStrictEqual(personalManifestFor(this.personal, this.home), personalManifest))) {
@@ -3113,9 +3130,7 @@ export class Setup {
     const { command, onPath } = this.launcherHint(name);
     if (this.isRealHome && !onPath) this.printPathHint(name);
     refreshAntigravityWorkspaces(this, { skipWorkspace: workspace });
-    if (needsTrust || preserveCodex) {
-      console.log(`Run ${collision ? command : name} trust to trust awb's Codex hooks.`);
-    }
+    if (needsTrust) this.trust();
     for (const note of adoptionNotes) console.log(note);
     return command;
   }
@@ -3257,7 +3272,7 @@ export class Setup {
       errors.push(new Conflict(report.update_error));
     }
     const { awb, "agent-workbench": alias } = report.runtime.launchers;
-    const launcherPartial = ["foreign", "missing"].includes(alias.managed_state) ||
+    const launcherPartial = (state.launcher_hash && ["foreign", "missing"].includes(alias.managed_state)) ||
       (state.awb_launcher_hash && ["missing", "foreign"].includes(awb.managed_state));
     const hookPartial = ["missing", "invalid", "not-executable"].includes(report.hook_runtime.state) ||
       [hookStatus, codexHookStatus].some((hooks) => Object.values(hooks).includes("missing"));

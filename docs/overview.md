@@ -9,7 +9,7 @@ npm install -g @onsager/awb
 awb setup
 ```
 
-Run `awb trust` to approve AWB-installed Codex hooks and `awb status` to check setup. For setup without a global npm install, run `npx @onsager/awb setup`. `agent-workbench` remains available as a compatibility alias.
+Setup automatically trusts AWB-installed Codex hooks. Run `awb status` to check setup. For a skills-only distribution, run `awb install` after obtaining the launcher. `agent-workbench` remains available as a compatibility alias.
 
 ## What you get
 
@@ -42,7 +42,7 @@ Run `awb trust` to approve AWB-installed Codex hooks and `awb status` to check s
 2. **Substantial work goes to Workers.** Workers are your harness's built-in subagents (`haiku`, `sonnet`, `opus` in Claude Code), so they inherit its permissions and sandbox. Independent pieces run in parallel.
 3. **The Worker ladder picks the model.** The base ladder starts with `haiku` at L1, `sonnet` at L2, and `opus` at L3. The default `codex` profile tries `luna` first at L1 and `sol` first at L2. L3 needs your approval. The shipped limit is 2 automatic rework attempts (`policy.max_auto_rework`). If those attempts fail, the Manager comes back to you.
 4. **The Manager verifies before reporting.** It uses the Worker’s report and final `Outcome` line to verify the branch, commit and CI result.
-5. **A policy hook backs up the rules.** It runs on subagent dispatch, shell commands, T3 delegation and turn end in Claude Code, and on the same events in Codex after you run `awb trust`.
+5. **A policy hook backs up the rules.** It runs on subagent dispatch, shell commands, T3 delegation and turn end in Claude Code, and on the same events in Codex after setup records trust for AWB-owned hooks.
 
 It is plain Markdown skills plus one Node script for the hook. It never writes into your repositories, so it works next to whatever a repo already commits in `AGENTS.md` or `.claude/`.
 
