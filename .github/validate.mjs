@@ -585,17 +585,19 @@ function runtimeUpgrade(tmp, env, tarball, oldSkills, oldNpm) {
     [[homeBin, intendedBin, otherBin], "managed"],
   ]) {
     for (const name of names) {
+      const firstBin = order.find((bin) => fs.existsSync(path.join(bin, name))) ?? intendedBin;
+      const expectedKind = firstBin === intendedBin ? "npm" : kind;
       assert.equal(run(name, ["--version"], options(...order)).trim(), version);
       const status = JSON.parse(run(name, ["status", "--json"], options(...order)));
       assert.equal(status.runtime.path, script);
       assert.equal(status.runtime.version, version);
-      assert.equal(status.runtime.package_version, kind === "npm" ? version : null);
+      assert.equal(status.runtime.package_version, expectedKind === "npm" ? version : null);
       assert.equal(status.installed_release, version);
       assert.equal(status.setup_state, "current");
       assert.equal(status.runtime.launchers[name].path_release_mismatches, undefined);
       const [first] = status.runtime.launchers[name].path_candidates;
-      assert.equal(first.path, path.join(order[0], name));
-      assert.equal(first.kind, kind);
+      assert.equal(first.path, path.join(firstBin, name));
+      assert.equal(first.kind, expectedKind);
       assert.equal(first.shadowed, false);
     }
   }
