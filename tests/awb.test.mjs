@@ -663,6 +663,9 @@ test("both launcher names converge across installation order, PATH order and npm
     success(spawnSync(process.execPath, [f.skillsScript, "add"], { env: initialEnv, encoding: "utf8" }));
     const script = path.join(f.home, ".agents/skills/workbench-setup/scripts/workbench.mjs");
     success(spawnSync(process.execPath, [script, "install"], { env: initialEnv, encoding: "utf8" }));
+    if (npmFirst) {
+      for (const name of names) assert.equal(fs.existsSync(localBin(f.home, name)), false);
+    }
     if (!npmFirst) installNpmBins(npmBin, { version: release, runnable: true });
     installNpmBins(otherBin, { version: "0.3.0", runnable: true });
 
@@ -670,6 +673,7 @@ test("both launcher names converge across installation order, PATH order and npm
     const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
     for (const name of names) {
       const file = localBin(f.home, name);
+      if (!fs.existsSync(file)) continue;
       // Recreate the pre-diagnostics wrapper with its original ownership hash.
       const current = fs.readFileSync(file, "utf8");
       let old = current.replace(/^.*AWB_(?:INVOKED_AS|PACKAGE_VERSION)=.*\r?\n/gm, "");
@@ -684,14 +688,14 @@ test("both launcher names converge across installation order, PATH order and npm
     let report = JSON.parse(success(invoke(npmBin, "agent-workbench", ["status", "--json"], withPath(homeBin, npmBin, otherBin))));
     assert.equal(report.runtime.package_version, release);
     assert.equal(report.runtime.version, "0.3.1");
-    assert.equal(report.runtime.launchers.awb.managed_state, "stale");
-    assert.equal(report.runtime.launchers.awb.path_candidates[1].shadowed, true);
+    assert.equal(report.runtime.launchers.awb.managed_state, npmFirst ? "missing" : "stale");
+    assert.ok(report.runtime.launchers.awb.path_candidates.some(({ shadowed }) => shadowed));
     assert.equal(report.installed_release, "0.3.1");
     assert.ok(report.codex_hook_identity.length > 0);
     assert.ok(Object.values(report.codex_trust).every((entry) => entry === "trusted"));
     assert.equal(report.hook_runtime.state, "current");
 
-    success(invoke(homeBin, "agent-workbench", ["trust"]));
+    success(invoke(npmBin, "agent-workbench", ["trust"], withPath(npmBin, homeBin, otherBin)));
     const config = path.join(f.home, ".codex/config.toml");
     const trusted = fs.readFileSync(config);
     const pathOrder = npmFirst ? [npmBin, homeBin, otherBin] : [homeBin, otherBin, npmBin];
@@ -703,26 +707,43 @@ test("both launcher names converge across installation order, PATH order and npm
       assert.deepEqual(fs.readFileSync(stateFile), before);
       assert.deepEqual(fs.readFileSync(config), trusted);
     }
-    success(invoke(pathOrder[0], "agent-workbench", setupArgs, withPath(...pathOrder)));
+    const setupBin = npmFirst ? npmBin : homeBin;
+    success(invoke(setupBin, "agent-workbench", setupArgs, withPath(...pathOrder)));
     assert.deepEqual(fs.readFileSync(config), trusted);
+    if (windows && !npmFirst) {
+      const deferred = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+      assert.equal(deferred.release, release);
+      for (const [name, key] of [["awb", "awb_launcher_hash"], ["agent-workbench", "launcher_hash"]]) {
+        assert.equal(createHash("sha256").update(fs.readFileSync(localBin(f.home, name))).digest("hex"), state[key]);
+        assert.equal(deferred[key], state[key]);
+      }
+      success(invoke(npmBin, "awb", ["update", "--skills-cmd", f.skillsCmd], withPath(...pathOrder)));
+    }
+    for (const name of names) assert.equal(fs.existsSync(localBin(f.home, name)), false);
+    const migrated = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.equal(migrated.awb_launcher_hash, null);
+    assert.equal(migrated.launcher_hash, null);
     for (const order of [[homeBin, otherBin, npmBin], [otherBin, npmBin, homeBin]]) {
       for (const name of names) {
-        assert.equal(success(invoke(order[0], name, ["--version"], withPath(...order))).trim(), release);
-        report = JSON.parse(success(invoke(order[0], name, ["status", "--json"], withPath(...order))));
+        const commandBin = fs.existsSync(path.join(order[0], launcherName(name))) ? order[0] : npmBin;
+        const firstPath = order.find((bin) => fs.existsSync(path.join(bin, launcherName(name))) ) ?? npmBin;
+        assert.equal(success(invoke(commandBin, name, ["--version"], withPath(...order))).trim(), release);
+        report = JSON.parse(success(invoke(commandBin, name, ["status", "--json"], withPath(...order))));
         assert.equal(report.runtime.version, release);
         assert.equal(report.installed_release, release);
-        assert.equal(report.setup_state, order[0] === homeBin ? "current" : "stale");
-        assert.equal(report.runtime.launchers[name].path_candidates[0].path, path.join(order[0], launcherName(name)));
+        assert.equal(report.setup_state, "stale");
+        assert.equal(report.runtime.launchers[name].path_candidates[0].path, path.join(firstPath, launcherName(name)));
+        assert.equal(report.runtime.launchers[name].path_candidates[0].kind, "npm");
         assert.equal(report.runtime.launchers[name].path_release_mismatches?.[0].package_version,
-          order[0] === homeBin ? undefined : "0.3.0");
+          "0.3.0");
         assert.ok(Object.values(report.codex_trust).every((entry) => entry === "trusted"));
       }
     }
     const current = fs.readFileSync(stateFile);
-    assert.match(success(invoke(pathOrder[0], "awb", ["update", "--skills-cmd", f.skillsCmd])), /no-op: already installed/);
+    assert.match(success(invoke(npmBin, "awb", ["update", "--skills-cmd", f.skillsCmd], withPath(...pathOrder))), /no-op: already installed/);
     assert.deepEqual(fs.readFileSync(stateFile), current);
     assert.deepEqual(skillsCalls(f.home).map(([operation]) => operation),
-      npmFirst ? ["add", "update", "update", "update"] : ["add", "update", "update"]);
+      npmFirst || windows ? ["add", "update", "update", "update"] : ["add", "update", "update"]);
   }
 });
 

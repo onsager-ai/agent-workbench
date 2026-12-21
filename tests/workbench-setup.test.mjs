@@ -3363,7 +3363,7 @@ process.stdout.write(${JSON.stringify(stdout)});
   CODEX_MATCHERS.push(codexEnvironmentMatcher, ...codexWakeMatchers, codexDeleteMatcher);
   const CODEX_LABELS = [...CODEX_MATCHERS, "Stop", "UserPromptSubmit"];
   const codexStatuses = (status) => Object.fromEntries(CODEX_LABELS.map((label) => [label, status]));
-  const withoutCodexTrust = (text) => text.replace(/\n\[hooks\.state\.[\s\S]*$/, "\n");
+  const withoutCodexTrust = (text) => text.replace(/\n\[hooks\.state\.[\s\S]*$/, "");
 
   test("codex hooks install, status and uninstall preserve foreign entries", () => {
     const f = new Fixture();
@@ -3459,8 +3459,8 @@ process.stdout.write(${JSON.stringify(stdout)});
     const recordsBefore = f.stateJson().codex_trust;
     assert.equal(f.run("trust").stdout.trim(), "Codex hooks already trusted");
     assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("trusted"));
-    assert.deepEqual(f.stateJson().codex_trust.slice(0, -1), recordsBefore);
-    assert.equal(f.stateJson().codex_trust.length, recordsBefore.length + 1);
+    assert.deepEqual(f.stateJson().codex_trust, recordsBefore);
+    assert.equal(f.stateJson().codex_trust.length, recordsBefore.length);
     assert.deepEqual(read(config).subarray(0, configBefore.length), configBefore);
   });
 
@@ -3803,8 +3803,6 @@ process.stdout.write(${JSON.stringify(stdout)});
     const foreignTrust = '[hooks.state."other-hooks.json:stop:0:0"]\ntrusted_hash = "sha256:foreign"\n';
     f.write(config, foreignTrust);
     f.run("install");
-    const installedConfig = read(config).toString("utf8");
-    f.run("trust");
     const { codex_trust: records } = f.stateJson();
     const key = codexHookKey(f.codexHooksPath, "PreToolUse", 0);
     const original = records.find((record) => record.key === key).text;
@@ -3817,8 +3815,11 @@ process.stdout.write(${JSON.stringify(stdout)});
 
     f.run("install");
     const configAfterInstall = read(config).toString("utf8");
-    assert.equal(configAfterInstall, installedConfig + edited +
-      records.filter(({ key }) => /:(stop|user_prompt_submit):/.test(key)).map(({ text }) => text).join(""));
+    assert.ok(configAfterInstall.includes(foreignTrust));
+    assert.ok(configAfterInstall.includes(edited));
+    for (const record of records) {
+      if (record.key !== key && record.key.includes(":pre_tool_use:")) assert.ok(!configAfterInstall.includes(record.text));
+    }
     const statuses = codexStatuses("untrusted");
     statuses.Stop = statuses.UserPromptSubmit = "trusted";
     assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, statuses);
@@ -3829,7 +3830,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(f.json(f.codexHooksPath).hooks.PreToolUse, [foreign]);
   });
 
-  test("install clears stale Codex trust while removing an unterminated root setting", () => {
+  test("install clears stale Codex trust and preserves a final table without a newline", () => {
     const f = new Fixture();
     f.installOrchestration();
     const config = path.join(f.home, ".codex/config.toml");
@@ -3841,7 +3842,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.write(config, read(config).toString().replace(/\n$/, ""));
     f.run("trust");
     const { codex_trust: records } = f.stateJson();
-    assert.ok(records[0].text.startsWith("\n\n[hooks.state."));
+    assert.ok(records[0].text.startsWith("\n[hooks.state."));
     const retained = records.filter(({ key }) => /:(stop|user_prompt_submit):/.test(key));
     const installed = f.json(f.codexHooksPath);
     installed.hooks.PreToolUse.unshift({ matcher: "Bash", hooks: [{ type: "command", command: "foreign" }] });
@@ -3850,13 +3851,19 @@ process.stdout.write(${JSON.stringify(stdout)});
     setWindow(null);
     f.run("install");
     const root = original + "model_auto_compact_token_limit = 300000\n";
-    const trust = retained.map(({ text }) => text).join("");
-    assert.equal(read(config).toString(), root + trust);
     assert.deepEqual(f.stateJson().codex_trust, retained);
+    const configAfterInstall = read(config).toString();
+    assert.ok(configAfterInstall.startsWith(root));
+    for (const record of retained) assert.ok(configAfterInstall.includes(record.text.trimEnd()));
+    const trustStatuses = codexStatuses("untrusted");
+    trustStatuses.Stop = trustStatuses.UserPromptSubmit = "trusted";
+    assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, trustStatuses);
 
     setWindow(700000);
     f.run("install");
-    assert.equal(read(config).toString(), root + "model_context_window = 700000\n" + trust);
+    const contextConfig = read(config).toString();
+    assert.ok(contextConfig.startsWith(root + "model_context_window = 700000\n"));
+    for (const record of retained) assert.ok(contextConfig.includes(record.text.trimEnd()));
     f.run("uninstall");
     assert.equal(read(config).toString(), original);
   });
@@ -3897,6 +3904,11 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.installOrchestration();
     f.run("install");
     const config = path.join(f.home, ".codex/config.toml");
+    const stateFile = path.join(f.state, "state.json");
+    f.write(config, withoutCodexTrust(read(config).toString()));
+    const resetState = f.stateJson();
+    resetState.codex_trust = [];
+    f.write(stateFile, JSON.stringify(resetState));
     const original = read(config);
     const foreign = "\n[hooks.state.private-state-key]\n";
     const message = /invalid Codex hooks\.state configuration/;
@@ -3938,6 +3950,10 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("install");
     const config = path.join(f.home, ".codex/config.toml");
     const stateFile = path.join(f.state, "state.json");
+    f.write(config, withoutCodexTrust(read(config).toString()));
+    const resetState = f.stateJson();
+    resetState.codex_trust = [];
+    f.write(stateFile, JSON.stringify(resetState));
     const originalHooks = read(f.codexHooksPath);
     const originalState = read(stateFile);
     const key = codexHookKey(f.codexHooksPath, "PreToolUse", 1);
@@ -4006,6 +4022,10 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("install");
     const config = path.join(f.home, ".codex/config.toml");
     const stateFile = path.join(f.state, "state.json");
+    f.write(config, withoutCodexTrust(read(config).toString()));
+    const resetState = f.stateJson();
+    resetState.codex_trust = [];
+    f.write(stateFile, JSON.stringify(resetState));
     const stopKey = codexHookKey(f.codexHooksPath, "Stop", 0);
     const stopHash = codexHookHash("Stop", null, codexHandler(f));
     const originalConfig = cat(read(config), `\n[hooks.state.${JSON.stringify(stopKey)}]\ntrusted_hash = "${stopHash}"\n`);
@@ -4066,7 +4086,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.equal(settings.model, "magpie");
     const expected = sub(original, "[model_providers.magpie]",
       "model_auto_compact_token_limit = 300000\nmodel_context_window = 900000\n[model_providers.magpie]");
-    assert.deepEqual(read(codex), expected);
+    assert.deepEqual(Buffer.from(withoutCodexTrust(read(codex).toString())), expected);
     const before = f.snapshot();
     assert.match(f.run("install").stdout, /no-op/);
     assert.deepEqual(f.snapshot(), before);
@@ -4076,7 +4096,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     let status = JSON.parse(f.run("status").stdout).native_settings;
     assert.equal(status.claude["modelSettings.claude-opus-5-5.autoCompactWindow"], "missing");
     f.run("install");
-    assert.deepEqual(read(codex), expected);
+    assert.deepEqual(Buffer.from(withoutCodexTrust(read(codex).toString())), expected);
     settings = f.json(claude);
     settings.modelSettings["claude-opus-5-5"].autoCompactWindow = 420000;
     fs.writeFileSync(claude, JSON.stringify(settings));
@@ -4259,7 +4279,7 @@ process.stdout.write(${JSON.stringify(stdout)});
       'Adopted managed codex setting "model_context_window"',
     ]);
     assert.equal(read(claude).toString(), claudeBytes);
-    assert.equal(read(codex).toString(), codexText.replace("300000", "310000"));
+    assert.equal(withoutCodexTrust(read(codex).toString()), codexText.replace("300000", "310000"));
     assert.deepEqual(f.stateJson().native, {
       claude: { CLAUDE_CODE_MAX_CONTEXT_TOKENS: "810000", autoCompactWindow: 310000,
         "modelSettings.claude-opus-5-5.autoCompactWindow": 210000 },
@@ -4272,7 +4292,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     setContext({ max_tokens: 310000, codex_window: 720000 });
     f.write(codex, read(codex).toString().replace("710000", "720000"));
     assert.deepEqual(notes(f.run("uninstall")), []);
-    assert.equal(read(codex).toString(), "model_context_window = 720000 # manual edit\n");
+    assert.equal(withoutCodexTrust(read(codex).toString()), "model_context_window = 720000 # manual edit\n");
     const uninstalled = f.json(claude);
     assert.equal(uninstalled.autoCompactWindow, undefined);
     assert.equal(uninstalled.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, undefined);

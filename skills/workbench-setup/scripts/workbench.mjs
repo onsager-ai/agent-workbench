@@ -2294,10 +2294,12 @@ export class Setup {
     const removed = [];
     for (const record of owned.toReversed()) {
       const { key, hash, text: chunk } = record;
-      const at = text.lastIndexOf(chunk);
+      // Only the final table may lack the newline AWB originally wrote.
+      const matched = chunk.endsWith("\n") && text.endsWith(chunk.slice(0, -1)) ? chunk.slice(0, -1) : chunk;
+      const at = text.lastIndexOf(matched);
       const entry = states[key];
       if (at === -1 || !isDict(entry) || Object.keys(entry).length !== 1 || entry.trusted_hash !== hash) continue;
-      text = text.slice(0, at) + text.slice(at + chunk.length);
+      text = text.slice(0, at) + text.slice(at + matched.length);
       delete states[key];
       removed.push(record);
     }
@@ -2525,7 +2527,8 @@ export class Setup {
   preflight({ uninstall = false, status = false, config = true, trust = false } = {}) {
     const state = this.load();
     for (const file of [this.shared, this.claude]) inspect(file, this.home);
-    if (!status) inspect(this.launcher, this.home, { link: true });
+    const npmOwnsAgentWorkbench = whichAll("agent-workbench").some((candidate) => isOwnAwbBin(candidate));
+    if (!status && !(npmOwnsAgentWorkbench && !present(this.launcher))) inspect(this.launcher, this.home, { link: true });
     inspect(this.codex, this.home, { link: !windows });
     if (this.antigravity || state?.antigravity_import?.selected || state?.antigravity_import?.owned) inspect(this.gemini, this.home);
     inspect(this.lockPath, this.home, { directory: true });
@@ -2799,8 +2802,13 @@ export class Setup {
         !/_npx\/[^/]+\/node_modules\/\.bin$/.test(path.dirname(candidate).split(path.sep).join("/")));
       const maintainAlias = aliasKind !== "npm" && !npmAlias;
       const installAwb = !collision && !npmAwb && ["managed", "missing"].includes(awbKind);
-      const removeAwb = npmAwb && awbKind === "managed";
-      const removeAlias = npmAlias && aliasKind === "managed";
+      const replaceAwb = npmAwb && awbKind === "managed";
+      const replaceAlias = npmAlias && aliasKind === "managed";
+      const invokedAs = process.env.AWB_INVOKED_AS;
+      // cmd.exe reopens the batch file when Node exits. Legacy wrappers do not identify themselves.
+      const canRemoveLauncher = (file) => !windows || (invokedAs && !sameFile(file, invokedAs));
+      const removeAwb = replaceAwb && canRemoveLauncher(this.awbLauncher);
+      const removeAlias = replaceAlias && canRemoveLauncher(this.launcher);
       let privateText = private_;
       const template = read(this.template);
       const block = Buffer.concat([BEGIN, Buffer.from("\n"), stripTrailingNewlines(template), Buffer.from("\n"), END, Buffer.from("\n")]);
@@ -2864,8 +2872,13 @@ export class Setup {
         const [owned, , lists, handler] = this.codexHookPlans(state, nativePlans, { trust: operatorPlan });
         codexHookRecord = owned;
         const trustItems = this.codexTrustItems(owned, lists, operatorPlan ? handler : undefined);
-        const trustStatuses = this.codexTrustStatuses(trustItems, { validate: false });
-        needsTrust = !operatorPlan && trustItems.length > 0 &&
+        let trustStatuses = [];
+        let trustConfigValid = true;
+        try {
+          if (!operatorPlan) this.readCodexHooks({ trust: true });
+          trustStatuses = this.codexTrustStatuses(trustItems, { validate: false });
+        } catch { trustConfigValid = false; }
+        needsTrust = !operatorPlan && trustConfigValid && trustItems.length > 0 &&
           trustStatuses.every(([, status]) => status !== "modified") &&
           trustStatuses.some(([, status]) => status !== "trusted");
         const staleTrust = codexTrustRecord.filter((entry) =>
@@ -2926,8 +2939,8 @@ export class Setup {
         personal_files: [...(layout?.files ?? []).map((file) => path.relative(this.personal, file).split(path.sep).join("/")),
           ...(personalBlock !== null ? ["AGENTS.md"] : [])],
         block_hash: digest(block), block_text: block.toString("utf8"), target: this.target,
-        launcher_hash: maintainAlias ? digest(launcher) : null,
-        awb_launcher_hash: installAwb ? digest(launcher) : null,
+        launcher_hash: maintainAlias ? digest(launcher) : replaceAlias && !removeAlias ? state.launcher_hash : null,
+        awb_launcher_hash: installAwb ? digest(launcher) : replaceAwb && !removeAwb ? state.awb_launcher_hash : null,
         created: Object.fromEntries(["shared", "codex", "claude"].map((name) =>
           [name, state ? state.created?.[name] ?? false : !present(this[name])])),
         import_added: Boolean(added),
