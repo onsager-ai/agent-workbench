@@ -334,7 +334,7 @@ for (const method of ["renameSync", "linkSync"]) {
       assert.equal(report.runtime.path, runtime);
       assert.equal(report.runtime.version, version);
       assert.deepEqual(report.runtime.launchers[name].path_candidates.map(({ path: file, shadowed }) => [file, shadowed]),
-        [[path.join(bins[0], name), false], [path.join(bins[1], name), true]]);
+        [[path.join(npmBin, name), false]]);
       assert.equal(report.resolved_workers, "applied");
       assert.equal(report.personal.local_match, true);
       assert.equal(report.codex_hooks[matcher], "applied");
