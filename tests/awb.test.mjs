@@ -663,6 +663,9 @@ test("both launcher names converge across installation order, PATH order and npm
     success(spawnSync(process.execPath, [f.skillsScript, "add"], { env: initialEnv, encoding: "utf8" }));
     const script = path.join(f.home, ".agents/skills/workbench-setup/scripts/workbench.mjs");
     success(spawnSync(process.execPath, [script, "install"], { env: initialEnv, encoding: "utf8" }));
+    if (npmFirst) {
+      for (const name of names) assert.equal(fs.existsSync(localBin(f.home, name)), false);
+    }
     if (!npmFirst) installNpmBins(npmBin, { version: release, runnable: true });
     installNpmBins(otherBin, { version: "0.3.0", runnable: true });
 
@@ -704,9 +707,22 @@ test("both launcher names converge across installation order, PATH order and npm
       assert.deepEqual(fs.readFileSync(stateFile), before);
       assert.deepEqual(fs.readFileSync(config), trusted);
     }
-    const setupBin = fs.existsSync(path.join(pathOrder[0], launcherName("agent-workbench"))) ? pathOrder[0] : npmBin;
+    const setupBin = npmFirst ? npmBin : homeBin;
     success(invoke(setupBin, "agent-workbench", setupArgs, withPath(...pathOrder)));
     assert.deepEqual(fs.readFileSync(config), trusted);
+    if (windows && !npmFirst) {
+      const deferred = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+      assert.equal(deferred.release, release);
+      for (const [name, key] of [["awb", "awb_launcher_hash"], ["agent-workbench", "launcher_hash"]]) {
+        assert.equal(createHash("sha256").update(fs.readFileSync(localBin(f.home, name))).digest("hex"), state[key]);
+        assert.equal(deferred[key], state[key]);
+      }
+      success(invoke(npmBin, "awb", ["update", "--skills-cmd", f.skillsCmd], withPath(...pathOrder)));
+    }
+    for (const name of names) assert.equal(fs.existsSync(localBin(f.home, name)), false);
+    const migrated = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.equal(migrated.awb_launcher_hash, null);
+    assert.equal(migrated.launcher_hash, null);
     for (const order of [[homeBin, otherBin, npmBin], [otherBin, npmBin, homeBin]]) {
       for (const name of names) {
         const commandBin = fs.existsSync(path.join(order[0], launcherName(name))) ? order[0] : npmBin;
@@ -717,6 +733,7 @@ test("both launcher names converge across installation order, PATH order and npm
         assert.equal(report.installed_release, release);
         assert.equal(report.setup_state, "stale");
         assert.equal(report.runtime.launchers[name].path_candidates[0].path, path.join(firstPath, launcherName(name)));
+        assert.equal(report.runtime.launchers[name].path_candidates[0].kind, "npm");
         assert.equal(report.runtime.launchers[name].path_release_mismatches?.[0].package_version,
           "0.3.0");
         assert.ok(Object.values(report.codex_trust).every((entry) => entry === "trusted"));
@@ -726,7 +743,7 @@ test("both launcher names converge across installation order, PATH order and npm
     assert.match(success(invoke(npmBin, "awb", ["update", "--skills-cmd", f.skillsCmd], withPath(...pathOrder))), /no-op: already installed/);
     assert.deepEqual(fs.readFileSync(stateFile), current);
     assert.deepEqual(skillsCalls(f.home).map(([operation]) => operation),
-      npmFirst ? ["add", "update", "update", "update"] : ["add", "update", "update"]);
+      npmFirst || windows ? ["add", "update", "update", "update"] : ["add", "update", "update"]);
   }
 });
 

@@ -292,12 +292,9 @@ async function hookUpgrade(tmp, env, release64, release65) {
   assert.notEqual(RELEASE, "0.2.65", "The upgrade fixture needs a new saved release");
   const foreign = { matcher: "^fixture-first$", hooks: [{ type: "command", command: "foreign-first" }] };
   const guide = "Run awb trust to trust awb's Codex hooks.";
-  const assertTrustHint = (output) => {
-    assert.equal(output.trim().split(/\r?\n/).filter((line) => line === guide).length, 1);
-    assert.doesNotMatch(output, /\/hooks|Codex hooks trusted/);
-  };
-  const assertAutoTrust = (output) => {
-    assert.ok(output.trim().split(/\r?\n/).filter((line) => line === "Codex hooks trusted").length <= 1);
+  const assertAutoTrust = (output, expected) => {
+    assert.equal(output.trim().split(/\r?\n/).filter((line) => line === "Codex hooks trusted").length, expected);
+    assert.ok(!output.includes(guide));
     assert.doesNotMatch(output, /\/hooks/);
   };
   // In these fixtures, the raw hook trust tables occupy the end of config.toml.
@@ -305,6 +302,7 @@ async function hookUpgrade(tmp, env, release64, release65) {
   for (const [scenario, release, version] of [
     ["append-only", release64, "0.2.64"],
     ["stock", release65, "0.2.65"],
+    ["edited-combined", release65, "0.2.65"],
   ]) {
     const home = path.join(tmp, scenario);
     fs.mkdirSync(home);
@@ -369,14 +367,19 @@ async function hookUpgrade(tmp, env, release64, release65) {
       fs.appendFileSync(template, "\nUpdated setup fixture.\n");
     }
     if (scenario === "append-only") {
-      assertAutoTrust(awb(".", "install"));
+      const before = fs.readFileSync(codexSettings);
+      assertAutoTrust(awb(".", "install"), 1);
       list.push(toAppend, ...addedHooks);
       assert.deepEqual(readJson(codexHooks), installed);
+      const trusted = fs.readFileSync(codexSettings);
+      assert.deepEqual(trusted.subarray(0, before.length), before);
+      assert.ok(trusted.length > before.length);
 
       fs.unlinkSync(workersPath);
       assert.equal(awb(".", "install").split(/\r?\n/, 1)[0], "installed");
       assert.equal(fs.existsSync(workersPath), true);
       assert.deepEqual(readJson(codexHooks), installed);
+      assert.deepEqual(fs.readFileSync(codexSettings), trusted);
     } else {
       if (scenario === "stock") {
         const editedWorkers = "local Worker configuration\n";
@@ -389,7 +392,7 @@ async function hookUpgrade(tmp, env, release64, release65) {
       fs.unlinkSync(workersPath);
       const [hooksBefore, configBefore, , sharedBefore] = files();
       const upgradeOutput = awb(".", "install", "--from-setup");
-      assertAutoTrust(upgradeOutput);
+      assertAutoTrust(upgradeOutput, 0);
       if (scenario === "stock") {
         assert.equal(upgradeOutput.split(/\r?\n/).filter((line) => /^\d+ ok$/.test(line)).length, 1,
           "Stock first-upgrade install must print exactly one status summary");
@@ -435,11 +438,13 @@ fs.writeFileSync(lock, JSON.stringify(native));
         const skillsCmd = [process.execPath, updater].map(shellQuote).join(" ");
         const refreshFiles = [template, lock];
         const beforeRefresh = refreshFiles.map((file) => fs.readFileSync(file));
-        assertAutoTrust(awb(".", "setup", "--skills-cmd", skillsCmd));
+        assertAutoTrust(awb(".", "setup", "--skills-cmd", skillsCmd), 1);
         assert.deepEqual(refreshFiles.map((file) => fs.readFileSync(file)), beforeRefresh);
         const firstAddedIndex = list.length;
         list.push(...addedHooks);
         assert.deepEqual(readJson(codexHooks), installed);
+        const autoTrusted = fs.readFileSync(codexSettings);
+        assert.deepEqual(autoTrusted.subarray(0, priorTrust.length), priorTrust);
 
         const modifiedTrust = tables[combinedIndex].replace(/trusted_hash = "[^"]+"/, 'trusted_hash = "sha256:changed"');
         const modified = Buffer.concat([priorTrust, Buffer.from(modifiedTrust)]);
@@ -453,6 +458,7 @@ fs.writeFileSync(lock, JSON.stringify(native));
 
         fs.writeFileSync(codexSettings, priorTrust);
         assert.equal(awb(".", "trust").trim(), "Codex hooks trusted");
+        assert.deepEqual(fs.readFileSync(codexSettings), autoTrusted);
         assert.deepEqual(fs.readFileSync(codexSettings).subarray(0, priorTrust.length), priorTrust);
         const expectedTrust = [combinedIndex, ...addedHooks.map((_, index) => firstAddedIndex + index)].map((index) => {
           const { matcher, hooks: [handler] } = list[index];
@@ -478,9 +484,7 @@ fs.writeFileSync(lock, JSON.stringify(native));
         assert.equal(rejected.status, 1, rejected.stdout + rejected.stderr);
         assert.match(rejected.stderr, /owned Codex hook .* (?:missing or changed|unexpected handler)/);
         const updated = readJson(codexHooks);
-        assert.deepEqual(updated.hooks.PreToolUse.filter((entry) => list.some((owned) => JSON.stringify(owned) === JSON.stringify(entry))), list);
-        assert.ok(addedHooks.every((entry) => updated.hooks.PreToolUse.some((candidate) =>
-          JSON.stringify(candidate) === JSON.stringify(entry))));
+        assert.deepEqual(updated.hooks.PreToolUse, [...list, appended, ...addedHooks]);
         assert.deepEqual(fs.readFileSync(codexSettings), configBeforeAppend,
           "Appending replacement and new matchers must not write native trust tables");
         assert.deepEqual(readJson(statePath).codex_hooks.find(({ matcher }) => matcher === combined), original);
@@ -563,13 +567,13 @@ function runtimeUpgrade(tmp, env, tarball, oldSkills, oldNpm) {
   const foreignFiles = [manifest(otherPrefix), otherEntry];
   const foreignBytes = foreignFiles.map((file) => fs.readFileSync(file));
   const foreignLinks = names.map((name) => fs.readlinkSync(path.join(otherBin, name)));
-  const managedFiles = [state, ...names.map((name) => path.join(homeBin, name))].filter((file) => fs.existsSync(file));
-  const readManaged = (file) => fs.existsSync(file) ? fs.readFileSync(file) : null;
-  const oldManaged = managedFiles.map(readManaged);
+  const launchers = names.map((name) => path.join(homeBin, name));
+  const managedFiles = [state, ...launchers];
+  const oldManaged = managedFiles.map((file) => fs.readFileSync(file));
   const oldLock = fs.readFileSync(lock);
   installNpm(intendedPrefix, path.resolve(tarball));
   assert.equal(readJson(manifest(intendedPrefix)).version, version);
-  assert.deepEqual(managedFiles.map(readManaged), oldManaged);
+  assert.deepEqual(managedFiles.map((file) => fs.readFileSync(file)), oldManaged);
   assert.deepEqual(fs.readFileSync(lock), oldLock);
   for (const name of names) {
     assert.equal(run(name, ["--version"], options(intendedBin, homeBin)).trim(), "0.3.1");
@@ -579,25 +583,20 @@ function runtimeUpgrade(tmp, env, tarball, oldSkills, oldNpm) {
   const stagedLock = fs.readFileSync(lock);
   assert.match(canonical("install"), /^installed$/m);
   assert.equal(readJson(state).release, version);
-  for (const [index, file] of managedFiles.entries()) assert.notDeepEqual(readManaged(file), oldManaged[index]);
-  for (const [order, kind] of [
-    [[intendedBin, homeBin, otherBin], "npm"],
-    [[homeBin, intendedBin, otherBin], "managed"],
-  ]) {
+  for (const file of launchers) assert.equal(fs.existsSync(file), false);
+  for (const order of [[intendedBin, homeBin, otherBin], [homeBin, intendedBin, otherBin]]) {
     for (const name of names) {
-      const firstBin = order.find((bin) => fs.existsSync(path.join(bin, name))) ?? intendedBin;
-      const expectedKind = firstBin === intendedBin ? "npm" : kind;
       assert.equal(run(name, ["--version"], options(...order)).trim(), version);
       const status = JSON.parse(run(name, ["status", "--json"], options(...order)));
       assert.equal(status.runtime.path, script);
       assert.equal(status.runtime.version, version);
-      assert.equal(status.runtime.package_version, expectedKind === "npm" ? version : null);
+      assert.equal(status.runtime.package_version, version);
       assert.equal(status.installed_release, version);
       assert.equal(status.setup_state, "current");
       assert.equal(status.runtime.launchers[name].path_release_mismatches, undefined);
       const [first] = status.runtime.launchers[name].path_candidates;
-      assert.equal(first.path, path.join(firstBin, name));
-      assert.equal(first.kind, expectedKind);
+      assert.equal(first.path, path.join(intendedBin, name));
+      assert.equal(first.kind, "npm");
       assert.equal(first.shadowed, false);
     }
   }
@@ -621,9 +620,10 @@ function runtimeUpgrade(tmp, env, tarball, oldSkills, oldNpm) {
     assert.match(mismatch.action, /first on PATH/);
     assert.ok(verbose.includes(`${name} on PATH: ${path.join(otherBin, name)} (npm, npm v0.3.2 (package older))`));
   }
-  const currentManaged = managedFiles.map(readManaged);
+  const currentState = fs.readFileSync(state);
   assert.match(canonical("install"), /^no-op: already installed$/m);
-  assert.deepEqual(managedFiles.map(readManaged), currentManaged);
+  assert.deepEqual(fs.readFileSync(state), currentState);
+  for (const file of launchers) assert.equal(fs.existsSync(file), false);
   assert.deepEqual(fs.readFileSync(lock), stagedLock);
   assert.deepEqual(foreignFiles.map((file) => fs.readFileSync(file)), foreignBytes);
   assert.deepEqual(names.map((name) => fs.readlinkSync(path.join(otherBin, name))), foreignLinks);

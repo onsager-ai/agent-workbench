@@ -3803,8 +3803,6 @@ process.stdout.write(${JSON.stringify(stdout)});
     const foreignTrust = '[hooks.state."other-hooks.json:stop:0:0"]\ntrusted_hash = "sha256:foreign"\n';
     f.write(config, foreignTrust);
     f.run("install");
-    const installedConfig = read(config).toString("utf8");
-    f.run("trust");
     const { codex_trust: records } = f.stateJson();
     const key = codexHookKey(f.codexHooksPath, "PreToolUse", 0);
     const original = records.find((record) => record.key === key).text;
@@ -3819,7 +3817,9 @@ process.stdout.write(${JSON.stringify(stdout)});
     const configAfterInstall = read(config).toString("utf8");
     assert.ok(configAfterInstall.includes(foreignTrust));
     assert.ok(configAfterInstall.includes(edited));
-    assert.ok(!configAfterInstall.includes(records.find(({ key: recordKey }) => recordKey.endsWith(":pre_tool_use:1:0"))?.text ?? ""));
+    for (const record of records) {
+      if (record.key !== key && record.key.includes(":pre_tool_use:")) assert.ok(!configAfterInstall.includes(record.text));
+    }
     const statuses = codexStatuses("untrusted");
     statuses.Stop = statuses.UserPromptSubmit = "trusted";
     assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, statuses);
@@ -3830,7 +3830,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(f.json(f.codexHooksPath).hooks.PreToolUse, [foreign]);
   });
 
-  test("install clears stale Codex trust while removing an unterminated root setting", () => {
+  test("install clears stale Codex trust and preserves a final table without a newline", () => {
     const f = new Fixture();
     f.installOrchestration();
     const config = path.join(f.home, ".codex/config.toml");
@@ -3851,10 +3851,10 @@ process.stdout.write(${JSON.stringify(stdout)});
     setWindow(null);
     f.run("install");
     const root = original + "model_auto_compact_token_limit = 300000\n";
-    const trust = f.stateJson().codex_trust;
+    assert.deepEqual(f.stateJson().codex_trust, retained);
     const configAfterInstall = read(config).toString();
     assert.ok(configAfterInstall.startsWith(root));
-    assert.ok(configAfterInstall.includes(trust.find(({ key }) => key.endsWith(":stop:0:0"))?.text ?? ""));
+    for (const record of retained) assert.ok(configAfterInstall.includes(record.text.trimEnd()));
     const trustStatuses = codexStatuses("untrusted");
     trustStatuses.Stop = trustStatuses.UserPromptSubmit = "trusted";
     assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, trustStatuses);
@@ -3863,7 +3863,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("install");
     const contextConfig = read(config).toString();
     assert.ok(contextConfig.startsWith(root + "model_context_window = 700000\n"));
-    assert.ok(contextConfig.includes(trust.find(({ key }) => key.endsWith(":stop:0:0"))?.text ?? ""));
+    for (const record of retained) assert.ok(contextConfig.includes(record.text.trimEnd()));
     f.run("uninstall");
     assert.equal(read(config).toString(), original);
   });

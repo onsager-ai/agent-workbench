@@ -2294,9 +2294,9 @@ export class Setup {
     const removed = [];
     for (const record of owned.toReversed()) {
       const { key, hash, text: chunk } = record;
-      const variants = [chunk, chunk.endsWith("\n") ? chunk.slice(0, -1) : chunk];
-      const matched = variants.find((candidate) => text.endsWith(candidate) || text.includes(candidate));
-      const at = matched ? text.lastIndexOf(matched) : -1;
+      // Only the final table may lack the newline AWB originally wrote.
+      const matched = chunk.endsWith("\n") && text.endsWith(chunk.slice(0, -1)) ? chunk.slice(0, -1) : chunk;
+      const at = text.lastIndexOf(matched);
       const entry = states[key];
       if (at === -1 || !isDict(entry) || Object.keys(entry).length !== 1 || entry.trusted_hash !== hash) continue;
       text = text.slice(0, at) + text.slice(at + matched.length);
@@ -2802,8 +2802,13 @@ export class Setup {
         !/_npx\/[^/]+\/node_modules\/\.bin$/.test(path.dirname(candidate).split(path.sep).join("/")));
       const maintainAlias = aliasKind !== "npm" && !npmAlias;
       const installAwb = !collision && !npmAwb && ["managed", "missing"].includes(awbKind);
-      const removeAwb = npmAwb && awbKind === "managed";
-      const removeAlias = npmAlias && aliasKind === "managed";
+      const replaceAwb = npmAwb && awbKind === "managed";
+      const replaceAlias = npmAlias && aliasKind === "managed";
+      const invokedAs = process.env.AWB_INVOKED_AS;
+      // cmd.exe reopens the batch file when Node exits. Legacy wrappers do not identify themselves.
+      const canRemoveLauncher = (file) => !windows || (invokedAs && !sameFile(file, invokedAs));
+      const removeAwb = replaceAwb && canRemoveLauncher(this.awbLauncher);
+      const removeAlias = replaceAlias && canRemoveLauncher(this.launcher);
       let privateText = private_;
       const template = read(this.template);
       const block = Buffer.concat([BEGIN, Buffer.from("\n"), stripTrailingNewlines(template), Buffer.from("\n"), END, Buffer.from("\n")]);
@@ -2934,8 +2939,8 @@ export class Setup {
         personal_files: [...(layout?.files ?? []).map((file) => path.relative(this.personal, file).split(path.sep).join("/")),
           ...(personalBlock !== null ? ["AGENTS.md"] : [])],
         block_hash: digest(block), block_text: block.toString("utf8"), target: this.target,
-        launcher_hash: maintainAlias ? digest(launcher) : null,
-        awb_launcher_hash: installAwb ? digest(launcher) : null,
+        launcher_hash: maintainAlias ? digest(launcher) : replaceAlias && !removeAlias ? state.launcher_hash : null,
+        awb_launcher_hash: installAwb ? digest(launcher) : replaceAwb && !removeAwb ? state.awb_launcher_hash : null,
         created: Object.fromEntries(["shared", "codex", "claude"].map((name) =>
           [name, state ? state.created?.[name] ?? false : !present(this[name])])),
         import_added: Boolean(added),
