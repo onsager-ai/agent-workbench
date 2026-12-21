@@ -48,7 +48,7 @@ const parseCodexToml = (text, onStatement) => parseToml(text, { integersAsBigInt
 
 export const VERSION = "1";
 // Agent Workbench release; tests keep it equal to package.json.
-export const RELEASE = "0.3.6";
+export const RELEASE = "0.3.7";
 const SOURCE = "onsager-ai/agent-workbench";
 const RETIRED_PUBLIC_SKILLS = {
   "review-storybook": {
@@ -2793,8 +2793,10 @@ export class Setup {
         throw new Conflict("operator upgrade requires both managed launcher paths to be owned or absent");
       }
       collision = operatorPlan ? undefined : this.awbCollision(awbKind);
-      const installAwb = !collision && ["managed", "missing"].includes(awbKind);
-      const removeAwb = collision && awbKind === "managed";
+      const npmAwb = whichAll("awb").some((candidate) =>
+        isOwnAwbBin(candidate) && !/_npx\/[^/]+\/node_modules\/\.bin$/.test(path.dirname(candidate).split(path.sep).join("/")));
+      const installAwb = !collision && !npmAwb && ["managed", "missing"].includes(awbKind);
+      const removeAwb = npmAwb && awbKind === "managed";
       let privateText = private_;
       const template = read(this.template);
       const block = Buffer.concat([BEGIN, Buffer.from("\n"), stripTrailingNewlines(template), Buffer.from("\n"), END, Buffer.from("\n")]);
@@ -3113,9 +3115,7 @@ export class Setup {
     const { command, onPath } = this.launcherHint(name);
     if (this.isRealHome && !onPath) this.printPathHint(name);
     refreshAntigravityWorkspaces(this, { skipWorkspace: workspace });
-    if (needsTrust || preserveCodex) {
-      console.log(`Run ${collision ? command : name} trust to trust awb's Codex hooks.`);
-    }
+    if (needsTrust || preserveCodex) this.trust();
     for (const note of adoptionNotes) console.log(note);
     return command;
   }

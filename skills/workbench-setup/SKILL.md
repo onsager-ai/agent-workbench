@@ -14,17 +14,18 @@ Use the bundled Node.js 22.20+ installer on Linux, macOS, or Windows. Native `np
 
 Orchestration's interactive Manager, native Worker ladder and configured context policy live in the `orchestrate-harnesses` skill. Window values come from base `policy.context` in the Worker configuration, not skill or role instructions. Updating that skill changes its distributed defaults, not the current Manager's interactive model/settings or the user's partial model overrides.
 
-With the user's authorization, run setup to install skills, apply global instructions, and register hooks. Setup is optional if you only want the CLI.
+With the user's authorization, install the npm CLI, then run setup to distribute skills, apply global instructions, and register hooks. Setup is optional if you only want the CLI.
 
 ```sh
-npx --yes @onsager/awb@latest setup
+npm install -g @onsager/awb
+awb setup
 awb status
 awb lanes   # open PRs and local worktrees
 ```
 
-Codex hook registration requires a separate trust choice before the hooks run. For the default Codex home, review and approve the hooks in `/hooks` or explicitly approve the AWB-owned registrations by running `awb trust`.
+Setup and install automatically trust the AWB-owned Codex registrations in the default Codex home. Run `awb trust` to repair trust after manually changing the hook configuration.
 
-Follow the PATH hint if shown. Use `agent-workbench` if another tool owns `awb`. Both launchers use the installed runtime. Use the same npx command or `awb update` to refresh skills and reapply setup. An npm package upgrade refreshes its launcher. Use `awb status --verbose` to see the actual launcher, runtime, settings, and hook identities.
+Follow the PATH hint if shown. Use `agent-workbench` if another tool owns `awb`. Both launchers use the installed runtime. Run `npm install -g @onsager/awb@latest` followed by `awb update` to refresh skills and reapply setup. An npm package upgrade refreshes its launcher. Use `awb status --verbose` to see the actual launcher, runtime, settings, and hook identities.
 
 If you already distributed the skills directly, apply setup with `node ~/.agents/skills/workbench-setup/scripts/workbench.mjs install`.
 
@@ -58,7 +59,7 @@ When `~/.codex` also exists, setup writes the policy to `~/.codex/hooks.json` (C
 
 Enrolled top-level Managers can create and update their own time-based T3 schedules. Claude uses `policy.manager_threads` or a matching `policy.manager_model_pairs` entry for its verified T3 thread. `policy.schedules` holds optional preferences. The hook checks the stored task binding and blocks recognized scheduling and persistent automation by Workers and unknown callers. Identified pause-only updates, inventory reads, deletion and cleanup follow existing permissions and read-only restrictions. [Automation policy](../orchestrate-harnesses/references/automations.md)
 
-Setup, install, and update register Codex hooks without granting trust. An explicit `awb trust` invocation approves the exact AWB-owned registrations in the default Codex home. It works with redirected input and output. The command records each missing `trusted_hash` under `[hooks.state."<key>"]` in `~/.codex/config.toml`. A missing or modified registration or a conflicting trust record prevents any trust writes. On failure, the command exits with status `1` and reports the AWB hooks still untrusted and any whose trust it could not verify. `awb status --json` includes `codex_hooks` (applied or missing) and `codex_trust` (trusted, untrusted, or modified). Uninstall removes unmodified trust tables written by AWB.
+Setup, install, and update register and automatically trust the exact AWB-owned Codex registrations in the default Codex home. An explicit `awb trust` invocation repairs trust after a manual configuration change. It works with redirected input and output. The command records each missing `trusted_hash` under `[hooks.state."<key>"]` in `~/.codex/config.toml`. A missing or modified registration or a conflicting trust record prevents any trust writes. On failure, the command exits with status `1` and reports the AWB hooks still untrusted and any whose trust it could not verify. `awb status --json` includes `codex_hooks` (applied or missing) and `codex_trust` (trusted, untrusted, or modified). Uninstall removes unmodified trust tables written by AWB.
 
 Codex stores hook trust by registration position. Normal installs and updates keep existing Codex registrations, including their command, timeout, and position, even when you remove orchestration. A deliberate handler replacement requires a new appended registration and an explicit `awb trust`. Explicit uninstall removes Workbench-owned Codex registrations.
 

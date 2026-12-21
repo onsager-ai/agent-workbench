@@ -14,7 +14,8 @@ Claude Code 和 Codex 这类 AI 编程工具就像工厂。帮你写代码的 AI
 AWB 的托管命令 `setup`、`install`、`status`、`trust`、`update` 和 `uninstall` 要求使用默认 Codex 主目录（`~/.codex`）。如果 `CODEX_HOME` 指向其他目录，请保留当前设置，先别运行这些命令。在使用自定义主目录的 Codex 会话中，`/hooks` 只能查看已在该目录注册的钩子。
 
 ```sh
-npx --yes @onsager/awb@latest setup
+npm install -g @onsager/awb
+awb setup
 ```
 
 Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话、跨机器的交接。
@@ -62,24 +63,17 @@ Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话�
 1. 安装 Agent Workbench 的技能和共享设置。
 
    ```sh
-   npx --yes @onsager/awb@latest setup
+   npm install -g @onsager/awb
+   awb setup
    ```
 
    如果 setup 提示配置 PATH，请按提示操作并打开新终端。如果 `awb` 已被其他工具占用，后续命令统一用 `agent-workbench`。全局 npm 包只提供启动入口。setup 会安装主目录下的运行代码，并应用指令和钩子。
 
-   升级时，重新运行 `npx --yes @onsager/awb@latest setup`，或通过已安装的 Workbench 启动器运行 `awb update`。
+   升级时，运行 `npm install -g @onsager/awb@latest`，然后运行 `awb update`。
 
    <img src="docs/media/demo.svg" alt="早期版本的终端演示，展示 setup 安装 skill、Worker 子智能体和策略钩子的过程。" width="720">
 
-2. 如果你使用 Codex，请运行以下命令，信任 AWB 安装的 hook。
-
-   ```sh
-   awb trust
-   ```
-
-   运行 `awb trust` 会明确批准 `~/.codex` 下由 AWB 管理的钩子，无需交互确认。如果命令输出 `No AWB Codex hooks are installed`，请确认 Codex 已初始化 `~/.codex`，重新运行 setup，再运行 `awb trust`。
-
-3. 检查设置。
+2. 检查设置。
 
    ```sh
    awb status --verbose

@@ -623,6 +623,7 @@ test("setup recognizes both npm bins on PATH and leaves npm-owned links intact",
     assert.equal(setup.status, 0, setup.stderr);
     assert.doesNotMatch(setup.stdout, /Add awb to PATH/);
     assert.doesNotMatch(setup.stderr, /collision|foreign awb/);
+    if (!samePrefix) assert.equal(fs.existsSync(localBin(f.home, "awb")), false);
     const uninstall = run(f.home, ["uninstall"], env);
     assert.equal(uninstall.status, 0, uninstall.stderr);
     assert.match(uninstall.stdout, /npm uninstall -g @onsager\/awb/);

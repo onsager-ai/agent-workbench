@@ -3744,17 +3744,14 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.equal(read(config).toString(), original);
   });
 
-  test("install leaves Codex hooks untrusted until trust is run", () => {
+  test("install automatically trusts Codex hooks", () => {
     const f = new Fixture();
     f.installOrchestration();
     const installed = f.run("install");
-    assert.equal(installed.stdout.match(/^Run awb trust to trust awb's Codex hooks\.$/gm)?.length, 1);
-    assert.ok(!exists(path.join(f.home, ".codex/config.toml")) || !read(path.join(f.home, ".codex/config.toml")).includes("hooks.state"));
-    assert.deepEqual(f.stateJson().codex_trust, []);
-    assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("untrusted"));
-    const readable = spawnSync(process.execPath, [f.script, "--home", f.home, "status"], { encoding: "utf8" });
-    const trustLines = readable.stdout.split("\n").filter((line) => line.includes("Codex hook trust:"));
-    assert.deepEqual(trustLines, [`action needed  Codex hook trust: ${CODEX_LABELS.length} hooks are untrusted; run awb trust`]);
+    assert.doesNotMatch(installed.stdout, /Run awb trust/);
+    assert.ok(read(path.join(f.home, ".codex/config.toml")).includes("hooks.state"));
+    assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length);
+    assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("trusted"));
   });
 
   test("fresh home gets Claude compaction settings during the first install", () => {

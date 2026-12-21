@@ -79,7 +79,7 @@ Check the route's model metadata and effective context window: an unknown ID can
 
 Workbench has no custom orchestration runtime, task database, or process supervisor. Native runs use their tool IDs, briefs, and existing task/PR evidence; they do not create another task record.
 
-Codex CLI 0.141 or newer uses AWB's hook through `~/.codex/hooks.json` when `~/.codex` exists. Run `awb trust` after install to record the exact declaration hashes in `~/.codex/config.toml`. The command works in a noninteractive shell. In a session using a custom Codex home, use `/hooks` to review hooks already registered there. A missing or edited AWB hook or a conflicting trust record prevents all trust writes. On failure, the command exits with status `1` and reports outstanding or unverifiable trust. Check `Codex hook trust` in `awb status --verbose` or inspect `codex_hooks` and `codex_trust` in `awb status --json`.
+Codex CLI 0.141 or newer uses AWB's hook through `~/.codex/hooks.json` when `~/.codex` exists. Setup records the exact declaration hashes in `~/.codex/config.toml` during install. Run `awb trust` to repair trust after a manual configuration change. The command works in a noninteractive shell. In a session using a custom Codex home, use `/hooks` to review hooks already registered there. A missing or edited AWB hook or a conflicting trust record prevents all trust writes. On failure, the command exits with status `1` and reports outstanding or unverifiable trust. Check `Codex hook trust` in `awb status --verbose` or inspect `codex_hooks` and `codex_trust` in `awb status --json`.
 
 Antigravity CLI can use a workspace `PreToolUse` hook with `policy-hook --host antigravity`. Its hook uses `toolCall.name` and `toolCall.args` and returns changed arguments in `overwrite`. The hook checks protected shell and dispatch operations, monitors GitHub waits and schedule use, and stamps supported Worker briefs and WB_MSG footers. [Antigravity hook payload](https://antigravity.google/docs/hooks)
 
@@ -216,11 +216,11 @@ The hook writes metadata-only `awb-hook/v1` JSON Lines under `<state root>/agent
 
 Set `reasoningEffort: medium` in the T3 thread's Codex model options when setting up a Manager, unless the user picks a different effort. Enrolment grants the Manager role and leaves the thread's model options as configured.
 
-After upgrading, run `awb install` and then explicitly run `awb trust` for the AWB-installed hooks. Keep their registration order because Codex keys trust by position. If trust reports a conflict, resolve the named registration or trust record before retrying.
+After upgrading, run `awb update` to refresh the skills, setup, and trust records for AWB-installed hooks. Keep their registration order because Codex keys trust by position. If trust reports a conflict, resolve the named registration or trust record before retrying.
 
 An enrolled native Codex Manager resets the work count and browser grants with each new native turn ID. Further input with the same turn ID preserves that state. A browser grant requires the matching native turn. A `Role: Worker` assignment takes Worker rules. The sixth counted work call warns, including in an approved turn. Routine shell and edit operations use native permissions. Delegation lifecycle calls remain exempt from counting.
 
-1. Install the current Workbench hooks on the host running T3's Codex provider. Run `awb trust` for the AWB-installed `UserPromptSubmit`, `PreToolUse`, and `Stop` entries in the default Codex home. Check `awb status` before starting a new Codex session.
+1. Install the current Workbench hooks on the host running T3's Codex provider. Setup automatically trusts the AWB-installed `UserPromptSubmit`, `PreToolUse`, and `Stop` entries in the default Codex home. Check `awb status` before starting a new Codex session.
 2. Copy the **T3 thread ID** from the top-level thread's T3 link. It stays the same when Codex starts a new native session in that thread.
 3. Add it under `threads` in `agent-workbench/codex-managers.json` under the hook's state root (`AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`). The operator maintains this file; install does not create it. Start a new turn to record that turn's state.
 
@@ -340,13 +340,14 @@ No live Copilot CLI testing has been performed. The planned live-test date is Ja
 
 ## Install and update
 
-Distribute the skills and apply setup with the same command on a fresh home or an existing installation.
+Install the npm CLI, then apply setup on a fresh home or an existing installation.
 
 ```sh
-npx --yes @onsager/awb@latest setup
+npm install -g @onsager/awb
+awb setup
 ```
 
-Follow the PATH hint if shown. Use `agent-workbench` if another tool owns `awb`. The managed launchers and current npm entry points use the home runtime once it is installed. To diagnose an older npm launcher earlier on PATH, see the [upgrade and recovery guide](https://awb.onsager.ai/docs/upgrade-rollback).
+The npm install provides the `awb` command. Setup distributes the skills, applies instructions and hooks, and automatically trusts AWB-owned Codex hooks. Follow the PATH hint if shown. Use `agent-workbench` if another tool owns `awb`. To diagnose an older npm launcher earlier on PATH, see the [upgrade and recovery guide](https://awb.onsager.ai/docs/upgrade-rollback).
 
 For exact public and personal commits, [stage each ref separately and run the canonical `install` command](https://awb.onsager.ai/docs/upgrade-rollback#pinned-skills). It applies the files on disk without a native refresh. The npm package version sets the minimum runtime release when invoking npm `setup`.
 
@@ -482,7 +483,7 @@ On Windows, use `& "$env:USERPROFILE\.local\bin\awb.cmd" status` from PowerShell
 | `~/.codex/config.toml` → `model_auto_compact_token_limit` and optional `model_context_window` | Shared Codex compaction limit and optional context size |
 | `~/.claude/settings.json` → `hooks.PreToolUse` | Owned hook for protected actions and policy advisories when `orchestrate-harnesses` is installed |
 | `~/.codex/hooks.json` | Owned Codex policy hooks when `orchestrate-harnesses` is installed and `~/.codex` exists |
-| `[hooks.state]` in `~/.codex/config.toml` | Per-hook trust records added by an explicit `awb trust` |
+| `[hooks.state]` in `~/.codex/config.toml` | Per-hook trust records added by setup, install, or update |
 | `~/.local/state/agent-workbench/` | Ownership, hashes, exclusive lock, private backups |
 
 ## Managed files and ownership
@@ -495,7 +496,7 @@ The exact public markers are `<!-- BEGIN agent-workbench -->` and `<!-- END agen
 
 Generated agents let a Claude Manager dispatch a tier by `subagent_type`. A tier with no `provider` is generated if it has `harness: claude` or a non-null `claude_route`. Setup generates the union across profiles. The shipped configuration generates `haiku`, `haiku-review`, `sonnet`, `sonnet-review`, and `opus`. A Claude Manager uses `codex exec` for Codex tiers whose routes are null. Gateway prefixes are installation-specific. Set `profiles.codex.tiers.luna.claude_route: <your-gateway>/gpt-6-luna` and `policy.context.gateway_window` in your partial override to generate that route. Rerun `awb install` after editing the override. Setup tracks generated files by hash and refuses to overwrite a foreign or edited file. `uninstall` removes only unmodified owned files.
 
-Setup applies the configured Claude context settings and applies Codex context settings when the Codex config directory exists. The first upgrade from v0.2.65 with owned Codex hooks preserves the existing Codex config. Setup never writes Codex hook trust. Provider routing and personal text outside the managed block stay as configured. Restart running sessions to pick up changes. The compaction target is advisory.
+Setup applies the configured Claude context settings and applies Codex context settings when the Codex config directory exists. The first upgrade from v0.2.65 with owned Codex hooks preserves the existing Codex config. Setup automatically records trust for AWB-owned Codex hooks. Provider routing and personal text outside the managed block stay as configured. Restart running sessions to pick up changes. The compaction target is advisory.
 
 If you edited a managed native context setting and its current value exactly matches the new policy target, a successful install updates the ownership record and prints one note naming the setting. Other edits to owned context settings cause a conflict. Uninstall removes only values that still match the ownership record.
 
@@ -576,7 +577,7 @@ awb status [--json] [--verbose]
 awb lanes [--cwd PATH] [--json]
 # Print effective Worker configuration.
 awb workers [--cwd PATH]
-# Approve trust for the installed Codex policy hooks.
+# Repair trust after manually changing installed Codex policy hooks.
 awb trust
 # Roll back setup while preserving current personal edits.
 awb uninstall
