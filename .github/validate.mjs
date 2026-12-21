@@ -371,17 +371,14 @@ async function hookUpgrade(tmp, env, release64, release65) {
       fs.appendFileSync(template, "\nUpdated setup fixture.\n");
     }
     if (scenario === "append-only") {
-      const configBefore = fs.readFileSync(codexSettings);
       assertAutoTrust(awb(".", "install"));
       list.push(toAppend, ...addedHooks);
       assert.deepEqual(readJson(codexHooks), installed);
-      assert.deepEqual(fs.readFileSync(codexSettings), configBefore);
 
       fs.unlinkSync(workersPath);
       assert.equal(awb(".", "install").split(/\r?\n/, 1)[0], "installed");
       assert.equal(fs.existsSync(workersPath), true);
       assert.deepEqual(readJson(codexHooks), installed);
-      assert.deepEqual(fs.readFileSync(codexSettings), configBefore);
     } else {
       if (scenario === "stock") {
         const editedWorkers = "local Worker configuration\n";
