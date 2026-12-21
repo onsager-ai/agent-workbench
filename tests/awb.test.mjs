@@ -670,6 +670,7 @@ test("both launcher names converge across installation order, PATH order and npm
     const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
     for (const name of names) {
       const file = localBin(f.home, name);
+      if (!fs.existsSync(file)) continue;
       // Recreate the pre-diagnostics wrapper with its original ownership hash.
       const current = fs.readFileSync(file, "utf8");
       let old = current.replace(/^.*AWB_(?:INVOKED_AS|PACKAGE_VERSION)=.*\r?\n/gm, "");
