@@ -5,15 +5,15 @@ description: Look up awb commands, status fields, and exit codes.
 
 import {Step, Steps} from '@site/src/components/DocsBlocks';
 
-Use `awb --help` for the command list and `awb help COMMAND` for command-specific options. The compatibility launcher is `agent-workbench`.
+`npm install -g @onsager/awb` provides both `awb` and `agent-workbench`. Use `awb --help` for the command list and `awb help COMMAND` for command-specific options.
 
 ## Commands {#commands}
 
 | Command | What it does |
 | --- | --- |
-| `awb setup` | Downloads the public skills and applies user-level setup. |
-| `awb install` | Applies or refreshes setup from already-installed skills. |
-| `awb update` | Refreshes installed skills and reapplies setup. |
+| `awb setup` | Downloads public skills, applies shared instructions, and registers hooks. |
+| `awb install` | Applies the skills and settings already on disk. |
+| `awb update` | Refreshes installed skills and reapplies setup. Update the CLI separately with [npm](./upgrade-rollback.md#upgrade). |
 | `awb upgrade` | Reviews and applies a pinned upgrade to an existing Linux installation. |
 | `awb status [--json] [--verbose]` | Reports managed setup, hooks, and Codex trust. |
 | `awb lanes [--cwd PATH] [--json]` | Lists open pull requests and local worktrees. |
@@ -49,7 +49,7 @@ For any worktree or branch cleanup, including after a merge or across the reposi
 
 `awb status --json` includes `installed_release`, `available_release`, the legacy `installed_version` and `available_version` fields, `codex_hooks`, and `codex_trust`. Older setup state may report `installed_release: null`.
 
-Run `awb trust` to approve AWB-installed hooks in the default Codex home. On failure, the command exits with status `1` and reports the AWB hooks still untrusted and any whose trust it could not verify.
+With the default Codex home, `awb setup`, `awb install`, and `awb update` automatically trust AWB-managed Codex hooks. If any remain untrusted, [check the trust records](./troubleshooting.md#codex-trust) before using `awb trust`. On failure, `awb trust` exits with status `1` and reports the AWB hooks still untrusted or unverifiable.
 
 ## Exit codes and Linux thermal operations {#exit-codes}
 

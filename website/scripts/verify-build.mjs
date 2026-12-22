@@ -55,7 +55,11 @@ for (const locale of locales) {
     assert.ok(uninstall !== -1 && uninstall < removeSkills && removeSkills < removeLauncher,
       'Rollback must uninstall managed setup before removing skills and the npm launcher in ' + locale);
   }
-  assert.ok(install.includes('npm install -g @onsager/awb@latest'), 'Missing npm launcher command in ' + locale);
+  const setup = '\nnpm install -g @onsager/awb\nawb setup\n';
+  assert.ok(install.includes(setup) && install.indexOf(setup) !== install.lastIndexOf(setup),
+    'Expected npm install and setup in both the agent prompt and install steps in ' + locale);
+  assert.ok(upgrade.includes('\nnpm install -g @onsager/awb@latest\nawb update\nawb status --verbose\n'),
+    'Missing npm and skill upgrade steps in ' + locale);
   assert.ok(upgrade.includes('\nnpm install -g --prefix "/path/to/npm-prefix" @onsager/awb@latest\n'),
     'Missing npm launcher upgrade command in ' + locale);
   assert.ok(install.includes('\nawb status --verbose\n'), 'Missing verification command in ' + locale);

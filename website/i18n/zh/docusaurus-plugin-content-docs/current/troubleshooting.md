@@ -35,11 +35,11 @@ awb status --json
 
 ## 检查 Codex 钩子的信任状态 {#codex-trust}
 
-Codex CLI 0.141 及以上版本可以运行 AWB 钩子。默认 Codex 配置目录存在时，安装过程会登记钩子。`codex_hooks` 中显示 `applied` 的钩子，仍可能需要在 `codex_trust` 中确认。
+Codex CLI 0.141 及以上版本支持 AWB 钩子。默认目录 `~/.codex` 存在时，AWB 会注册并自动信任自己管理的钩子。运行 `awb status --json`，查看 `codex_hooks` 中的注册状态（`applied`）和 `codex_trust` 中的信任状态（`trusted`）。
 
-安装完成后，请另行批准钩子。使用默认 Codex 主目录时，可以亲自运行 `awb trust`，也可以在 `/hooks` 中查看并批准钩子。运行 `awb trust` 即表示同意。批准后检查 `codex_trust` 是否显示 `trusted`。如果 `CODEX_HOME` 指向其他位置，请保留当前设置并跳过 `awb trust`。在使用自定义主目录的 Codex 会话中，`/hooks` 只能查看已在该目录注册的钩子。
+如果两项状态不一致，先用 `awb status --verbose` 查看详情。AWB 会保留手动修改过的信任记录。请检查有冲突的注册项或信任记录，确认钩子命令无误后，再在 `/hooks` 中逐项批准，或运行 `awb trust` 信任 AWB 管理的钩子。该命令不会再次询问。若有冲突，命令会停止写入并列出问题。解决冲突后，再次检查状态并新开 Codex 会话。
 
-钩子注册或信任记录有冲突时，`awb trust` 不会写入任何信任记录。命令失败时会列出仍未受信任的 AWB 钩子和无法确认信任状态的钩子。解决报错后再运行。批准钩子或更改配置后，新开一个 Codex 会话。
+如果 `CODEX_HOME` 指向其他位置，请保留当前设置，跳过 `awb trust`。在该会话中，`/hooks` 只能查看已在此目录注册的钩子。
 
 ## 仓库配置警告
 

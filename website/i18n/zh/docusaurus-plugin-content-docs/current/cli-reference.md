@@ -5,15 +5,15 @@ description: 查询 awb 命令、状态字段和退出码。
 
 import {Step, Steps} from '@site/src/components/DocsBlocks';
 
-用 `awb --help` 查看命令列表，用 `awb help COMMAND` 查看某个命令的选项。也可以用兼容命令 `agent-workbench`。
+运行 `npm install -g @onsager/awb` 即可安装 `awb` 和 `agent-workbench` 两个命令。用 `awb --help` 查看命令列表，用 `awb help COMMAND` 查看某个命令的选项。
 
 ## 命令 {#commands}
 
 | 命令 | 用途 |
 | --- | --- |
-| `awb setup` | 下载公开技能并应用用户级配置。 |
-| `awb install` | 用已安装的技能应用或刷新配置。 |
-| `awb update` | 更新现有技能并重新应用配置。 |
+| `awb setup` | 下载公开技能，应用共享指令并注册钩子。 |
+| `awb install` | 直接应用磁盘上的技能和配置。 |
+| `awb update` | 更新已安装的技能并重新应用配置。要更新 CLI，请用 [npm](./upgrade-rollback.md#upgrade)。 |
 | `awb status [--json] [--verbose]` | 查看配置、钩子和 Codex 钩子信任状态。 |
 | `awb lanes [--cwd PATH] [--json]` | 列出打开的拉取请求和本地 worktree。 |
 | `awb trust` | 为 AWB 安装的 Codex 钩子写入信任记录，无需再次确认。 |
@@ -41,7 +41,7 @@ import {Step, Steps} from '@site/src/components/DocsBlocks';
 
 `awb status --json` 包含 `installed_release`、`available_release`、旧版字段 `installed_version` 和 `available_version`，以及 `codex_hooks` 和 `codex_trust`。旧配置可能返回 `installed_release: null`。
 
-运行 `awb trust`，信任 Codex 默认主目录下由 AWB 安装的钩子。命令失败时会以状态码 `1` 退出，并列出仍未受信任的 AWB 钩子和无法确认信任状态的钩子。
+使用默认 Codex 主目录时，`awb setup`、`awb install` 和 `awb update` 会自动信任由 AWB 管理的 Codex 钩子。若仍有钩子未受信任，请先[检查信任记录](./troubleshooting.md#codex-trust)。确认后可运行 `awb trust`。该命令失败时会以状态码 `1` 退出，并列出仍未受信任或无法验证的 AWB 钩子。
 
 ## 退出码与 Linux 温度管理 {#exit-codes}
 
