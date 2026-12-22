@@ -11,14 +11,28 @@ description: 更新启动器和技能，恢复 Worker 配置，或移除安装�
 本页的 AWB `setup`、`install`、`update`、`status`、`trust` 和 `uninstall` 命令仅适用于默认 Codex 主目录（`~/.codex`）。如果 `CODEX_HOME` 指向其他位置，请保留当前设置，暂停更新或回滚托管配置。在使用自定义主目录的 Codex 会话中，`/hooks` 只能查看已在该目录注册的钩子。
 :::
 
-首次安装和升级都可以用下面的命令。即使 PATH 最前面是旧版启动器，也可以通过明确指定 npm 包来运行。
+如果已通过 npm 全局安装 AWB，请在终端里按顺序执行以下命令。
+
+```sh
+npm install -g @onsager/awb@latest
+awb update
+awb status --verbose
+```
+
+第一行更新命令行工具。`awb update` 按照 Skills 锁文件更新技能并重新应用配置。如果只需更新技能和配置，可以跳过第一行。如果已手动更新技能或只改了本地配置，直接运行 `awb install` 即可。
+
+配置时，AWB 会自动信任自己管理的 Codex 钩子。查看状态，如果仍有钩子未受信任，请[检查信任记录](./troubleshooting.md#codex-trust)。新开会话使更改生效。
+
+### 排查旧版启动器
+
+如果先前通过 npx 安装，或 PATH 中排在最前面的是旧版启动器，可直接指定最新的 npm 包。
 
 ```sh
 npx --yes @onsager/awb@latest setup
 npx --yes @onsager/awb@latest status --verbose
 ```
 
-已有可用安装时，`awb update` 会按照 Skills 锁文件更新技能并重新应用配置。如果保留全局 npm 启动器，需要单独更新 npm 包。`npm prefix -g` 会显示当前前缀。将 `/path/to/npm-prefix` 替换为要更新启动器的前缀。
+如果使用了多个 npm 前缀，先用 `npm prefix -g` 查看当前前缀。要更新其他前缀下的启动器，请把下方路径替换为目标前缀。
 
 ```sh
 npm install -g --prefix "/path/to/npm-prefix" @onsager/awb@latest
@@ -26,7 +40,7 @@ npm install -g --prefix "/path/to/npm-prefix" @onsager/awb@latest
 
 旧版 npm 启动器（如 v0.3.2）的 `--version` 会显示 npm 包版本，而 `status` 由已安装的技能执行。升级后，另一个前缀中的旧版仍可能排在 PATH 最前面。用 `status --verbose` 查看 `awb` 和 `agent-workbench` 各自的第一条路径。在 POSIX 系统上用 `command -v awb` 和 `command -v agent-workbench`，在 PowerShell 中用 `Get-Command awb, agent-workbench -All`，确认 shell 实际选中的路径。如果需要保留旧版包，把托管启动器目录或已更新前缀的启动器目录放在前面。如果 npm 提示与同目录的托管启动器冲突，改用上面的 npx 命令，或选一个不同的 npm 前缀。
 
-如果已经自行更新了技能，或刚修改本机的 Worker 配置，运行 `awb install` 应用磁盘上的文件。安装或更新后，如果还有 Codex 钩子待批准，请另行批准。使用默认 Codex 主目录时，可以亲自运行 `awb trust`，也可以在 `/hooks` 中查看并批准钩子。之后新开会话。[检查钩子的信任状态](./troubleshooting.md#codex-trust)。
+在 Windows 上，如果正在运行旧版 `.cmd` 启动器，AWB 会暂时保留它。请从更新后的 npm 前缀运行 `awb setup` 或 `awb update`，让 AWB 清理旧版托管启动器。
 
 ## 应用固定版本的公开技能和个人技能 {#pinned-skills}
 
@@ -59,7 +73,14 @@ AWB 先写入新密钥，再发布 YAML。如果写完密钥后中断，重跑�
 
 ### 迁移团队或仓库配置 {#tracked-config}
 
-团队维护者负责将 `workers.yml` 改名为 `config.yml`，将 `workers.d/` 改名为 `config.d/`。文件中如有 `version: 2`，改为 `version: 3`。安装程序会继续读取旧布局一个版本，并打印警告。新旧布局都有配置文件时，安装程序会比较两边合并后的结果，一致则使用新布局，有差异则报冲突。主文件和片段请成套使用同一套命名。仓库维护者按[仓库配置迁移步骤](./repository-config.md#runtime)操作。
+迁移团队配置前，备份当前文件，并在同一工作目录运行 `awb workers`，记下生效的设置。
+
+1. 把团队技能目录里的 `workers.yml` 改名为 `config.yml`，把整个 `workers.d/` 改名为 `config.d/`。保留所有本地配置片段。
+2. 把各文件中已有的 `version: 2` 改为 `version: 3`。没有版本号的片段可以保持原样。v3 不支持 YAML 别名，请用别名引用的实际内容替换它。
+3. 再运行一次 `awb workers`，对比生效的设置。如果新旧两套文件同时存在，AWB 会比较合并后的设置。两者不一致时，先解决冲突。确认一致后，把旧文件移出技能目录，消除旧版配置警告。
+4. 由操作者在终端运行 `awb install`，刷新已记录的路径。用 `awb status --verbose` 确认 `Resolved Worker configuration` 显示 `applied`。即使设置值没变，旧路径也可能让状态显示为 `outdated`。
+
+仓库配置请按[仓库迁移步骤](./repository-config.md#runtime)操作。
 
 ## 恢复之前的配置 {#recover}
 

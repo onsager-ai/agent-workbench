@@ -9,7 +9,7 @@ Agent Workbench (AWB) gives Claude Code and Codex the same working instructions,
 
 - **Shared instructions** describe how the user-facing session plans work, delegates, and verifies results.
 - **Portable skills** supply procedures for delegation, user decisions, lane continuity, host operations, and setup.
-- **Policy hooks** enforce selected rules where your agent supports them. On Codex, review and trust the hooks before they can run.
+- **Policy hooks** enforce selected rules where your agent supports them. `awb setup` automatically trusts the Codex hooks AWB manages.
 - **The `awb` CLI** applies, verifies, updates, and removes managed setup in your home directory.
 
 ## How delegation works {#delegation}

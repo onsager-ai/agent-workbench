@@ -11,14 +11,28 @@ Update AWB's skills and managed setup, or remove the installation while keeping 
 Managed setup requires the default Codex home (`~/.codex`) for the `setup`, `install`, `update`, `status`, `trust`, and `uninstall` commands on this page. If `CODEX_HOME` points elsewhere, keep your current setting and stop before updating or rolling back managed setup. In a Codex session using the custom home, you can use `/hooks` to review only hooks already registered there.
 :::
 
-Use the same setup command for a fresh install or an upgrade. The explicit npm package spec lets you start even when a stale `awb` or `agent-workbench` appears first on PATH.
+If you installed AWB globally with npm, run these commands in your terminal.
+
+```sh
+npm install -g @onsager/awb@latest
+awb update
+awb status --verbose
+```
+
+The first command updates the CLI. `awb update` refreshes the skills using the native Skills lock and reapplies setup. Skip the first command if you only want to refresh skills and settings. If you already refreshed the skills yourself or only edited local settings, run `awb install` instead.
+
+AWB automatically trusts the Codex hooks it manages when it applies setup. [Check the trust records](./troubleshooting.md#codex-trust) if any still need attention. Open a new session to pick up the changes.
+
+### Check for older launchers
+
+If you originally used npx or an old launcher comes first on PATH, you can select the latest npm package directly.
 
 ```sh
 npx --yes @onsager/awb@latest setup
 npx --yes @onsager/awb@latest status --verbose
 ```
 
-For a working installation, `awb update` uses the native Skills lock and reapplies the refreshed setup. If you keep global npm launchers, update the package separately. `npm prefix -g` shows the current prefix. Replace `/path/to/npm-prefix` with the prefix whose launchers you want to update.
+If you use multiple npm prefixes, `npm prefix -g` shows the current one. To update the launchers in a different prefix, replace the path below with that prefix.
 
 ```sh
 npm install -g --prefix "/path/to/npm-prefix" @onsager/awb@latest
@@ -26,7 +40,7 @@ npm install -g --prefix "/path/to/npm-prefix" @onsager/awb@latest
 
 Older npm launchers such as v0.3.2 report the package version for `--version` and delegate `status` to the installed skills. An older package in another prefix can still come first on PATH after the upgrade. In `status --verbose`, check the first candidate for `awb` and `agent-workbench`. Use `command -v awb` and `command -v agent-workbench` on POSIX or `Get-Command awb, agent-workbench -All` in PowerShell to check which paths your shell selects. If you keep the older package, put the managed bin directory or the updated prefix first. If npm reports a conflict with a managed launcher in the same directory, use the one-shot setup command or choose another npm prefix.
 
-If you already refreshed the skills yourself or changed a local Worker override, run `awb install` to apply the files on disk. If any Codex hooks need approval after setup or update, approve them separately. For the default Codex home, run `awb trust` yourself or review and approve the hooks in `/hooks`. Then open a new session. [Check hook trust status](./troubleshooting.md#codex-trust).
+On Windows, a legacy `.cmd` launcher can stay in place while it is running. Run `awb setup` or `awb update` from the updated npm prefix to remove the old managed launchers.
 
 ## Apply pinned public and personal skills {#pinned-skills}
 
@@ -80,7 +94,14 @@ After a successful import, AWB records completion in `~/.local/state/agent-workb
 
 ### Migrate a team or repository config {#tracked-config}
 
-Team maintainers rename `workers.yml` to `config.yml` and `workers.d/` to `config.d/`, and change any supplied `version: 2` to `version: 3`. Setup reads the old team layout with a warning for one release. If both layouts contain config files, setup compares their merged settings, uses the new layout when they match, and reports a conflict when they differ. Keep the files and their fragments together in one layout. Repository maintainers follow the [repository transition steps](./repository-config.md#runtime).
+Before migrating a team skill, back up the current files and run `awb workers` to capture the effective settings.
+
+1. In the team skill, rename `workers.yml` to `config.yml` and the entire `workers.d/` directory to `config.d/`. Include any local fragments.
+2. Change each existing `version: 2` to `version: 3`. Fragments without a version can stay that way. Replace YAML aliases with the values they reference because v3 rejects aliases.
+3. Run `awb workers` again in the same working directory and compare the settings. If both layouts are present, AWB compares the merged settings and reports any conflict. Resolve differences before moving the old files out of the skill directory to clear legacy warnings.
+4. As the operator, run `awb install` in your terminal to refresh the recorded paths. Check that `awb status --verbose` shows `applied` for `Resolved Worker configuration`. Old paths can leave this row marked `outdated` even when the settings match.
+
+For repository configuration, follow the [repository transition steps](./repository-config.md#runtime).
 
 ## Recover an earlier configuration {#recover}
 
