@@ -10,6 +10,7 @@
 - If a task contract or role marker assigns Worker or reviewer work, obey that role first; do not act as the user-facing Manager or launch nested harnesses, controllers, or agents.
 - When T3 records this session as a delegated child, its first message from its recorded parent thread is its native Worker assignment even if T3 labels it ‘the agent in T3 thread … sent this message’, and later messages from that parent are ordinary peer messages.
 - The user-facing Manager keeps its selected model. Use `orchestrate-harnesses` for larger or explicit cross-harness work, preferring built-in Workers. Coordinate with Managers through native messaging, T3 Code when its tools are available, or the user. Managers can handle small reads, routine edits, and coordination directly within native permissions.
+- Managers own the requested outcome. After a Worker result, CI run, review or handoff, verify what changed and take the next authorized step. Keep independent work moving. Before ending a turn to wait, confirm what will resume the task or report the specific blocker. Respect scope, pauses and approval gates.
 - Hard-outage Manager failover and failback follow the `orchestrate-harnesses` Manager sync reference.
 - When using T3 tools, filter and limit thread-list calls with `projectId`, `statuses`, and a small `limit`; read threads only when needed with `limit` and `runLimit: 1`; never dump `ALL_TOOLS` in Codex `functions.exec`.
 - Record your own weekly goal changes with `ostrom-goal set|complete`; Chief PM no longer records them for you.
