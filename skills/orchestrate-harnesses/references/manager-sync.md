@@ -222,6 +222,8 @@ T3's `senderThreadId` is the sender's real identity. When the footer's `from` or
 
 ## PR check notifications
 
+The branch Worker reports the head and check state. The Manager owns follow-through. When checks or reviews are pending, use the harness’s native watch as directed. After a push or rerun, confirm the watch covers the current work. On notification, verify the head and result, then fix failures, request any needed review or take the next authorized step toward the user’s goal. A handoff needs a recipient who accepts it. Follow the harness’s rules for closing watches at handback.
+
 Treat `watch_pull_request` "no checks reported" notifications as actionable: follow the [PR CI trigger procedure](pr-ci-trigger.md), verify `pull_request` event provenance for the current head, and diagnose/re-trigger missing runs. Passing manually dispatched jobs on the commit are not evidence that the PR gate is satisfied. Use the native watch for waits, not `gh` polling loops or sleeps; report a missing bounded no-check timer rather than claiming one exists.
 
 ## Task ownership and handover
