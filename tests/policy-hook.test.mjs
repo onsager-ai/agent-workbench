@@ -1330,7 +1330,7 @@ fs.mkdirSync = (file, ...args) => {
     assert.equal(preview(session, "open", { profileId: "incognito" }), null);
     assert.match(preview(session, "open", { profileId: "unlisted" }).permissionDecisionReason, /not configured/);
     assert.equal(preview(session, "act", { tabId: "owner-tab" }), null);
-    assert.match(browserCall(session, "Read").additionalContext, /Manager turn cap exceeded/);
+    assert.match(browserCall(session, "Read").additionalContext, /Manager call count is advisory/);
     assert.equal(preview(session, "status"), null);
   });
 
@@ -1705,10 +1705,10 @@ fs.mkdirSync = (file, ...args) => {
     const sixth = call("Read");
     assert.equal(sixth.permissionDecision, undefined);
     assert.equal(sixth.permissionDecisionReason, undefined);
-    assert.match(sixth.additionalContext, /6 counted calls; limit 5/);
+    assert.match(sixth.additionalContext, /Manager call count is advisory \(6 counted calls, threshold 5\)\. Continue authorized work\./);
     prompt("Manager work approval: https://example.test/approval");
     for (let index = 0; index < 5; index++) assert.equal(call("Read"), null);
-    for (let index = 0; index < 2; index++) assert.match(call("Read").additionalContext, /Manager turn cap exceeded/);
+    for (let index = 0; index < 2; index++) assert.match(call("Read").additionalContext, /Manager call count is advisory/);
     const state = JSON.parse(fs.readFileSync(path.join(stateHome, "agent-workbench/manager-turns", `${session}.json`), "utf8"));
     assert.equal(state.count, 7);
     const events = fs.readFileSync(path.join(stateHome, "agent-workbench/denials", `${new Date().toISOString().slice(0, 10)}.jsonl`), "utf8");
@@ -1778,7 +1778,7 @@ fs.mkdirSync = (file, ...args) => {
     for (const [index, name] of ["unknown_route_sentinel", "preview_unknown_route_sentinel", "preview_snapshot"].entries()) {
       const response = call(wrapper, { name, arguments: { locator: "nested-argument-sentinel" } });
       assert.equal(response.permissionDecision, undefined);
-      assert.match(response.additionalContext, new RegExp(`${index + 6} counted calls; limit 5`));
+      assert.match(response.additionalContext, new RegExp(`${index + 6} counted calls, threshold 5`));
     }
 
     const rows = policyEntries(stateHome);
@@ -1815,7 +1815,7 @@ fs.mkdirSync = (file, ...args) => {
       const response = call(session, tool, input);
       assert.ok(response.updatedInput, tool);
       checkUpdatedInput(response.updatedInput);
-      assert.match(response.additionalContext, /6 counted calls; limit 5/, tool);
+      assert.match(response.additionalContext, /6 counted calls, threshold 5/, tool);
       assert.equal(response.permissionDecision, undefined, tool);
     }
   });
@@ -1847,7 +1847,7 @@ fs.mkdirSync = (file, ...args) => {
     assert.equal(overage.permissionDecision, undefined);
     assert.equal(overage.permissionDecisionReason, undefined);
     assert.equal(overage.updatedInput, undefined, "an unenrolled send without a footer is not rewritten");
-    assert.match(overage.additionalContext, /6 counted calls; limit 5/);
+    assert.match(overage.additionalContext, /6 counted calls, threshold 5/);
   });
 
   test("legacy block configuration still records a warning for each overage", () => {
@@ -1864,7 +1864,7 @@ fs.mkdirSync = (file, ...args) => {
     setManagerTurnCapMode("block");
     prompt();
     for (let index = 0; index < 5; index++) assert.equal(call(), null);
-    assert.match(call().additionalContext, /Manager turn cap exceeded/);
+    assert.match(call().additionalContext, /Manager call count is advisory/);
     const events = fs.readFileSync(path.join(stateHome, "agent-workbench/denials", `${new Date().toISOString().slice(0, 10)}.jsonl`), "utf8");
     const workLimitEvents = events.split("\n").filter((line) => line.includes('"rule":"manager-work-limit"'));
     assert.equal(workLimitEvents.length, 1);
@@ -1942,7 +1942,7 @@ fs.mkdirSync = (file, ...args) => {
       "mcp__t3-code__task_cancel", "mcp__t3-code__t3_thread_wait", "SendMessage", "TaskStop",
     ]) assert.equal(call(tool), null, tool);
     const sixth = call("Read");
-    assert.match(sixth.additionalContext, /Manager turn cap exceeded/);
+    assert.match(sixth.additionalContext, /Manager call count is advisory/);
   });
 
   test("Claude observer threads require a matching native session mapping", () => {
@@ -1958,7 +1958,7 @@ fs.mkdirSync = (file, ...args) => {
       const read = () => call({ tool_name: "Read" });
       for (let index = 0; index < 5; index++) assert.equal(read(), null);
       if (session_id !== "observer-native") {
-        assert.match(read().additionalContext, /Manager turn cap exceeded/);
+        assert.match(read().additionalContext, /Manager call count is advisory/);
         continue;
       }
       assert.equal(read(), null);
@@ -1972,7 +1972,7 @@ fs.mkdirSync = (file, ...args) => {
       { ...env, T3CODE_THREAD_ID: observer });
     ambiguous({ hook_event_name: "UserPromptSubmit", prompt: "Inspect." });
     for (let index = 0; index < 5; index++) assert.equal(ambiguous({ tool_name: "Read" }), null);
-    assert.match(ambiguous({ tool_name: "Read" }).additionalContext, /Manager turn cap exceeded/);
+    assert.match(ambiguous({ tool_name: "Read" }).additionalContext, /Manager call count is advisory/);
   });
 
   test("manager observation reads do not use the five-call work allowance", () => {
@@ -2001,14 +2001,14 @@ fs.mkdirSync = (file, ...args) => {
       "mcp__t3_code__t3_thread_search", "mcp__t3-code__t3_environment_links",
     ]) assert.equal(call("manager-observation", tool, observationInput(tool)), null, tool);
     const sixth = call("manager-observation", "Read");
-    assert.match(sixth.additionalContext, /Manager turn cap exceeded/);
+    assert.match(sixth.additionalContext, /Manager call count is advisory/);
 
     prompt("manager-observation-lookalike");
     for (let index = 0; index < 5; index++) assert.equal(call("manager-observation-lookalike", "Read"), null);
     for (const tool of [
       "mcp__other__t3_thread_list", "mcp__t3-code__t3_thread_list_extra", "mcp__t3_code__t3_thread_unknown",
       "t3_thread_list",
-    ]) assert.match(call("manager-observation-lookalike", tool).additionalContext, /Manager turn cap exceeded/, tool);
+    ]) assert.match(call("manager-observation-lookalike", tool).additionalContext, /Manager call count is advisory/, tool);
 
     prompt("manager-observation-actions");
     for (const [tool, input] of [
@@ -2092,8 +2092,8 @@ fs.mkdirSync = (file, ...args) => {
     }
     for (const name of ["snapshot", "open", "navigate", "act", "evaluate"]) {
       const result = preview(session, name);
-      assert.match(result.additionalContext, /Manager turn cap exceeded/, name);
-      assert.match(result.additionalContext, /Manager turn cap exceeded/);
+      assert.match(result.additionalContext, /Manager call count is advisory/, name);
+      assert.match(result.additionalContext, /Manager call count is advisory/);
     }
   });
 
@@ -2136,7 +2136,7 @@ fs.mkdirSync = (file, ...args) => {
       path.join(codex, "skills/policy/manager.md"),
     ]) assert.equal(call("startup-exempt", "Read", { file_path }), null, file_path);
     for (let index = 0; index < 5; index++) assert.equal(call("startup-exempt", "Read"), null);
-    assert.match(call("startup-exempt", "Read").additionalContext, /Manager turn cap exceeded/);
+    assert.match(call("startup-exempt", "Read").additionalContext, /Manager call count is advisory/);
     assert.equal(denialEntries(stateHome).at(-1).rule, "manager-work-limit");
 
     for (const [session_id, file_path] of [
@@ -2147,7 +2147,7 @@ fs.mkdirSync = (file, ...args) => {
       prompt(session_id);
       for (let index = 0; index < 5; index++) assert.equal(call(session_id, "Read", { file_path }), null);
       const sixth = call(session_id, "Read", { file_path });
-      assert.match(sixth.additionalContext, /Manager turn cap exceeded/, session_id);
+      assert.match(sixth.additionalContext, /Manager call count is advisory/, session_id);
       assert.equal(denialEntries(stateHome).at(-1).rule, "manager-work-limit");
     }
 
@@ -2157,7 +2157,7 @@ fs.mkdirSync = (file, ...args) => {
         tool_input: { file_path, ...extras }, cwd: repo }), { ...env, ...extraEnv });
       for (let index = 0; index < 5; index++) assert.equal(read(), null);
       const sixth = read();
-      assert.match(sixth.additionalContext, /Manager turn cap exceeded/, session_id);
+      assert.match(sixth.additionalContext, /Manager call count is advisory/, session_id);
       assert.equal(denialEntries(stateHome).at(-1).rule, "manager-work-limit");
     };
     assertCounted("root-directory-read", agentsSkills);
@@ -2210,7 +2210,7 @@ fs.mkdirSync = (file, ...args) => {
     prompt("loop-skill");
     for (let index = 0; index < 7; index++) assert.equal(loop("loop-skill"), null);
     for (let index = 0; index < 5; index++) assert.equal(call("loop-skill", "Read"), null);
-    assert.match(call("loop-skill", "Read").additionalContext, /Manager turn cap exceeded/);
+    assert.match(call("loop-skill", "Read").additionalContext, /Manager call count is advisory/);
     assert.equal(denialEntries(stateHome).at(-1).rule, "manager-work-limit");
     invoke(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "worker-loop-skill",
       prompt: "Manager work approval: https://example.test/approval\nRole: Worker\nCheck status." }), env);
@@ -3024,7 +3024,7 @@ fs.mkdirSync = (file, ...args) => {
       assert.equal(browserCall(session, "Bash", { command }, { cwd: directory }), null, command);
     }
     const result = browserCall(session, "Bash", { command: "ostrom decision list" }, { cwd: directory });
-    assert.match(result.additionalContext, /6 counted calls; limit 5/);
+    assert.match(result.additionalContext, /6 counted calls, threshold 5/);
   });
 
   test("a Worker can open a fresh public browser without access to other sessions' tabs", () => {
@@ -4006,7 +4006,7 @@ fs.mkdirSync = (file, ...args) => {
       for (let index = 0; index < 8; index++) assert.equal(scenarioRead(Path)?.decision, "allow", `${label} #${index + 1}`);
       const ninth = scenarioRead(Path);
       assert.equal(ninth.decision, "allow", label);
-      assert.match(ninth.reason, /Manager turn cap exceeded/);
+      assert.match(ninth.reason, /Manager call count is advisory/);
         assert.equal(denialEntries().at(-1).rule, "manager-work-limit", label);
       }
     });
@@ -4343,7 +4343,7 @@ fs.mkdirSync = (file, ...args) => {
       for (let index = 0; index < 8; index++) assert.deepEqual(run(promptText), { decision: "allow" });
       assert.deepEqual(run(promptText), {
         decision: "allow",
-        reason: "Manager turn cap exceeded: 9 counted calls; limit 8.",
+        reason: "Manager call count is advisory (9 counted calls, threshold 8). Continue authorized work. Separate permission checks still apply.",
       });
     });
 
@@ -4402,7 +4402,7 @@ fs.mkdirSync = (file, ...args) => {
       }
       const ninth = antigravity(read, env, prompt);
       assert.equal(ninth.decision, "allow");
-      assert.match(ninth.reason, /Manager turn cap exceeded/);
+      assert.match(ninth.reason, /Manager call count is advisory/);
       assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
     });
 
@@ -4533,7 +4533,7 @@ process.stdout.write("[]");
       assert.equal(sent.overwrite.clientRequestId, / id=(\S+)/.exec(sent.overwrite.message)[1]);
       const ninth = antigravity(read, env, prompt);
       assert.equal(ninth.decision, "allow");
-      assert.match(ninth.reason, /Manager turn cap exceeded/);
+      assert.match(ninth.reason, /Manager call count is advisory/);
       assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
       assert.deepEqual(antigravity(read, env, { lastUserInput: "Review the next file." }), { decision: "allow" });
     });
@@ -4553,7 +4553,7 @@ process.stdout.write("[]");
       for (let i = 0; i < 8; i++) assert.deepEqual(antigravity(read, env, prompt), { decision: "allow" });
       const ninth = antigravity(read, env, prompt);
       assert.equal(ninth.decision, "allow");
-      assert.match(ninth.reason, /Manager turn cap exceeded/);
+      assert.match(ninth.reason, /Manager call count is advisory/);
 
       const update = new DatabaseSync(database);
       update.prepare("UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = ?").run("run-one");
@@ -4868,7 +4868,7 @@ process.stdout.write("[]");
       const sixth = tool("advisory-manager", "exec_command", { cmd: "pwd" });
       assert.deepEqual(sixth, {
         hookEventName: "PreToolUse",
-        additionalContext: "Manager turn cap exceeded: 6 counted calls; limit 5.",
+        additionalContext: "Manager call count is advisory (6 counted calls, threshold 5). Continue authorized work. Separate permission checks still apply.",
       });
     });
 
@@ -4918,7 +4918,7 @@ process.stdout.write("[]");
         entry.event === "manager_turn_cap_exceeded").length, 0);
 
       const overage = tool("delayed-advisory-manager", "exec_command", { cmd: "pwd" });
-      assert.match(overage.additionalContext, /6 counted calls; limit 5/);
+      assert.match(overage.additionalContext, /6 counted calls, threshold 5/);
       assert.equal(JSON.parse(fs.readFileSync(stateFile("delayed-advisory-manager"), "utf8")).count, 6);
       assert.equal(denialEntries(path.join(directory, "state")).filter((entry) =>
         entry.event === "manager_turn_cap_exceeded").length, 1);
@@ -5419,7 +5419,7 @@ process.stdout.write("[]");
       }
       const sixth = tool("lifecycle", "Read");
       assert.equal(sixth.permissionDecision, undefined);
-      assert.match(sixth.additionalContext, /Manager turn cap exceeded/);
+      assert.match(sixth.additionalContext, /Manager call count is advisory/);
       assert.equal(denialEntries().at(-1).rule, "manager-work-limit");
     });
 
@@ -5437,7 +5437,7 @@ process.stdout.write("[]");
         const read = () => tool(session, "exec_command", { cmd: "pwd" });
         for (let index = 0; index < 5; index++) assert.equal(read(), null);
         if (!new Set(["observer-native", "legacy-observer-native"]).has(session)) {
-          assert.match(read().additionalContext, /Manager turn cap exceeded/);
+          assert.match(read().additionalContext, /Manager call count is advisory/);
           continue;
         }
         assert.equal(read(), null);
@@ -5447,14 +5447,14 @@ process.stdout.write("[]");
         prompt(session);
         const stale = () => event("PreToolUse", session, { tool_name: "Read" }, { T3CODE_THREAD_ID: observer });
         for (let index = 0; index < 5; index++) assert.equal(stale(), null);
-        assert.match(stale().additionalContext, /Manager turn cap exceeded/);
+        assert.match(stale().additionalContext, /Manager call count is advisory/);
       }
       prompt("observer-native");
       const mismatch = () => event("PreToolUse", "observer-native", {
         tool_name: "exec_command", tool_input: { cmd: "pwd" },
       }, { T3CODE_THREAD_ID: mismatchThread });
       for (let index = 0; index < 5; index++) assert.equal(mismatch(), null);
-      assert.match(mismatch().additionalContext, /Manager turn cap exceeded/);
+      assert.match(mismatch().additionalContext, /Manager call count is advisory/);
     });
 
     test("share downloads obey normal Worker protections for explicit and default destinations", { skip: windows }, () => {
@@ -5641,7 +5641,7 @@ process.stdout.write("[]");
       prompt(session, `${APPROVED}\n${BROWSER_TASK}`, turn);
       assert.deepEqual(state(), { worker: false, count: 4, approved: false, turn: "turn-1" });
       assert.equal(tool(session, "Read"), null);
-      assert.match(tool(session, "Read").additionalContext, /Manager turn cap exceeded/);
+      assert.match(tool(session, "Read").additionalContext, /Manager call count is advisory/);
       prompt(session, "Start the next task.", { turn_id: "turn-2" });
       assert.equal(tool(session, "Read"), null);
       assert.equal(state().count, 1);
