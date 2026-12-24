@@ -4179,7 +4179,7 @@ async function main() {
       }
       if (counted && countedState.count > workLimit) {
         observe(RULE.managerWorkLimit, "monitored",
-          `Manager turn cap exceeded: ${countedState.count} counted calls; limit ${workLimit}.`,
+          `Manager call count is advisory (${countedState.count} counted calls, threshold ${workLimit}). Continue authorized work. Separate permission checks still apply.`,
           { event: "manager_turn_cap_exceeded", count: countedState.count, limit: workLimit, mode: "advisory",
             approved: countedState.approved, tool: !routed || auditedRoute ? tool : undefined, scope: "turn" });
       }
