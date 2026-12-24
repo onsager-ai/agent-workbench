@@ -17,13 +17,19 @@ pub struct Policy {
 impl Policy {
     /// Read the same agents map when it is embedded in a publication.
     pub fn from_agents<'de, D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-        Ok(Self { agents: unique_map(input)? })
+        Ok(Self {
+            agents: unique_map(input)?,
+        })
     }
 
     /// Check live read restrictions before inspecting a protected observation.
     pub fn check_visibility(&self, role: &str, denied: &[String]) -> Result<(), String> {
         let agent = self.agents.get(role).ok_or("role has no policy entry")?;
-        if agent.rules.values().any(|rule| denied.contains(&rule.resource)) {
+        if agent
+            .rules
+            .values()
+            .any(|rule| denied.contains(&rule.resource))
+        {
             return Err("read denied; advisory details withheld".into());
         }
         Ok(())
@@ -81,7 +87,14 @@ pub enum Outcome {
 /// Names begin with a lowercase ASCII letter and use lowercase letters,
 /// digits, and single `-` or `_` separators between alphanumeric segments.
 pub fn validate(policy: &Policy, sources: &Sources) -> Result<(), String> {
-    for (role, agent) in &policy.agents {
+    validate_roles(policy.agents.iter(), sources)
+}
+
+fn validate_roles<'a>(
+    roles: impl Iterator<Item = (&'a String, &'a Agent)>,
+    sources: &Sources,
+) -> Result<(), String> {
+    for (role, agent) in roles {
         validate_name("role", role)?;
         for (name, rule) in &agent.rules {
             validate_name("rule", name)?;
@@ -147,12 +160,12 @@ pub fn evaluate(
     role: &str,
     observations: &[Observation],
 ) -> Result<Vec<Finding>, String> {
-    validate(policy, sources)?;
-    validate_name("role", role)?;
-    let agent = policy
+    let (name, agent) = policy
         .agents
-        .get(role)
+        .get_key_value(role)
         .ok_or_else(|| "role has no policy entry".to_owned())?;
+    // The publisher validates the full policy. Each reader has only its own sources.
+    validate_roles(std::iter::once((name, agent)), sources)?;
 
     let mut items = BTreeMap::new();
     for observation in observations {

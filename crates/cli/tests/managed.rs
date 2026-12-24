@@ -115,7 +115,9 @@ fn rejects_wrong_scope_conflict_invalid_base_and_replay() {
     let now = timestamp("2030-01-02T12:05:00Z");
     let observations = observations();
     let r2 = publication(2, "Check what is blocking delivery.");
-    consumer.load_authenticated(&r2, now, &observations, &[]).unwrap();
+    consumer
+        .load_authenticated(&r2, now, &observations, &[])
+        .unwrap();
 
     let wrong_scope = Publication {
         scope: "another-scope".to_owned(),
@@ -154,7 +156,10 @@ fn denied_view_cannot_disclose_items_or_advance_a_target() {
         &observations(),
         &["objectives".to_owned()],
     );
-    assert_eq!(result.err().unwrap(), "read denied; advisory details withheld");
+    assert_eq!(
+        result.err().unwrap(),
+        "read denied; advisory details withheld"
+    );
     assert_eq!(target.stale_revision(), None);
 }
 
@@ -195,7 +200,9 @@ fn invalid_policy_or_observations_leave_the_previous_revision_intact() {
     let r1 = publication(1, "Check what is blocking delivery.");
     let r2 = publication(2, "Find the dependency.");
     let observations = observations();
-    consumer.load_authenticated(&r1, now, &observations, &[]).unwrap();
+    consumer
+        .load_authenticated(&r1, now, &observations, &[])
+        .unwrap();
 
     let mut invalid_policy = publication_json(2, "Find the dependency.");
     invalid_policy["agents"]["coordinator"]["rules"]["late-work"]["when"] = json!(["missing"]);
@@ -225,6 +232,21 @@ fn invalid_policy_or_observations_leave_the_previous_revision_intact() {
         .load_authenticated(&r2, later, &observations, &[])
         .unwrap();
     assert_eq!(applied.receipt.applied_at, later);
+}
+
+#[test]
+fn a_reader_needs_only_its_own_sources() {
+    let mut data = publication_json(2, "Review the deadline.");
+    data["agents"]["maintainer"] = json!({"rules": {"lost-runner": {
+        "resource": "$task.build", "when": ["runner-lost"], "warn": "Check CI."
+    }}});
+    let publication = serde_json::from_value(data).unwrap();
+    let now = timestamp("2030-01-02T12:05:00Z");
+    let applied = consumer()
+        .load_authenticated(&publication, now, &observations(), &[])
+        .unwrap();
+    assert_eq!(applied.findings.len(), 1);
+    assert_eq!(applied.findings[0].rule, "late-work");
 }
 
 #[test]

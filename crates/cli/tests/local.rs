@@ -31,7 +31,11 @@ impl Local {
 
     fn ok(&self, args: &[&str]) -> Value {
         let out = self.run(args);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         serde_json::from_slice(&out.stdout).unwrap()
     }
 
@@ -81,21 +85,59 @@ fn check_current_visibility_and_source_before_display() {
     let pending = local.ok(&["preview", "rules.yml", "facts.json"]);
     let applied = local.activate(&pending);
     let cases = applied["findings"].as_array().unwrap();
-    let outcomes: Vec<_> = cases.iter().map(|row| row["outcome"].as_str().unwrap()).collect();
-    assert_eq!(outcomes, ["matched", "held", "clear", "clear", "unknown", "unknown", "unknown"]);
+    let outcomes: Vec<_> = cases
+        .iter()
+        .map(|row| row["outcome"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        outcomes,
+        ["matched", "held", "clear", "clear", "unknown", "unknown", "unknown"]
+    );
     assert!(cases[1..].iter().all(|row| row["warning"].is_null()));
     for (field, value) in [
         ("denied", json!(["objectives"])),
+        ("scope", json!("another-view")),
         ("role", json!("manager")),
         ("sources", json!({"objectives": ["open"]})),
     ] {
-        let mut view: Value = serde_json::from_str(include_str!("../fixtures/observations.json")).unwrap();
+        let mut view: Value =
+            serde_json::from_str(include_str!("../fixtures/observations.json")).unwrap();
         view[field] = value;
         fs::write(local.0.path().join("other.json"), view.to_string()).unwrap();
         let output = local.run(&["inspect", "other.json"]);
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
     }
+}
+
+#[test]
+fn approval_cannot_cross_views_with_the_same_fact_names() {
+    let local = Local::new();
+    let preview = local.ok(&["preview", "rules.yml", "facts.json"]);
+    local.ok(&["approve", "1", preview["digest"].as_str().unwrap()]);
+    let mut view: Value =
+        serde_json::from_str(include_str!("../fixtures/observations.json")).unwrap();
+    view["scope"] = json!("another-view");
+    fs::write(local.0.path().join("other.json"), view.to_string()).unwrap();
+    assert!(!local.run(&["apply", "1", "other.json"]).status.success());
+    assert_eq!(local.ok(&["history"])["applied"], 0);
+}
+
+#[test]
+fn denial_precedes_parsing_private_fact_values() {
+    let local = Local::new();
+    let mut view: Value =
+        serde_json::from_str(include_str!("../fixtures/observations.json")).unwrap();
+    view["denied"] = json!(["objectives"]);
+    view["observations"][0]["facts"]["open"] = json!("sensitive");
+    fs::write(local.0.path().join("other.json"), view.to_string()).unwrap();
+    let output = local.run(&["preview", "rules.yml", "other.json"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("read denied"));
+    assert!(!error.contains("sensitive"));
+    assert_eq!(local.ok(&["history"])["history"], json!([]));
 }
 
 #[test]
@@ -111,14 +153,34 @@ fn managed_and_local_evaluate_the_same_revision() {
         "coordinator".into(),
         serde_json::from_value(preview["candidate"]["sources"].clone()).unwrap(),
     );
-    let context: Value = serde_json::from_str(include_str!("../fixtures/observations.json")).unwrap();
+    let context: Value =
+        serde_json::from_str(include_str!("../fixtures/observations.json")).unwrap();
     let observations: Vec<policy::Observation> =
         serde_json::from_value(context["observations"].clone()).unwrap();
     let at = OffsetDateTime::parse("2030-01-02T12:05:00Z", &Rfc3339).unwrap();
-    let managed = consumer.load_authenticated(&publication, at, &observations, &[]).unwrap();
+    let managed = consumer
+        .load_authenticated(&publication, at, &observations, &[])
+        .unwrap();
     assert_eq!(applied["findings"], json!(managed.findings));
     assert_eq!(
         json!(managed.receipt),
         json!({"scope":"example","revision":2,"result":"applied","appliedAt":"2030-01-02T12:05:00Z"})
     );
+
+    // Give G two contradictory current observations instead of a stale binding.
+    let mut items = observations;
+    items[6].current = true;
+    let mut duplicate = items[6].clone();
+    duplicate.facts.insert("open".into(), false);
+    items.push(duplicate);
+    let mut conflict = context;
+    conflict["observations"] = json!(items);
+    fs::write(local.0.path().join("facts.json"), conflict.to_string()).unwrap();
+    let inspected = local.ok(&["inspect", "facts.json"]);
+    let managed = consumer
+        .load_authenticated(&publication, at, &items, &[])
+        .unwrap();
+    assert_eq!(inspected["findings"], json!(managed.findings));
+    assert_eq!(inspected["findings"][6]["outcome"], "unknown");
+    assert_eq!(inspected["findings"].as_array().unwrap().len(), 7);
 }

@@ -14,7 +14,7 @@ struct Input {
     role: String,
     sources: Sources,
     publication: Publication,
-    observations: Vec<Observation>,
+    observations: Box<serde_json::value::RawValue>,
     #[serde(default)]
     denied: Vec<String>,
     #[serde(with = "time::serde::rfc3339")]
@@ -23,9 +23,17 @@ struct Input {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The fixture supplies the trusted context and authenticated data in one document.
-    let input: Input = serde_json::from_reader(io::stdin().lock())?;
+    let input: Input =
+        serde_json::from_reader(io::stdin().lock()).map_err(|_| "invalid fixture input")?;
+    input
+        .publication
+        .policy
+        .check_visibility(&input.role, &input.denied)?;
+    let items: Vec<Observation> =
+        serde_json::from_str(input.observations.get()).map_err(|_| "invalid observations")?;
     let mut consumer = ManagedConsumer::new(input.scope, input.role, input.sources);
-    let applied = consumer.load_authenticated(&input.publication, input.now, &input.observations, &input.denied)?;
+    let doc = input.publication;
+    let applied = consumer.load_authenticated(&doc, input.now, &items, &input.denied)?;
 
     let mut stdout = io::stdout().lock();
     serde_json::to_writer(&mut stdout, &applied)?;

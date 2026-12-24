@@ -18,9 +18,10 @@ const USAGE: &str = "awb policy preview RULES.yml CONTEXT.json | approve REV DIG
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Context {
+    scope: String,
     role: String,
     sources: Sources,
-    observations: Vec<Observation>,
+    observations: Box<serde_json::value::RawValue>,
     #[serde(default)]
     denied: Vec<String>,
 }
@@ -31,6 +32,7 @@ struct Candidate {
     revision: usize,
     base: usize,
     restore_from: Option<usize>,
+    scope: String,
     role: String,
     sources: Sources,
     policy: Policy,
@@ -42,11 +44,16 @@ impl Candidate {
     }
 
     fn findings(&self, context: &Context) -> Result<Vec<Finding>> {
-        if context.role != self.role || context.sources != self.sources {
-            return Err("role or source contract changed; preview again".into());
+        if context.scope != self.scope || context.role != self.role {
+            return Err("scope or role changed; preview again".into());
         }
         self.policy.check_visibility(&self.role, &context.denied)?;
-        Ok(evaluate(&self.policy, &self.sources, &self.role, &context.observations)?)
+        if context.sources != self.sources {
+            return Err("source contract changed; preview again".into());
+        }
+        let raw = context.observations.get();
+        let items: Vec<Observation> = serde_json::from_str(raw).map_err(|_| "invalid data")?;
+        Ok(evaluate(&self.policy, &self.sources, &self.role, &items)?)
     }
 }
 
@@ -64,11 +71,17 @@ fn now() -> Result<String> {
 }
 
 fn context(file: &str) -> Result<Context> {
-    Ok(serde_json::from_reader(File::open(file)?)?)
+    let ctx: Context =
+        serde_json::from_reader(File::open(file)?).map_err(|_| "invalid local context")?;
+    if ctx.scope.trim().is_empty() {
+        return Err("missing local scope".into());
+    }
+    Ok(ctx)
 }
 
 fn lookup(history: &[Entry], revision: usize) -> Result<&Entry> {
-    let entry = history.get(revision.checked_sub(1).ok_or("invalid revision")?)
+    let entry = history
+        .get(revision.checked_sub(1).ok_or("invalid revision")?)
         .ok_or("unknown revision")?;
     if entry.candidate.revision != revision || entry.digest != entry.candidate.digest()? {
         return Err("revision or digest mismatch".into());
@@ -83,27 +96,43 @@ fn preview(
     restore_from: Option<usize>,
     ctx: Context,
 ) -> Result<Value> {
+    if base > 0 {
+        let active = &lookup(history, base)?.candidate;
+        if active.scope != ctx.scope || active.role != ctx.role {
+            return Err("use a separate AWB home for a different scope or role".into());
+        }
+    }
     let candidate = Candidate {
         revision: history.len() + 1,
         base,
         restore_from,
+        scope: ctx.scope.clone(),
         role: ctx.role.clone(),
         sources: ctx.sources.clone(),
         policy,
     };
     let findings = candidate.findings(&ctx)?;
+    policy::validate(&candidate.policy, &ctx.sources)?;
     let digest = candidate.digest()?;
     let result = json!({
         "revision": candidate.revision, "base": base, "digest": digest,
         "candidate": candidate, "findings": findings, "permissionChanges": []
     });
     // Store the reviewed settings only. Observations can be private and go stale.
-    history.push(Entry { candidate, digest, approved_at: None, applied_at: None });
+    history.push(Entry {
+        candidate,
+        digest,
+        approved_at: None,
+        applied_at: None,
+    });
     Ok(result)
 }
 
 fn command(args: &[&str], history: &mut Vec<Entry>) -> Result<Value> {
-    let active = history.iter().rposition(|e| e.applied_at.is_some()).map_or(0, |i| i + 1);
+    let active = history
+        .iter()
+        .rposition(|e| e.applied_at.is_some())
+        .map_or(0, |i| i + 1);
     if active > 0 {
         lookup(history, active)?;
     }
@@ -119,8 +148,8 @@ fn command(args: &[&str], history: &mut Vec<Entry>) -> Result<Value> {
                 return Err("choose an earlier applied revision".into());
             }
             let ctx = context(facts)?;
-            if ctx.role != old.candidate.role {
-                return Err("cannot restore settings for a different role".into());
+            if ctx.scope != old.candidate.scope || ctx.role != old.candidate.role {
+                return Err("cannot restore settings for a different scope or role".into());
             }
             let policy = old.candidate.policy.clone();
             preview(history, active, policy, Some(revision), ctx)
@@ -154,7 +183,11 @@ fn command(args: &[&str], history: &mut Vec<Entry>) -> Result<Value> {
             }
             let entry = lookup(history, active)?;
             let findings = entry.candidate.findings(&context(facts)?)?;
-            Ok(json!({"revision": active, "appliedAt": entry.applied_at, "findings": findings}))
+            Ok(json!({
+                "revision": active, "appliedAt": entry.applied_at,
+                "scope": entry.candidate.scope, "role": entry.candidate.role,
+                "findings": findings
+            }))
         }
         ["history"] => Ok(json!({"applied": active, "history": history})),
         _ => Err(USAGE.into()),
@@ -164,7 +197,11 @@ fn command(args: &[&str], history: &mut Vec<Entry>) -> Result<Value> {
 fn run(dir: &Path, args: &[&str]) -> Result<Value> {
     fs::create_dir_all(dir)?;
     // Lock a stable sibling because publishing a revision replaces the journal.
-    let lock = File::options().read(true).write(true).create(true).truncate(false)
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
         .open(dir.join("policy.lock"))?;
     lock.try_lock()?;
     let file = dir.join("history.json");
@@ -190,7 +227,8 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let home = env::var_os("AWB_HOME").map(PathBuf::from)
+    let home = env::var_os("AWB_HOME")
+        .map(PathBuf::from)
         .or_else(|| env::home_dir().map(|p| p.join(".awb")));
     let result = match (home, words.as_slice()) {
         (Some(root), ["policy", tail @ ..]) if root.is_absolute() => {

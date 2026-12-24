@@ -16,12 +16,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Exercise local and managed policy paths
-        run: cargo test --workspace --all-targets
+        run: cargo test --locked --workspace --all-targets
       - name: Evaluate the synthetic publication
         run: |
           jq --slurpfile publication crates/cli/fixtures/publication.json \
-            '. + {publication: $publication[0], scope: "example", now: "2030-01-02T12:05:00Z"}' \
-            crates/cli/fixtures/observations.json | cargo run --quiet -p cli --example managed > result.json
+            '. + {publication: $publication[0], now: "2030-01-02T12:05:00Z"}' \
+            crates/cli/fixtures/observations.json | cargo run --locked --quiet -p cli --example managed > result.json
           jq -e '.receipt == {scope:"example", revision:2, appliedAt:"2030-01-02T12:05:00Z", result:"applied"}
             and [.findings[].outcome] == ["matched","held","clear","clear","unknown","unknown","unknown"]' result.json
           cat result.json
@@ -32,6 +32,4 @@ jobs:
         if: always()
         with:
           name: advisory-evidence
-          path: |
-            Cargo.lock
-            result.json
+          path: result.json

@@ -28,13 +28,13 @@ awb policy inspect observations.json
 awb policy history
 ```
 
-Preview accepts an agents-only document in YAML or JSON. It records a candidate and returns its numeric revision, digest, settings and findings. The digest covers the base, rule set, role and supported source names and facts. Approval selects that exact candidate. Apply checks the current base and context again. Inspection uses fresh observations. Neither observations nor findings are saved to the local history. After another change, `awb policy rollback 1 observations.json` previews a new revision with the old rules. Approve and apply that new revision to complete rollback.
+Preview accepts an agents-only document in YAML or JSON. It records a candidate and returns its numeric revision, digest, settings and findings. The digest covers the base, rule set, scope, role and supported source names and facts. Approval selects that exact candidate. Apply checks the current base and context again. Inspection uses fresh observations. Neither observations nor findings are saved to the local history. After another change, `awb policy rollback 1 observations.json` previews a new revision with the old rules. Approve and apply that new revision to complete rollback.
 
-The OS account owns this local history. The digest detects edits to reviewed content. It is not a signature. Local approval applies only to advice. It cannot change other policies or managed settings.
+The OS account owns this local history. Each active history belongs to one scope and role. Use a separate AWB home for another view. The digest detects edits to reviewed content. It is not a signature. Local approval applies only to advice. It cannot change other policies or managed settings.
 
 ## Inputs and results
 
-The [example context](../crates/cli/fixtures/observations.json) contains a role, a map of resource names to supported Boolean facts, and observations from an already authorized view. Supply a `denied` array of resource names when a read restriction applies. The CLI suppresses all details for a denied view. The caller must establish visibility, resolve scope and role, and supply trustworthy current values. A file cannot authenticate its author. Use a separate observation for each visible item. Set `current` to false for stale assignments and conflicting bindings. Set `held` to false for domains without holds.
+The [example context](../crates/cli/fixtures/observations.json) contains a stable scope identifier, a role, a map of resource names to supported Boolean facts, and observations from an already authorized view. Bind the scope to the actual view. Distinct boards must have different scope identifiers even if they use identical aliases and facts. Supply a `denied` array of resource names when a read restriction applies. The CLI suppresses all details for a denied view. The caller must establish visibility, resolve scope and role, and supply trustworthy current values. A file cannot authenticate its author. Use a separate observation for each visible item. Set `current` to false for stale assignments and conflicting bindings. Set `held` to false for domains without holds.
 
 | Inputs | Outcome |
 | --- | --- |
@@ -43,10 +43,10 @@ The [example context](../crates/cli/fixtures/observations.json) contains a role,
 | Complete current evidence with a false condition | `clear` |
 | Missing required fact, stale item or repeated item identity | `unknown` without advice |
 
-The examples produce one match for A, a hold for B, clear results for C and D, and unknown results for E through G. Render only matched warnings as reminders. An empty input means no observations were supplied, and cannot prove that no work is overdue.
+The examples produce one match for A, a hold for B, clear results for C and D, and unknown results for E through G. E lacks a fact. The adapter marks both F (stale) and G (conflicting bindings) as noncurrent. The parity test also gives G two conflicting current observations. Render only matched warnings as reminders. An empty input means no observations were supplied, and cannot prove that no work is overdue.
 
 ## Managed
 
-The embedding application authenticates the publisher, authorizes the target and supplies the current time, role, source bindings and visible observations. It retains one `ManagedConsumer` per target. The consumer validates the [publication](../crates/cli/fixtures/publication.json) against the scope, loaded revision and effective time. It reports a successful load with the scope, revision, first application time and result. Target identity belongs to the authenticated channel. The publisher owns approval and history. Offline, show the last loaded revision as stale. Restore earlier settings through a new approved publication.
+The embedding application authenticates the publisher, authorizes the target and supplies the current time, role, source bindings and visible observations. It retains one `ManagedConsumer` per target. The consumer validates the [publication](../crates/cli/fixtures/publication.json) against the scope, loaded revision and effective time. It reports a successful load with the scope, revision, first application time and result. Target identity belongs to the authenticated channel. The publisher validates all roles against their sources and owns approval and history. Each target checks only its own role against its authorized sources. Offline, show the last loaded revision as stale. Restore earlier settings through a new approved publication.
 
 The managed consumer is in memory. Its host must establish the latest approved publication on restart. The `managed` example reads a synthetic JSON envelope from stdin and prints findings and a receipt for integration checks. Its input supplies the clock and identity for that example only. It does not connect to a production service or establish trust.

@@ -1,4 +1,5 @@
 {
+  "scope": "example",
   "role": "coordinator",
   "sources": {"objectives": ["open", "overdue"]},
   "observations": [
