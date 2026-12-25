@@ -148,15 +148,17 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
   fs.writeFileSync(override, "version: 2\npolicy:\n  context:\n    codex_compact_tokens: 400000\n");
   fs.writeFileSync(operator, JSON.stringify({ personalSkill: personal }));
   fs.writeFileSync(unmanagedState, "{}\n");
+  // Both versions check exceptions against installed rules. The user schedule rule is dry-run only.
   fs.writeFileSync(exceptions, JSON.stringify({ version: 1, exceptions: [
-    { id: "fixture-spent", rule: "fixture-schedule", host: os.hostname(), uses: 1,
+    { id: "fixture-spent", rule: "chief-inbox", host: os.hostname(), uses: 1,
       approval: "t3-thread://v2/fixture/review", expires_at: "2099-01-01T00:00:00Z" },
   ] }), { mode: 0o600 });
   fs.mkdirSync(consumed, { recursive: true, mode: 0o700 });
   const spent = fs.statSync(consumed, { bigint: true }).ino;
   const assertSpent = (report) => {
     const approval = report.policy_exceptions.find(({ id }) => id === "fixture-spent");
-    assert.equal(approval.status, "exhausted");
+    assert.equal(approval.status, "exhausted", approval.reason);
+    assert.equal(approval.rule, "chief-inbox");
     assert.equal(approval.remaining_uses, 0);
     assert.equal(fs.statSync(consumed, { bigint: true }).ino, spent);
   };
@@ -243,9 +245,10 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
   // The legacy hook protects the symlink and its target. Native migration requires a regular credential.
   priorBehavior();
   const withSymlink = snapshot([...watched, ...retained]);
-  rejectPlan(upgrade, /configured decision key.*(symlink|open file safely|regular file)/);
+  rejectPlan(upgrade, /\.awb\/decide\.key: is not an owned regular path without symlinks/);
   assert.deepEqual(snapshot([...watched, ...retained]), withSymlink);
   fs.writeFileSync(config, userConfig(path.relative(path.dirname(config), keyTarget)));
+  const originalRules = readConfig(config).data.policy.rules;
   const originalBehavior = priorBehavior();
   const audit = path.join(stateRoot, "denials");
   const captureAudit = () => fs.readdirSync(audit).map((name) => {
@@ -417,7 +420,9 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
   assert.equal(nativeOwnership.executable, nativeBinary);
   assert.equal(nativeOwnership.executable_hash, digest(entry));
   assert.deepEqual(readJson(archivedState), initialState);
-  assert.deepEqual(readConfig(config).data.policy.context, { codex_window: 500000, codex_compact_tokens: 400000 });
+  const migratedPolicy = readConfig(config).data.policy;
+  assert.deepEqual(migratedPolicy.context, { codex_window: 500000, codex_compact_tokens: 400000 });
+  assert.deepEqual(migratedPolicy.rules, originalRules);
   const { selected, ...originalImport } = initialState.antigravity_import;
   assert.equal(nativeOwnership.instructions.gemini_selected, selected);
   assert.deepEqual(nativeOwnership.instructions.gemini, originalImport);
