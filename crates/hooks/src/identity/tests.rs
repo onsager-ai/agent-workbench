@@ -747,20 +747,20 @@ fn shadow_roster_never_grants_privileges() {
 #[test]
 fn pretool_rewrites_manager_inbox_and_preserves_worker_queue_denial() {
     let fixture = Fixture::new();
-    fixture.thread("manager-12345678", "codex", "worker-sol", Value::Null);
-    fixture.thread("child", "codex", "worker-sol", json!("manager-12345678"));
-    fixture.map("native", "manager-12345678", "codex", None);
+    fixture.thread("manager-fixture1", "codex", "worker-sol", Value::Null);
+    fixture.thread("child", "codex", "worker-sol", json!("manager-fixture1"));
+    fixture.map("native", "manager-fixture1", "codex", None);
     fixture.map("worker", "child", "codex", None);
     fixture.write(
         "codex-managers.json",
-        &json!({"threads": ["manager-12345678"]}),
+        &json!({"threads": ["manager-fixture1"]}),
     );
     fixture.config(json!({
         "chief_pm": {"environment": "env", "thread": "chief"},
         "inbox_intake": {"coordinator": {"environment": "env", "thread": "inbox"}},
     }));
     fs::create_dir(fixture.paths.state.join("wbmsg")).unwrap();
-    fs::write(fixture.paths.state.join("wbmsg/manager-12345678.seq"), "8").unwrap();
+    fs::write(fixture.paths.state.join("wbmsg/manager-fixture1.seq"), "8").unwrap();
     let send = |session| {
         let event = json!({"session_id": session});
         super::inspect_pretool(
@@ -782,12 +782,12 @@ fn pretool_rewrites_manager_inbox_and_preserves_worker_queue_denial() {
     assert_eq!(result.role, "manager");
     let updated = result.updated_input.unwrap();
     assert_eq!(updated["mode"], "queue");
-    assert_eq!(updated["clientRequestId"], "12345678:9");
+    assert_eq!(updated["clientRequestId"], "fixture1:9");
     let message = updated["message"].as_str().unwrap();
     assert!(
-        message.starts_with("Report. \n\n-- WB_MSG from=env/manager-12345678 kind=blocked sent=")
+        message.starts_with("Report. \n\n-- WB_MSG from=env/manager-fixture1 kind=blocked sent=")
     );
-    assert!(message.ends_with(" id=12345678:9 re=none\n"));
+    assert!(message.ends_with(" id=fixture1:9 re=none\n"));
     assert!(!message.contains("spoof"));
     let result = send("worker");
     blocked(&result.findings, "worker-send-mode");

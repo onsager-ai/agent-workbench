@@ -992,7 +992,7 @@ fn t3_route(tool: &str) -> &str {
 
 fn interrupted(context: &Context<'_>) -> bool {
     let default = context.home.join(".local/state/agent-workbench");
-    [default.as_path(), context.state].into_iter().any(|root| {
+    [default.as_path(), context.state].iter().any(|root| {
         [root.to_path_buf(), root.join("upgrade")]
             .into_iter()
             .any(|directory| match fs::symlink_metadata(&directory) {

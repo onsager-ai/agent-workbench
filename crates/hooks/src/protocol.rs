@@ -30,7 +30,8 @@ impl Harness {
     }
 
     pub(crate) fn copilot_compatible(self, event: &Map<String, Value>) -> bool {
-        self == Self::Copilot && event.get("hook_event_name").and_then(Value::as_str) == Some("PreToolUse")
+        self == Self::Copilot
+            && event.get("hook_event_name").and_then(Value::as_str) == Some("PreToolUse")
     }
 
     pub(crate) fn hook_event(self, event: &Map<String, Value>) -> Option<&str> {
@@ -54,7 +55,11 @@ impl Harness {
     pub(crate) fn request(self, event: &Map<String, Value>) -> Result<Option<Request>, ()> {
         let raw = self.raw_tool(event).filter(|tool| !tool.is_empty());
         let Some(raw) = raw else {
-            return if self == Self::Copilot { Err(()) } else { Ok(None) };
+            return if self == Self::Copilot {
+                Err(())
+            } else {
+                Ok(None)
+            };
         };
         if self == Self::Copilot {
             let compatible = self.copilot_compatible(event);
@@ -62,28 +67,49 @@ impl Harness {
             if raw != bash && !raw.eq_ignore_ascii_case("powershell") {
                 return Ok(None);
             }
-            let args = event.get(if compatible { "tool_input" } else { "toolArgs" }).ok_or(())?;
+            let args = event
+                .get(if compatible { "tool_input" } else { "toolArgs" })
+                .ok_or(())?;
             let args = match args {
                 Value::String(text) => serde_json::from_str(text).map_err(|_| ())?,
                 value => value.clone(),
             };
             if !args.is_object()
-                || args.get("command").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty())
-                || event.get("cwd").and_then(Value::as_str).is_none_or(str::is_empty)
+                || args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
+                || event
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
             {
                 return Err(());
             }
-            return Ok(Some(Request { tool: raw.to_owned(), input: args }));
+            return Ok(Some(Request {
+                tool: raw.to_owned(),
+                input: args,
+            }));
         }
         let input = if self == Self::Antigravity {
-            let mut args = event.get("toolCall").and_then(|call| call.get("args"))
-                .and_then(Value::as_object).cloned().unwrap_or_default();
+            let mut args = event
+                .get("toolCall")
+                .and_then(|call| call.get("args"))
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
             args.remove("toolSummary");
             Value::Object(args)
         } else {
-            event.get("tool_input").cloned().unwrap_or_else(|| json!({}))
+            event
+                .get("tool_input")
+                .cloned()
+                .unwrap_or_else(|| json!({}))
         };
-        Ok(Some(Request { tool: normalize_tool(raw), input }))
+        Ok(Some(Request {
+            tool: normalize_tool(raw),
+            input,
+        }))
     }
 
     pub(crate) fn allow(self, warnings: &[&str]) -> Option<Value> {
@@ -100,7 +126,9 @@ impl Harness {
     pub(crate) fn deny(self, reason: &str) -> Value {
         match self {
             Self::Antigravity => json!({"decision": "deny", "reason": reason}),
-            Self::Copilot => json!({"permissionDecision": "deny", "permissionDecisionReason": reason}),
+            Self::Copilot => {
+                json!({"permissionDecision": "deny", "permissionDecisionReason": reason})
+            }
             _ => json!({"hookSpecificOutput": {
                 "hookEventName": "PreToolUse", "permissionDecision": "deny",
                 "permissionDecisionReason": reason,
@@ -133,9 +161,18 @@ pub(crate) fn additional_context(event: &str, context: &str) -> Value {
 }
 
 pub(crate) fn normalize_tool(raw: &str) -> String {
-    for prefix in ["mcp_t3-code_", "mcp__t3-code__", "mcp__t3-code-direct__", "mcp__t3-code_direct__"] {
+    for prefix in [
+        "mcp_t3-code_",
+        "mcp__t3-code__",
+        "mcp__t3-code-direct__",
+        "mcp__t3-code_direct__",
+    ] {
         if let Some(route) = raw.strip_prefix(prefix) {
-            let server = if prefix.ends_with("direct__") { "t3_code_direct" } else { "t3_code" };
+            let server = if prefix.ends_with("direct__") {
+                "t3_code_direct"
+            } else {
+                "t3_code"
+            };
             return format!("mcp__{server}__{route}");
         }
     }
@@ -143,7 +180,17 @@ pub(crate) fn normalize_tool(raw: &str) -> String {
 }
 
 fn t3_route(raw: &str) -> String {
-    if raw.starts_with("mcp_") || matches!(raw, "Bash" | "PowerShell" | "exec_command" | "apply_patch" | "run_command" | "call_mcp_tool") {
+    if raw.starts_with("mcp_")
+        || matches!(
+            raw,
+            "Bash"
+                | "PowerShell"
+                | "exec_command"
+                | "apply_patch"
+                | "run_command"
+                | "call_mcp_tool"
+        )
+    {
         normalize_tool(raw)
     } else {
         format!("mcp__t3_code__{raw}")
@@ -158,61 +205,114 @@ pub(crate) struct Request {
 
 pub(crate) enum Children {
     None,
-    Wrapped { request: Request, path: Vec<&'static str> },
-    Batch { requests: Vec<Request>, field: &'static str },
+    Wrapped {
+        request: Request,
+        path: Vec<&'static str>,
+    },
+    Batch {
+        requests: Vec<Request>,
+        field: &'static str,
+    },
 }
 
 impl Request {
     pub(crate) fn t3_wrapper(&self, harness: Harness) -> bool {
-        matches!(self.tool.as_str(), "mcp__t3_code__tool_call" | "mcp__t3_code_direct__tool_call")
-            || (self.tool == "call_mcp_tool"
-                && (self.input.get("ServerName").and_then(Value::as_str) == Some("t3-code")
-                    || harness != Harness::Antigravity && self.input.get("ServerName").and_then(Value::as_str) == Some("t3_code")))
+        matches!(
+            self.tool.as_str(),
+            "mcp__t3_code__tool_call" | "mcp__t3_code_direct__tool_call"
+        ) || (self.tool == "call_mcp_tool"
+            && (self.input.get("ServerName").and_then(Value::as_str) == Some("t3-code")
+                || harness != Harness::Antigravity
+                    && self.input.get("ServerName").and_then(Value::as_str) == Some("t3_code")))
     }
 
     pub(crate) fn children(&self, harness: Harness) -> Result<Children, ()> {
         if self.t3_wrapper(harness) {
             let (container, names, fields, mut path) = if self.tool == "call_mcp_tool" {
-                let target = self.input.get("ToolName").and_then(Value::as_str).ok_or(())?;
+                let target = self
+                    .input
+                    .get("ToolName")
+                    .and_then(Value::as_str)
+                    .ok_or(())?;
                 if target.trim() != "tool_call" {
-                    let input = self.input.get("Arguments").cloned().unwrap_or_else(|| json!({}));
+                    let input = self
+                        .input
+                        .get("Arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
                     return Ok(Children::Wrapped {
-                        request: Request { tool: t3_route(valid_tool(target)?), input },
+                        request: Request {
+                            tool: t3_route(valid_tool(target)?),
+                            input,
+                        },
                         path: vec!["Arguments"],
                     });
                 }
                 (
                     self.input.get("Arguments").ok_or(())?,
-                    &["name"][..], &["arguments"][..], vec!["Arguments"],
+                    &["name"][..],
+                    &["arguments"][..],
+                    vec!["Arguments"],
                 )
             } else {
-                (&self.input, &["name", "tool", "tool_name"][..], &["arguments", "args", "input"][..], Vec::new())
+                (
+                    &self.input,
+                    &["name", "tool", "tool_name"][..],
+                    &["arguments", "args", "input"][..],
+                    Vec::new(),
+                )
             };
             let (_, tool) = pick(container, names)?.ok_or(())?;
             let tool = t3_route(valid_tool(tool.as_str().ok_or(())?)?);
             let (field, input) = pick(container, fields)?.unwrap_or(("arguments", &Value::Null));
             path.push(field);
             return Ok(Children::Wrapped {
-                request: Request { tool, input: input.clone() },
+                request: Request {
+                    tool,
+                    input: input.clone(),
+                },
                 path,
             });
         }
 
         let tool = self.tool.rsplit("__").next().unwrap_or(&self.tool);
-        if !matches!(tool, "batch" | "batch_tools" | "batch_tool_call" | "parallel" | "parallel_tool_calls" | "multi_tool" |
-            "multi_tool_use" | "multi_tool_use.parallel")
-        {
+        if !matches!(
+            tool,
+            "batch"
+                | "batch_tools"
+                | "batch_tool_call"
+                | "parallel"
+                | "parallel_tool_calls"
+                | "multi_tool"
+                | "multi_tool_use"
+                | "multi_tool_use.parallel"
+        ) {
             return Ok(Children::None);
         }
-        let (field, members) = pick(&self.input, &["calls", "tools", "requests", "tool_uses"])?.ok_or(())?;
-        let entries = members.as_array().filter(|entries| entries.len() <= 64).ok_or(())?;
-        let requests = entries.iter().map(|member| {
-            let (_, name) = pick(member, &["name", "tool_name", "tool", "recipient_name"])?.ok_or(())?;
-            let name = valid_tool(name.as_str().ok_or(())?)?;
-            let name = name.strip_prefix("functions.").unwrap_or(name);
-            let (_, input) = pick(member, &["args", "input", "tool_input", "arguments", "parameters"])?.ok_or(())?;
-            Ok(Self { tool: normalize_tool(name), input: input.clone() })
-        }).collect::<Result<Vec<_>, ()>>()?;
+        let (field, members) =
+            pick(&self.input, &["calls", "tools", "requests", "tool_uses"])?.ok_or(())?;
+        let entries = members
+            .as_array()
+            .filter(|entries| entries.len() <= 64)
+            .ok_or(())?;
+        let requests = entries
+            .iter()
+            .map(|member| {
+                let (_, name) =
+                    pick(member, &["name", "tool_name", "tool", "recipient_name"])?.ok_or(())?;
+                let name = valid_tool(name.as_str().ok_or(())?)?;
+                let name = name.strip_prefix("functions.").unwrap_or(name);
+                let (_, input) = pick(
+                    member,
+                    &["args", "input", "tool_input", "arguments", "parameters"],
+                )?
+                .ok_or(())?;
+                Ok(Self {
+                    tool: normalize_tool(name),
+                    input: input.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, ()>>()?;
         Ok(Children::Batch { requests, field })
     }
 
@@ -236,8 +336,12 @@ impl Request {
     }
 
     pub(crate) fn cwd(&self, cwd: &Path) -> PathBuf {
-        match self.input.get("workdir").filter(|value| !value.is_null())
-            .or_else(|| self.input.get("Cwd").filter(|value| !value.is_null())).and_then(Value::as_str)
+        match self
+            .input
+            .get("workdir")
+            .filter(|value| !value.is_null())
+            .or_else(|| self.input.get("Cwd").filter(|value| !value.is_null()))
+            .and_then(Value::as_str)
         {
             Some(dir) => cwd.join(dir),
             None => cwd.to_path_buf(),
@@ -245,10 +349,15 @@ impl Request {
     }
 }
 
-fn pick<'a>(input: &'a Value, keys: &[&'static str]) -> Result<Option<(&'static str, &'a Value)>, ()> {
+fn pick<'a>(
+    input: &'a Value,
+    keys: &[&'static str],
+) -> Result<Option<(&'static str, &'a Value)>, ()> {
     let mut result: Option<(&str, &Value)> = None;
     for &key in keys {
-        let Some(value) = input.get(key) else { continue };
+        let Some(value) = input.get(key) else {
+            continue;
+        };
         if result.is_some_and(|(_, previous)| previous != value) {
             return Err(());
         }
@@ -261,7 +370,11 @@ fn pick<'a>(input: &'a Value, keys: &[&'static str]) -> Result<Option<(&'static 
 
 fn valid_tool(raw: &str) -> Result<&str, ()> {
     let raw = raw.trim();
-    if raw.is_empty() || !raw.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')) {
+    if raw.is_empty()
+        || !raw
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+    {
         return Err(());
     }
     Ok(raw)
@@ -286,23 +399,41 @@ pub(crate) fn inspect_prompt(prompt: &str) -> PromptInspection<'_> {
     let reason = if !preamble {
         Some("owner/no-preamble")
     } else if let Some((_, kind)) = footer {
-        if matches!(kind, "decision-request" | "blocked" | "review-request" | "alert" | "result") {
+        if matches!(
+            kind,
+            "decision-request" | "blocked" | "review-request" | "alert" | "result"
+        ) {
             Some("protected-kind")
         } else {
             let body = lines[2..lines.len() - 1].join("\n");
             let body = body.trim().to_ascii_lowercase();
             let body = body.strip_suffix(['.', '!']).unwrap_or(&body);
-            (kind != "status" && !matches!(body, "ack" | "acknowledged" | "got it" | "noted" | "received" | "thanks" | "thank you"))
-                .then_some("no-local-match")
+            (kind != "status"
+                && !matches!(
+                    body,
+                    "ack"
+                        | "acknowledged"
+                        | "got it"
+                        | "noted"
+                        | "received"
+                        | "thanks"
+                        | "thank you"
+                ))
+            .then_some("no-local-match")
         }
     } else {
         Some("no-valid-footer")
     };
-    PromptInspection { message_id: footer.map(|(id, _)| id), sender_thread_id: preamble.then_some(sender).flatten(), reason }
+    PromptInspection {
+        message_id: footer.map(|(id, _)| id),
+        sender_thread_id: preamble.then_some(sender).flatten(),
+        reason,
+    }
 }
 
 fn agent_note(line: &str) -> Option<&str> {
-    let line = line.strip_prefix("[T3 Code: the agent in T3 thread \"")?
+    let line = line
+        .strip_prefix("[T3 Code: the agent in T3 thread \"")?
         .strip_suffix(" sent this message, not the user.]")?;
     let (thread, tail) = line.split_once('"')?;
     if !triage_id(thread, 160) {
@@ -311,27 +442,44 @@ fn agent_note(line: &str) -> Option<&str> {
     if tail.is_empty() {
         return Some(thread);
     }
-    let environment = tail.strip_prefix(" on linked environment \"")?.strip_suffix('"')?;
+    let environment = tail
+        .strip_prefix(" on linked environment \"")?
+        .strip_suffix('"')?;
     triage_id(environment, 160).then_some(thread)
 }
 
 fn triage_id(value: &str, cap: usize) -> bool {
-    !value.is_empty() && value.len() <= cap
-        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'-'))
+    !value.is_empty()
+        && value.len() <= cap
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'-'))
 }
 
 fn triage_footer<'a>(lines: &[&'a str]) -> Option<(&'a str, &'a str)> {
     let footer = lines.last()?.strip_prefix("-- WB_MSG ")?;
-    let markers = lines.iter().filter(|line| line.trim_start_matches([' ', '\t']).strip_prefix("-- WB_MSG")
-        .is_some_and(|tail| !tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))).count();
+    let markers = lines
+        .iter()
+        .filter(|line| {
+            line.trim_start_matches([' ', '\t'])
+                .strip_prefix("-- WB_MSG")
+                .is_some_and(|tail| {
+                    !tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                })
+        })
+        .count();
     if markers != 1 {
         return None;
     }
     let mut fields = std::collections::BTreeMap::new();
     for token in footer.split(' ') {
         let (key, value) = token.split_once('=')?;
-        if !matches!(key, "from" | "kind" | "sent" | "id" | "re" | "eta" | "goal" | "sig_v" | "kid" | "sig")
-            || value.is_empty() || value.chars().any(char::is_whitespace) || fields.insert(key, value).is_some()
+        if !matches!(
+            key,
+            "from" | "kind" | "sent" | "id" | "re" | "eta" | "goal" | "sig_v" | "kid" | "sig"
+        ) || value.is_empty()
+            || value.chars().any(char::is_whitespace)
+            || fields.insert(key, value).is_some()
         {
             return None;
         }
@@ -343,15 +491,26 @@ fn triage_footer<'a>(lines: &[&'a str]) -> Option<(&'a str, &'a str)> {
     let id = *fields.get("id")?;
     let kind = *fields.get("kind")?;
     let reply = *fields.get("re")?;
-    let receipt = |value: &str| value.rsplit_once(':').is_some_and(|(prefix, number)| {
-        triage_id(prefix, 8) && (1..=16).contains(&number.len()) && !number.starts_with('0')
-            && number.bytes().all(|byte| byte.is_ascii_digit())
-    });
+    let receipt = |value: &str| {
+        value.rsplit_once(':').is_some_and(|(prefix, number)| {
+            triage_id(prefix, 8)
+                && (1..=16).contains(&number.len())
+                && !number.starts_with('0')
+                && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    };
     let prefix = source.get(source.len().saturating_sub(8)..)?;
-    if kind.len() > 32 || !kind.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        || !kind.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'-')
-        || !receipt(id) || !id.strip_prefix(prefix).is_some_and(|rest| rest.starts_with(':'))
-        || (reply != "none" && !receipt(reply)) || fields.get("sent").is_some_and(|sent| !valid_minute(sent))
+    if kind.len() > 32
+        || !kind.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        || !kind
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+        || !receipt(id)
+        || !id
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(':'))
+        || (reply != "none" && !receipt(reply))
+        || fields.get("sent").is_some_and(|sent| !valid_minute(sent))
     {
         return None;
     }
@@ -359,19 +518,25 @@ fn triage_footer<'a>(lines: &[&'a str]) -> Option<(&'a str, &'a str)> {
 }
 
 fn valid_minute(sent: &str) -> bool {
-    if sent.len() != 17 || !sent.bytes().enumerate().all(|(position, byte)| match position {
-        4 | 7 => byte == b'-',
-        10 => byte == b'T',
-        13 => byte == b':',
-        16 => byte == b'Z',
-        _ => byte.is_ascii_digit(),
-    }) {
+    if sent.len() != 17
+        || !sent
+            .bytes()
+            .enumerate()
+            .all(|(position, byte)| match position {
+                4 | 7 => byte == b'-',
+                10 => byte == b'T',
+                13 => byte == b':',
+                16 => byte == b'Z',
+                _ => byte.is_ascii_digit(),
+            })
+    {
         return false;
     }
     let number = |start, end| sent[start..end].parse::<u8>().ok();
     let valid = || {
         let month = time::Month::try_from(number(5, 7)?).ok()?;
-        let _ = time::Date::from_calendar_date(sent[..4].parse().ok()?, month, number(8, 10)?).ok()?;
+        let _ =
+            time::Date::from_calendar_date(sent[..4].parse().ok()?, month, number(8, 10)?).ok()?;
         time::Time::from_hms(number(11, 13)?, number(14, 16)?, 0).ok()
     };
     valid().is_some()
@@ -386,7 +551,10 @@ mod tests {
         assert!(Harness::Claude.allow(&[]).is_none());
         assert!(Harness::Codex.allow(&[]).is_none());
         assert!(Harness::Copilot.allow(&["warning"]).is_none());
-        assert_eq!(Harness::Antigravity.allow(&[]), Some(json!({"decision": "allow"})));
+        assert_eq!(
+            Harness::Antigravity.allow(&[]),
+            Some(json!({"decision": "allow"}))
+        );
     }
 
     #[test]
@@ -418,10 +586,16 @@ mod tests {
                 "hook_event_name": "PreToolUse", "tool_name": name,
                 "tool_input": {"command": "Get-Location"}, "cwd": "/project",
             });
-            let request = Harness::Copilot.request(event.as_object().unwrap()).unwrap().unwrap();
+            let request = Harness::Copilot
+                .request(event.as_object().unwrap())
+                .unwrap()
+                .unwrap();
             assert_eq!(request.commands(Harness::Copilot), ["Get-Location"]);
         }
         let event = json!({"toolName": "read_file", "toolArgs": "unparsed"});
-        assert!(Harness::Copilot.request(event.as_object().unwrap()).unwrap().is_none());
+        assert!(Harness::Copilot
+            .request(event.as_object().unwrap())
+            .unwrap()
+            .is_none());
     }
 }

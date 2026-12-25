@@ -17,7 +17,9 @@ pub(crate) fn home() -> PathBuf {
 }
 
 pub(crate) fn env_path(key: &str) -> Option<PathBuf> {
-    env::var_os(key).filter(|value| !value.is_empty()).map(PathBuf::from)
+    env::var_os(key)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 pub(crate) fn state_directory(home: &Path) -> PathBuf {
@@ -28,15 +30,34 @@ pub(crate) fn state_directory(home: &Path) -> PathBuf {
 }
 
 fn id<'a>(value: &'a str, punctuation: &[u8]) -> Option<&'a str> {
-    if value.is_empty() || value.len() > 128
-        || !value.bytes().all(|c| c.is_ascii_alphanumeric() || punctuation.contains(&c))
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || punctuation.contains(&c))
     {
         return None;
     }
     let lower = value.to_ascii_lowercase();
-    let credential = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "sk-", "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"]
-        .into_iter().any(|prefix| lower.starts_with(prefix))
-        || (lower.starts_with("akia") && lower.len() == 20 && lower.bytes().all(|c| c.is_ascii_alphanumeric()))
+    let credential = [
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "sk-",
+        "xoxb-",
+        "xoxa-",
+        "xoxp-",
+        "xoxr-",
+        "xoxs-",
+    ]
+    .into_iter()
+    .any(|prefix| lower.starts_with(prefix))
+        || (lower.starts_with("akia")
+            && lower.len() == 20
+            && lower.bytes().all(|c| c.is_ascii_alphanumeric()))
         || (lower.starts_with("eyj") && lower.contains(".eyj"));
     (!credential).then_some(value)
 }
@@ -54,8 +75,14 @@ fn namespace(tool: Option<&str>, wrapper: bool) -> Option<&str> {
     if wrapper || tool.starts_with("mcp_t3-code_") {
         return Some("t3_code");
     }
-    if let Some((server, _)) = tool.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
-        return if matches!(server, "t3_code" | "t3-code" | "t3_code_direct" | "t3-code-direct" | "t3-code_direct") {
+    if let Some((server, _)) = tool
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+    {
+        return if matches!(
+            server,
+            "t3_code" | "t3-code" | "t3_code_direct" | "t3-code-direct" | "t3-code_direct"
+        ) {
             Some("t3_code")
         } else {
             tool_name(Some(server))
@@ -78,8 +105,15 @@ fn lane(cwd: Option<&str>, home: &Path) -> Option<String> {
             label.push('-');
         }
     }
-    let label: String = label.trim_start_matches(|c: char| !c.is_ascii_alphanumeric()).chars().take(64).collect();
-    identifier(Some(label.trim_end_matches(|c: char| !c.is_ascii_alphanumeric()))).map(str::to_owned)
+    let label: String = label
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+        .chars()
+        .take(64)
+        .collect();
+    identifier(Some(
+        label.trim_end_matches(|c: char| !c.is_ascii_alphanumeric()),
+    ))
+    .map(str::to_owned)
 }
 
 fn machine() -> Option<String> {
@@ -125,7 +159,10 @@ pub(crate) fn open_metadata(path: &Path) -> io::Result<fs::File> {
     }
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected a regular file"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular file",
+        ));
     }
     Ok(file)
 }
@@ -139,23 +176,33 @@ fn unavailable() -> Value {
 }
 
 fn utc_now() -> String {
-    format_description::parse("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z")
-        .ok().and_then(|format| OffsetDateTime::now_utc().format(&format).ok())
-        .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".into())
+    format_description::parse_borrowed::<1>(
+        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z",
+    )
+    .ok()
+    .and_then(|format| OffsetDateTime::now_utc().format(&format).ok())
+    .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".into())
 }
 
 pub(crate) fn prompt_triage(state: &Path, prompt: Option<&str>) -> String {
     let start = std::time::Instant::now();
     let inspection = crate::protocol::inspect_prompt(prompt.unwrap_or_default());
     let time = utc_now();
-    let action = if inspection.reason.is_some() { "keep" } else { "drop-candidate" };
+    let action = if inspection.reason.is_some() {
+        "keep"
+    } else {
+        "drop-candidate"
+    };
     let row = json!({
         "message_id": inspection.message_id,
         "sender_thread_id": inspection.sender_thread_id,
         "reason": inspection.reason, "action": action, "time": time,
         "latency_ms": start.elapsed().as_millis() as u64,
     });
-    let rows = [row.as_object().expect("prompt triage produces an object").clone()];
+    let rows = [row
+        .as_object()
+        .expect("prompt triage produces an object")
+        .clone()];
     if append(&state.join("prompt-triage"), &time[..10], &rows, true).is_err() {
         return "awb triage: keep (guard: audit-write)".into();
     }
@@ -177,8 +224,13 @@ impl Audit {
     pub(crate) fn new(harness: Harness) -> Self {
         // Match the millisecond precision of JavaScript Date#toISOString().
         let time = utc_now();
-        let release = include_str!("../../../package.json").lines()
-            .find_map(|line| line.trim().strip_prefix("\"version\": \"")?.strip_suffix("\","));
+        let release = include_str!("../../../package.json")
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("\"version\": \"")?
+                    .strip_suffix("\",")
+            });
         Self {
             harness,
             base: json!({
@@ -196,8 +248,12 @@ impl Audit {
     }
 
     pub(crate) fn capture(&mut self, event: &Row, home: &Path, wrapper: bool) {
-        let hook_event = self.harness.hook_event(event)
-            .filter(|name| matches!(*name, "PreToolUse" | "PostToolUse" | "UserPromptSubmit" | "Stop"));
+        let hook_event = self.harness.hook_event(event).filter(|name| {
+            matches!(
+                *name,
+                "PreToolUse" | "PostToolUse" | "UserPromptSubmit" | "Stop"
+            )
+        });
         let tool_event = matches!(hook_event, Some("PreToolUse" | "PostToolUse"));
         let tool = tool_name(tool_event.then(|| self.harness.raw_tool(event)).flatten());
         let session_key = match self.harness {
@@ -212,7 +268,12 @@ impl Audit {
         let call = if !tool_event || self.harness == Harness::Copilot {
             None
         } else if self.harness == Harness::Antigravity {
-            identifier(event.get("toolCall").and_then(|call| call.get("id")).and_then(Value::as_str))
+            identifier(
+                event
+                    .get("toolCall")
+                    .and_then(|call| call.get("id"))
+                    .and_then(Value::as_str),
+            )
         } else {
             identifier(field("tool_use_id"))
         };
@@ -223,21 +284,33 @@ impl Audit {
         self.base["harness_session_id"] = json!(identifier(field(session_key)));
         self.base["turn_id"] = json!(identifier(codex.then(|| field("turn_id")).flatten()));
         self.base["call_id"] = json!(call);
-        self.base["parent_call_id"] = json!(identifier((codex && tool_event).then(|| field("parent_tool_use_id")).flatten()));
+        self.base["parent_call_id"] = json!(identifier(
+            (codex && tool_event)
+                .then(|| field("parent_tool_use_id"))
+                .flatten()
+        ));
         self.base["t3_thread_id"] = json!(thread);
         self.base["t3_environment_id"] = json!(thread.and_then(|_| environment_id(home)));
     }
 
     pub(crate) fn advisory(&mut self, rule: &str, group: &str, tool: Option<&str>) {
-        if self.rules.iter().any(|row| row["rule"] == rule && row["group"] == group && row["decision"] == "would-deny") {
+        if self.rules.iter().any(|row| {
+            row["rule"] == rule && row["group"] == group && row["decision"] == "would-deny"
+        }) {
             return;
         }
-        let outcome = if group == "default" { "override" } else { "warn" };
+        let outcome = if group == "default" {
+            "override"
+        } else {
+            "warn"
+        };
         self.rules.push(json!({"rule": rule, "group": group, "outcome": outcome, "tool": tool_name(tool), "decision": "would-deny"}));
     }
 
     pub(crate) fn rule(&mut self, rule: &str, group: &str, outcome: &str, tool: Option<&str>) {
-        self.rules.push(json!({"rule": rule, "group": group, "outcome": outcome, "tool": tool_name(tool)}));
+        self.rules.push(
+            json!({"rule": rule, "group": group, "outcome": outcome, "tool": tool_name(tool)}),
+        );
     }
 
     pub(crate) fn block(&mut self, rule: &str, role: &str, model: Option<&str>) {
@@ -250,9 +323,19 @@ impl Audit {
         }
     }
 
-    pub(crate) fn approval_used(&mut self, rule: &str, group: &str, reference: Option<&Value>, tool: Option<&str>) {
+    pub(crate) fn approval_used(
+        &mut self,
+        rule: &str,
+        group: &str,
+        reference: Option<&Value>,
+        tool: Option<&str>,
+    ) {
         let reference = identifier(reference.and_then(Value::as_str));
-        if !self.approvals.iter().any(|row| row["rule"] == rule && row["decision_ref"].as_str() == reference) {
+        if !self
+            .approvals
+            .iter()
+            .any(|row| row["rule"] == rule && row["decision_ref"].as_str() == reference)
+        {
             self.approvals.push(json!({
                 "rule": rule, "group": group, "outcome": "override", "decision": "approval-used",
                 "decision_ref": reference, "tool": tool_name(tool),
@@ -261,23 +344,42 @@ impl Audit {
     }
 
     fn metadata(&self, revision: Option<&str>) -> Row {
-        let mut base = self.base.as_object().expect("audit base is an object").clone();
+        let mut base = self
+            .base
+            .as_object()
+            .expect("audit base is an object")
+            .clone();
         let projection = self.projection.as_ref();
         let ambiguous = projection.is_some_and(|projection| projection["ambiguous"] == true);
-        let generation = projection.and_then(|projection| projection["roster_generation"].as_u64()).map(|value| value.to_string());
+        let generation = projection
+            .and_then(|projection| projection["roster_generation"].as_u64())
+            .map(|value| value.to_string());
         if let Some(projection) = projection {
-            let thread = (!ambiguous).then(|| identifier(projection["t3_thread_id"].as_str())).flatten();
-            let environment = thread.and_then(|_| identifier(projection["t3_environment_id"].as_str()));
-            let lane_id = environment.and(generation.as_deref()).and_then(|_| identifier(projection["lane_id"].as_str()));
+            let thread = (!ambiguous)
+                .then(|| identifier(projection["t3_thread_id"].as_str()))
+                .flatten();
+            let environment =
+                thread.and_then(|_| identifier(projection["t3_environment_id"].as_str()));
+            let lane_id = environment
+                .and(generation.as_deref())
+                .and_then(|_| identifier(projection["lane_id"].as_str()));
             base.insert("t3_thread_id".into(), json!(thread));
             base.insert("t3_environment_id".into(), json!(environment));
             base.insert("lane_id".into(), json!(lane_id));
         }
         let ambient = |field: &str, source: &str, source_revision: Option<&str>| {
-            if base[field].is_null() { unavailable() } else { provenance(source, source_revision, "ambient_hint") }
+            if base[field].is_null() {
+                unavailable()
+            } else {
+                provenance(source, source_revision, "ambient_hint")
+            }
         };
         let native = |field: &str, source: &str| {
-            if base[field].is_null() { unavailable() } else { provenance(source, Some(SCHEMA), "native") }
+            if base[field].is_null() {
+                unavailable()
+            } else {
+                provenance(source, Some(SCHEMA), "native")
+            }
         };
         let environment = if projection.is_some() && !base["t3_environment_id"].is_null() {
             provenance("t3_environment_file", None, "verified")
@@ -285,7 +387,11 @@ impl Audit {
             ambient("t3_environment_id", "t3_environment_file", None)
         };
         let thread = if ambiguous || projection.is_some() && !base["t3_thread_id"].is_null() {
-            provenance("t3_provider_projection", Some("v2"), if ambiguous { "ambiguous" } else { "verified" })
+            provenance(
+                "t3_provider_projection",
+                Some("v2"),
+                if ambiguous { "ambiguous" } else { "verified" },
+            )
         } else {
             ambient("t3_thread_id", "t3_environment_variable", None)
         };
@@ -312,7 +418,10 @@ impl Audit {
     }
 
     pub(crate) fn required_failover(
-        &mut self, state: &Path, receipts: &[(Value, Option<String>)], revision: Option<&str>,
+        &mut self,
+        state: &Path,
+        receipts: &[(Value, Option<String>)],
+        revision: Option<&str>,
     ) -> io::Result<()> {
         let base = self.metadata(revision);
         let day = receipt_day(&base);
@@ -321,23 +430,33 @@ impl Audit {
         if !pending.is_empty() {
             let _ = append(&directory, day, &pending, false);
         }
-        let records = receipts.iter().map(|(receipt, tool)| {
-            // The evaluator supplies an intent. The adapter owns its audit
-            // schema and excludes every other field from the serialized row.
-            let fixed = [
-                ("rule", "chief-routing-failover"), ("group", "default"), ("outcome", "override"),
-                ("decision", "exception-used"), ("origin", "user"), ("scope", "host"),
-            ];
-            let mut row = Row::new();
-            for (key, expected) in fixed {
-                if receipt.get(key).and_then(Value::as_str) != Some(expected) {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid failover receipt"));
+        let records = receipts
+            .iter()
+            .map(|(receipt, tool)| {
+                // The evaluator supplies an intent. The adapter owns its audit
+                // schema and excludes every other field from the serialized row.
+                let fixed = [
+                    ("rule", "chief-routing-failover"),
+                    ("group", "default"),
+                    ("outcome", "override"),
+                    ("decision", "exception-used"),
+                    ("origin", "user"),
+                    ("scope", "host"),
+                ];
+                let mut row = Row::new();
+                for (key, expected) in fixed {
+                    if receipt.get(key).and_then(Value::as_str) != Some(expected) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid failover receipt",
+                        ));
+                    }
+                    row.insert(key.into(), json!(expected));
                 }
-                row.insert(key.into(), json!(expected));
-            }
-            row.insert("tool".into(), json!(tool_name(tool.as_deref())));
-            Ok(Value::Object(row))
-        }).collect::<io::Result<Vec<_>>>()?;
+                row.insert("tool".into(), json!(tool_name(tool.as_deref())));
+                Ok(Value::Object(row))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         append(&directory, day, &rule_rows(&base, records), false)
     }
 
@@ -355,8 +474,10 @@ impl Audit {
         // A rule write can fail independently of the invocation receipt.
         let mut invocation = base.clone();
         invocation.extend([
-            ("event_kind".into(), json!("invocation")), ("rule".into(), Value::Null),
-            ("group".into(), Value::Null), ("outcome".into(), json!(outcome)),
+            ("event_kind".into(), json!("invocation")),
+            ("rule".into(), Value::Null),
+            ("group".into(), Value::Null),
+            ("outcome".into(), json!(outcome)),
         ]);
         let _ = append(&state.join("invocations"), day, &[invocation], false);
     }
@@ -367,15 +488,25 @@ fn receipt_day(base: &Row) -> &str {
 }
 
 fn rule_rows(base: &Row, records: Vec<Value>) -> Vec<Row> {
-    records.into_iter().map(|record| {
-        let mut row = base.clone();
-        row.extend(record.as_object().expect("audit rule is an object").clone());
-        row.insert("event_kind".into(), json!("rule"));
-        if row["tool"].is_null() {
-            row.insert("tool".into(), if row["outcome"] == "block" && base["tool"].is_null() { json!("unknown") } else { base["tool"].clone() });
-        }
-        row
-    }).collect()
+    records
+        .into_iter()
+        .map(|record| {
+            let mut row = base.clone();
+            row.extend(record.as_object().expect("audit rule is an object").clone());
+            row.insert("event_kind".into(), json!("rule"));
+            if row["tool"].is_null() {
+                row.insert(
+                    "tool".into(),
+                    if row["outcome"] == "block" && base["tool"].is_null() {
+                        json!("unknown")
+                    } else {
+                        base["tool"].clone()
+                    },
+                );
+            }
+            row
+        })
+        .collect()
 }
 
 fn append(directory: &Path, day: &str, entries: &[Row], _private_mode: bool) -> io::Result<()> {
@@ -387,7 +518,9 @@ fn append(directory: &Path, day: &str, entries: &[Row], _private_mode: bool) -> 
     {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         builder.mode(0o700);
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     builder.create(directory)?;
     let path = directory.join(format!("{day}.jsonl"));
@@ -399,13 +532,19 @@ fn append(directory: &Path, day: &str, entries: &[Row], _private_mode: bool) -> 
     let mut file = options.open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "audit must be a regular file"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "audit must be a regular file",
+        ));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if _private_mode && metadata.permissions().mode() & 0o777 != 0o600 {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "audit must have mode 0600"));
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "audit must have mode 0600",
+            ));
         }
     }
     let mut lines = Vec::new();

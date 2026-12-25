@@ -575,10 +575,8 @@ fn stamp(
         .map_err(|_| io::ErrorKind::InvalidData)?;
     let number = next_sequence(&ctx.paths.state, &sender.id)?;
     let id = format!("{prefix}:{number}");
-    let mut stamped = format!(
-        "{body}
-
--- WB_MSG from={environment}/{} kind={kind} sent={}Z id={id} re={reference}",
+    let mut envelope = format!(
+        "-- WB_MSG from={environment}/{} kind={kind} sent={}Z id={id} re={reference}",
         sender.id,
         &sent[..16]
     );

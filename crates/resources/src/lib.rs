@@ -2,8 +2,7 @@
 pub mod workspace;
 
 use schema::{
-    Deny, PolicyLayer, ResourceDecl, Target, TASK_ASSIGNMENT, TASK_BRANCH, TASK_BUILD,
-    TASK_PULL_REQUEST,
+    Deny, PolicyLayer, ResourceDecl, Target, TASK_ASSIGNMENT, TASK_BRANCH, TASK_PULL_REQUEST,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};

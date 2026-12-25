@@ -57,7 +57,7 @@ const PUBLIC_SKILLS: [&str; 5] = [
 
 #[cfg(target_os = "linux")]
 mod operator {
-    use super::{artifact, journal, plan, HELP};
+    use super::{artifact, journal, plan};
     use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;

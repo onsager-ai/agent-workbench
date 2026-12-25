@@ -22,7 +22,11 @@ pub(super) fn targets(text: &str, output: &mut Vec<Target>) -> Result<(), Worksp
             output.push(Target::delete(file_name(path)?));
         } else if let Some(path) = line.strip_prefix("*** Update File: ") {
             let source = file_name(path)?;
-            if let Some(destination) = lines.peek().copied().and_then(|line| line.strip_prefix(MOVE)) {
+            if let Some(destination) = lines
+                .peek()
+                .copied()
+                .and_then(|line| line.strip_prefix(MOVE))
+            {
                 let destination = file_name(destination)?;
                 lines.next();
                 output.push(Target::delete(source));
@@ -60,7 +64,10 @@ fn update_body<'a>(
             end_of_file = false;
         } else if line == "*** End of File" && !needs_lines && !end_of_file {
             end_of_file = true;
-        } else if !end_of_file && line.starts_with([' ', '+', '-']) && !line.trim_start().starts_with("***") {
+        } else if !end_of_file
+            && line.starts_with([' ', '+', '-'])
+            && !line.trim_start().starts_with("***")
+        {
             needs_lines = false;
         } else {
             break;
@@ -74,5 +81,8 @@ fn update_body<'a>(
 }
 
 fn context(line: &str) -> bool {
-    line == "@@" || line.strip_prefix("@@ ").is_some_and(|value| !value.trim().is_empty())
+    line == "@@"
+        || line
+            .strip_prefix("@@ ")
+            .is_some_and(|value| !value.trim().is_empty())
 }

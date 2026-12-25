@@ -1,7 +1,7 @@
 //! Native context settings derived from the staged Worker bundle.
 use super::*;
 use std::ops::Range;
-use toml_edit::{Document, Item};
+use toml_edit::Document;
 
 const WINDOW: &str = "autoCompactWindow";
 const MODEL_PREFIX: &str = "modelSettings.";

@@ -400,7 +400,7 @@ fn validate_codex(root: &Value) -> Result<()> {
     Ok(())
 }
 
-fn groups(root: &Value, event: &str) -> &[Value] {
+fn groups<'a>(root: &'a Value, event: &str) -> &'a [Value] {
     root["hooks"][event].as_array().map_or(&[], Vec::as_slice)
 }
 

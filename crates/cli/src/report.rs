@@ -236,8 +236,10 @@ fn escalate(args: &[String]) -> i32 {
             || !d.ends_with('Z')
             || time::PrimitiveDateTime::parse(
                 d,
-                &time::format_description::parse("[year]-[month]-[day]T[hour]:[minute]:[second]Z")
-                    .unwrap(),
+                &time::format_description::parse_borrowed::<1>(
+                    "[year]-[month]-[day]T[hour]:[minute]:[second]Z",
+                )
+                .unwrap(),
             )
             .is_err()
         {
@@ -274,8 +276,10 @@ fn escalate(args: &[String]) -> i32 {
             Err(e) => return error("escalate", e),
         };
     let now = OffsetDateTime::now_utc();
-    let sent_format =
-        time::format_description::parse("[year]-[month]-[day]T[hour]:[minute]:[second]Z").unwrap();
+    let sent_format = time::format_description::parse_borrowed::<1>(
+        "[year]-[month]-[day]T[hour]:[minute]:[second]Z",
+    )
+    .unwrap();
     let sent = now.format(&sent_format).unwrap_or_default();
     let source_thread = source.as_deref().unwrap_or("unknown");
     let mut nonce = [0u8; 6];
