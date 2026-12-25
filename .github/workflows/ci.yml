@@ -29,22 +29,21 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
       - name: Build native policy CLI
         run: cargo build --locked --release --target ${{ matrix.target }} -p cli
       - name: Stage native policy CLI
         shell: bash
+        env:
+          EXT: ${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
-          mkdir -p bin/native
-          cp target/${{ matrix.target }}/release/awb${{ matrix.os == 'windows-latest' && '.exe' || '' }} bin/native/awb-${{ matrix.name }}${{ matrix.os == 'windows-latest' && '.exe' || '' }}
-          chmod +x bin/native/awb-${{ matrix.name }}${{ matrix.os == 'windows-latest' && '.exe' || '' }}
-          tar -cf "$RUNNER_TEMP/awb-native-${{ matrix.name }}.tar" -C bin/native awb-${{ matrix.name }}${{ matrix.os == 'windows-latest' && '.exe' || '' }
+          binary="awb-${{ matrix.name }}$EXT"
+          cp "target/${{ matrix.target }}/release/awb$EXT" "$binary"
+          chmod +x "$binary"
+          tar -cf "awb-native-${{ matrix.name }}.tar" "$binary"
       - uses: actions/upload-artifact@v4
         with:
           name: awb-native-${{ matrix.name }}
-          path: ${{ runner.temp }}/awb-native-${{ matrix.name }}.tar
+          path: awb-native-${{ matrix.name }}.tar
           if-no-files-found: error
   operator-command:
     strategy:
@@ -105,8 +104,6 @@ jobs:
         run: |
           mkdir -p bin/native
           for archive in ci-native/*.tar; do tar -xf "$archive" -C bin/native; done
-      - name: Run retained tests
-        run: node .github/validate.mjs tests
       - name: Pack npm tarball and verify contents
         run: node .github/validate.mjs pack ci-package/awb.tgz
       - name: Verify installed npm CLI and native policy preview
@@ -117,7 +114,7 @@ jobs:
           path: ci-package/awb.tgz
           if-no-files-found: error
   validate:
-    needs: [native, package]
+    needs: package
     strategy:
       fail-fast: false
       matrix:
@@ -125,10 +122,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: awb-npm-tarball
-          path: ci-package
       - name: Lint Owner decisions workflow
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -141,6 +134,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.20'
+      - name: Run retained tests
+        run: node .github/validate.mjs tests
+      - uses: actions/download-artifact@v4
+        with:
+          name: awb-npm-tarball
+          path: ci-package
       - name: Verify installed npm CLI
         if: github.event_name != 'pull_request' || matrix.os != 'ubuntu-latest'
         run: node .github/validate.mjs packed-cli ci-package/awb.tgz

@@ -32,22 +32,21 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
       - name: Build native policy CLI
         run: cargo build --locked --release --target ${{ matrix.target }} -p cli
       - name: Stage native policy CLI
         shell: bash
+        env:
+          EXT: ${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
-          mkdir -p bin/native
-          cp target/${{ matrix.target }}/release/awb${{ matrix.os == 'windows-latest' && '.exe' || '' }} bin/native/awb-${{ matrix.name }}${{ matrix.os == 'windows-latest' && '.exe' || '' }}
-          chmod +x bin/native/awb-${{ matrix.name }}${{ matrix.os == 'windows-latest' && '.exe' || '' }}
-          tar -cf "$RUNNER_TEMP/awb-native-${{ matrix.name }}.tar" -C bin/native awb-${{ matrix.name }}${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+          binary="awb-${{ matrix.name }}$EXT"
+          cp "target/${{ matrix.target }}/release/awb$EXT" "$binary"
+          chmod +x "$binary"
+          tar -cf "awb-native-${{ matrix.name }}.tar" "$binary"
       - uses: actions/upload-artifact@v4
         with:
           name: awb-native-${{ matrix.name }}
-          path: ${{ runner.temp }}/awb-native-${{ matrix.name }}.tar
+          path: awb-native-${{ matrix.name }}.tar
           if-no-files-found: error
   pack:
     needs: native
@@ -59,16 +58,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: awb-native-*
-          path: ci-native
-          merge-multiple: true
-      - name: Restore bundled native CLIs
-        shell: bash
-        run: |
-          mkdir -p bin/native
-          for archive in ci-native/*.tar; do tar -xf "$archive" -C bin/native; done
       - name: Check the release tag matches package.json
         if: github.event_name == 'release'
         env:
@@ -81,6 +70,16 @@ jobs:
           fi
       - name: Run tests
         run: node .github/validate.mjs tests
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: awb-native-*
+          path: ci-native
+          merge-multiple: true
+      - name: Restore bundled native CLIs
+        shell: bash
+        run: |
+          mkdir -p bin/native
+          for archive in ci-native/*.tar; do tar -xf "$archive" -C bin/native; done
       - name: Pack npm tarball and verify contents
         run: node .github/validate.mjs pack ci-package/awb.tgz
       - uses: actions/upload-artifact@v4
