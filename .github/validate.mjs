@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { NATIVE_SKILLS, npmInvocation } from "../skills/workbench-setup/scripts/cli.mjs";
+import { LIMIT, NATIVE_SKILLS, npmInvocation } from "../skills/workbench-setup/scripts/cli.mjs";
 import { sameFile } from "../skills/workbench-setup/scripts/launchers.mjs";
 import { launcherName, runLauncher } from "../tests/fixtures/executables.mjs";
 
@@ -130,6 +130,46 @@ function installedCli(tmp, tarball, env) {
     const help = runLauncher(aliasPath, ["rules", "--help"], { ...options, encoding: "utf8" });
     assert.equal(help.status, 0, help.stderr);
     assert.match(help.stdout, /rules list/);
+  }
+  const nativeName = process.platform === "linux" && process.arch === "x64" ? "awb-linux-x64"
+    : process.platform === "darwin" && process.arch === "arm64" ? "awb-darwin-arm64"
+      : process.platform === "win32" && process.arch === "x64" ? "awb-win32-x64.exe" : null;
+  assert.ok(nativeName, `no bundled policy CLI for ${process.platform}/${process.arch}`);
+  const native = path.join(pkg, "bin", "native", nativeName);
+  const policyArgs = ["policy", "preview", path.resolve("crates/cli/fixtures/rules.yml"),
+    path.resolve("crates/cli/fixtures/observations.json")];
+  const policy = (command, args) => {
+    const awbHome = path.join(tmp, `policy-${command}`);
+    const opts = { encoding: "utf8", cwd: project, env: { ...env, AWB_HOME: awbHome } };
+    const result = command === "native"
+      ? spawnSync(native, args, opts)
+      : runLauncher(path.join(project, "node_modules", ".bin", launcherName(command)), args, opts);
+    if (result.error) throw result.error;
+    return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+  };
+  const preview = policy("native", policyArgs);
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.equal(JSON.parse(preview.stdout).findings[0].outcome, "matched");
+  const help = policy("native", ["policy", "--help"]);
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /awb policy preview/);
+  const invalid = policy("native", ["policy", "invalid"]);
+  assert.ok(invalid.status > 0);
+  assert.match(invalid.stderr, /awb policy/);
+  for (const alias of ["awb", "agent-workbench"]) {
+    assert.match(policy(alias, ["--help"]).stdout, /^  policy +/m);
+    assert.deepEqual(policy(alias, ["help", "policy"]), help);
+    assert.deepEqual(policy(alias, policyArgs), preview);
+    assert.deepEqual(policy(alias, ["policy", "invalid"]), invalid);
+  }
+  const saved = native + ".saved";
+  fs.renameSync(native, saved);
+  try {
+    const missing = policy("awb", ["policy", "--help"]);
+    assert.ok(missing.status > 0);
+    assert.match(missing.stderr, /cannot run bundled policy CLI/);
+  } finally {
+    fs.renameSync(saved, native);
   }
   const npmRead = npm("npm", ["exec", "--offline", "--yes", "false", "--package", "@onsager/awb", "--",
     "awb", "rules", "show", "operator-command", "--json"], options);
@@ -656,6 +696,8 @@ if (check === "tests") {
       fs.mkdirSync(directory, { recursive: true });
       const output = npm("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", directory], { env });
       const [tarball] = JSON.parse(output);
+      console.log(`Packed AWB: ${tarball.size} bytes (operator upgrade limit: ${LIMIT} bytes)`);
+      assert.ok(tarball.size <= LIMIT, "npm tarball exceeds the operator upgrade limit");
       const files = tarball.files.map((item) => item.path).sort();
       const vendorFiles = ["yaml", "smol-toml"].flatMap((name) =>
         fs.readdirSync(path.join("skills/workbench-setup/vendor", name), { recursive: true, withFileTypes: true }))
@@ -664,6 +706,7 @@ if (check === "tests") {
       const expected = [
         ...vendorFiles,
         "LICENSE", "README.md", "README.zh-CN.md", "bin/awb.mjs", "bin/prune.mjs", "package.json",
+        "bin/native/awb-darwin-arm64", "bin/native/awb-linux-x64", "bin/native/awb-win32-x64.exe",
         "skills/workbench-setup/scripts/chief-routing.mjs",
         "skills/workbench-setup/scripts/claude-hook-matchers.mjs",
         "skills/workbench-setup/scripts/cli.mjs",
@@ -693,6 +736,10 @@ if (check === "tests") {
         "skills/workbench-setup/scripts/thermal",
       ];
       assert.deepEqual(files, expected.sort());
+      for (const name of ["awb-darwin-arm64", "awb-linux-x64"]) {
+        const native = tarball.files.find((item) => item.path === `bin/native/${name}`);
+        assert.equal(native.mode & 0o111, 0o111, `${name} must remain executable in the npm tarball`);
+      }
       fs.renameSync(path.join(directory, tarball.filename), destination);
     } else if (check === "packed-cli" || check === "packed-smoke") {
       const { entry, home, project } = installedCli(tmp, process.argv[3], env);

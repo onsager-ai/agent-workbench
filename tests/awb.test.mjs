@@ -161,6 +161,8 @@ function installNpmBins(bin, { recentShim = false, version, runnable = false } =
   fs.writeFileSync(path.join(packageBin, "..", "package.json"), JSON.stringify(manifest));
   if (runnable) {
     for (const file of manifest.files) {
+      // This launcher fixture copies source files. The packed CLI check exercises the built binaries.
+      if (file === "bin/native/") continue;
       const destination = path.join(packageBin, "..", file);
       fs.mkdirSync(path.dirname(destination), { recursive: true });
       fs.cpSync(path.join(root, file), destination, { recursive: true });
