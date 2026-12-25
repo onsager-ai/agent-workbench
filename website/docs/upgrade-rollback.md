@@ -52,6 +52,8 @@ Use a separately verified Linux platform archive (for example, the release asset
 
 Close agent sessions and pause other setup or configuration changes. Run from a separate interactive operator terminal using the installed account. The active npm prefix and managed files must be user-owned, within the selected home, and on the journal’s filesystem. Use a distinct npm prefix from `~/.local` and keep third-party launchers out of the selected PATH.
 
+During Linux preflight, existing directories below the selected home leading to managed paths, including the existing npm prefix, must be real directories (not symlinks) owned by the installed account with no group or other write bits. Modes such as `0755` or `0700` meet this parent mode check, while `0775` fails even under a `0700` home directory. The upgrade journal directory (`~/.local/state/agent-workbench/upgrade`) and its transaction work directories require exact mode `0700`. If preflight stops on a path, review that specific directory instead of running recursive permission changes.
+
 Set `TARGET_ARCHIVE` to the absolute archive path, `TARGET_SHA256` to its independently obtained checksum, `ACTIVE_PREFIX` to the absolute npm prefix, and `PUBLIC_COMMIT` to the target’s full public source commit. Keep the temporary bootstrap prefix until you’ve confirmed the result.
 
 ```sh

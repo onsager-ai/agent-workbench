@@ -24,6 +24,18 @@ const BUNDLED_BINARIES: &[&str] = &[
     "awb-win32-x64.exe",
 ];
 const SELECTOR: &str = "bin/native.mjs";
+const COMMAND_NAMES: &[&str] = if cfg!(windows) {
+    &[
+        "awb",
+        "awb.cmd",
+        "awb.ps1",
+        "agent-workbench",
+        "agent-workbench.cmd",
+        "agent-workbench.ps1",
+    ]
+} else {
+    &["awb", "agent-workbench"]
+};
 
 pub(super) fn protected(home: Option<&Path>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
@@ -70,6 +82,90 @@ fn add_package(paths: &mut Vec<PathBuf>, executable: &Path) {
                 .map(|name| root.join("bin/native").join(name)),
         );
     }
+    let entry = if universal {
+        root.join(SELECTOR)
+    } else {
+        executable.to_owned()
+    };
+    if let Some(directory) = npm_command_dir(root, &entry) {
+        paths.extend(COMMAND_NAMES.iter().map(|name| directory.join(name)));
+    }
+}
+
+fn npm_command_dir(root: &Path, entry: &Path) -> Option<PathBuf> {
+    let scope = root.parent()?;
+    if !path_key(scope).ends_with("node_modules/@onsager") {
+        return None;
+    }
+    let modules = scope.parent()?;
+    let local = modules.join(".bin");
+    let key = path_key(modules);
+    if key.components().any(|part| part.as_os_str() == "_npx") {
+        return Some(local);
+    }
+    #[cfg(not(windows))]
+    if key.ends_with("lib/node_modules") {
+        let global = modules.parent()?.parent()?.join("bin");
+        // A project named lib can have the same layout. Its .bin links
+        // identify a local install unless the global links also reach it.
+        let entry = super::resolve_links(entry).unwrap_or_else(|| entry.to_owned());
+        let entry = path_key(&entry);
+        let links_to_entry = |directory: &Path| {
+            COMMAND_NAMES.iter().any(|name| {
+                super::resolve_links(&directory.join(name))
+                    .is_some_and(|target| path_key(&target) == entry)
+            })
+        };
+        if !links_to_entry(&local) || links_to_entry(&global) {
+            return Some(global);
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Like the installer, require a prefix shim pointing into this
+        // package. Projects also use <prefix>/node_modules on Windows.
+        let prefix = modules.parent()?;
+        let target = path_key(entry.strip_prefix(prefix).ok()?);
+        if COMMAND_NAMES
+            .iter()
+            .any(|name| windows_shim_points_to(&prefix.join(name), &target))
+        {
+            return Some(prefix.to_owned());
+        }
+    }
+    Some(local)
+}
+
+#[cfg(windows)]
+fn windows_shim_points_to(path: &Path, target: &Path) -> bool {
+    let (header, marker, arguments) = match path.extension().and_then(|ext| ext.to_str()) {
+        Some("cmd") => ("@echo off", r#""%dp0%\"#, "%*"),
+        Some("ps1") => ("#!/usr/bin/env pwsh", r#""$basedir/"#, "$args"),
+        _ => return false,
+    };
+    // Match the npm invocation of this package with a bounded read, using
+    // the same target and argument forms as the installer's shim parser.
+    const SHIM_LIMIT: u64 = 8_192;
+    let Ok(bytes) = super::audit::metadata_prefix(path, SHIM_LIMIT + 1) else {
+        return false;
+    };
+    if bytes.len() as u64 > SHIM_LIMIT {
+        return false;
+    }
+    let Ok(shim) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let mut lines = shim.lines();
+    lines
+        .next()
+        .is_some_and(|line| line.eq_ignore_ascii_case(header))
+        && lines.any(|line| {
+            line.rsplit_once(marker)
+                .and_then(|(_, invocation)| invocation.split_once('"'))
+                .is_some_and(|(entry, tail)| {
+                    tail.trim() == arguments && path_key(Path::new(entry)).as_path() == target
+                })
+        })
 }
 
 fn npm_package(executable: &Path) -> Option<(&Path, bool)> {

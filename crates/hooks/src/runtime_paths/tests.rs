@@ -152,6 +152,94 @@ fn both_routes_protect_the_registered_platform_binary_and_manifest() {
     fixture.assert_write(&format!("{root}/{SELECTOR}"), false);
 }
 
+#[cfg(unix)]
+#[test]
+fn both_routes_protect_global_npm_commands_and_block_moving_their_directory() {
+    let fixture = Fixture::new();
+    fixture.register(&format!("npm/lib/node_modules/@onsager/awb/{BUNDLE}"));
+    fs::create_dir_all(fixture.cwd().join("npm/bin")).unwrap();
+    for alias in ["awb", "agent-workbench"] {
+        fixture.assert_write(&format!("npm/bin/{alias}"), true);
+    }
+    assert!(fixture.shell_blocks("mv npm/bin elsewhere"));
+    assert!(fixture.direct_blocks("npm/bin", false));
+    fixture.assert_write("npm/bin/unrelated", false);
+    fixture.assert_write("npm/lib/node_modules/.bin/awb", false);
+}
+
+#[cfg(windows)]
+#[test]
+fn both_routes_protect_all_global_npm_shims_when_one_points_to_the_package() {
+    let fixture = Fixture::new();
+    let executable = format!("{UNIVERSAL}/bin/native/awb-win32-x64.exe");
+    fixture.register(&executable);
+    fs::create_dir(fixture.cwd().join("npm")).unwrap();
+    let cmd = fixture.cwd().join("npm/awb.cmd");
+    let powershell = fixture.cwd().join("npm/agent-workbench.ps1");
+    let cmd_shim = concat!(
+        "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n",
+        ":start\r\nSETLOCAL\r\nCALL :find_dp0\r\n",
+        r#"endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & "%_prog%"  "%dp0%\node_modules\@onsager\awb\bin\native.mjs" %*"#,
+        "\r\n",
+    );
+    let powershell_shim = concat!(
+        "#!/usr/bin/env pwsh\n",
+        r#"  & "node$exe"  "$basedir/node_modules/@onsager/awb/bin/native.mjs" $args"#,
+        "\n",
+    );
+    for (path, contents) in [(&cmd, cmd_shim), (&powershell, powershell_shim)] {
+        fs::write(path, contents).unwrap();
+        for name in ["awb", "agent-workbench"] {
+            for extension in ["", ".cmd", ".ps1"] {
+                fixture.assert_write(&format!("npm/{name}{extension}"), true);
+            }
+        }
+        fixture.assert_write("npm/unrelated.cmd", false);
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn both_routes_protect_project_npm_commands_without_claiming_the_project_prefix() {
+    let fixture = Fixture::new();
+    fixture.register(&format!("{UNIVERSAL}/{BUNDLE}"));
+    #[cfg(windows)]
+    {
+        fs::create_dir(fixture.cwd().join("npm")).unwrap();
+        fs::write(
+            fixture.cwd().join("npm/awb.cmd"),
+            concat!(
+                "@ECHO off\r\n",
+                r#""%dp0%\node_modules\@onsager\awb-win32-x64\bin\awb.exe"   %*"#,
+                "\r\n",
+            ),
+        )
+        .unwrap();
+    }
+    for name in COMMAND_NAMES {
+        fixture.assert_write(&format!("npm/node_modules/.bin/{name}"), true);
+        fixture.assert_write(&format!("npm/{name}"), false);
+        fixture.assert_write(&format!("npm/bin/{name}"), false);
+    }
+    fixture.assert_write("npm/node_modules/.bin/unrelated", false);
+    assert!(fixture.shell_blocks("mv npm/node_modules/.bin elsewhere"));
+}
+
+#[cfg(unix)]
+#[test]
+fn project_bin_links_disambiguate_a_project_named_lib() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let modules = "project/lib/node_modules";
+    fixture.register(&format!("{modules}/@onsager/awb/{BUNDLE}"));
+    let bin = fixture.cwd().join(modules).join(".bin");
+    fs::create_dir_all(&bin).unwrap();
+    symlink("../@onsager/awb/bin/native.mjs", bin.join("awb")).unwrap();
+    fixture.assert_write(&format!("{modules}/.bin/awb"), true);
+    fixture.assert_write("project/bin/awb", false);
+}
+
 #[test]
 fn both_routes_recognize_a_registered_package_outside_node_modules() {
     let fixture = Fixture::new();
@@ -173,6 +261,9 @@ fn both_routes_recognize_a_registered_package_outside_node_modules() {
     .unwrap();
     fixture.assert_write(&format!("{root}/{SELECTOR}"), true);
     fixture.assert_write(&format!("{root}/package.json"), true);
+    fixture.assert_write("bin/awb", false);
+    fixture.assert_write("awb.cmd", false);
+    fixture.assert_write("node_modules/.bin/awb", false);
 }
 
 #[test]

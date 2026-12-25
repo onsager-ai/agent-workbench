@@ -61,6 +61,35 @@ fn make_state_root(home: &Path) {
     fs::create_dir_all(home.join(".local/state/agent-workbench")).unwrap();
 }
 
+#[test]
+fn private_home_does_not_exempt_group_writable_upgrade_parents() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    make_state_root(home);
+    fs::set_permissions(home, fs::Permissions::from_mode(0o700)).unwrap();
+    for (parent, target) in [
+        (".local/state", crate::STATE),
+        (".codex", crate::CODEX_TOML),
+        (".claude", ".claude/settings.json"),
+    ] {
+        let dir = home.join(parent);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).unwrap();
+        let error = journal::present(home, target).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("unsafe upgrade parent directory: {}", dir.display())
+        );
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o775
+        );
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!journal::present(home, target).unwrap());
+    }
+    assert!(!home.join(journal::ROOT).exists());
+}
+
 fn append(builder: &mut tar::Builder<GzEncoder<Vec<u8>>>, path: &str, bytes: &[u8], mode: u32) {
     let mut header = tar::Header::new_gnu();
     header.set_size(bytes.len() as u64);

@@ -700,7 +700,7 @@ fn adopt_verified_skills(
 ) -> Result<()> {
     // The JS packages shipped scripts separately from public skill data. Each
     // entry is SHA-256 of git show <commit>:skills/<path> for the pinned
-    // v0.3.5 and v0.4.0 migrations. A lock entry alone cannot prove ownership.
+    // v0.3.x and v0.4.0 migrations. A lock entry alone cannot prove ownership.
     let released: Value = serde_json::from_str(include_str!("legacy-skills.json"))?;
     let platform = old.filter(|old| old.launcher == PLATFORM_BIN);
     for (name, _) in crate::skills::DATA {
@@ -724,6 +724,7 @@ fn adopt_verified_skills(
                 .is_some_and(|pin| released[pin][*name].as_str() == Some(digest(&bytes).as_str()))
         };
         if verified {
+            state.retained_skill_files.insert(file.clone());
             state.artifacts.insert(file, live.fingerprint()?);
         }
     }

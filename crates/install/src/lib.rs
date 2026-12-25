@@ -66,6 +66,10 @@ struct State {
     executable: PathBuf,
     executable_hash: String,
     artifacts: BTreeMap<String, Fingerprint>,
+    // Verified public files that predate AWB setup participate in upgrades
+    // but retain their original uninstall ownership.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    retained_skill_files: BTreeSet<String>,
     skills_lock_added: BTreeMap<String, Value>,
     #[serde(default)]
     skills_lock_created: bool,
@@ -1429,6 +1433,9 @@ fn uninstall_state(scope: &Scope, mut state: State, options: &Options) -> Result
     skills::uninstall(scope, &state, &mut changes)?;
     let mut retained = Vec::new();
     for (target, owned) in &state.artifacts {
+        if state.retained_skill_files.contains(target) {
+            continue;
+        }
         let before = scope.snapshot(target)?;
         if owned.matches(&before) {
             changes.push(Change {
@@ -1714,6 +1721,38 @@ mod tests {
             )?;
             load_state(&self.scope)?.ok_or("fixture install state missing".into())
         }
+    }
+
+    #[test]
+    fn matching_public_skill_is_checked_on_refresh_and_retained_on_uninstall() {
+        let fixture = Fixture::new();
+        let name = "workbench-setup/SKILL.md";
+        let target = format!(".agents/skills/{name}");
+        let bytes = skills::DATA
+            .iter()
+            .find(|(path, _)| *path == name)
+            .unwrap()
+            .1;
+        let lock = json!({"version":3,"skills":{"workbench-setup":{
+            "source":"onsager-ai/agent-workbench","sourceType":"github",
+            "skillPath":format!("skills/{name}"),"commit":"a".repeat(40)
+        }}});
+        fixture.write(SKILL_LOCK, &json_bytes(&lock).unwrap());
+        fixture.write(&target, bytes);
+        let state = fixture.install().unwrap();
+        assert!(state.retained_skill_files.contains(&target));
+        assert!(state.artifacts[&target].matches(&fixture.scope.snapshot(&target).unwrap()));
+        fixture.write(&target, b"user edit");
+        assert!(fixture.install().unwrap_err().contains("edited"));
+        assert_eq!(fixture.read(&target).unwrap(), b"user edit");
+        fixture.write(&target, bytes);
+        let state = fixture.install().unwrap();
+        uninstall_state(&fixture.scope, state, &Options::default()).unwrap();
+        assert_eq!(fixture.read(&target).unwrap(), bytes);
+        assert_eq!(
+            fixture.read(SKILL_LOCK).unwrap(),
+            json_bytes(&lock).unwrap()
+        );
     }
 
     #[test]

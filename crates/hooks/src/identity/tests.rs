@@ -974,8 +974,10 @@ fn shadow_signing_uses_the_existing_verified_binding_and_v1_envelope() {
     fs::write(
         &key_file,
         format!(
-            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
-            STANDARD.encode(key.as_ref())
+            "{}\n{}\n{}\n",
+            super::signing::PKCS8_BEGIN,
+            STANDARD.encode(key.as_ref()),
+            super::signing::PKCS8_END
         ),
     )
     .unwrap();

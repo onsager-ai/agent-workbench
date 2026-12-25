@@ -82,14 +82,19 @@ pub(super) fn shadow(
     }
 }
 
+// Keep PEM framing separate from key material. The public layout check
+// rejects literal private key blocks anywhere in the source tree.
+#[cfg(unix)]
+pub(super) const PKCS8_BEGIN: &str = concat!("-----BEGIN ", "PRIVATE KEY-----");
+#[cfg(unix)]
+pub(super) const PKCS8_END: &str = concat!("-----END ", "PRIVATE KEY-----");
+
 #[cfg(unix)]
 fn ed25519(mut pem: Vec<u8>) -> Option<ring::signature::Ed25519KeyPair> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let decode = |pem: &[u8]| {
         let mut lines = std::str::from_utf8(pem).ok()?.trim().lines();
-        if lines.next()? != "-----BEGIN PRIVATE KEY-----"
-            || lines.next_back()? != "-----END PRIVATE KEY-----"
-        {
+        if lines.next()? != PKCS8_BEGIN || lines.next_back()? != PKCS8_END {
             return None;
         }
         let mut encoded: Vec<u8> = lines

@@ -43,6 +43,12 @@ fn legacy_record(value: &Value, name: &str) -> bool {
 
 pub(super) fn validate_state(state: &State) -> Result<()> {
     let names = skill_names();
+    if state.retained_skill_files.iter().any(|target| {
+        !is_public_file(target)
+            || !matches!(state.artifacts.get(target), Some(Fingerprint::File { .. }))
+    }) {
+        return Err("invalid retained public skill file".into());
+    }
     if state
         .skills_lock_added
         .iter()
@@ -126,7 +132,13 @@ pub(super) fn install(scope: &Scope, state: &mut State, changes: &mut Vec<Change
         }
         if owned.is_none() {
             if current.as_deref() == Some(*bytes) {
-                continue; // Existing matching content retains its original owner.
+                // Universal npm packages embed their skill data. Preserve the
+                // exact installed fingerprint for a future reviewed upgrade.
+                if !state.skills_lock_added.contains_key(skill) {
+                    state.artifacts.insert(target.clone(), old.fingerprint()?);
+                    state.retained_skill_files.insert(target);
+                }
+                continue;
             }
             if current.is_some() {
                 return Err(format!("cannot replace independently installed or edited public skill file {target}; preserve it and reconcile the source first"));
