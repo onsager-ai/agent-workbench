@@ -1,8 +1,12 @@
-//! In-memory consumption of authenticated advisory policy publications.
+//! Consumption of authenticated advisory policy publications.
 
 use policy::{Finding, Observation, Policy, Sources};
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, UtcOffset};
+
+mod managed;
+
+pub use managed::run_managed;
 
 /// A complete revision supplied by the caller's authenticated publication channel.
 /// Deserialization validates the shape. Authentication and approval are caller obligations.
@@ -36,11 +40,16 @@ pub struct Applied {
     pub findings: Vec<Finding>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Loaded {
     revision: u64,
     base: u64,
+    #[serde(with = "time::serde::rfc3339")]
     published_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
     effective_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
     applied_at: OffsetDateTime,
     policy: Policy,
 }
