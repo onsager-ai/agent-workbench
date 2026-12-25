@@ -14,7 +14,8 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const USAGE: &str = "awb policy preview RULES.yml CONTEXT.json | approve REV DIGEST | apply REV CONTEXT.json | inspect CONTEXT.json | history | rollback REV CONTEXT.json\n\
-    awb policy evaluate  (read evaluation JSON from stdin)";
+    awb policy evaluate  (read evaluation JSON from stdin)\n\
+    awb policy managed TARGET SCOPE ROLE STATE_DIR  (read authenticated publication and facts JSON from stdin)";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -251,6 +252,9 @@ fn main() -> ExitCode {
         .or_else(|| env::home_dir().map(|p| p.join(".awb")));
     let result = match (home, words.as_slice()) {
         (_, ["policy", "evaluate"]) => evaluate_stdin(),
+        (_, ["policy", "managed", target, scope, role, dir]) => {
+            cli::run_managed(target, scope, role, Path::new(dir), io::stdin().lock())
+        }
         (Some(root), ["policy", tail @ ..]) if root.is_absolute() => {
             run(&root.join("advisories/local"), tail)
         }
