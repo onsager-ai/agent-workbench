@@ -211,6 +211,7 @@ fs.writeFileSync(lock, JSON.stringify(native));
   const upgrade = ["upgrade", "--npm-prefix", prefix, "--package", npmArchive, "--sha256", digest(npmArchive),
     "--public", publicNew, "--previous-public", publicOld, "--personal", personalNew, "--previous-personal", personalOld,
     "--previous-package", previousArchive];
+  const plan = ["upgrade", "--plan", ...upgrade.slice(1)];
   const recover = ["upgrade", "--recover"];
   const terminal = (args, extraEnv = {}) => {
     const result = spawnSync("python3", [tty, process.execPath, entry, "--skills-cmd", `${process.execPath} ${updater}`, ...args],
@@ -230,15 +231,36 @@ fs.writeFileSync(lock, JSON.stringify(native));
   };
   const nonInteractive = spawnSync(process.execPath, [entry, ...recover], { ...options, encoding: "utf8" });
   failed({ ...nonInteractive, output: nonInteractive.stderr }, /interactive operator terminal/);
+  const nonInteractivePlan = spawnSync(process.execPath, [entry, ...plan], { ...options, encoding: "utf8" });
+  failed({ ...nonInteractivePlan, output: nonInteractivePlan.stderr }, /interactive operator terminal/);
   rejectPlan(recover, /interactive operator terminal/, { CODEX_THREAD_ID: "fixture-agent" });
+  rejectPlan(plan, /interactive operator terminal/, { CODEX_THREAD_ID: "fixture-agent" });
   rejectPlan(upgrade.slice(0, -2), /supply --previous-package/);
-  rejectPlan(upgrade, /did not stage example-workbench from its exact pinned commit/, { AWB_FIXTURE_WRONG_PIN: personalNew });
+  rejectPlan(plan.with(plan.indexOf("--sha256") + 1, "0".repeat(64)), /npm archive SHA-256 does not match/);
+  rejectPlan(plan, /did not stage example-workbench from its exact pinned commit/, { AWB_FIXTURE_WRONG_PIN: personalNew });
+  rejectPlan(["upgrade", "--plan", "--recover"], /Usage: awb upgrade/);
+
+  const planned = terminal(plan);
+  assert.equal(planned.status, 0, planned.output);
+  const fingerprint = /^Plan SHA-256 ([a-f0-9]{64})\r?$/m.exec(planned.output)?.[1];
+  assert.ok(fingerprint, planned.output);
+  assert.ok(planned.output.includes(`Public Skills ${source}@${publicNew}`));
+  assert.ok(planned.output.includes(`Personal Skills ${personalSource}@${personalNew} skills/${personal}/SKILL.md`));
+  assert.match(planned.output, /Preflight complete/);
+  assert.doesNotMatch(planned.output, /Type apply |Upgraded AWB/);
+  assert.equal(fs.existsSync(pending), false);
+  assert.ok(fs.readdirSync(path.dirname(pending)).every((file) => !file.startsWith("work-")));
+  assert.deepEqual(tree(npmRoot), originalPackage);
+  assert.deepEqual(tree(skills), originalSkills);
+  rejectPlan([...upgrade, "--approval", fingerprint], /Usage: awb upgrade/);
   assert.deepEqual(snapshot(watched), original);
 
   const declined = terminal(upgrade, { AWB_FIXTURE_DECLINE: "1" });
   failed(declined, /operator upgrade declined/);
-  assert.deepEqual(declined.output.match(/^Approve Codex registration .+$/gm)?.map((line) => line.trim()),
-    [`Approve Codex registration ${needsTrust.key} ${needsTrust.hash}`]);
+  for (const output of [planned.output, declined.output]) {
+    assert.deepEqual(output.match(/^Approve Codex registration .+$/gm)?.map((line) => line.trim()),
+      [`Approve Codex registration ${needsTrust.key} ${needsTrust.hash}`]);
+  }
   assert.deepEqual(snapshot(watched), original);
 
   const codexBefore = fs.readFileSync(codex);
@@ -246,7 +268,7 @@ fs.writeFileSync(lock, JSON.stringify(native));
   assert.match(fs.readFileSync(codex, "utf8"), /Changed during review/);
   fs.writeFileSync(codex, codexBefore);
   const overrideBefore = fs.readFileSync(override);
-  rejectPlan(upgrade, /upgrade review invalidated by a change at .*workers\.yml/,
+  rejectPlan(plan, /upgrade review invalidated by a change at .*workers\.yml/,
     { AWB_FIXTURE_EDIT_DURING_STAGE: override });
   assert.match(fs.readFileSync(override, "utf8"), /Changed during staging/);
   fs.writeFileSync(override, overrideBefore);
@@ -272,6 +294,13 @@ for (const method of ["renameSync", "linkSync"]) {
   assert.equal(readJson(workers).base.defaults.timeout_s, 732);
   const work = path.join(path.dirname(pending), readJson(pending).work);
   assert.ok(fs.readdirSync(work).some((file) => file.startsWith("prior-")));
+  const interrupted = snapshot([...watched, pending]);
+  const recoveryFiles = tree(work);
+  const pendingPlan = terminal(plan);
+  failed(pendingPlan, /needs recovery/);
+  assert.doesNotMatch(pendingPlan.output, /Restored |Plan SHA-256|Type apply /);
+  assert.deepEqual(snapshot([...watched, pending]), interrupted);
+  assert.deepEqual(tree(work), recoveryFiles);
   const blocked = spawnSync(process.execPath, [entry, "install"], { ...options, encoding: "utf8" });
   failed({ ...blocked, output: blocked.stderr }, /needs recovery/);
 
@@ -351,10 +380,12 @@ for (const method of ["renameSync", "linkSync"]) {
     }
   }
   const appliedFiles = snapshot([...watched, ...retained]);
-  const noOp = terminal(upgrade);
-  assert.equal(noOp.status, 0, noOp.output);
-  assert.match(noOp.output, /no-op: pinned upgrade already applied/);
-  assert.doesNotMatch(noOp.output, /Approve Codex registration|Type apply /);
+  for (const args of [plan, upgrade]) {
+    const noOp = terminal(args);
+    assert.equal(noOp.status, 0, noOp.output);
+    assert.match(noOp.output, /no-op: pinned upgrade already applied/);
+    assert.doesNotMatch(noOp.output, /Approve Codex registration|Type apply /);
+  }
   assert.deepEqual(snapshot([...watched, ...retained]), appliedFiles);
   assert.equal(fs.existsSync(pending), false);
   console.log("Verified upgrade from published 0.3.5, two interrupted processes, restart recovery, and the installed launchers and hooks.");

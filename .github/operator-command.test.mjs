@@ -169,6 +169,7 @@ test("inventory reads and operator mutations", async (t) => {
     { label: "trust", command: "awb trust", deny: true },
     { label: "update", command: "awb update", deny: true },
     { label: "pinned upgrade", command: "awb upgrade --package ./candidate.tgz", deny: true },
+    { label: "upgrade preflight", command: "awb upgrade --plan --package ./candidate.tgz", deny: true },
     { label: "operator recovery", command: "agent-workbench upgrade --recover", deny: true },
     { label: "reinstall", command: "awb install", deny: true },
     { label: "setup", command: "awb setup", deny: true },

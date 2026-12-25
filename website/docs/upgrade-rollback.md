@@ -72,6 +72,8 @@ npm install -g --prefix "$bootstrap" --ignore-scripts "$TARGET_ARCHIVE"
 
 Pass `--previous-package` with the original archive if the active npm package differs from the target. For example, use the published v0.3.5 archive when upgrading that version. Pass `--personal` with the configured personal skill's target commit. When the installed Skills lock lacks an immutable commit, supply `--previous-public` or `--previous-personal` with the corresponding installed revision. Private skills use your existing Git access.
 
+Put `--plan` immediately after `upgrade` to stage the same inputs and see the proposed changes in the operator terminal. Preflight uses temporary staging files and the upgrade locks. If an interrupted upgrade needs recovery, preflight stops and leaves the journal and backups in place. The printed plan digest describes that run. Applying the upgrade requires approval of the fresh plan shown by `awb upgrade`.
+
 Review the pinned inputs, proposed file changes, and any Codex approvals before typing the displayed `apply` command. The plan reuses verified approvals for unchanged Codex registrations. Drift invalidates the plan. Repeating an already applied plan reports a no-op. Use `awb status --verbose` to check the applied runtime, launchers, and hooks before starting new sessions.
 
 After an interruption, run `"$bootstrap/bin/awb" upgrade --recover` from the operator terminal. The next upgrade also recovers first. If recovery finds an edited file, it leaves the edit and the private backups in place and reports the conflict. Keep a copy of the edit, reconcile the reported entry against the recorded versions, and rerun recovery before attempting another upgrade.
