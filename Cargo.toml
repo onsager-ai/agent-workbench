@@ -1,5 +1,12 @@
 [workspace]
-members = ["crates/cli", "crates/policy"]
+members = [
+    "crates/cli",
+    "crates/hooks",
+    "crates/install",
+    "crates/policy",
+    "crates/resources",
+    "crates/schema",
+]
 resolver = "2"
 
 [workspace.package]
@@ -9,3 +16,7 @@ publish = false
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+serde_yaml = "0.9"
+sha2 = "0.10"
+tempfile = "3"
+time = { version = "0.3", features = ["serde", "parsing", "formatting"] }

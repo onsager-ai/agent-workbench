@@ -14,41 +14,7 @@ permissions:
 
 jobs:
   native:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            name: linux-x64
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            name: darwin-arm64
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            name: win32-x64
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Build native policy CLI
-        run: cargo build --locked --release --target ${{ matrix.target }} -p cli
-      - name: Stage native policy CLI
-        shell: bash
-        env:
-          COPYFILE_DISABLE: "1"
-          EXT: ${{ runner.os == 'Windows' && '.exe' || '' }}
-        run: |
-          binary="awb-${{ matrix.name }}$EXT"
-          cp "target/${{ matrix.target }}/release/awb$EXT" "$binary"
-          chmod +x "$binary"
-          tar -cf "awb-native-${{ matrix.name }}.tar" "$binary"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: awb-native-${{ matrix.name }}
-          path: awb-native-${{ matrix.name }}.tar
-          if-no-files-found: error
+    uses: ./.github/workflows/native.yml
   pack:
     needs: native
     runs-on: ubuntu-latest
@@ -94,7 +60,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -124,8 +90,34 @@ jobs:
         if: matrix.os != 'ubuntu-latest'
         run: node .github/validate.mjs packed-smoke ci-package/awb.tgz
 
-  publish:
+  archives:
     needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: awb-platform-npm-*
+          path: platforms
+      - name: Prepare verified native packages for recovery and operator upgrades
+        run: |
+          mkdir dist
+          for target in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64; do
+            file="platforms/awb-platform-npm-$target/awb-native-package.tgz"
+            test -s "$file"
+            mv "$file" "dist/awb-$target.tgz"
+          done
+          (cd dist && sha256sum *.tgz > SHA256SUMS)
+      - name: Attach native packages to this release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY"
+
+  publish:
+    needs: archives
     runs-on: ubuntu-latest
     permissions:
       contents: read

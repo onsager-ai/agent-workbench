@@ -20,7 +20,7 @@ Agent Workbench covers user and machine instructions and Manager/Worker scope, d
 
 - `awb ops thermal` requires Linux hardware sensor interfaces in sysfs (such as `/sys/class/hwmon`), `flock`, and `setsid`. The optional logger uses user systemd. `awb ops run-once` requires a Linux systemd user manager with an enforced cgroup v2 CPU quota. On other platforms, run the underlying work in CI or on an authorized Linux host.
 - `codex exec -s read-only` uses Linux kernel isolation (including Landlock) for read-only filesystem access and no network. Codex uses Seatbelt on macOS and its native Windows sandbox on Windows. Run Codex on Linux or in WSL when you need the Linux kernel guarantees.
-- On Windows, Claude Code hooks launch Node directly using exec form. Codex runs the same policy through Windows PowerShell, whether its hook runner is PowerShell or `cmd.exe`. For read-only Workers, the hook allows a limited set of literal reads. Routine Manager commands follow native permissions. Use native read tools for other read operations.
+- On Windows, Claude Code hooks launch the Rust executable directly using exec form. Codex runs the same policy through Windows PowerShell, whether its hook runner is PowerShell or `cmd.exe`. For read-only Workers, the hook allows a limited set of literal reads. Routine Manager commands follow native permissions. Use native read tools for other read operations.
 
 ## Profiles and Worker ladder
 
@@ -28,7 +28,7 @@ Workers use a configurable ladder. L1 is for bounded work with a small, fast, lo
 
 Model IDs, efforts, timeouts, optional monetary caps, rework policy, and context targets live in [workers.yml](../skills/orchestrate-harnesses/workers.yml). There is no fixed amount ceiling; `budget_usd: null` adds no monetary cap. See [local model configuration](../skills/orchestrate-harnesses/references/configuration.md) for partial per-user overrides. When the `magpie` CLI is installed, see [Magpie guidance](../skills/orchestrate-harnesses/references/magpie.md) for quota-aware tier choices, catalog warnings, and usage reporting.
 
-Worker configuration is YAML loaded with the vendored `yaml` package without `npm install` or network access. Put partial overrides in `~/.config/agent-workbench/workers.yml` (or the absolute `$XDG_CONFIG_HOME` equivalent). Mappings merge, lists replace, and null tiers are deleted. Run `awb workers --cwd PATH` to inspect the selected profile and resolved configuration, then `awb install` to apply agent and hook changes.
+AWB reads Worker configuration from YAML without network access. Put partial overrides in `~/.awb/config.yml` or [your configured directory](../website/docs/workers-config.md#files). Mappings merge, lists replace, and null tiers are deleted. Run `awb workers --cwd PATH` to inspect the selected profile and resolved configuration, then `awb install` to apply agent and hook changes.
 
 Use `awb rules test --action <name> --repo <root> [--facts <json-object>] [--show-origin]` to dry-run typed policy rules and inspect their sources. See [typed rule dry run](v0.3-policy-contract.md#typed-rule-dry-run).
 
@@ -79,9 +79,9 @@ Check the route's model metadata and effective context window: an unknown ID can
 
 Workbench has no custom orchestration runtime, task database, or process supervisor. Native runs use their tool IDs, briefs, and existing task/PR evidence; they do not create another task record.
 
-Codex CLI 0.141 or newer uses AWB's hook through `~/.codex/hooks.json` when `~/.codex` exists. Setup records the exact declaration hashes in `~/.codex/config.toml` during install. Run `awb trust` to repair trust after a manual configuration change. The command works in a noninteractive shell. In a session using a custom Codex home, use `/hooks` to review hooks already registered there. A missing or edited AWB hook or a conflicting trust record prevents all trust writes. On failure, the command exits with status `1` and reports outstanding or unverifiable trust. Check `Codex hook trust` in `awb status --verbose` or inspect `codex_hooks` and `codex_trust` in `awb status --json`.
+Codex CLI 0.141 or newer uses AWB's hook through `~/.codex/hooks.json` when `~/.codex` exists. Setup records the exact declaration hashes in `~/.codex/config.toml` during install. Run `awb trust` to repair trust after a manual configuration change. The command works in a noninteractive shell. In a session using a custom Codex home, use `/hooks` to review hooks already registered there. A missing or edited AWB hook or a conflicting trust record prevents all trust writes. On failure, the command exits with status `1` and reports outstanding or unverifiable trust. Check for `trusted` on each `Codex <label>` row in `awb status --verbose` or inspect `codex_trust` in `awb status --json`.
 
-Antigravity CLI can use a workspace `PreToolUse` hook with `policy-hook --host antigravity`. Its hook uses `toolCall.name` and `toolCall.args` and returns changed arguments in `overwrite`. The hook checks protected shell and dispatch operations, monitors GitHub waits and schedule use, and stamps supported Worker briefs and WB_MSG footers. [Antigravity hook payload](https://antigravity.google/docs/hooks)
+Antigravity CLI can use a workspace `PreToolUse` hook with `awb hook antigravity`. Its hook uses `toolCall.name` and `toolCall.args` and returns changed arguments in `overwrite`. The hook checks protected shell and dispatch operations, monitors GitHub waits and schedule use, and stamps supported Worker briefs and WB_MSG footers. [Antigravity hook payload](https://antigravity.google/docs/hooks)
 
 If the WB_MSG counter is unavailable, a send can proceed without a generated stamp. Queue protection remains active.
 
@@ -216,7 +216,7 @@ The hook writes metadata-only `awb-hook/v1` JSON Lines under `<state root>/agent
 
 Set `reasoningEffort: medium` in the T3 thread's Codex model options when setting up a Manager, unless the user picks a different effort. Enrolment grants the Manager role and leaves the thread's model options as configured.
 
-After upgrading, run `awb update` to refresh the skills, setup, and trust records for AWB-installed hooks. Keep their registration order because Codex keys trust by position. If trust reports a conflict, resolve the named registration or trust record before retrying.
+After setup or a pinned upgrade, check `awb status --verbose` for `Setup: applied` and trusted managed Codex hooks. Keep their registration order because Codex keys trust by position. If trust reports a conflict, resolve the named registration or trust record before retrying.
 
 An enrolled native Codex Manager resets the work count and browser grants with each new native turn ID. Further input with the same turn ID preserves that state. A browser grant requires the matching native turn. A `Role: Worker` assignment takes Worker rules. The sixth counted work call warns, including in an approved turn. Routine shell and edit operations use native permissions. Delegation lifecycle calls remain exempt from counting.
 
@@ -326,13 +326,13 @@ This opt-in preview is off by default and has not been tested with a live Copilo
 
 Copilot CLI discovers installed AWB skills in `~/.agents/skills/`. Local custom agent profiles can live in `~/.copilot/agents/` or a project's `.github/agents/`. Preview setup adds no agent profiles. [Skill locations](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/concepts/customizations/agent-skills.md#finding-and-storing-skills) · [Custom agents for the CLI](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/how-tos/copilot-cli/customize-copilot/create-custom-agents-for-cli.md)
 
-To inspect the registration after distributing the updated `orchestrate-harnesses` skill, run this in a local terminal.
+To opt in for a workspace, use its absolute path.
 
 ```sh
-node ~/.agents/skills/orchestrate-harnesses/scripts/policy-hook.mjs --host copilot --print-config
+awb install --copilot --workspace "/path/to/workspace"
 ```
 
-This prints a version 1 hook file with absolute local Node and script paths. To opt in, save it as a new file named `agent-workbench.json` under `~/.copilot/hooks/` (or `$COPILOT_HOME/hooks/` when set) and start a new local CLI session. Leave existing files in place. Remove this file and restart the CLI to opt out. GitHub also loads repository `.github/hooks/*.json` in cloud jobs, so keep this machine-specific registration in the local user directory. [Hook configuration locations and executable hooks](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/reference/hooks-reference.md#hooks-locations)
+This registers the Rust policy hook in `.github/hooks/agent-workbench.json`. Keep the machine-specific file out of commits. To opt out, use `awb uninstall --copilot --workspace PATH`.
 
 GitHub documents command failures as denials and timeouts as a return to the normal permission flow. The hook is a policy check on recognized commands. Reviewer routing requires live verification of the native sandbox. The default sandbox makes the working directory writable and permits bypass prompts. Built-in edits check the filesystem policy in software, and remote MCP actions run outside the local filesystem sandbox. [Hook failure behavior](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/reference/hooks-reference.md#exit-codes-for-command-hooks) · [Local sandbox filesystem policy](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/concepts/security-governance-and-network-settings/understanding-local-sandboxing.md) · [Sandbox bypass and managed settings](https://github.com/github/docs/blob/1786ead80137c817211938e68b02e3cf23b848dd/content/copilot/reference/copilot-cli-reference/cli-config-dir-reference.md#configuration-file-settings)
 
@@ -340,18 +340,31 @@ No live Copilot CLI testing has been performed. The planned live-test date is Ja
 
 ## Install and update
 
-Install the npm CLI, then apply setup on a fresh home or an existing installation.
+For a fresh installation, use the default Codex home (`~/.codex`) and install the npm CLI, then apply setup.
 
 ```sh
 npm install -g @onsager/awb
 awb setup
 ```
 
-The npm install provides the `awb` command. Setup distributes the skills, applies instructions and hooks, and automatically trusts AWB-owned Codex hooks. Follow the PATH hint if shown. Use `agent-workbench` if another tool owns `awb`. To diagnose an older npm launcher earlier on PATH, see the [upgrade and recovery guide](https://awb.onsager.ai/docs/upgrade-rollback).
+For a one-shot fresh install, use this command instead of the global npm install.
 
-For exact public and personal commits, [stage each ref separately and run the canonical `install` command](https://awb.onsager.ai/docs/upgrade-rollback#pinned-skills). It applies the files on disk without a native refresh. The npm package version sets the minimum runtime release when invoking npm `setup`.
+```sh
+npx --yes @onsager/awb@latest setup
+```
 
-For manual skill installation, use the native skills CLI:
+The npm package uses a small JavaScript launcher to select the bundled Rust executable with matching embedded public skills. It provides both `awb` and `agent-workbench`. Setup installs the embedded skills, applies instructions and hooks, automatically trusts AWB-managed Codex hooks, and reuses the global npm launchers when present.
+
+Check for `Setup: applied` and trusted managed Codex hooks.
+
+```sh
+awb status --verbose
+awb status --json
+```
+
+On a configured host, `awb update` reapplies the installed release. For a cross-release change, see the [upgrade and recovery guide](https://awb.onsager.ai/docs/upgrade-rollback#operator-upgrade).
+
+If you only want skill files, use the Skills CLI.
 
 ```sh
 npx skills add onsager-ai/agent-workbench -g -a codex -a claude-code --skill '*' -y
@@ -363,13 +376,13 @@ Or install only the core skills:
 npx skills add onsager-ai/agent-workbench -g -a codex -a claude-code --skill host-ops manage-lane orchestrate-harnesses prompt-for-decisions workbench-setup -y
 ```
 
-Update globally with:
+On a skills-only installation, the Skills CLI can refresh its global inventory.
 
 ```sh
 npx skills update -g -y
 ```
 
-These commands manage skills only. User-scope AGENTS.md and CLAUDE.md, credentials, and personal configuration remain separate and private; the npx skills installer does not create or modify them. Applying global instructions requires the explicit setup step described below.
+These commands manage standalone skills. User-scope AGENTS.md and CLAUDE.md, credentials, and personal configuration remain separate and private. For managed instructions and hooks, start with the fresh install above, which includes the public skills.
 
 For a project-local install, omit `-g` and use `--copy` to install independent copies in the project:
 
@@ -388,7 +401,7 @@ npx skills remove -g thermal-guard disk-cleanup
 npx skills add onsager-ai/agent-workbench -g -a codex -a claude-code --skill host-ops -y
 ```
 
-Run `awb update` to refresh the installed skills and setup. If update reports `unknown keys in policy: stop_classifier`, the distributed skills and setup command may be on mixed versions; run `awb install` to refresh setup. This does not require deleting user settings. A command already running from an older installed script cannot display this newer recovery guidance; run the updated command again after refreshing the skills. If you manage skills directly, update `workbench-setup` and `host-ops` through the skills CLI. Update `@onsager/awb` too if you use the npm CLI.
+For a managed installation, follow the [upgrade and recovery guide](https://awb.onsager.ai/docs/upgrade-rollback#upgrade). The installed release supplies its own matching public skills.
 
 ## Thermal operations
 
@@ -435,48 +448,37 @@ description: Personal Worker overrides and instructions.
 ---
 ```
 
-Install it once per machine, then apply it:
+Install the personal skill separately through the Skills CLI using your existing repository access.
 
 ```sh
-npx skills add <you>/<repo> -g -a codex -a claude-code -y
+npx skills add YOUR_ORG/YOUR_REPO -g -a codex -a claude-code --skill example-workbench -y
+```
+
+Set `personal_skill: example-workbench` in [your user config](../website/docs/workers-config.md#files), then apply the change with the installed AWB release.
+
+```sh
 awb install
 ```
 
-Before the first `awb install`, create `~/.config/agent-workbench/operator.json` in the selected home with the installed skill name. Keep the file private and provision it before upgrading an existing personal installation. The path is relative to the selected home and independent of `XDG_CONFIG_HOME`. Public installations can leave the file absent.
-
-```json
-{
-  "personalSkill": "example-workbench"
-}
-```
-
-If a prerelease operator file has a `thermalHosts` list, move it into `policy.one_shot_thermal_hosts` in the base Worker policy before refreshing the installation.
-
-Private repos work through `gh` authentication or SSH. To change shared personal settings, edit the package, push, and run `awb update` on each machine. Worker configuration layers distributed defaults, `~/.agents/skills/example-workbench/workers.yml`, then `~/.config/agent-workbench/workers.yml` (or the absolute `$XDG_CONFIG_HOME` equivalent); the last file remains for machine-specific settings and overrides the package.
-
-Use an optional `workers.d/` directory in the personal skill to keep entries in separate `.yml` files. Each fragment accepts only `policy.schedules`, `policy.manager_threads`, and `policy.manager_model_pairs`, plus an optional `version: 2`. Setup appends entries to the personal lists in filename order before applying machine-specific overrides. Duplicate thread IDs, exact thread and model pairs, and schedules with the same task ID or thread and name fail validation. Run `awb install` after a local edit or `awb update` to fetch and apply edits from the personal package.
+To change shared personal settings, update the personal skill from its source on each machine, then run `awb install`. Worker configuration layers the shipped defaults, the installed personal skill’s `config.yml`, then the machine’s user config. See the [configuration migration guide](../website/docs/upgrade-rollback.md#config-migration) for legacy `workers.yml` and `workers.d/` files.
 
 ## Apply shared global instructions
 
-The optional setup installer supports Linux, macOS, and Windows and requires Node.js 22.20 or newer. Set up the [optional thermal logger](#thermal-operations) separately on supported Linux machines.
-
-After distributing the skills globally, apply their public instruction template:
+On a fresh installation, use `awb setup` from the [install section](#install-and-update). Use the installed release to reapply shared instructions and hooks after editing local settings.
 
 ```sh
-node ~/.agents/skills/workbench-setup/scripts/workbench.mjs install
-~/.local/bin/awb status
+awb install
+awb status --verbose
 ```
 
-When `~/.local/bin` is on your PATH, use `awb` directly. The installer creates these entries.
-
-On Windows, use `& "$env:USERPROFILE\.local\bin\awb.cmd" status` from PowerShell if the launcher directory is off PATH. The installer also creates `agent-workbench.cmd` as the compatibility alias.
+Check that status reports `Setup: applied`. The table lists the locations managed by setup.
 
 | Path | Purpose |
 | --- | --- |
 | `~/.agents/AGENTS.md` | Shared public block, optional personal package block, and private text outside both |
 | `~/.codex/AGENTS.md` | Symlink to the shared file on Linux and macOS, managed regular-file copy on Windows |
 | `~/.claude/CLAUDE.md` | Existing Claude text plus native `@~/.agents/AGENTS.md` import |
-| `~/.local/bin/awb`, `~/.local/bin/agent-workbench` | Launcher for the installed setup skill and its compatibility alias |
+| `~/.local/bin/awb`, `~/.local/bin/agent-workbench` | Managed Rust executable and compatibility alias when global npm launchers are absent |
 | `~/.local/state/agent-workbench/workers.json` | Generated base and profile policy used by the dispatch hook |
 | `~/.claude/agents/<tier>.md` | Generated Claude Code subagents, one per routable Worker tier when `orchestrate-harnesses` is installed; each blocks `AskUserQuestion`, and optional `worker_window` sets a minimum-only compaction target for these subagents |
 | `~/.claude/settings.json` → `autoCompactWindow`, `modelSettings.<model>.autoCompactWindow`, and optional `env.CLAUDE_CODE_MAX_CONTEXT_TOKENS` | Shared and per-model compaction windows and optional gateway context size |
@@ -488,15 +490,15 @@ On Windows, use `& "$env:USERPROFILE\.local\bin\awb.cmd" status` from PowerShell
 
 ## Managed files and ownership
 
-Install and update regenerate missing or edited `workers.json` from the YAML sources. Setup saves edits in a private `workers.json.edited-<UTC timestamp>` file and prints the path. Use `awb status` to see whether the file needs regeneration.
+Install and update compile `workers.json` from the YAML sources. If AWB reports edits to an owned file, review and reconcile the edits before retrying.
 
-The package's `AGENTS.md` is applied immediately after the public block, inside `<!-- BEGIN agent-workbench personal -->` and `<!-- END agent-workbench personal -->`. Keep machine-local private text outside both blocks. Edit personal instructions in the package; edits inside either installed managed instruction block cause a conflict. Install removes the owned personal block if the package or its `AGENTS.md` disappears. Status reports package presence and applied personal files.
+The package's `AGENTS.md` is applied immediately after the public block, inside `<!-- BEGIN agent-workbench personal -->` and `<!-- END agent-workbench personal -->`. Keep machine-local private text outside both blocks. Edit personal instructions in the package; edits inside either installed managed instruction block cause a conflict. Install removes the owned personal block if the package or its `AGENTS.md` disappears.
 
 The exact public markers are `<!-- BEGIN agent-workbench -->` and `<!-- END agent-workbench -->`. Put machine-local personal rules outside both managed blocks in `~/.agents/AGENTS.md`. On first installation, existing Codex regular-file bytes are kept outside the block unchanged. Existing Claude text stays in place. Neither npx distribution nor this setup changes project instructions, agent settings outside the managed entries, credentials, or native permissions.
 
 Generated agents let a Claude Manager dispatch a tier by `subagent_type`. A tier with no `provider` is generated if it has `harness: claude` or a non-null `claude_route`. Setup generates the union across profiles. The shipped configuration generates `haiku`, `haiku-review`, `sonnet`, `sonnet-review`, and `opus`. A Claude Manager uses `codex exec` for Codex tiers whose routes are null. Gateway prefixes are installation-specific. Set `profiles.codex.tiers.luna.claude_route: <your-gateway>/gpt-6-luna` and `policy.context.gateway_window` in your partial override to generate that route. Rerun `awb install` after editing the override. Setup tracks generated files by hash and refuses to overwrite a foreign or edited file. `uninstall` removes only unmodified owned files.
 
-Setup applies the configured Claude context settings and applies Codex context settings when the Codex config directory exists. The first upgrade from v0.2.65 with owned Codex hooks preserves the existing Codex config. Setup automatically records trust for AWB-owned Codex hooks. Provider routing and personal text outside the managed block stay as configured. Restart running sessions to pick up changes. The compaction target is advisory.
+Setup applies the configured Claude context settings and applies Codex context settings when the Codex config directory exists. Setup automatically records trust for AWB-owned Codex hooks. Provider routing and personal text outside the managed block stay as configured. Restart running sessions to pick up changes. The compaction target is advisory.
 
 If you edited a managed native context setting and its current value exactly matches the new policy target, a successful install updates the ownership record and prints one note naming the setting. Other edits to owned context settings cause a conflict. Uninstall removes only values that still match the ownership record.
 
@@ -542,7 +544,7 @@ Run `awb triage report` for today's UTC counts and a ranking of senders by drop 
 
 ### Private file transfers
 
-`awb share` transfers files on Linux and macOS using Node.js. Use the standalone `awb` or `agent-workbench` command from the `@onsager/awb` npm package, or either launcher installed by Workbench setup. The npm command also works without installed Workbench skills. Run `awb help share` for usage.
+`awb share` transfers files on Linux and macOS. Use the standalone `awb` or `agent-workbench` command from the `@onsager/awb` npm package, or either launcher installed by Workbench setup. The npm command also works without installed Workbench skills. Run `awb help share` for usage.
 
 Each host needs an owner-controlled `~/.config/agent-workbench` directory with mode `0700` and a regular `share.json` with mode `0600`. Both must belong to the CLI user. Place the file directly in the directory and keep both free of symlinks. Set the four JSON strings `endpoint` (the account's HTTPS R2 S3 origin, without a path), `bucket` (a private R2 bucket), `accessKeyId`, and `secretAccessKey`. Use credentials scoped to the bucket and keep the file out of source control. SigV4 uses region `auto` and service `s3`.
 
@@ -567,10 +569,12 @@ Get verifies the SHA-256 stored in the object's R2 metadata to detect corruption
 ## Setup commands and behavior
 
 ```sh
-# Reapply already distributed public assets (idempotent).
+# Reapply embedded public skills and local settings.
 awb install
-# Update this repository's installed skills and example-workbench, then apply setup.
+# Refresh setup for the installed release.
 awb update
+# Recover an interrupted install transaction.
+awb install --recover
 # Inspect hashes, versions, native paths, managed edits and masking overrides.
 awb status [--json] [--verbose]
 # Show open PRs and local worktrees for the current repository or PATH.
@@ -593,13 +597,9 @@ For any worktree or branch cleanup, including routine post-merge cleanup and rep
 
 `lanes` makes one `gh pr list` call for up to 100 of your open PRs. It shows the check rollup for each head without required-check metadata. The displayed age is the time since the PR was last updated. Worktrees match same-repository PRs by branch name and count commits ahead of the matching `origin` branch, or `origin/HEAD` when there is no remote branch. Worktrees still appear if GitHub is unavailable. Semon ASI will supply Worker state and session stats.
 
-`update` reads native version-3 skills lock ownership (`~/.agents/.skill-lock.json`, or `$XDG_STATE_HOME/skills/.skill-lock.json` when configured) and uses `skills@1.10.1 update` to stage this repository's installed skills and the configured personal skill when present in the lock. It honors each installed source and ref and requires a newly staged copy of each selected skill before applying the update. A failed setup restores the previous canonical directories and lock. A separate Claude or Codex skill placement blocks the update if its canonical directory would change. Back up that placement and link it to the canonical directory, or refresh the copies from their locked source with native Skills and run `awb install`. On success, AWB drops owned lock entries for public skills that were already deleted locally. `npx skills update -g -y` can check all skills independently of AWB. Run `awb install` afterward to apply the distributed instructions.
+`awb update` reapplies the installed release’s embedded public skills and managed setup. `awb setup`, `awb install`, and `awb update` apply the personal skill already on disk. Update that skill separately, then apply its settings with `awb install`.
 
-`awb update` and `awb setup` refresh the installed personal skill before validating Worker configuration. This lets you recover from a bad installed `workers.yml` by pushing a corrected personal package and rerunning either command. On an existing setup both commands use the same updater and ownership checks.
-
-`awb install` records `personal` provenance when the version-3 native Skills lock has a 40-character resolved Git commit for the skill selected by `personalSkill` in `operator.json`. AWB does not derive a commit from a ref, folder hash, or branch. The record contains `schema: 1`, the exact commit, the UTC time AWB first saved that baseline, each relative file path and its SHA-256, and `manifest_sha256`. A separate AWB-private `personal_identity` sibling tracks the selected skill name and any native lock `source`, `sourceType`, and `skillPath` strings so same-commit package or source switches receive a new baseline; it does not change the `personal` record or status output. The manifest is UTF-8 bytes formed from every file in the selected skill directory under `.agents/skills`, sorted by path using JavaScript code-unit ordering, with one `path<TAB>lowercase-sha256<LF>` line per file (including a final LF when nonempty). Paths use `/`; unsupported special files or path names containing tabs/newlines leave provenance unavailable and do not block an otherwise valid install. AWB uses its existing selected-home safety checks and does not follow symlinks inside the skill tree.
-
-`awb status --json` adds `personal.commit`, `personal.manifest_sha256`, and `personal.local_match`. A valid saved baseline reports a boolean match after comparing the complete current file set and bytes, including additions and deletions. Without a saved baseline, all three values are `null`; this means unavailable evidence, not a match or mismatch. A prior baseline is retained if evidence for the same selected identity temporarily becomes unavailable. A different selection, successful install with no selected package present, or changed identity without usable evidence clears the old baseline. Reinstalling the same identity and commit keeps its original baseline and timestamp, so AWB does not bless edits on the same pin; a different resolved commit or native identity creates a new baseline after hashing the current tree. The native Skills update and AWB install are separate operations; AWB checks that the lock commit and tree remain stable immediately before publishing its state, but cannot make the external Skills updater share AWB's transaction or prevent a later edit. This is an offline operational drift signal, not a security control and does not prove that checkout bytes belong to a Git revision beyond native lock evidence.
+For a cross-release Linux upgrade, follow the [operator upgrade](../website/docs/upgrade-rollback.md#operator-upgrade). If a personal skill is configured, the operator upgrade verifies its installed immutable pin and retains the installed files.
 
 Setup refuses foreign links or same-name commands, masking Codex overrides, duplicate or broken markers, and edits inside either managed instruction block. Resolve the reported conflict before retrying. On Linux and macOS, setup uses POSIX modes `0700` for state and backup directories and `0600` for their files. Windows relies on the selected home's NTFS access control lists instead of POSIX mode bits. On Windows, keep the selected home inside a private user profile directory with restricted ACLs.
 
@@ -607,24 +607,23 @@ Backups are historical snapshots. Uninstall keeps current private text and resto
 
 On Windows, make instruction changes in `~/.agents/AGENTS.md` and run `awb install` to refresh the Codex copy. Status detects a missing or edited copy. Install recreates a missing copy, and reports a conflict if the copy was edited. Uninstall keeps an edited Codex copy intact. If the retained copy still contains Workbench markers, move your private edits into the shared instructions and move the retained file aside before reinstalling.
 
-For disposable fixtures, copy the skill beneath a selected home's `.agents/skills/workbench-setup`, then use `node .../scripts/workbench.mjs --home PATH install`. An alternate-home `update` requires an explicit `--skills-cmd` command and never defaults to the real user's global npx update.
+For disposable fixtures, use an existing alternate home directory.
+
+```sh
+awb install --home "/path/to/fixture-home"
+```
 
 ## New machine
 
-Install Node.js 22.20 or newer, then run the global install command above. To keep skills current, run the global update command. For optional global instructions, run the explicit setup step. For engineering work, enable the native harness subagent tools and T3 Code capabilities you intend to use and authenticate through their supported setup. This repository does not manage credentials or agent authentication.
+For npm, install Node.js 22.20 or newer and follow the [fresh install instructions](#install-and-update). Enable the native harness subagent tools you intend to use and authenticate through their supported setup.
 
 ## Remaining Node files
 
-| Files | Purpose |
-| --- | --- |
-| `skills/workbench-setup/scripts/workbench.mjs` | Optional install/update/status/uninstall of shared global instructions, launcher, and private backups |
-| `skills/workbench-setup/scripts/workbench.py` | Four-line shim handing off to `workbench.mjs`, so launchers installed before the Node port can still update; may be removed in a later release |
-| `skills/orchestrate-harnesses/scripts/policy-hook` | Claude hook entry point (`policy-hook.mjs` holds the logic) |
-| `tests/*.test.mjs` | `node --test` checks for package layout, model defaults, the hook, and installer behavior; no orchestration service |
+The public npm command uses `bin/native.mjs` to select the Rust executable for the current platform. Release packaging and development checks also use Node.js.
 
 ## Releasing @onsager/awb
 
-The npm package includes the bootstrap CLI and its bundled commands. Skill changes outside the packaged files reach users through `npx skills update` and need no npm release.
+The npm package includes the JavaScript launcher and the Rust executables, each with matching embedded public skills. The release also attaches verified platform archives for Linux operator upgrades and recovery.
 
 1. Bump `version` in `package.json` in a PR and merge it.
 2. Create a GitHub release for the merge commit: `gh release create v0.1.1 --target <merge sha> --generate-notes`. This creates the version tag and triggers the Release workflow.

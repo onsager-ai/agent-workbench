@@ -7,3 +7,7 @@ publish.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+schema = { path = "../schema" }
+resources = { path = "../resources" }

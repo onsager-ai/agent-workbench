@@ -1,0 +1,142 @@
+extends:
+- awb/recommended
+connections:
+  project-github:
+    expect:
+      host: github.com
+      scope: repo-734
+  project-local:
+    expect:
+      host: workspace.example
+      scope: repo-734
+  project-deploy:
+    expect:
+      host: deploy.example
+      scope: project-21
+  awb-installer:
+    expect:
+      host: installer.example
+      scope: host-07
+  analytics:
+    expect:
+      host: analytics.example
+      scope: db-05
+  publisher-wechat:
+    expect:
+      host: wechat.example
+      scope: publisher-17
+  publisher-x:
+    expect:
+      host: x.example
+      scope: publisher-32
+resources:
+  source:
+    type: filesystem.file
+    root: $task.workspace
+    path: src/**
+  proposal:
+    type: github.pull-request
+    connection: project-github
+    base: refs/heads/main
+    head: $task.branch
+  index:
+    type: git.index
+    connection: project-local
+    id: assigned-worktree
+  repo:
+    type: git.repository
+    connection: project-local
+    id: repo-734
+  staging:
+    type: release.environment
+    connection: project-deploy
+    id: env-42
+  demo-installation:
+    type: awb.installation
+    connection: awb-installer
+    id: host-07/awb
+  usage-totals:
+    type: database.view
+    connection: analytics
+    id: usage_daily
+  model-rates:
+    type: database.view
+    connection: analytics
+    id: model_rates
+  wechat:
+    type: publish.account
+    connection: publisher-wechat
+    id: wx-21
+  x:
+    type: publish.account
+    connection: publisher-x
+    id: x-38
+  drafts:
+    type: filesystem.file
+    root: $task.workspace
+    path: drafts/**
+agents:
+  migration:
+    owns: Prepare the storage migration for review.
+    can:
+    - resource: source
+      action: read
+    - resource: source
+      action: write
+    - resource: index
+      action: stage
+    - resource: repo
+      action: commit
+    - resource: $task.branch
+      action: push
+    - resource: proposal
+      action: open
+    deny:
+    - merge
+  reviewer:
+    owns: Read the assigned change and return findings to the caller.
+    access: read-only
+    can:
+    - resource: $task.pull-request
+      action: read
+  pricing:
+    owns: Explain model spend using aggregate data.
+    access: read-only
+    can:
+    - resource:
+      - usage-totals
+      - model-rates
+      action: query
+  editor:
+    owns: Prepare local drafts for the requested channels.
+    can:
+    - resource: drafts
+      action: read
+    - resource: drafts
+      action: write
+    deny:
+    - resource: $task.branch
+      action: push
+    - effect: publishes
+  manager:
+    owns: Execute only the assigned operation and verify its outcome.
+    can:
+    - resource: staging
+      action: read
+    - resource: staging
+      action: deploy
+    - resource: demo-installation
+      action: upgrade
+    - resource:
+      - wechat
+      - x
+      action: publish
+    - resource: $task.build
+      action: retry
+      limit: 1
+    - resource: $task.assignment
+      action: delegate
+      role: migration
+    - resource: $task.assignment
+      action: delegate
+      role: reviewer

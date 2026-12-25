@@ -5,6 +5,13 @@ import path from "node:path";
 export const windows = process.platform === "win32";
 export const launcherName = (name) => name + (windows ? ".cmd" : "");
 
+export function prependPath(env, directory) {
+  // A copy of process.env is case-sensitive even when Windows supplies "Path".
+  const key = windows ? Object.keys(env).find((name) => name.toUpperCase() === "PATH") : "PATH";
+  if (!key || !env[key]) throw new Error("The test environment must contain PATH");
+  env[key] = directory + path.delimiter + env[key];
+}
+
 export function runLauncher(file, args, options = {}) {
   if (!windows) return spawnSync(file, args, options);
   const quote = (value) => '"' + value + '"';

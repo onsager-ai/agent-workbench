@@ -160,9 +160,8 @@ function installNpmBins(bin, { recentShim = false, version, runnable = false } =
   if (version) manifest.version = version;
   fs.writeFileSync(path.join(packageBin, "..", "package.json"), JSON.stringify(manifest));
   if (runnable) {
-    for (const file of manifest.files) {
-      // This launcher fixture copies source files. The packed CLI check exercises the built binaries.
-      if (file === "bin/native/") continue;
+    // Model the old JavaScript package independently of the new Rust tarball.
+    for (const file of ["bin/prune.mjs", "skills/workbench-setup/scripts", "skills/workbench-setup/vendor"]) {
       const destination = path.join(packageBin, "..", file);
       fs.mkdirSync(path.dirname(destination), { recursive: true });
       fs.cpSync(path.join(root, file), destination, { recursive: true });

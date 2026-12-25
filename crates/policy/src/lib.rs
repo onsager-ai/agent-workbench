@@ -495,3 +495,8 @@ mod tests {
         }
     }
 }
+
+mod enforcement;
+
+// The v0.4 advisory reader above retains its existing observe-only contract.
+pub use enforcement::*;

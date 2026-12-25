@@ -1,0 +1,433 @@
+use super::sqlite::Database;
+use super::{exact_field, field, has, nonblank, session_id, sha256};
+use serde_json::{Map, Value};
+use std::{
+    env, fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+
+const WORKERS_LIMIT: u64 = 1024 * 1024;
+
+pub(super) struct Paths {
+    pub home: PathBuf,
+    pub state: PathBuf,
+    pub t3: PathBuf,
+    pub ambient: Option<String>,
+}
+
+impl Paths {
+    pub(super) fn local(home: &Path, state: &Path) -> Self {
+        let t3 = env_path("T3CODE_HOME").unwrap_or_else(|| home.join(".t3"));
+        let ambient = env::var("T3CODE_THREAD_ID")
+            .ok()
+            .and_then(|id| nonblank(&id).map(str::to_owned));
+        Self {
+            home: home.to_owned(),
+            state: state.to_owned(),
+            t3: t3.join("userdata"),
+            ambient,
+        }
+    }
+
+    pub(super) fn read(&self, name: &str, limit: u64) -> io::Result<Vec<u8>> {
+        read(&self.state.join(name), limit)
+    }
+
+    pub(super) fn json(&self, name: &str, limit: u64) -> io::Result<Value> {
+        Ok(serde_json::from_slice(&self.read(name, limit)?)?)
+    }
+
+    pub(super) fn environment(&self) -> Option<String> {
+        let bytes = read(&self.t3.join("environment-id"), 1023).ok()?;
+        nonblank(std::str::from_utf8(&bytes).ok()?).map(str::to_owned)
+    }
+
+    pub(super) fn database(&self) -> Slot<Database> {
+        let path = self.t3.join("statev2.sqlite");
+        match checked_file(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Slot::Absent,
+            Err(_) => return Slot::Invalid,
+        }
+        for suffix in [
+            "statev2.sqlite-wal",
+            "statev2.sqlite-shm",
+            "statev2.sqlite-journal",
+        ] {
+            match checked_file(&self.t3.join(suffix)) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return Slot::Invalid,
+            }
+        }
+        match Database::open(&path) {
+            Ok(db) => Slot::Resolved(db),
+            Err(()) => Slot::Invalid,
+        }
+    }
+}
+
+fn env_path(key: &str) -> Option<PathBuf> {
+    env::var_os(key)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "untrusted hook state")
+}
+
+fn owner(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o022 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        true
+    }
+}
+
+pub(super) fn trusted_directory(path: &Path) -> io::Result<()> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(invalid());
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || !owner(&metadata) {
+        return Err(invalid());
+    }
+    for ancestor in path.ancestors() {
+        let metadata = fs::symlink_metadata(ancestor)?;
+        if !metadata.is_dir() {
+            return Err(invalid());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let uid = unsafe { libc::geteuid() };
+            if (metadata.uid() != uid && metadata.uid() != 0)
+                || (metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0)
+            {
+                return Err(invalid());
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            // Reject junctions and other filesystem reparse points.
+            if metadata.file_attributes() & 0x400 != 0 {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn checked_file(path: &Path) -> io::Result<fs::Metadata> {
+    trusted_directory(path.parent().ok_or_else(invalid)?)?;
+    let metadata = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(invalid());
+        }
+    }
+    if metadata.is_file() && owner(&metadata) {
+        Ok(metadata)
+    } else {
+        Err(invalid())
+    }
+}
+
+pub(super) fn open(path: &Path) -> io::Result<fs::File> {
+    let expected = checked_file(path)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    // Reject symlinks and avoid blocking on a replaced special file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let actual = file.metadata()?;
+    if !actual.is_file() || !owner(&actual) || expected.len() != actual.len() {
+        return Err(invalid());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if expected.ino() != actual.ino() || expected.dev() != actual.dev() {
+            return Err(invalid());
+        }
+    }
+    Ok(file)
+}
+
+pub(super) fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    bounded(open(path)?, limit)
+}
+
+#[cfg(unix)]
+pub(super) fn private_bytes(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    use std::os::unix::fs::MetadataExt;
+    let file = open(path)?;
+    if file.metadata()?.mode() & 0o7777 != 0o600 {
+        return Err(invalid());
+    }
+    bounded(file, limit)
+}
+
+fn bounded(file: fs::File, limit: u64) -> io::Result<Vec<u8>> {
+    let length = file.metadata()?.len();
+    if length > limit {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.take(length + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 == length {
+        Ok(bytes)
+    } else {
+        Err(invalid())
+    }
+}
+
+pub(super) enum Slot<T> {
+    Absent,
+    Invalid,
+    Ambiguous,
+    Resolved(T),
+}
+
+impl<T> Slot<T> {
+    pub(super) fn get(&self) -> Option<&T> {
+        match self {
+            Self::Resolved(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+pub(super) struct Thread {
+    pub id: String,
+    pub projection: Value,
+}
+
+impl Thread {
+    pub(super) fn top(&self) -> bool {
+        self.projection["lineage"].get("relationshipToParent") == Some(&Value::Null)
+    }
+
+    pub(super) fn child(&self) -> bool {
+        self.projection["lineage"]["relationshipToParent"] == "subagent"
+    }
+
+    pub(super) fn parent(&self) -> Option<&str> {
+        exact_field(&self.projection["lineage"], "parentThreadId")
+    }
+
+    pub(super) fn project(&self) -> Option<&str> {
+        exact_field(&self.projection, "projectId")
+    }
+
+    pub(super) fn provider(&self) -> Option<&str> {
+        exact_field(&self.projection, "providerInstanceId")
+    }
+
+    pub(super) fn model(&self) -> Option<&str> {
+        exact_field(&self.projection["modelSelection"], "model")
+    }
+}
+
+pub(super) fn thread(db: &Database, id: &str) -> Slot<Thread> {
+    const SQL: &str = "SELECT json_object(
+            'lineage', json_extract(payload_json, '$.lineage'),
+            'projectId', json_extract(payload_json, '$.projectId'),
+            'providerInstanceId', json_extract(payload_json, '$.providerInstanceId'),
+            'modelSelection', json_object('model', json_extract(payload_json, '$.modelSelection.model')))
+        FROM orchestration_v2_projection_threads WHERE thread_id = ?1 LIMIT 2";
+    match db.json(SQL, &[Some(id)], 2) {
+        Ok(mut rows) if rows.len() == 1 => Slot::Resolved(Thread {
+            id: id.to_owned(),
+            projection: rows.remove(0),
+        }),
+        _ => Slot::Invalid,
+    }
+}
+
+pub(super) fn native_thread(db: &Database, native: &str, driver: &str) -> Slot<Thread> {
+    const SQL: &str = "SELECT DISTINCT thread_id FROM orchestration_v2_projection_provider_threads
+        WHERE driver = ?1 AND owner_node_id IS NULL
+          AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ?2 LIMIT 2";
+    match db.query(SQL, &[Some(driver), Some(native)], 2) {
+        Ok(rows) if rows.is_empty() => Slot::Absent,
+        Ok(rows) if rows.len() == 1 => thread(db, &rows[0]),
+        Ok(_) => Slot::Ambiguous,
+        Err(()) => Slot::Invalid,
+    }
+}
+
+pub(super) fn active_run(db: &Database, id: &str) -> Option<String> {
+    let mut runs = db
+        .query(
+            "SELECT run_id FROM orchestration_v2_projection_runs
+          WHERE thread_id = ?1 AND status = 'running' LIMIT 2",
+            &[Some(id)],
+            2,
+        )
+        .ok()?;
+    (runs.len() == 1).then(|| runs.remove(0))
+}
+
+pub(super) fn enrolled(
+    paths: &Paths,
+    harness: &str,
+    session: Option<&str>,
+    caller: &Slot<Thread>,
+) -> bool {
+    let document = paths
+        .json(&format!("{harness}-managers.json"), 64 * 1024)
+        .ok();
+    let Some(document) = document else {
+        return false;
+    };
+    let includes = |key: &str, id: &str, valid: fn(&str) -> bool| {
+        document[key].as_array().is_some_and(|rows| {
+            rows.iter().all(|row| row.as_str().is_some_and(valid))
+                && rows.iter().any(|row| row.as_str() == Some(id))
+        })
+    };
+    let native =
+        harness == "codex" && session.is_some_and(|id| includes("sessions", id, session_id));
+    match caller {
+        Slot::Resolved(row) if row.top() => {
+            native || includes("threads", row.id.as_str(), |id| nonblank(id) == Some(id))
+        }
+        Slot::Absent => native,
+        _ => false,
+    }
+}
+
+pub(super) struct Profiles {
+    document: Value,
+    profile: Option<String>,
+}
+
+impl Profiles {
+    pub(super) fn load(
+        paths: &Paths,
+        event: &Map<String, Value>,
+        workers: Option<&Path>,
+        cwd: Option<&Path>,
+    ) -> io::Result<Option<Self>> {
+        let default = paths.state.join("workers.json");
+        let document: Value = match read(workers.unwrap_or(&default), WORKERS_LIMIT) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let cwd = cwd
+            .map(Path::to_owned)
+            .or_else(|| event.get("cwd").and_then(Value::as_str).map(PathBuf::from))
+            .or_else(|| env::current_dir().ok())
+            .map(|path| canonical_prefix(&path));
+        let profile = profile_name(&document, cwd.as_deref())?.map(str::to_owned);
+        let result = Self { document, profile };
+        if valid_profile(result.selected()) && result.base().is_object() {
+            Ok(Some(result))
+        } else {
+            Err(invalid())
+        }
+    }
+
+    pub(super) fn selected(&self) -> &Value {
+        match &self.profile {
+            Some(id) => &self.document["profiles"][id],
+            None => self.base(),
+        }
+    }
+
+    pub(super) fn base(&self) -> &Value {
+        &self.document["base"]
+    }
+
+    pub(super) fn for_directory(&self, cwd: &Path) -> io::Result<&Value> {
+        let canonical = canonical_prefix(cwd);
+        let config = match profile_name(&self.document, Some(&canonical))? {
+            Some(id) => &self.document["profiles"][id],
+            None => self.base(),
+        };
+        valid_profile(config).then_some(config).ok_or_else(invalid)
+    }
+}
+
+fn profile_name<'a>(document: &'a Value, cwd: Option<&Path>) -> io::Result<Option<&'a str>> {
+    for selection in document["select"].as_array().ok_or_else(invalid)? {
+        let path = field(selection, "path").ok_or_else(invalid)?;
+        let profile = field(selection, "profile").ok_or_else(invalid)?;
+        if cwd.is_some_and(|cwd| cwd.starts_with(canonical_prefix(Path::new(path)))) {
+            return Ok(Some(profile));
+        }
+    }
+    Ok(field(document, "profile"))
+}
+
+fn valid_profile(config: &Value) -> bool {
+    let Some(tiers) = config["tiers"].as_object() else {
+        return false;
+    };
+    let Some(ladder) = config["ladder"].as_array() else {
+        return false;
+    };
+    config["policy"].is_object()
+        && !ladder.is_empty()
+        && tiers.values().all(|tier| {
+            field(tier, "model").is_some()
+                && (!has(tier, "access")
+                    || matches!(tier["access"].as_str(), Some("write" | "read-only")))
+                && (!has(tier, "isolation")
+                    || tier["isolation"].as_array().is_some_and(|modes| {
+                        !modes.is_empty()
+                            && modes.iter().all(|mode| {
+                                mode == "shared"
+                                    || (mode == "worktree" && tier["access"] != "read-only")
+                            })
+                    }))
+        })
+        && ladder.iter().all(|entry| {
+            field(entry, "level").is_some()
+                && (!has(entry, "approval") || entry["approval"] == "required")
+                && entry["tiers"].as_array().is_some_and(|names| {
+                    !names.is_empty()
+                        && names
+                            .iter()
+                            .all(|name| name.as_str().is_some_and(|name| tiers.contains_key(name)))
+                })
+        })
+}
+
+pub(super) fn canonical_prefix(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(canonical) = fs::canonicalize(ancestor) {
+            if let Ok(rest) = path.strip_prefix(ancestor) {
+                return canonical.join(rest);
+            }
+        }
+    }
+    path.to_owned()
+}
+
+pub(super) fn turn_path(paths: &Paths, harness: &str, id: &str) -> PathBuf {
+    paths
+        .state
+        .join("manager-turns")
+        .join(format!("{harness}-{}.json", sha256(id)))
+}

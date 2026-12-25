@@ -1,9 +1,9 @@
 ---
 title: 升级、回滚与卸载
-description: 更新启动器和技能，恢复 Worker 配置，或移除安装和托管设置。
+description: 刷新托管配置，在 Linux 上按固定版本升级，或恢复和卸载。
 ---
 
-按本页更新 AWB 技能和托管配置，或在保留个人指令的前提下卸载 AWB。
+你可以刷新当前版本，在 Linux 上用经校验的平台包升级，或卸载 AWB 并保留个人指令。
 
 ## 更新启动器和技能 {#upgrade}
 
@@ -11,49 +11,77 @@ description: 更新启动器和技能，恢复 Worker 配置，或移除安装�
 本页的 AWB `setup`、`install`、`update`、`status`、`trust` 和 `uninstall` 命令仅适用于默认 Codex 主目录（`~/.codex`）。如果 `CODEX_HOME` 指向其他位置，请保留当前设置，暂停更新或回滚托管配置。在使用自定义主目录的 Codex 会话中，`/hooks` 只能查看已在该目录注册的钩子。
 :::
 
-如果已通过 npm 全局安装 AWB，请在终端里按顺序执行以下命令。
+首次安装请参阅[安装指南](./install.md#install)。npm 包通过小型 JavaScript 启动器选择随包提供的 Rust 可执行文件，其中内置了对应版本的公开技能。npm 包提供 `awb` 和 `agent-workbench` 两个命令。
+
+在已配置的主机上，`awb update` 重新应用当前版本内置的公开技能、指令、钩子和设置，并自动信任 AWB 管理的 Codex 钩子。请保留现有的 npm 包。需要跨版本升级时，按下文核实安装是否符合升级条件。
 
 ```sh
-npm install -g @onsager/awb@latest
 awb update
 awb status --verbose
+awb status --json
 ```
 
-第一行更新命令行工具。`awb update` 按照 Skills 锁文件更新技能并重新应用配置。如果只需更新技能和配置，可以跳过第一行。如果已手动更新技能或只改了本地配置，直接运行 `awb install` 即可。
-
-配置时，AWB 会自动信任自己管理的 Codex 钩子。查看状态，如果仍有钩子未受信任，请[检查信任记录](./troubleshooting.md#codex-trust)。新开会话使更改生效。
+确认输出为 `Setup: applied`（JSON 中 `setup_state` 为 `"applied"`），且 AWB 管理的 Codex 钩子均显示 `trusted`。如果还有未受信任的钩子，请[检查信任记录](./troubleshooting.md#codex-trust)。新开会话使配置生效。
 
 ### 排查旧版启动器
 
-如果先前通过 npx 安装，或 PATH 中排在最前面的是旧版启动器，可直接指定最新的 npm 包。
+在 POSIX 系统上，检查当前终端使用的路径。
 
 ```sh
-npx --yes @onsager/awb@latest setup
-npx --yes @onsager/awb@latest status --verbose
+command -v awb
+command -v agent-workbench
+npm prefix -g
 ```
 
-如果使用了多个 npm 前缀，先用 `npm prefix -g` 查看当前前缀。要更新其他前缀下的启动器，请把下方路径替换为目标前缀。
+Windows 上请使用 PowerShell。
 
-```sh
-npm install -g --prefix "/path/to/npm-prefix" @onsager/awb@latest
+```powershell
+Get-Command awb, agent-workbench -All
+npm prefix -g
 ```
 
-旧版 npm 启动器（如 v0.3.2）的 `--version` 会显示 npm 包版本，而 `status` 由已安装的技能执行。升级后，另一个前缀中的旧版仍可能排在 PATH 最前面。用 `status --verbose` 查看 `awb` 和 `agent-workbench` 各自的第一条路径。在 POSIX 系统上用 `command -v awb` 和 `command -v agent-workbench`，在 PowerShell 中用 `Get-Command awb, agent-workbench -All`，确认 shell 实际选中的路径。如果需要保留旧版包，把托管启动器目录或已更新前缀的启动器目录放在前面。如果 npm 提示与同目录的托管启动器冲突，改用上面的 npx 命令，或选一个不同的 npm 前缀。
-
-在 Windows 上，如果正在运行旧版 `.cmd` 启动器，AWB 会暂时保留它。请从更新后的 npm 前缀运行 `awb setup` 或 `awb update`，让 AWB 清理旧版托管启动器。
+请使用已核实的安装版本检查状态和修改配置。在 `awb status --verbose` 中查看已注册的可执行文件和两个命令的路径。
 
 ## 应用固定版本的公开技能和个人技能 {#pinned-skills}
 
-如果这次升级指定了确切的提交，先分别安装公开技能和已配置的个人技能。将 `PUBLIC_COMMIT` 和 `PERSONAL_COMMIT` 替换为完整的 40 位提交 SHA，将 `ORG/REPO` 和 `example-workbench` 替换为私有仓库和配置中的技能名。用现有的 GitHub 权限访问私有仓库。如果只用公开技能，跳过第二条命令。如果保留全局 npm 启动器，用上面的前缀命令安装对应的包版本。
+请使用与公开源码完整提交 SHA 对应的平台包。如果已配置个人技能，请保留已安装的固定提交。AWB 会在 [Linux 升级](#operator-upgrade)时校验这些信息。
+
+## 在 Linux 上审核、升级和恢复现有安装 {#operator-upgrade}
+
+请使用经独立校验的 Linux 平台包，例如对应 `@onsager/awb-linux-x64` 的发布附件 `awb-linux-x64.tgz`。`awb upgrade` 只支持 Linux，macOS 和 Windows 需要安排手动迁移。确定迁移方案之前，请保留当前配置和安装。
+
+先关闭 Agent 会话并暂停其他安装或配置操作，再用已安装 AWB 的账号打开独立的交互式操作者终端。当前 npm 前缀和托管文件须归该用户所有，位于所选主目录内，并与升级日志在同一文件系统。npm 前缀应与 `~/.local` 分开，PATH 中应移除第三方启动器。
+
+Linux 预检会检查所选主目录下通往托管路径的现有目录（包括现有的 npm 前缀）：它们须是真实目录（不能是符号链接），归已安装 AWB 的账号所有，且不带组写或其他用户写权限。例如，`0755` 或 `0700` 满足这项父目录权限检查，而 `0775` 即使在 `0700` 主目录下也会失败。升级日志目录（`~/.local/state/agent-workbench/upgrade`）及其事务工作目录须严格为 `0700`。预检因路径中止时，请先核查该具体目录，不要递归修改权限。
+
+将 `TARGET_ARCHIVE` 设为归档的绝对路径，`TARGET_SHA256` 设为从独立渠道获取的校验值，`ACTIVE_PREFIX` 设为 npm 前缀的绝对路径，`PUBLIC_COMMIT` 设为目标公开源码的完整提交 SHA。确认升级结果前请保留临时引导前缀。
 
 ```sh
-npx --yes skills@1.10.1 add 'https://github.com/onsager-ai/agent-workbench#PUBLIC_COMMIT' -g -a codex -a claude-code --skill '*' -y
-npx --yes skills@1.10.1 add 'https://github.com/ORG/REPO#PERSONAL_COMMIT' -g -a codex -a claude-code --skill example-workbench -y
-node "$HOME/.agents/skills/workbench-setup/scripts/workbench.mjs" install
-node "$HOME/.agents/skills/workbench-setup/scripts/workbench.mjs" status --verbose
+bootstrap=$(mktemp -d)
+printf '%s  %s\n' "$TARGET_SHA256" "$TARGET_ARCHIVE" | sha256sum --check
 ```
 
-两条 `node` 命令都可以在 PowerShell 中运行。所需技能都安装成功后，运行 `install` 应用磁盘上的文件并更新托管启动器。这一步无需刷新技能。即使旧版 npm 启动器排在 PATH 最前面，也可以直接运行这条 `status` 命令，查看已安装的运行版本、已应用的配置版本和 PATH 中的命令。常规更新使用 `setup` 或 `update`，已有托管配置时会按 Skills 锁文件记录的来源和引用刷新。首次通过 npm 安装技能时会使用公开仓库的默认引用。npm 包版本规定了 npm `setup` 所需的最低运行版本。如果刷新后仍低于该版本，`setup` 会报错，托管配置不会重新应用。
+校验通过后再继续。如果当前软件包与目标不同，请在下面的升级命令中用 `--previous-package` 传入与当前安装完全匹配的原始归档。通用 npm 包 `@onsager/awb` 也需要提供原始归档，包括 v0.3.5 等旧版本。目标归档缺少匹配公开提交的内置源码信息时，请提供 `--manifest PATH`。如果已安装公开技能的锁文件缺少固定提交，请通过 `--previous-public COMMIT` 提供已核实的安装版本。若已配置个人技能，请用 `--personal COMMIT` 指定已安装的固定提交。显式传入的 `--previous-personal COMMIT` 须与该提交一致。需要指定其他主目录时可加 `--home HOME`。
+
+```sh
+npm install -g --prefix "$bootstrap" --ignore-scripts "$TARGET_ARCHIVE"
+"$bootstrap/bin/awb" upgrade --npm-prefix "$ACTIVE_PREFIX" \
+  --package "$TARGET_ARCHIVE" --sha256 "$TARGET_SHA256" --public "$PUBLIC_COMMIT"
+```
+
+核对升级计划和 Codex 审批提示，再输入屏幕上显示的 `apply` 命令。安装内容发生变化时，计划会失效。重复执行已完成的计划时会提示无需操作。新开会话前，请用 `awb status --verbose` 或 `awb status --json` 确认配置已应用，且托管 Codex 钩子均受信任。
+
+如果操作中断，请从操作者终端使用已校验的临时启动器恢复。下次升级也会先尝试恢复。如果恢复报告文件被修改，请先备份改动，对照记录处理冲突，再重跑恢复命令。
+
+```sh
+"$bootstrap/bin/awb" upgrade --recover
+```
+
+要撤销已完成的原生升级，请审核并应用回滚计划。如果升级时指定了其他主目录，恢复或回滚时也要加上 `--home HOME`。
+
+```sh
+awb upgrade --rollback
+```
 
 ## 迁移旧版配置 {#config-migration}
 
@@ -78,7 +106,7 @@ AWB 先写入新密钥，再发布 YAML。如果写完密钥后中断，重跑�
 1. 把团队技能目录里的 `workers.yml` 改名为 `config.yml`，把整个 `workers.d/` 改名为 `config.d/`。保留所有本地配置片段。
 2. 把各文件中已有的 `version: 2` 改为 `version: 3`。没有版本号的片段可以保持原样。v3 不支持 YAML 别名，请用别名引用的实际内容替换它。
 3. 再运行一次 `awb workers`，对比生效的设置。如果新旧两套文件同时存在，AWB 会比较合并后的设置。两者不一致时，先解决冲突。确认一致后，把旧文件移出技能目录，消除旧版配置警告。
-4. 由操作者在终端运行 `awb install`，刷新已记录的路径。用 `awb status --verbose` 确认 `Resolved Worker configuration` 显示 `applied`。即使设置值没变，旧路径也可能让状态显示为 `outdated`。
+4. 由操作者在终端运行 `awb install`，刷新已记录的路径。用 `awb status --verbose` 确认输出为 `Setup: applied`。
 
 仓库配置请按[仓库迁移步骤](./repository-config.md#runtime)操作。
 
@@ -86,7 +114,11 @@ AWB 先写入新密钥，再发布 YAML。如果写完密钥后中断，重跑�
 
 以下 AWB 命令仅适用于默认 Codex 主目录。
 
-改坏了 Worker 配置时，在用户 `config.yml` 中恢复之前的 Worker 设置，再运行 `awb install`。技能更新失败时，先运行 `npx --yes @onsager/awb@latest status --json`。如果主目录下的运行代码或 Skills 锁文件不完整，先从已核实的副本恢复对应文件。启动器如果改过，检查后另存改动。然后在 POSIX 系统运行 `node ~/.agents/skills/workbench-setup/scripts/workbench.mjs install`，或在 PowerShell 中运行 `node "$HOME/.agents/skills/workbench-setup/scripts/workbench.mjs" install`，再重新运行 setup。
+改坏了 Worker 配置时，在用户 `config.yml` 中恢复之前的设置，再运行 `awb install`。如果操作中断，请先用当前已核实版本的 `awb status --json` 检查状态。如果报告安装回滚待处理，请运行以下命令。如果中断的是升级，请按 [Linux 升级恢复步骤](#operator-upgrade)操作。
+
+```sh
+awb install --recover
+```
 
 `awb uninstall` 会回滚 AWB 托管的配置，保留个人修改和备份。备份是历史快照，查看内容后只恢复所需的设置。
 
@@ -96,7 +128,7 @@ AWB 先写入新密钥，再发布 YAML。如果写完密钥后中断，重跑�
 
    只有成功卸载托管配置，或只安装过技能且从未应用托管配置，才可继续。如果已应用托管配置，但跳过了卸载、命令提示未执行任何操作，或卸载失败，请停止并保留技能和启动器。保留 `config.yml`、`decide.key`（或你指定的密钥文件）和迁移记录。
 2. 如果移走过旧文件，先放回原处。`workers.yml` 使用[上面列出的默认路径或绝对 XDG 路径](#config-migration)，`operator.json` 和 `decide.json` 放回所选主目录下的 `~/.config/agent-workbench`。在 POSIX 系统上，将 `decide.json` 的权限设为 `0600`。在 Windows 上，参照[密钥配置中的 Windows 步骤](./decide-config.md#config)，只给文件所有者访问权限。
-3. 重新安装旧版 CLI 和配套技能。npm 版本号只固定启动器，安装技能时也要选对应的版本或提交。迁移后如果改过仍需保留的设置，把这些改动同步回旧文件。旧版本如果依赖团队或仓库的旧文件名，由相应维护者恢复。
+3. 重新安装旧版 CLI 和配套技能。如果旧版把技能和命令行工具分发为不同的软件包，请选择配套版本。迁移后如果改过仍需保留的设置，把这些改动同步回旧文件。旧版本如果依赖团队或仓库的旧文件名，由相应维护者恢复。
 
 ## 卸载 AWB {#uninstall}
 
@@ -114,13 +146,13 @@ awb uninstall
 
 只有成功卸载托管配置，或只安装过技能且从未应用托管配置，才可继续。如果已应用托管配置，但跳过了卸载、命令提示未执行任何操作，或卸载失败，请停止并保留技能和启动器。
 
-接下来移除五项公开技能。
+托管卸载会移除 AWB 管理且未被修改的文件。如果还要移除用 Skills CLI 单独安装的公开技能，请只移除你安装过的 AWB 技能。以下命令适用于五项都装过的情况。
 
 ```sh
 npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup
 ```
 
-如果通过 npm 全局安装了启动器，再卸载 npm 包。
+如果全局安装了 `@onsager/awb`，请运行下面的命令。如果升级时换成了 Linux 平台包，请指定实际安装的平台包名和安装时的 npm 前缀。
 
 ```sh
 npm uninstall -g @onsager/awb

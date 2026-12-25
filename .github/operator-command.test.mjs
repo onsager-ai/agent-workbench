@@ -14,6 +14,7 @@ const workspace = path.join(root, "workspace");
 const skills = path.join(home, ".agents/skills");
 const state = path.join(home, ".local/state/agent-workbench");
 const cli = path.resolve("bin/awb.mjs");
+const native = process.env.AWB_NATIVE_CLI && path.resolve(process.env.AWB_NATIVE_CLI);
 const scripts = path.join(skills, "workbench-setup/scripts");
 const hookScripts = path.join(skills, "orchestrate-harnesses/scripts");
 const agyHooks = path.join(workspace, ".agents/hooks.json");
@@ -39,12 +40,12 @@ function successful(result) {
   return result.stdout;
 }
 
-const awb = (...args) => run(process.execPath, [cli, ...args]);
+const awb = (...args) => native ? run(native, args) : run(process.execPath, [cli, ...args]);
 const json = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 function digests() {
-  return [codexSettings, codexHooks, claudeSettings, agyHooks, path.join(state, "state.json"), path.join(state, "workers.json"),
+  return [codexSettings, codexHooks, claudeSettings, agyHooks, path.join(state, native ? "rust-install.json" : "state.json"), path.join(state, "workers.json"),
     path.join(state, "codex-managers.json"), path.join(state, "antigravity-managers.json"), path.join(state, "exception-claims"),
     path.join(state, "identity-mode.json"),
     path.join(home, ".config/agent-workbench/operator.json"), path.join(home, ".config/agent-workbench/exceptions.yml")]
@@ -60,9 +61,9 @@ function auditBytes(kind) {
 before(() => {
   fs.mkdirSync(workspace);
   fs.mkdirSync(path.dirname(codexHooks), { recursive: true });
-  fs.cpSync("skills", skills, { recursive: true });
+  if (!native) fs.cpSync("skills", skills, { recursive: true });
   successful(run("git", ["init", "--quiet", "-b", "task-branch"]));
-  successful(awb("install", "--antigravity", "--workspace", workspace));
+  successful(awb("install", "--antigravity", "--workspace", workspace, ...(native ? ["--copilot"] : [])));
   // Install already applies trust. An explicit trust command is idempotent.
   const beforeTrust = digests();
   successful(awb("trust"));
@@ -72,9 +73,11 @@ before(() => {
   handlers.claude = json(claudeSettings).hooks.PreToolUse.find(({ matcher }) => matcher === ".*").hooks[0];
   handlers.antigravity = json(agyHooks)["agent-workbench"].PreToolUse.find(({ matcher }) =>
     new RegExp(matcher).test("run_command")).hooks[0];
-  const copilotConfig = successful(run(process.execPath, [path.join(hookScripts, "policy-hook.mjs"),
-    "--host", "copilot", "--print-config"]));
-  handlers.copilot = JSON.parse(copilotConfig).hooks.preToolUse[0];
+  const copilotConfig = native
+    ? json(path.join(workspace, ".github/hooks/agent-workbench.json"))
+    : JSON.parse(successful(run(process.execPath, [path.join(hookScripts, "policy-hook.mjs"),
+      "--host", "copilot", "--print-config"])));
+  handlers.copilot = copilotConfig.hooks.preToolUse[0];
   fs.writeFileSync(path.join(state, "codex-managers.json"), JSON.stringify({ sessions: [approvedSession("codex")] }));
 });
 
@@ -85,7 +88,7 @@ function invoke(host, event) {
   const options = { input: JSON.stringify({ cwd: workspace, ...event }) };
   if (handler.args) return run(handler.exec ?? handler.command, handler.args, options);
   if (!windows) return run("/bin/sh", ["-c", handler.command], options);
-  if (host === "antigravity") {
+  if (!native && host === "antigravity") {
     // Registration uses POSIX quoting on Windows too. Decode its argv before running Node.
     const [program, ...args] = shellSplit(handler.command);
     return run(program, args, options);
@@ -345,6 +348,10 @@ test("hook errors and unrelated advisories", async (t) => {
     { label: "protected parser error and independent advisory", command: "awb rules show && git worktree add task-worktree main",
       deny: true, parseError: true, advisory: "protected-branch", advisoryText },
   ]);
+});
+
+test("legacy hook handles missing parser and broken advisory module", { skip: Boolean(native) }, async (t) => {
+  const advisoryText = /Prefer a task branch based on origin\/main/;
   const parser = path.join(scripts, "operator-command.mjs");
   fs.renameSync(parser, parser + ".missing");
   try {
@@ -379,15 +386,19 @@ test("permission decisions, file digests, and audit receipts", async (t) => {
   const beforeFiles = digests();
   const beforeAudit = [auditBytes("invocations"), auditBytes("denials")];
   const list = JSON.parse(successful(awb("rules", "list", "--json")));
-  const hook = fs.readFileSync(path.join(hookScripts, "policy-hook.mjs"), "utf8");
+  // Keep the v0.4 rule inventory as the reference for both implementations.
+  const hook = fs.readFileSync(native ? "skills/orchestrate-harnesses/scripts/policy-hook.mjs"
+    : path.join(hookScripts, "policy-hook.mjs"), "utf8");
   const ruleTable = /const RULE = \{([\s\S]*?)\n\};/.exec(hook)[1];
   const hookIds = Array.from(ruleTable.matchAll(/:\s*"([^"]+)"/g), ([, id]) => id).sort();
   assert.deepEqual(list.map(({ id }) => id).sort(), hookIds, "inventory lists the hook's declared rule IDs");
-  const rule = JSON.parse(successful(run(process.execPath,
-    [path.join(scripts, "workbench.mjs"), "rules", "show", "protected-branch-push", "--json"])));
+  const installedCli = (...args) => native
+    ? run(path.join(home, ".local", "bin", windows ? "awb.exe" : "awb"), args)
+    : run(process.execPath, [path.join(scripts, "workbench.mjs"), ...args]);
+  const rule = JSON.parse(successful(installedCli("rules", "show", "protected-branch-push", "--json")));
   assert.deepEqual(list.find(({ id }) => id === rule.id), rule);
   for (const args of [["--workspace", workspace, "--help"], ["mode", "--help"], ["help", "mode"]]) {
-    const installed = successful(run(process.execPath, [path.join(scripts, "workbench.mjs"), ...args]));
+    const installed = successful(installedCli(...args));
     const bundled = successful(awb(...args));
     const usage = args.includes("mode") ? /usage: awb mode <legacy\|shadow>/i : /usage: awb.+\n/i;
     assert.match(installed, usage);
@@ -400,7 +411,8 @@ test("permission decisions, file digests, and audit receipts", async (t) => {
   for (const host of ["codex", "claude"]) {
     successful(invoke(host, { hook_event_name: "UserPromptSubmit", session_id: approvedSession(host), turn_id: "operator-ci-turn",
       prompt: "Manager work approval: Decision 42" }));
-    assert.equal(json(path.join(state, "manager-turns", `${approvedSession(host)}.json`)).approved, true);
+    const turn = native ? `${host}-${hash(approvedSession(host))}` : approvedSession(host);
+    assert.equal(json(path.join(state, "manager-turns", `${turn}.json`)).approved, true);
   }
   await acrossHosts(t, [
     { label: "read with an approval marker", command: "awb rules list", claimedApproval: true },

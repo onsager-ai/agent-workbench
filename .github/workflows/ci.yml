@@ -13,39 +13,7 @@ concurrency:
 
 jobs:
   native:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            name: linux-x64
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            name: darwin-arm64
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            name: win32-x64
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build native policy CLI
-        run: cargo build --locked --release --target ${{ matrix.target }} -p cli
-      - name: Stage native policy CLI
-        shell: bash
-        env:
-          COPYFILE_DISABLE: "1"
-          EXT: ${{ runner.os == 'Windows' && '.exe' || '' }}
-        run: |
-          binary="awb-${{ matrix.name }}$EXT"
-          cp "target/${{ matrix.target }}/release/awb$EXT" "$binary"
-          chmod +x "$binary"
-          tar -cf "awb-native-${{ matrix.name }}.tar" "$binary"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: awb-native-${{ matrix.name }}
-          path: awb-native-${{ matrix.name }}.tar
-          if-no-files-found: error
+    uses: ./.github/workflows/native.yml
   operator-command:
     strategy:
       fail-fast: false
@@ -71,8 +39,8 @@ jobs:
           node-version: '22.20'
       - uses: actions/download-artifact@v4
         with:
-          name: awb-npm-tarball
-          path: ci-package
+          name: awb-platform-npm-linux-x64
+          path: ci-operator
       - uses: actions/checkout@v4
         with:
           repository: onsager-ai/agent-workbench
@@ -86,7 +54,7 @@ jobs:
         run: |
           curl --fail --silent --show-error --location --output "$RUNNER_TEMP/awb-0.3.5.tgz" \
             https://registry.npmjs.org/@onsager/awb/-/awb-0.3.5.tgz
-          node .github/validate.mjs operator-upgrade ci-package/awb.tgz .ci-awb-v0.3.5 "$RUNNER_TEMP/awb-0.3.5.tgz"
+          node .github/validate.mjs operator-upgrade ci-operator/awb-native-package.tgz .ci-awb-v0.3.5 "$RUNNER_TEMP/awb-0.3.5.tgz"
   package:
     needs: native
     runs-on: ubuntu-latest
@@ -107,7 +75,7 @@ jobs:
           for archive in ci-native/*.tar; do tar -xf "$archive" -C bin/native; done
       - name: Pack npm tarball and verify contents
         run: node .github/validate.mjs pack ci-package/awb.tgz
-      - name: Verify installed npm CLI and native policy preview
+      - name: Verify the bundled Rust CLI and npm entry points
         run: node .github/validate.mjs packed-cli ci-package/awb.tgz
       - uses: actions/upload-artifact@v4
         with:
@@ -149,7 +117,7 @@ jobs:
         run: node .github/validate.mjs discovery
       - name: Verify project-local copy installation
         run: node .github/validate.mjs copy
-      - name: Verify installed Claude Code and Codex hooks
+      - name: Verify reference Claude Code and Codex hooks
         if: ${{ !cancelled() && (github.event_name != 'pull_request' || matrix.os != 'ubuntu-latest') }}
         run: node .github/validate.mjs hook-smoke
       - name: Download and verify Duhem v0.9.7

@@ -38,7 +38,7 @@ If `awb` resolves to another tool, use the `agent-workbench` launcher. Follow th
 
 ## Review Codex hook trust {#codex-trust}
 
-Codex CLI 0.141 or newer supports AWB hooks. When the default `~/.codex` directory exists, AWB registers and automatically trusts the hooks it manages. In `awb status --json`, check both registration (`applied` in `codex_hooks`) and trust (`trusted` in `codex_trust`).
+Codex CLI 0.141 or newer supports AWB hooks. AWB registers and automatically trusts the hooks it manages in the default Codex home. In `awb status --json`, confirm that `setup_state` is `applied` and each managed hook in `codex_trust` is `trusted`.
 
 If a registered hook remains untrusted, check `awb status --verbose`. AWB preserves edited trust records. Review any conflicting registration or trust record and verify the hook command. You can approve individual hooks in `/hooks` or run `awb trust` to approve AWB-managed hooks without another prompt. Conflicts block the trust write. Resolve the reported issue, check status again, and start a new Codex session.
 

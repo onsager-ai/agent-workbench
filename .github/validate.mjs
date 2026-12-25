@@ -4,9 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { LIMIT, NATIVE_SKILLS, npmInvocation } from "../skills/workbench-setup/scripts/cli.mjs";
-import { sameFile } from "../skills/workbench-setup/scripts/launchers.mjs";
-import { launcherName, runLauncher } from "../tests/fixtures/executables.mjs";
+import { NATIVE_SKILLS, npmInvocation } from "../skills/workbench-setup/scripts/cli.mjs";
+import { nativeHookSmoke, nativeRuntimeUpgrade } from "./native-smoke.mjs";
+import { launcherName, prependPath, runLauncher } from "../tests/fixtures/executables.mjs";
 
 const skills = ["host-ops", "manage-lane", "orchestrate-harnesses", "prompt-for-decisions", "workbench-setup"];
 
@@ -55,6 +55,96 @@ function discoverSkills(env) {
   for (const skill of skills) assert.ok(output.includes(skill), `skills CLI did not discover ${skill}`);
 }
 
+function verifyDelivery(tmp, env, tarball, version, nativeName) {
+  const windows = process.platform === "win32";
+  const prefix = path.join(tmp, "global prefix");
+  const bin = windows ? prefix : path.join(prefix, "bin");
+  const home = path.join(tmp, "global user");
+  fs.mkdirSync(home);
+  const isolated = { ...env, HOME: home, USERPROFILE: home, npm_config_ignore_scripts: "true" };
+  for (const key of ["AWB_HOME", "AGENT_WORKBENCH_STATE_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+    "XDG_CONFIG_HOME", "XDG_STATE_HOME", "T3CODE_HOME", "T3CODE_THREAD_ID"]) delete isolated[key];
+  const before = globalSnapshot(home);
+  npm("npm", ["install", "--global", "--prefix", prefix, "--offline", "--ignore-scripts",
+    "--omit=optional", "--no-audit", "--no-fund", tarball], { cwd: tmp, env: isolated });
+  const globalEnv = { ...isolated };
+  prependPath(globalEnv, bin);
+  const invoke = (alias, ...args) => {
+    const result = runLauncher(path.join(bin, launcherName(alias)), args, { cwd: tmp, env: globalEnv, encoding: "utf8" });
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return result.stdout.trim();
+  };
+  for (const alias of ["awb", "agent-workbench"]) assert.equal(invoke(alias, "--version"), version);
+  assert.deepEqual(globalSnapshot(home), before, "npm delivery must leave harness settings unchanged");
+  invoke("awb", "setup");
+  const status = () => JSON.parse(invoke("agent-workbench", "status", "--json"));
+  const current = status();
+  assert.equal(current.setup_state, "applied", current.setup_error);
+  assert.equal(current.runtime.package_version, version);
+  const root = npm("npm", ["root", "--global", "--prefix", prefix], { cwd: tmp, env: isolated }).trim();
+  const binary = path.join(root, "@onsager", "awb", "bin", "native", nativeName);
+  assert.equal(fs.realpathSync.native(current.runtime.path), fs.realpathSync.native(binary));
+  const registered = [".codex/hooks.json", ".codex/config.toml", ".claude/settings.json"];
+  const snapshot = () => registered.map((name) => fs.readFileSync(path.join(home, name)));
+  const original = snapshot();
+  invoke("agent-workbench", "setup");
+  invoke("awb", "update");
+  assert.deepEqual(snapshot(), original);
+  for (const name of ["awb", "agent-workbench"]) {
+    for (const suffix of windows ? [".exe", ".cmd", ".ps1"] : [""]) {
+      assert.ok(!fs.existsSync(path.join(home, ".local/bin", name + suffix)), "setup made a duplicate launcher");
+    }
+  }
+  if (windows) {
+    for (const alias of ["awb", "agent-workbench"]) {
+      const selected = run("pwsh.exe", ["-NoProfile", "-NonInteractive", "-Command",
+        `(Get-Command ${alias}).Source`], { env: globalEnv }).trim();
+      assert.equal(fs.realpathSync.native(selected), fs.realpathSync.native(path.join(bin, alias + ".ps1")));
+      assert.equal(run("pwsh.exe", ["-NoProfile", "-NonInteractive", "-Command", `${alias} --version`],
+        { env: globalEnv }).trim(), version);
+    }
+    // PowerShell can still reach a stale package when its cmd shims are absent.
+    const manifest = path.join(root, "@onsager", "awb", "package.json");
+    const bytes = fs.readFileSync(manifest);
+    const shims = ["awb", "agent-workbench"].map((alias) => path.join(bin, alias + ".cmd"));
+    for (const shim of shims) fs.renameSync(shim, shim + ".saved");
+    try {
+      fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(bytes), version: "99.0.0" }));
+      const result = spawnSync(binary, ["status", "--json"], { cwd: tmp, env: globalEnv, encoding: "utf8" });
+      assert.equal(result.status, 1, result.stderr);
+      const report = JSON.parse(result.stdout);
+      assert.equal(report.setup_state, "partial");
+      for (const alias of ["awb", "agent-workbench"]) {
+        const candidate = report.runtime.launchers[alias].powershell_path_candidates[0];
+        assert.equal(candidate.kind, "conflict");
+        assert.equal(candidate.package_version, "99.0.0");
+      }
+      assert.deepEqual(snapshot(), original);
+    } finally {
+      fs.writeFileSync(manifest, bytes);
+      for (const shim of shims) fs.renameSync(shim + ".saved", shim);
+    }
+  }
+  invoke("awb", "uninstall");
+  assert.equal(invoke("agent-workbench", "--version"), version);
+
+  const once = path.join(tmp, "one-shot");
+  fs.mkdirSync(once);
+  const cache = path.join(tmp, "one-shot-cache");
+  const oneEnv = { ...isolated, HOME: once, USERPROFILE: once, npm_config_cache: cache };
+  npm("npx", ["--offline", "--yes", "--ignore-scripts", "--package", tarball, "--", "awb", "setup"],
+    { cwd: once, env: oneEnv });
+  fs.rmSync(cache, { recursive: true, force: true });
+  const durable = path.join(once, ".local/bin", windows ? "awb.exe" : "awb");
+  const after = JSON.parse(run(durable, ["status", "--json"], { cwd: once, env: oneEnv }));
+  assert.equal(after.setup_state, "applied", after.setup_error);
+  assert.equal(after.installed_release, version);
+  assert.ok(Object.keys(after.codex_trust).length > 0);
+  assert.ok(Object.values(after.codex_trust).every((value) => value === "trusted"));
+  assert.ok(!fs.readFileSync(path.join(once, ".codex/hooks.json"), "utf8").includes("_npx"));
+}
+
 function installedCli(tmp, tarball, env) {
   const project = path.join(tmp, "project");
   const home = path.join(tmp, "hook smoke's % home");
@@ -73,54 +163,10 @@ function installedCli(tmp, tarball, env) {
   if (result.error) throw result.error;
   assert.equal(result.status, 0, [launcher, result.stdout, result.stderr].join("\n"));
   assert.equal(result.stdout.trim(), version);
-  if (process.platform === "win32") {
-    const bin = path.dirname(launcher);
-    const homeBin = path.join(home, ".local", "bin");
-    const statusOptions = { cwd: home, env: {
-      ...Object.fromEntries(Object.entries(env).filter(([key]) => !/^(path|pathext)$/i.test(key))),
-      PATH: [bin, homeBin, process.env.PATH].join(path.delimiter),
-      PATHEXT: ".COM;.EXE;.BAT;.CMD",
-    } };
-    fs.cpSync("skills/workbench-setup", path.join(home, ".agents/skills/workbench-setup"), { recursive: true });
-    run(process.execPath, [entry, "--home", home, "install"], statusOptions);
-    const status = () => JSON.parse(run(process.execPath, [entry, "--home", home, "status", "--json"], statusOptions));
-    const current = status();
-    const manifestFile = path.join(pkg, "package.json");
-    const manifestBytes = fs.readFileSync(manifestFile);
-    const aliases = ["awb", "agent-workbench"];
-    try {
-      for (const name of aliases) fs.renameSync(path.join(bin, name + ".cmd"), path.join(bin, name + ".saved"));
-      fs.writeFileSync(manifestFile, JSON.stringify({ ...manifest, version: "0.3.2" }));
-      const drift = status();
-      assert.equal(current.setup_state, "current");
-      assert.equal(drift.setup_state, "stale");
-      const selected = run("pwsh.exe", ["-NoProfile", "-NonInteractive", "-Command",
-        "(Get-Command awb, agent-workbench).Source"], statusOptions).trim().split(/\r?\n/);
-      assert.equal(selected.length, aliases.length);
-      for (const [index, name] of aliases.entries()) {
-        const ps1 = path.join(bin, name + ".ps1");
-        assert.equal(current.runtime.launchers[name].path_candidates[0].path, path.join(bin, name + ".cmd"));
-        assert.equal(current.runtime.launchers[name].powershell_path_candidates[0].path, ps1);
-        assert.equal(current.runtime.launchers[name].powershell_path_candidates[0].kind, "npm");
-        // Hiding npm's cmd shim must not reveal a second launcher from setup.
-        assert.equal(fs.existsSync(path.join(homeBin, name + ".cmd")), false);
-        assert.deepEqual(drift.runtime.launchers[name].path_candidates, []);
-        // PowerShell can report an 8.3 spelling for a parent directory.
-        assert.equal(path.basename(selected[index]).toLowerCase(), `${name}.ps1`);
-        assert.ok(sameFile(drift.runtime.launchers[name].powershell_path_candidates[0].path, selected[index]),
-          `PowerShell selected ${selected[index]} instead of ${ps1}`);
-        assert.deepEqual(drift.runtime.launchers[name].path_release_mismatches.map(({ shell, path }) => [shell, path]),
-          [["powershell", ps1]]);
-      }
-    } finally {
-      for (const name of aliases) {
-        const saved = path.join(bin, name + ".saved");
-        if (fs.existsSync(saved)) fs.renameSync(saved, path.join(bin, name + ".cmd"));
-      }
-      fs.writeFileSync(manifestFile, manifestBytes);
-      for (const relative of [".agents", ".codex", ".claude", ".local"]) fs.rmSync(path.join(home, relative), { recursive: true, force: true });
-    }
-  }
+  assert.deepEqual(manifest.bin, { awb: "bin/native.mjs", "agent-workbench": "bin/native.mjs" });
+  assert.equal(manifest.scripts, undefined);
+  const list = (cli) => JSON.parse(run(process.execPath, [cli, "--home", home, "rules", "list", "--json"], options));
+  assert.deepEqual(list(entry), list(path.resolve("bin/awb.mjs")), "native rule inventory differs from the reference");
   assert.match(run(process.execPath, [entry, "--home", home, "help", "share"], options), /Usage: awb share put/);
   for (const alias of ["awb", "agent-workbench"]) {
     const aliasPath = path.join(project, "node_modules", ".bin", launcherName(alias));
@@ -131,10 +177,7 @@ function installedCli(tmp, tarball, env) {
     assert.equal(help.status, 0, help.stderr);
     assert.match(help.stdout, /rules list/);
   }
-  const nativeName = process.platform === "linux" && process.arch === "x64" ? "awb-linux-x64"
-    : process.platform === "darwin" && process.arch === "arm64" ? "awb-darwin-arm64"
-      : process.platform === "win32" && process.arch === "x64" ? "awb-win32-x64.exe" : null;
-  assert.ok(nativeName, `no bundled policy CLI for ${process.platform}/${process.arch}`);
+  const nativeName = `awb-${process.platform}-${process.arch}${process.platform === "win32" ? ".exe" : ""}`;
   const native = path.join(pkg, "bin", "native", nativeName);
   const policyArgs = ["policy", "preview", path.resolve("crates/cli/fixtures/rules.yml"),
     path.resolve("crates/cli/fixtures/observations.json")];
@@ -167,7 +210,7 @@ function installedCli(tmp, tarball, env) {
   try {
     const missing = policy("awb", ["policy", "--help"]);
     assert.ok(missing.status > 0);
-    assert.match(missing.stderr, /cannot run bundled policy CLI/);
+    assert.match(missing.stderr, /cannot run bundled Rust executable/);
   } finally {
     fs.renameSync(saved, native);
   }
@@ -189,6 +232,7 @@ function installedCli(tmp, tarball, env) {
   assert.equal(decision.status, 1, decision.stderr);
   assert.match(decision.stderr, /could not open decision key/);
   fs.rmSync(path.dirname(authored), { recursive: true });
+  verifyDelivery(tmp, env, path.resolve(tarball), version, nativeName);
   return { entry, home, project };
 }
 
@@ -256,9 +300,7 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
     const marker = path.join(home, "ostrom-was-run.txt");
     fs.mkdirSync(shim);
     fs.writeFileSync(path.join(shim, "ostrom.cmd"), `@echo off\r\necho invoked>${marker}\r\n`);
-    const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path");
-    assert.ok(pathKey, "The Windows environment must contain PATH");
-    env[pathKey] = shim + path.delimiter + env[pathKey];
+    prependPath(env, shim);
     const handler = codex.PreToolUse.find((entry) => entry.matcher === "^(PowerShell|powershell)$")?.hooks[0];
     assert.ok(handler?.command, "Missing native PowerShell Codex hook");
     call(handler, { hook_event_name: "UserPromptSubmit", prompt: "Review the local setup." }, true);
@@ -547,131 +589,6 @@ fs.writeFileSync(lock, JSON.stringify(native));
   }
 }
 
-function runtimeUpgrade(tmp, env, tarball, oldSkills, oldNpm) {
-  const home = path.join(tmp, "home");
-  const homeBin = path.join(home, ".local/bin");
-  const intendedPrefix = path.join(tmp, "intended-npm");
-  const otherPrefix = path.join(tmp, "other-npm");
-  const intendedBin = path.join(intendedPrefix, "bin");
-  const otherBin = path.join(otherPrefix, "bin");
-  const installed = path.join(home, ".agents/skills");
-  const lock = path.join(home, ".agents/.skill-lock.json");
-  const script = path.join(installed, "workbench-setup/scripts/workbench.mjs");
-  const state = path.join(home, ".local/state/agent-workbench/state.json");
-  const names = ["awb", "agent-workbench"];
-  const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
-  const { version } = readJson("package.json");
-  const manifest = (prefix) => path.join(prefix, "lib/node_modules/@onsager/awb/package.json");
-  const options = (...bins) => ({ cwd: home, env: {
-    HOME: home, USERPROFILE: home,
-    PATH: [...bins, path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter),
-    npm_config_cache: env.npm_config_cache, npm_config_offline: "true",
-    // The Skills snapshot is local. Omit optional remote policy-reference lookups.
-    NODE_OPTIONS: "--no-experimental-fetch",
-  } });
-  const canonical = (...args) => run(process.execPath, [script, ...args], options(intendedBin, homeBin, otherBin));
-  const stage = (checkout) => {
-    // Reproduce the files and pinned provenance left by Skills from the exact checkout.
-    const commit = run("git", ["-C", path.resolve(checkout), "rev-parse", "HEAD"]).trim();
-    fs.rmSync(installed, { recursive: true, force: true });
-    fs.cpSync(path.join(checkout, "skills"), installed, { recursive: true });
-    const entries = skills.map((name) => [name, {
-      source: "onsager-ai/agent-workbench", sourceType: "github", ref: commit, commit,
-      sourceUrl: "https://github.com/onsager-ai/agent-workbench.git", skillPath: `skills/${name}/SKILL.md`,
-    }]);
-    fs.writeFileSync(lock, JSON.stringify({ version: 3, skills: Object.fromEntries(entries) }));
-  };
-  const installNpm = (prefix, archive) => npm("npm", ["install", "-g", "--prefix", prefix,
-    "--ignore-scripts", "--no-audit", "--no-fund", archive], options());
-
-  fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
-  const [packedOld] = JSON.parse(npm("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", tmp],
-    { ...options(), cwd: oldNpm }));
-  const oldTarball = path.join(tmp, packedOld.filename);
-  installNpm(intendedPrefix, oldTarball);
-  installNpm(otherPrefix, oldTarball);
-  stage(oldSkills);
-  assert.match(canonical("install"), /^installed$/m);
-  assert.equal(readJson(state).release, "0.3.1");
-  for (const [order, expected] of [
-    [[intendedBin, homeBin], "0.3.2"],
-    [[homeBin, intendedBin], "0.3.1"],
-  ]) {
-    for (const name of names) {
-      assert.equal(run(name, ["--version"], options(...order)).trim(), expected);
-      const status = JSON.parse(run(name, ["status", "--json"], options(...order)));
-      assert.equal(status.installed_release, "0.3.1");
-      assert.equal(status.available_release, "0.3.1");
-    }
-  }
-
-  const otherEntry = path.join(path.dirname(manifest(otherPrefix)), "bin/awb.mjs");
-  const foreignFiles = [manifest(otherPrefix), otherEntry];
-  const foreignBytes = foreignFiles.map((file) => fs.readFileSync(file));
-  const foreignLinks = names.map((name) => fs.readlinkSync(path.join(otherBin, name)));
-  const launchers = names.map((name) => path.join(homeBin, name));
-  const managedFiles = [state, ...launchers];
-  const oldManaged = managedFiles.map((file) => fs.readFileSync(file));
-  const oldLock = fs.readFileSync(lock);
-  installNpm(intendedPrefix, path.resolve(tarball));
-  assert.equal(readJson(manifest(intendedPrefix)).version, version);
-  assert.deepEqual(managedFiles.map((file) => fs.readFileSync(file)), oldManaged);
-  assert.deepEqual(fs.readFileSync(lock), oldLock);
-  for (const name of names) {
-    assert.equal(run(name, ["--version"], options(intendedBin, homeBin)).trim(), "0.3.1");
-  }
-
-  stage(".");
-  const stagedLock = fs.readFileSync(lock);
-  assert.match(canonical("install"), /^installed$/m);
-  assert.equal(readJson(state).release, version);
-  for (const file of launchers) assert.equal(fs.existsSync(file), false);
-  for (const order of [[intendedBin, homeBin, otherBin], [homeBin, intendedBin, otherBin]]) {
-    for (const name of names) {
-      assert.equal(run(name, ["--version"], options(...order)).trim(), version);
-      const status = JSON.parse(run(name, ["status", "--json"], options(...order)));
-      assert.equal(status.runtime.path, script);
-      assert.equal(status.runtime.version, version);
-      assert.equal(status.runtime.package_version, version);
-      assert.equal(status.installed_release, version);
-      assert.equal(status.setup_state, "current");
-      assert.equal(status.runtime.launchers[name].path_release_mismatches, undefined);
-      const [first] = status.runtime.launchers[name].path_candidates;
-      assert.equal(first.path, path.join(intendedBin, name));
-      assert.equal(first.kind, "npm");
-      assert.equal(first.shadowed, false);
-    }
-  }
-
-  // The untouched package can still win on PATH. Its status delegates, but its version does not.
-  const otherFirst = options(otherBin, homeBin, intendedBin);
-  const verbose = run(process.execPath, [script, "status", "--verbose"], otherFirst);
-  for (const name of names) {
-    assert.equal(run(name, ["--version"], otherFirst).trim(), "0.3.2");
-    const status = JSON.parse(run(name, ["status", "--json"], otherFirst));
-    assert.equal(status.runtime.version, version);
-    assert.equal(status.installed_release, version);
-    assert.equal(status.setup_state, "stale");
-    assert.deepEqual(status.runtime.launchers[name].path_candidates[0], {
-      path: path.join(otherBin, name), kind: "npm", shadowed: false, package_version: "0.3.2", package_state: "older",
-    });
-    const [mismatch] = status.runtime.launchers[name].path_release_mismatches;
-    assert.equal(mismatch.shell, "posix");
-    assert.equal(mismatch.path, path.join(otherBin, name));
-    assert.equal(mismatch.package_version, "0.3.2");
-    assert.match(mismatch.action, /first on PATH/);
-    assert.ok(verbose.includes(`${name} on PATH: ${path.join(otherBin, name)} (npm, npm v0.3.2 (package older))`));
-  }
-  const currentState = fs.readFileSync(state);
-  assert.match(canonical("install"), /^no-op: already installed$/m);
-  assert.deepEqual(fs.readFileSync(state), currentState);
-  for (const file of launchers) assert.equal(fs.existsSync(file), false);
-  assert.deepEqual(fs.readFileSync(lock), stagedLock);
-  assert.deepEqual(foreignFiles.map((file) => fs.readFileSync(file)), foreignBytes);
-  assert.deepEqual(names.map((name) => fs.readlinkSync(path.join(otherBin, name))), foreignLinks);
-  console.log("Verified runtime upgrade from v0.3.1 skills and v0.3.2 npm launchers");
-}
-
 const check = process.argv[2];
 if (check === "tests") {
   const tests = fs.readdirSync("tests", { withFileTypes: true })
@@ -680,13 +597,13 @@ if (check === "tests") {
   assert.ok(tests.length, "No tests found");
   run(process.execPath, ["--test", ...tests], { stdio: "inherit" });
 } else {
-  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "awb-ci-")));
+  const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "awb-ci-")));
   try {
     const env = { ...process.env, npm_config_cache: path.join(tmp, "npm-cache") };
     if (check === "hook-upgrade") {
       await hookUpgrade(tmp, env, ...process.argv.slice(3));
     } else if (check === "runtime-upgrade") {
-      runtimeUpgrade(tmp, env, ...process.argv.slice(3));
+      nativeRuntimeUpgrade(tmp, env, ...process.argv.slice(3), { run, npm, skills });
     } else if (check === "operator-upgrade") {
       const { operatorUpgradeFixture } = await import("./operator-upgrade-fixture.mjs");
       operatorUpgradeFixture(tmp, env, skills, run, ...process.argv.slice(3));
@@ -696,60 +613,27 @@ if (check === "tests") {
       fs.mkdirSync(directory, { recursive: true });
       const output = npm("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", directory], { env });
       const [tarball] = JSON.parse(output);
-      console.log(`Packed AWB: ${tarball.size} bytes (operator upgrade limit: ${LIMIT} bytes)`);
-      assert.ok(tarball.size <= LIMIT, "npm tarball exceeds the operator upgrade limit");
+      console.log(`Packed AWB: ${tarball.size} bytes`);
       const files = tarball.files.map((item) => item.path).sort();
-      const vendorFiles = ["yaml", "smol-toml"].flatMap((name) =>
-        fs.readdirSync(path.join("skills/workbench-setup/vendor", name), { recursive: true, withFileTypes: true }))
-        .filter((entry) => entry.isFile())
-        .map((entry) => path.join(entry.parentPath, entry.name).split(path.sep).join("/"));
+      const targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64.exe"];
       const expected = [
-        ...vendorFiles,
-        "LICENSE", "README.md", "README.zh-CN.md", "bin/awb.mjs", "bin/prune.mjs", "package.json",
-        "bin/native/awb-darwin-arm64", "bin/native/awb-linux-x64", "bin/native/awb-win32-x64.exe",
-        "skills/workbench-setup/scripts/chief-routing.mjs",
-        "skills/workbench-setup/scripts/claude-hook-matchers.mjs",
-        "skills/workbench-setup/scripts/cli.mjs",
-        "skills/workbench-setup/scripts/config-migration.mjs",
-        "skills/workbench-setup/scripts/escalate.mjs",
-        "skills/workbench-setup/scripts/launchers.mjs",
-        "skills/workbench-setup/scripts/lanes.mjs",
-        "skills/workbench-setup/scripts/decide.mjs",
-        "skills/workbench-setup/scripts/config-source.mjs",
-        "skills/workbench-setup/scripts/operator-command.mjs",
-        "skills/workbench-setup/scripts/operator-upgrade.mjs",
-        "skills/workbench-setup/scripts/policy-exceptions.mjs",
-        "skills/workbench-setup/scripts/policy-resolver.mjs",
-        "skills/workbench-setup/scripts/repository-config.mjs",
-        "skills/workbench-setup/scripts/rule-dependencies.mjs",
-        "skills/workbench-setup/scripts/rules-inventory.mjs",
-        "skills/workbench-setup/scripts/rules-test.mjs",
-        "skills/workbench-setup/scripts/run-once.mjs",
-        "skills/workbench-setup/scripts/shared-config.mjs",
-        "skills/workbench-setup/scripts/typed-rules.mjs",
-        "skills/workbench-setup/scripts/upgrade-journal.mjs",
-        "skills/workbench-setup/scripts/workbench.mjs",
-        "skills/workbench-setup/scripts/prompt-triage.mjs",
-        "skills/workbench-setup/scripts/share.mjs",
-        "skills/workbench-setup/scripts/prune.mjs",
-        "skills/workbench-setup/scripts/ops.mjs",
-        "skills/workbench-setup/scripts/thermal",
+        "LICENSE", "README.md", "README.zh-CN.md", "bin/native.mjs", "package.json",
+        ...targets.map((target) => `bin/native/awb-${target}`),
       ];
       assert.deepEqual(files, expected.sort());
-      for (const name of ["awb-darwin-arm64", "awb-linux-x64"]) {
-        const native = tarball.files.find((item) => item.path === `bin/native/${name}`);
-        assert.equal(native.mode & 0o111, 0o111, `${name} must remain executable in the npm tarball`);
+      for (const item of tarball.files.filter(({ path }) => path.startsWith("bin/") && !path.endsWith(".exe"))) {
+        assert.equal(item.mode & 0o111, 0o111, `${item.path} must remain executable in the npm tarball`);
       }
       fs.renameSync(path.join(directory, tarball.filename), destination);
     } else if (check === "packed-cli" || check === "packed-smoke") {
       const { entry, home, project } = installedCli(tmp, process.argv[3], env);
+      env.HOME = home;
+      env.USERPROFILE = home;
       if (check === "packed-smoke") {
-        env.HOME = home;
-        env.USERPROFILE = home;
-        // Skills ship separately from the npm bootstrap. Use the same checkout as the pack job.
+        // Verify source discovery independently of the skills embedded in Rust.
         discoverSkills(env);
-        hookSmoke(home, env, entry, project);
       }
+      nativeHookSmoke(home, env, entry, project, { run, npm, skills });
     } else {
       const home = path.join(tmp, check === "hook-smoke" ? "hook smoke's % home" : "home");
       fs.mkdirSync(home);
