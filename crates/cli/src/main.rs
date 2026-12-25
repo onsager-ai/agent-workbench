@@ -30,7 +30,12 @@ struct EvaluationInput {
 fn evaluate_stdin() -> Result<Value> {
     let input: EvaluationInput =
         serde_json::from_reader(io::stdin().lock()).map_err(|_| "invalid evaluation input")?;
-    let findings = evaluate(&input.policy, &input.sources, &input.role, &input.observations)?;
+    let findings = evaluate(
+        &input.policy,
+        &input.sources,
+        &input.role,
+        &input.observations,
+    )?;
     Ok(json!({"findings": findings}))
 }
 
