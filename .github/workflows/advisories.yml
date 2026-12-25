@@ -17,6 +17,8 @@ jobs:
           persist-credentials: false
       - name: Exercise local and managed policy paths
         run: cargo test --locked --workspace --all-targets
+      - name: Check the public layout after a Rust build
+        run: node --test tests/layout.test.mjs
       - name: Evaluate the synthetic publication
         run: |
           jq --slurpfile publication crates/cli/fixtures/publication.json \

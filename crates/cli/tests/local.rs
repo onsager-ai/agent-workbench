@@ -111,6 +111,30 @@ fn check_current_visibility_and_source_before_display() {
 }
 
 #[test]
+fn local_preview_adopts_only_the_selected_role() {
+    let local = Local::new();
+    let rules = include_str!("../fixtures/rules.yml");
+    let other = r#"
+  maintainer:
+    rules:
+      lost-runner:
+        resource: $task.build
+        when: [runner-lost]
+        warn: Check CI.
+"#;
+    let file = local.0.path().join("team.yml");
+    fs::write(file, format!("{rules}{other}")).unwrap();
+    let first = local.ok(&["preview", "team.yml", "facts.json"]);
+    let agents = &first["candidate"]["policy"]["agents"];
+    assert_eq!(agents.as_object().unwrap().len(), 1);
+    assert!(agents["coordinator"]["rules"]["late-work"].is_object());
+    local.activate(&first);
+    local.activate(&local.ok(&["preview", "empty.yml", "facts.json"]));
+    let restored = local.ok(&["rollback", "1", "facts.json"]);
+    assert_eq!(local.activate(&restored)["findings"], first["findings"]);
+}
+
+#[test]
 fn approval_cannot_cross_views_with_the_same_fact_names() {
     let local = Local::new();
     let preview = local.ok(&["preview", "rules.yml", "facts.json"]);

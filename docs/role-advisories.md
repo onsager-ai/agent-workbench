@@ -28,7 +28,7 @@ awb policy inspect observations.json
 awb policy history
 ```
 
-Preview accepts an agents-only document in YAML or JSON. It records a candidate and returns its numeric revision, digest, settings and findings. The digest covers the base, rule set, scope, role and supported source names and facts. Approval selects that exact candidate. Apply checks the current base and context again. Inspection uses fresh observations. Neither observations nor findings are saved to the local history. After another change, `awb policy rollback 1 observations.json` previews a new revision with the old rules. Approve and apply that new revision to complete rollback.
+Preview accepts an agents-only document in YAML or JSON. From a multi-role file it selects, validates and saves only the role bound to the local view. Other roles need no local source access and remain outside this history. It records a candidate and returns its numeric revision, digest, settings and findings. The digest covers the base, rule set, scope, role and supported source names and facts. Approval selects that exact candidate. Apply checks the current base and context again. Inspection uses fresh observations. Neither observations nor findings are saved to the local history. After another change, `awb policy rollback 1 observations.json` previews a new revision with the old rules. Approve and apply that new revision to complete rollback.
 
 The OS account owns this local history. Each active history belongs to one scope and role. Use a separate AWB home for another view. The digest detects edits to reviewed content. It is not a signature. Local approval applies only to advice. It cannot change other policies or managed settings.
 

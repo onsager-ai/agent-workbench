@@ -22,10 +22,15 @@ const AWS_SIGV4_EXAMPLE_CREDENTIALS = new Set([
   "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
 ]);
 
-// Every entry under ROOT outside .git, without following symlinked directories.
+function publicEntries(directory) {
+  return fs.readdirSync(directory, { withFileTypes: true }).filter((entry) =>
+    directory !== ROOT || (entry.name !== ".git" && !(entry.name === "target" && entry.isDirectory()))
+  );
+}
+
+// Exclude Git metadata and Cargo output without following symlinked directories.
 function walk(directory = ROOT, found = []) {
-  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-    if (entry.name === ".git" && directory === ROOT) continue;
+  for (const entry of publicEntries(directory)) {
     const file = path.join(directory, entry.name);
     found.push({ file, entry });
     if (entry.isDirectory()) walk(file, found);
@@ -60,7 +65,7 @@ function findPublicFileViolations(content) {
 describe("public layout", () => {
   test("top level contains only the public repository paths", () => {
     const expected = [".github", ".gitignore", "Cargo.lock", "Cargo.toml", "LICENSE", "README.md", "README.zh-CN.md", "bin", "crates", "docs", "package.json", "skills", "tests", "website"];
-    const actual = fs.readdirSync(ROOT).filter((name) => name !== ".git").sort();
+    const actual = publicEntries(ROOT).map((entry) => entry.name).sort();
     assert.deepEqual(actual, expected.sort());
   });
 

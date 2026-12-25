@@ -92,7 +92,7 @@ fn lookup(history: &[Entry], revision: usize) -> Result<&Entry> {
 fn preview(
     history: &mut Vec<Entry>,
     base: usize,
-    policy: Policy,
+    mut policy: Policy,
     restore_from: Option<usize>,
     ctx: Context,
 ) -> Result<Value> {
@@ -102,6 +102,8 @@ fn preview(
             return Err("use a separate AWB home for a different scope or role".into());
         }
     }
+    // The local writer owns only this role. Never adopt another role's settings.
+    policy.agents.retain(|role, _| role == &ctx.role);
     let candidate = Candidate {
         revision: history.len() + 1,
         base,
@@ -112,7 +114,6 @@ fn preview(
         policy,
     };
     let findings = candidate.findings(&ctx)?;
-    policy::validate(&candidate.policy, &ctx.sources)?;
     let digest = candidate.digest()?;
     let result = json!({
         "revision": candidate.revision, "base": base, "digest": digest,
