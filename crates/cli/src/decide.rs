@@ -456,11 +456,11 @@ fn parse_answer(
             let ix = presented.iter().position(|x| x == o).unwrap();
             let p = probs[&ids[ix]].as_f64().unwrap();
             let reason = if o == chosen {
-                if let Some((ri, _)) = runner {
+                if let Some((ri, runner_id)) = runner {
                     format!(
                         "highest score {p:.3}; runner-up {} {:.3}",
-                        presented[*ri],
-                        probs[&ids[*ri]].as_f64().unwrap()
+                        presented[ri],
+                        probs[runner_id].as_f64().unwrap()
                     )
                 } else {
                     format!("highest score {p:.3}")

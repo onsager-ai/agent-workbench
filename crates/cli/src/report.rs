@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use time::{Duration, OffsetDateTime};
+use time::{Date, Duration, OffsetDateTime};
 
 const ESCALATE_HELP: &str = "Usage: awb escalate --kind <decision|blocker|alert> --summary <text> [options]\n\nOptions:\n  --option <label>       Repeat 2–5 times, up to 40 characters each (first is recommended)\n  --deadline <time>      Optional UTC deadline as YYYY-MM-DDTHH:MM:SSZ\n  --lane <name>          Lane name (defaults to the current directory name)\n  --source-thread <id>   Sender thread (defaults to T3CODE_THREAD_ID, then T3_THREAD_ID)\n  --re <id>              Related WB_MSG ID (defaults to \"none\")\n  --to chief             Select Chief PM explicitly\n  --failover             Mark an intentional audited failover to Chief PM\n  --reason <text>        Required with --failover (one line, up to 300 characters)\n  --home <path>          Use a selected home directory for formatting\n  --json                 Print the target, payload and message as JSON\n  --help, -h             Show command help\n\nThe summary must contain 1–300 characters. Summaries and labels must be\nsingle-line text without control characters. Decisions require options.\nUse the configured Coordinator by default for routine and non-routine requests.\nWithout a Coordinator the default is the configured Chief PM. Selecting --to chief\ngrants no send authority. For audited failover use --to chief --failover --reason <text>.\nUse --json and pass target.environmentId, target.threadId, and message to MCP t3_thread_send.";
 const TRIAGE_HELP: &str = "Usage: awb triage report\n\nShow today's UTC summary and the last seven UTC days ranked by sender.";
@@ -110,7 +110,7 @@ fn token(s: &str) -> bool {
 fn chars(s: &str) -> usize {
     s.chars().count()
 }
-fn json_string(v: &Value, key: &str) -> Option<&str> {
+fn json_string<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key)?.as_str()
 }
 
@@ -403,7 +403,7 @@ fn triage(args: &[String], home: &Path) -> i32 {
     let state = root.join("agent-workbench");
     let today = OffsetDateTime::now_utc().date();
     let mut all = Vec::new();
-    let mut today_rows = Vec::new();
+    let mut today_start = 0;
     for offset in (0..7).rev() {
         let day = today - Duration::days(offset);
         let rows = match read_rows(&state, day) {
@@ -414,10 +414,11 @@ fn triage(args: &[String], home: &Path) -> i32 {
             }
         };
         if offset == 0 {
-            today_rows = rows.clone();
+            today_start = all.len();
         }
         all.extend(rows);
     }
+    let today_rows = &all[today_start..];
     let candidates_today = today_rows
         .iter()
         .filter(|r| r.action == "drop-candidate")
