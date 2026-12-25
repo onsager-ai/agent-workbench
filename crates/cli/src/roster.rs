@@ -241,7 +241,17 @@ fn read_existing(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-fn acquire_lock(root: &Path) -> io::Result<File> {
+struct RosterLock(File);
+
+impl Drop for RosterLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain a duplicate until exec. Closing our
+        // descriptor alone would leave the next sync blocked in that window.
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire_lock(root: &Path) -> io::Result<RosterLock> {
     let path = root.join("roster-sync.lock");
     if present(&path)? {
         check_regular(&fs::symlink_metadata(&path)?)?;
@@ -257,7 +267,7 @@ fn acquire_lock(root: &Path) -> io::Result<File> {
     check_regular(&file.metadata()?)?;
     file.try_lock()
         .map_err(|error| io::Error::other(error.to_string()))?;
-    Ok(file)
+    Ok(RosterLock(file))
 }
 
 fn stage(path: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {

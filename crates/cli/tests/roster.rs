@@ -408,6 +408,19 @@ mod tests {
         assert_eq!(fs::read_dir(&f.root).unwrap().count(), 2);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn duplicate_descriptor_does_not_extend_the_roster_lock() {
+        let f = Fixture::new();
+        prepare_root(&f.root).unwrap();
+        let lock = acquire_lock(&f.root).unwrap();
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(acquire_lock(&f.root).is_err());
+        drop(lock);
+        assert_eq!(f.sync(0, json_line(&snapshot(1))).unwrap(), (false, 1));
+        drop(inherited);
+    }
+
     #[test]
     fn sync_holds_the_generation_lock_during_fetch() {
         let f = Fixture::new();
