@@ -1,0 +1,45 @@
+connections:
+  demo-registry:
+    expect:
+      host: registry.npmjs.org
+      scope: org-16
+  team-releases:
+    expect:
+      host: chat.example
+      scope: channel-72
+  release-vault:
+    expect:
+      host: vault.example
+      scope: vault-15
+resources:
+  package:
+    type: package.version
+    connection: demo-registry
+    id: '@sample/awb@0.3.9'
+    digest: sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+  updates:
+    type: chat.thread
+    connection: team-releases
+    id: thread-18
+  token:
+    type: secret.entry
+    connection: release-vault
+    id: registry-token/v4
+agents:
+  reporter:
+    can:
+    - action: download
+      resource: package
+    - action: reply
+      resource: updates
+    deny:
+    - publish
+  publisher:
+    can:
+    - action: use
+      resource: token
+    - action: publish
+      resource: package
+      # Project review covers the source. CI covers that revision and these bytes.
+    deny:
+    - reveal

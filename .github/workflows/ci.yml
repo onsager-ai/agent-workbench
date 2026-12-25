@@ -29,9 +29,35 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Build native policy CLI
+        with:
+          persist-credentials: false
+      - name: Build native AWB
         run: cargo build --locked --release --target ${{ matrix.target }} -p cli
-      - name: Stage native policy CLI
+      - name: Test the native runtime on this platform
+        run: cargo test --locked --release --target ${{ matrix.target }} --workspace --all-targets
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.20'
+      - name: Check the installed Rust hooks against the operator fixtures
+        env:
+          AWB_NATIVE_CLI: target/${{ matrix.target }}/release/awb${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: node --test .github/operator-command.test.mjs
+      - name: Build and verify the platform npm package
+        shell: bash
+        env:
+          EXT: ${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: |
+          package_dir="$RUNNER_TEMP/awb-native-package"
+          package_out="$RUNNER_TEMP/awb-native-package-out"
+          node .github/native-package.mjs build '${{ matrix.target }}' "target/${{ matrix.target }}/release/awb$EXT" "$package_dir"
+          node .github/native-package.mjs pack '${{ matrix.target }}' "$package_dir" "$package_out"
+          node .github/native-package.mjs exercise '${{ matrix.target }}' "$package_out/awb-native-package.tgz" "$package_dir"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: awb-platform-npm-${{ matrix.name }}
+          path: ${{ runner.temp }}/awb-native-package-out/awb-native-package.tgz
+          if-no-files-found: error
+      - name: Stage native AWB
         shell: bash
         env:
           COPYFILE_DISABLE: "1"

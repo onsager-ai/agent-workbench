@@ -1,0 +1,11 @@
+agents:
+  manager:
+    can:
+    - resource: staging
+      action: read
+    - resource: staging
+      action: deploy
+      when:
+      - change-window
+    deny:
+    - effect: publishes

@@ -1,0 +1,1117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Agent Workbench agent policy draft",
+  "description": "Shape of a draft policy layer. Composition checks references and restrictions. The catalog adds mandatory requirements. Validation does not establish live authority.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "extends": {
+      "description": "Optional shared baseline. No grants.",
+      "type": "array",
+      "items": {"const": "awb/recommended"},
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "rules": {
+      "description": "Team settings for built-in advisory hooks.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "github-polling": {"description": "Warn about repeated polling or silence the reminder where permitted.", "enum": ["warn", "off"]}
+      }
+    },
+    "resources": {
+      "description": "Team-defined names. A name selects a resource and grants no permission.",
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/name"},
+      "additionalProperties": {"$ref": "#/$defs/resource"}
+    },
+    "agents": {
+      "description": "Roles keyed by team name. The current user-facing session is manager.",
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/name"},
+      "properties": {
+        "manager": {
+          "description": "The current Manager keeps the selected model. Run settings apply to workers.",
+          "$ref": "#/$defs/agent",
+          "properties": {"run": false}
+        }
+      },
+      "additionalProperties": {"$ref": "#/$defs/agent"}
+    },
+    "defaults": {
+      "description": "Execution defaults used when a worker has no explicit run.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"run": {"$ref": "#/$defs/run"}}
+    },
+    "connections": {
+      "description": "Trusted policy pins. Host profiles must match these identities. No credentials here.",
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/name"},
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "expect": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"host": {"$ref": "#/$defs/text"}, "scope": {"$ref": "#/$defs/text"}},
+            "required": ["host", "scope"]
+          }
+        },
+        "required": ["expect"]
+      }
+    }
+  },
+  "$defs": {
+    "text": {"type": "string", "pattern": "\\S"},
+    "name": {"description": "A team name. The $ character is reserved for task references.", "type": "string", "pattern": "^[^$\\s]+$"},
+    "resolvedAdvisory": {
+      "description": "After resolution, check facts against the concrete type. A source can narrow these names further.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resource", "when", "warn"],
+      "properties": {
+        "resource": {"$ref": "#/$defs/resource"},
+        "when": {
+          "description": "All named Boolean facts must hold for the same observation. Names here come from the bundled advisory fact catalog. Composition checks the bound source for the selected resource.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"type": "string", "enum": ["failed", "open", "overdue", "runner-lost"]}
+        },
+        "warn": {"description": "Literal guidance for the existing viewer. No execution or interpolation.", "$ref": "#/$defs/text"}
+      },
+      "oneOf": [
+        {
+          "properties": {"resource": {"properties": {"type": {"const": "tracker.board"}}}, "when": {"items": {"enum": ["open", "overdue"]}}}
+        },
+        {
+          "properties": {"resource": {"properties": {"type": {"const": "ci.job"}}}, "when": {"items": {"enum": ["failed", "runner-lost"]}}}
+        }
+      ]
+    },
+    "advisory": {
+      "allOf": [
+        {
+          "if": {"properties": {"resource": {"const": "$task.build"}}},
+          "then": {"properties": {"when": {"items": {"enum": ["failed", "runner-lost"]}}}}
+        },
+        {"if": {"properties": {"resource": {"enum": ["$task.assignment", "$task.branch", "$task.pull-request"]}}}, "then": false}
+      ],
+      "description": "Display guidance in the current view for one already visible observation. Never execute an operation or authorize a read.",
+      "$comment": "After selector resolution, require every when name to be supported for the resolved resource by its trusted observation source. The static enum covers the bundled catalog as a whole.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resource", "when", "warn"],
+      "properties": {
+        "resource": {"$ref": "#/$defs/target"},
+        "when": {
+          "description": "All named Boolean facts must hold for the same observation. Names here come from the bundled advisory fact catalog. Composition checks the bound source for the selected resource.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"type": "string", "enum": ["failed", "open", "overdue", "runner-lost"]}
+        },
+        "warn": {"description": "Literal guidance for the existing viewer. No execution or interpolation.", "$ref": "#/$defs/text"}
+      }
+    },
+    "agent": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "owns": {
+          "description": "Optional role description for readers. Never interpreted as a duty, assignment or grant.",
+          "$ref": "#/$defs/text"
+        },
+        "rules": {
+          "description": "Trusted base only. Reject this field in restrictive overlays. Author-chosen names for advisory rules in this role. No grants or assignment changes.",
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/name"},
+          "additionalProperties": {"$ref": "#/$defs/advisory"}
+        },
+        "access": {"description": "Require native read-only enforcement for the entire role.", "const": "read-only"},
+        "can": {
+          "description": "The base role grants exactly these operations within the assignment and host ceiling. A restrictive layer can only intersect.",
+          "type": "array",
+          "items": {"$ref": "#/$defs/rule"}
+        },
+        "deny": {"type": "array", "items": {"$ref": "#/$defs/deny"}, "minItems": 0, "uniqueItems": true},
+        "run": {"$ref": "#/$defs/run"}
+      }
+    },
+    "run": {
+      "description": "A complete worker execution choice. Each override replaces the entire run.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["harness", "model"],
+      "properties": {
+        "via": {"enum": ["native", "t3"], "default": "native"},
+        "instance": {"description": "Exact T3 provider instance.", "$ref": "#/$defs/text"},
+        "harness": {"description": "Client that runs the tools.", "enum": ["codex", "claude", "antigravity"]},
+        "llm_provider": {"description": "Optional requirement on the configured service endpoint.", "$ref": "#/$defs/text"},
+        "model": {"description": "Full identifier including any provider namespace.", "$ref": "#/$defs/text"},
+        "options": {"description": "Native options checked by the selected adapter against the chosen model.", "type": "object"}
+      },
+      "if": {"required": ["via"], "properties": {"via": {"const": "t3"}}},
+      "then": {"required": ["instance"]},
+      "else": {"properties": {"instance": false}}
+    },
+    "resource": {
+      "oneOf": [{"$ref": "#/$defs/workspace"}, {"$ref": "#/$defs/connection"}, {"$ref": "#/$defs/newChange"}, {"$ref": "#/$defs/artifact"}]
+    },
+    "workspace": {
+      "title": "Workspace paths",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "root", "path"],
+      "properties": {
+        "type": {"enum": ["filesystem.directory", "filesystem.file", "filesystem.symlink"]},
+        "root": {"description": "Workspace bound by the trusted assignment.", "const": "$task.workspace"},
+        "path": {
+          "description": "Workspace relative. A segment is literal, * or **. Excluded paths remain protected at execution.",
+          "type": "string",
+          "pattern": "^(?![A-Za-z]:)(?!.*(?:^|/)(?:\\.{1,2}|\\.git|\\.awb)(?:/|$))(?:[^/\\\\\\r\\n?[\\]{}*]+|\\*|\\*\\*)(?:/(?:[^/\\\\\\r\\n?[\\]{}*]+|\\*|\\*\\*))*$"
+        }
+      }
+    },
+    "connection": {
+      "title": "Resource identified within a trusted connection",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "connection", "id"],
+      "properties": {
+        "type": {
+          "enum": [
+            "agent.assignment",
+            "agent.session",
+            "agent.skill",
+            "agent.thread",
+            "agent.tool",
+            "ai.dataset",
+            "ai.endpoint",
+            "ai.job",
+            "ai.memory",
+            "ai.model",
+            "api.object",
+            "api.operation",
+            "awb.hook",
+            "awb.installation",
+            "awb.policy",
+            "awb.profile",
+            "azure-devops.pull-request",
+            "billing.invoice",
+            "billing.order",
+            "billing.payment",
+            "billing.subscription",
+            "bitbucket.pull-request",
+            "calendar.calendar",
+            "calendar.event",
+            "calendar.meeting",
+            "chat.channel",
+            "chat.message",
+            "chat.thread",
+            "ci.job",
+            "ci.report",
+            "ci.run",
+            "ci.runner",
+            "ci.workflow",
+            "cloud.firewall-rule",
+            "cloud.function",
+            "cloud.instance",
+            "cloud.network",
+            "cloud.project",
+            "cloud.snapshot",
+            "config.file",
+            "config.setting",
+            "container.container",
+            "container.network",
+            "container.volume",
+            "crm.contact",
+            "crm.deal",
+            "database.column",
+            "database.database",
+            "database.migration",
+            "database.routine",
+            "database.row",
+            "database.schema",
+            "database.table",
+            "database.view",
+            "design.asset",
+            "design.file",
+            "design.node",
+            "desktop.application",
+            "desktop.clipboard",
+            "desktop.screen",
+            "desktop.window",
+            "dev.debug-session",
+            "dev.extension",
+            "dev.symbol",
+            "dns.cache",
+            "dns.certificate",
+            "dns.record",
+            "dns.route",
+            "dns.zone",
+            "docs.document",
+            "docs.page",
+            "docs.presentation",
+            "docs.range",
+            "docs.spreadsheet",
+            "drive.file",
+            "drive.folder",
+            "email.draft",
+            "email.mailbox",
+            "email.message",
+            "git.branch",
+            "git.commit",
+            "git.index",
+            "git.remote",
+            "git.repository",
+            "git.stash",
+            "git.tag",
+            "git.worktree",
+            "gitea.pull-request",
+            "github.branch-rule",
+            "github.comment",
+            "github.organization",
+            "github.pull-request",
+            "github.repository",
+            "github.review",
+            "github.webhook",
+            "gitlab.merge-request",
+            "gitlab.project",
+            "host.machine",
+            "host.service",
+            "host.user",
+            "host.volume",
+            "identity.grant",
+            "identity.group",
+            "identity.principal",
+            "identity.role",
+            "infra.plan",
+            "infra.stack",
+            "infra.state",
+            "kubernetes.cluster",
+            "kubernetes.namespace",
+            "kubernetes.object",
+            "kubernetes.pod",
+            "kubernetes.workload",
+            "mcp.prompt",
+            "mcp.resource",
+            "mcp.server",
+            "mcp.tool",
+            "network.endpoint",
+            "network.origin",
+            "network.socket",
+            "observability.alert",
+            "observability.dashboard",
+            "observability.incident",
+            "observability.log-stream",
+            "observability.metric",
+            "observability.trace",
+            "package.package",
+            "package.tag",
+            "process.environment-variable",
+            "process.executable",
+            "process.process",
+            "process.task",
+            "publish.account",
+            "publish.draft",
+            "publish.post",
+            "release.deployment",
+            "release.environment",
+            "release.feature-flag",
+            "release.preview",
+            "release.release",
+            "schedule.run",
+            "schedule.schedule",
+            "schedule.workflow",
+            "secret.entry",
+            "secret.key",
+            "storage.bucket",
+            "storage.object",
+            "storage.prefix",
+            "store.collection",
+            "store.document",
+            "store.index",
+            "store.key",
+            "store.vector-collection",
+            "stream.queue",
+            "stream.subscription",
+            "stream.topic",
+            "support.conversation",
+            "support.ticket",
+            "terminal.history",
+            "terminal.session",
+            "tracker.board",
+            "tracker.cycle",
+            "tracker.issue",
+            "tracker.milestone",
+            "tracker.project",
+            "web.download",
+            "web.form",
+            "web.page",
+            "web.tab",
+            "workspace.project",
+            "workspace.workspace"
+          ]
+        },
+        "connection": {"description": "Trusted connection identifying the service and project or account.", "$ref": "#/$defs/text"},
+        "id": {
+          "description": "Identifier within the connection. The integration checks the complete identity. Quote numeric IDs.",
+          "$ref": "#/$defs/text"
+        }
+      }
+    },
+    "newChange": {
+      "type": "object",
+      "required": ["type", "connection", "base", "head"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "enum": ["azure-devops.pull-request", "bitbucket.pull-request", "gitea.pull-request", "github.pull-request", "gitlab.merge-request"]
+        },
+        "connection": {"$ref": "#/$defs/text"},
+        "base": {"type": "string", "pattern": "^refs/heads/[^\\s]+$"},
+        "head": {"const": "$task.branch"}
+      },
+      "description": "A proposed pull or merge request. The connection identifies the destination repository. The assignment supplies the source repository and ref."
+    },
+    "target": {"oneOf": [{"$ref": "#/$defs/name"}, {"enum": ["$task.assignment", "$task.branch", "$task.build", "$task.pull-request"]}]},
+    "rule": {
+      "type": "object",
+      "required": ["action", "resource"],
+      "additionalProperties": false,
+      "properties": {
+        "action": {"$ref": "#/$defs/action"},
+        "resource": {"oneOf": [{"$ref": "#/$defs/target"}, {"type": "array", "items": {"$ref": "#/$defs/target"}, "uniqueItems": true}]},
+        "when": {"$ref": "#/$defs/when"},
+        "limit": {"$ref": "#/$defs/limit"},
+        "role": {
+          "description": "Worker role requested by delegate. Must resolve in the trusted base and be separately authorized by the current assignment.",
+          "allOf": [{"$ref": "#/$defs/name"}, {"not": {"enum": ["manager", "*"]}}]
+        }
+      },
+      "description": "Grant at the trusted base. Lower layers can only narrow. Unlisted actions have no grant.",
+      "allOf": [
+        {"$ref": "#/$defs/options"},
+        {
+          "if": {
+            "properties": {"resource": {"anyOf": [{"const": "$task.branch"}, {"type": "array", "contains": {"const": "$task.branch"}}]}}
+          },
+          "then": {"properties": {"action": {"enum": ["create", "delete", "push"]}}}
+        },
+        {
+          "if": {"properties": {"resource": {"anyOf": [{"const": "$task.build"}, {"type": "array", "contains": {"const": "$task.build"}}]}}},
+          "then": {"properties": {"action": {"enum": ["read", "retry"]}}}
+        },
+        {
+          "if": {
+            "properties": {"resource": {"anyOf": [{"const": "$task.pull-request"}, {"type": "array", "contains": {"const": "$task.pull-request"}}]}}
+          },
+          "then": {"properties": {"action": {"enum": ["close", "merge", "read", "review", "write"]}}}
+        },
+        {
+          "if": {"properties": {"action": {"const": "delegate"}}},
+          "then": {"required": ["role"], "properties": {"resource": {"const": "$task.assignment"}}},
+          "else": {"properties": {"role": false}}
+        },
+        {
+          "if": {
+            "properties": {"resource": {"anyOf": [{"const": "$task.assignment"}, {"type": "array", "contains": {"const": "$task.assignment"}}]}}
+          },
+          "then": {"properties": {"action": {"enum": ["delegate", "cancel"]}}}
+        }
+      ]
+    },
+    "options": {
+      "allOf": [
+        {"if": {"required": ["when"]}, "then": {"properties": {"action": {"enum": ["deploy", "push"]}}}},
+        {"if": {"required": ["limit"]}, "then": {"properties": {"action": {"enum": ["retry"]}}}},
+        {"if": {"properties": {"action": {"const": "push"}}}, "then": {"properties": {"when": {"items": {"enum": ["reviewed"]}}}}},
+        {
+          "if": {"properties": {"action": {"const": "deploy"}}},
+          "then": {"properties": {"when": {"items": {"enum": ["change-window"]}}}}
+        }
+      ]
+    },
+    "action": {
+      "enum": [
+        "acknowledge",
+        "administer",
+        "apply",
+        "archive",
+        "assign",
+        "assume",
+        "attach",
+        "cancel",
+        "capture",
+        "clone",
+        "close",
+        "commit",
+        "compare",
+        "configure",
+        "connect",
+        "consume",
+        "copy",
+        "create",
+        "delegate",
+        "delete",
+        "deploy",
+        "deprecate",
+        "disable",
+        "disconnect",
+        "dismiss",
+        "download",
+        "draft",
+        "enable",
+        "execute",
+        "expire",
+        "export",
+        "fill",
+        "fulfill",
+        "grant",
+        "insert",
+        "install",
+        "interact",
+        "invalidate",
+        "invoke",
+        "issue",
+        "join",
+        "list",
+        "listen",
+        "load",
+        "logs",
+        "merge",
+        "mount",
+        "move",
+        "navigate",
+        "open",
+        "pause",
+        "plan",
+        "post",
+        "promote",
+        "provision",
+        "publish",
+        "pull",
+        "purge",
+        "push",
+        "query",
+        "read",
+        "rebuild",
+        "receive",
+        "refund",
+        "register",
+        "reload",
+        "rename",
+        "renew",
+        "reorder",
+        "reply",
+        "request",
+        "resize",
+        "resolve",
+        "restart",
+        "restore",
+        "resume",
+        "retire",
+        "retry",
+        "reveal",
+        "review",
+        "revoke",
+        "rollback",
+        "rotate",
+        "save",
+        "scale",
+        "schedule",
+        "search",
+        "send",
+        "share",
+        "sign",
+        "signal",
+        "silence",
+        "stage",
+        "start",
+        "step",
+        "stop",
+        "submit",
+        "subscribe",
+        "switch",
+        "toggle",
+        "trigger",
+        "unmount",
+        "unstage",
+        "upgrade",
+        "upload",
+        "upsert",
+        "use",
+        "verify",
+        "write"
+      ]
+    },
+    "resolvedRule": {
+      "type": "object",
+      "required": ["action", "resource"],
+      "additionalProperties": false,
+      "properties": {
+        "action": {"$ref": "#/$defs/action"},
+        "resource": {"$ref": "#/$defs/resource"},
+        "when": {"$ref": "#/$defs/when"},
+        "limit": {"$ref": "#/$defs/limit"},
+        "role": {
+          "description": "Worker role requested by delegate. Must resolve in the trusted base and be separately authorized by the current assignment.",
+          "allOf": [{"$ref": "#/$defs/name"}, {"not": {"enum": ["manager", "*"]}}]
+        }
+      },
+      "description": "Validate once per named target after substituting its declaration. The assignment supplies task identities separately. Never accept expanded objects from agent rules.",
+      "allOf": [
+        {"$ref": "#/$defs/options"},
+        {"$ref": "#/$defs/pairs"},
+        {
+          "if": {
+            "properties": {
+              "resource": {
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "azure-devops.pull-request",
+                      "bitbucket.pull-request",
+                      "gitea.pull-request",
+                      "github.pull-request",
+                      "gitlab.merge-request"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "if": {"properties": {"action": {"const": "open"}}},
+            "then": {"properties": {"resource": {"$ref": "#/$defs/newChange"}}},
+            "else": {"properties": {"resource": {"$ref": "#/$defs/connection"}}}
+          }
+        },
+        {
+          "if": {"required": ["when"], "properties": {"action": {"const": "push"}, "when": {"contains": {"const": "reviewed"}}}},
+          "then": {"properties": {"resource": {"properties": {"type": {"enum": ["git.branch"]}}}}}
+        },
+        {
+          "if": {"required": ["when"], "properties": {"action": {"const": "deploy"}, "when": {"contains": {"const": "change-window"}}}},
+          "then": {"properties": {"resource": {"properties": {"type": {"enum": ["release.environment"]}}}}}
+        },
+        {
+          "if": {"required": ["limit"], "properties": {"action": {"const": "retry"}}},
+          "then": {"properties": {"resource": {"properties": {"type": {"enum": ["ci.job"]}}}}}
+        },
+        {
+          "if": {"properties": {"action": {"const": "delegate"}}},
+          "then": {"required": ["role"]},
+          "else": {"properties": {"role": false}}
+        }
+      ]
+    },
+    "pairs": {
+      "anyOf": [
+        {"properties": {"action": {"enum": ["open", "read"]}, "resource": {"properties": {"type": {"enum": ["workspace.project"]}}}}},
+        {
+          "properties": {"action": {"enum": ["attach", "read"]}, "resource": {"properties": {"type": {"enum": ["workspace.workspace"]}}}}
+        },
+        {
+          "properties": {
+            "action": {"enum": ["delete", "read", "write"]},
+            "resource": {
+              "properties": {
+                "type": {
+                  "enum": [
+                    "ai.memory",
+                    "api.object",
+                    "chat.message",
+                    "filesystem.file",
+                    "process.environment-variable",
+                    "publish.post",
+                    "storage.object"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "action": {"enum": ["create", "delete", "list", "move"]},
+            "resource": {"properties": {"type": {"enum": ["filesystem.directory"]}}}
+          }
+        },
+        {
+          "properties": {"action": {"enum": ["create", "read", "write"]}, "resource": {"properties": {"type": {"enum": ["filesystem.symlink"]}}}}
+        },
+        {
+          "properties": {"action": {"enum": ["execute", "read"]}, "resource": {"properties": {"type": {"enum": ["process.executable"]}}}}
+        },
+        {"properties": {"action": {"enum": ["cancel", "execute"]}, "resource": {"properties": {"type": {"enum": ["process.task"]}}}}},
+        {
+          "properties": {"action": {"enum": ["read", "signal", "stop"]}, "resource": {"properties": {"type": {"enum": ["process.process"]}}}}
+        },
+        {
+          "properties": {
+            "action": {"enum": ["clone", "commit", "configure", "read"]},
+            "resource": {"properties": {"type": {"enum": ["git.repository"]}}}
+          }
+        },
+        {
+          "properties": {
+            "action": {"enum": ["create", "delete", "read"]},
+            "resource": {"properties": {"type": {"enum": ["git.worktree", "kubernetes.namespace"]}}}
+          }
+        },
+        {
+          "properties": {
+            "action": {"enum": ["configure", "read"]},
+            "resource": {
+              "properties": {
+                "type": {
+                  "enum": [
+                    "awb.policy",
+                    "awb.profile",
+                    "billing.subscription",
+                    "cloud.firewall-rule",
+                    "cloud.network",
+                    "database.schema",
+                    "git.remote",
+                    "github.branch-rule",
+                    "identity.group",
+                    "store.collection",
+                    "tracker.project"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "action": {"enum": ["create", "delete", "push"]},
+            "resource": {"properties": {"type": {"enum": ["git.branch", "git.tag"]}}}
+          }
+        },
+        {
+          "properties": {"action": {"enum": ["compare", "read", "verify"]}, "resource": {"properties": {"type": {"enum": ["git.commit"]}}}}
+        },
+        {
+          "properties": {"action": {"enum": ["read", "stage", "unstage"]}, "resource": {"properties": {"type": {"enum": ["git.index"]}}}}
+        },
+        {
+          "properties": {
+            "action": {"enum": ["apply", "delete", "read"]},
+            "resource": {"properties": {"type": {"enum": ["git.stash", "kubernetes.object"]}}}
+          }
+        },
+        {"properties": {"action": {"enum": ["connect"]}, "resource": {"properties": {"type": {"enum": ["network.origin"]}}}}},
+        {"properties": {"action": {"enum": ["request"]}, "resource": {"properties": {"type": {"enum": ["network.endpoint"]}}}}},
+        {
+          "properties": {"action": {"enum": ["connect", "listen"]}, "resource": {"properties": {"type": {"enum": ["network.socket"]}}}}
+        },
+        {"properties": {"action": {"enum": ["navigate", "read"]}, "resource": {"properties": {"type": {"enum": ["web.page"]}}}}},
+        {"properties": {"action": {"enum": ["close", "open", "switch"]}, "resource": {"properties": {"type": {"enum": ["web.tab"]}}}}},
+        {"properties": {"action": {"enum": ["fill", "submit"]}, "resource": {"properties": {"type": {"enum": ["web.form"]}}}}},
+        {"properties": {"action": {"enum": ["cancel", "save"]}, "resource": {"properties": {"type": {"enum": ["web.download"]}}}}},
+        {
+          "properties": {"action": {"enum": ["reveal", "rotate", "use"]}, "resource": {"properties": {"type": {"enum": ["secret.entry"]}}}}
+        },
+        {
+          "properties": {"action": {"enum": ["disable", "rotate", "sign"]}, "resource": {"properties": {"type": {"enum": ["secret.key"]}}}}
+        },
+        {
+          "properties": {"action": {"enum": ["read", "resume", "stop"]}, "resource": {"properties": {"type": {"enum": ["agent.session"]}}}}
+        },
+        {"properties": {"action": {"enum": ["read", "send"]}, "resource": {"properties": {"type": {"enum": ["agent.thread"]}}}}},
+        {
+          "properties": {"action": {"enum": ["cancel", "delegate"]}, "resource": {"properties": {"type": {"enum": ["agent.assignment"]}}}}
+        },
+        {
+          "properties": {
+            "action": {"enum": ["invoke"]},
+            "resource": {"properties": {"type": {"enum": ["agent.tool", "ai.model", "api.operation", "mcp.tool"]}}}
+          }
+        },
+        {"properties": {"action": {"enum": ["load", "write"]}, "resource": {"properties": {"type": {"enum": ["agent.skill"]}}}}},
+        {
+          "properties": {"action": {"enum": ["delete", "install", "read"]}, "resource": {"properties": {"type": {"enum": ["awb.hook"]}}}}
+        },
+        {
+          "properties": {"action": {"enum": ["read", "rollback", "upgrade"]}, "resource": {"properties": {"type": {"enum": ["awb.installation"]}}}}
+        },
+        {
+          "properties": {"action": {"enum": ["close", "read", "send"]}, "resource": {"properties": {"type": {"enum": ["terminal.session"]}}}}
+        },
+        {
+          "properties": {
+            "action": {"enum": ["delete", "read"]},
+            "resource": {"properties": {"type": {"enum": ["release.preview", "terminal.history"]}}}
+          }
+        },
+        {
+          "properties": {"action": {"enum": ["close", "open"]}, "resource": {"properties": {"type": {"enum": ["desktop.application"]}}}}
+        },
+        {"properties": {"action": {"enum": ["interact", "read"]}, "resource": {"properties": {"type": {"enum": ["desktop.window"]}}}}},
+        {"properties": {"action": {"enum": ["capture"]}, "resource": {"properties": {"type": {"enum": ["desktop.screen"]}}}}},
+        {
+          "properties": {
+            "action": {"enum": ["read", "write"]},
+            "resource": {
+              "properties": {
+                "type": {
+                  "enum": [
+                    "config.file",
+                    "config.setting",
+                    "crm.contact",
+                    "crm.deal",
+                    "database.column",
+                    "database.row",
+                    "design.file",
+                    "design.node",
+                    "desktop.clipboard",
+                    "dns.record",
+                    "docs.document",
+                    "docs.page",
+                    "docs.presentation",
+                    "docs.range",
+                    "docs.spreadsheet",
+                    "observability.dashboard",
+                    "store.document"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {"properties": {"action": {"enum": ["configure", "connect"]}, "resource": {"properties": {"type": {"enum": ["mcp.server"]}}}}},
+        {"properties": {"action": {"enum": ["read", "subscribe"]}, "resource": {"properties": {"type": {"enum": ["mcp.resource"]}}}}},
+        {
+          "properties": {
+            "action": {"enum": ["read"]},
+            "resource": {"properties": {"type": {"enum": ["ci.report", "mcp.prompt", "observability.trace"]}}}
+          }
+        },
+        {
+          "properties": {
+            "action": {"enum": ["administer", "read"]},
+            "resource": {"properties": {"type": {"enum": ["cloud.project", "dns.zone", "github.organization"]}}}
+          }
+        },
+        {
+          "properties": {
+            "action": {"enum": ["archive", "configure", "read"]},
+            "resource": {"properties": {"type": {"enum": ["github.repository", "gitlab.project"]}}}
+          }
+        },
+        {
+          "properties": {
+            "action": {"enum": ["close", "merge", "open", "read", "review", "write"]},
+            "resource": {
+              "properties": {
+                "type": {
+                  "enum": [
+                    "azure-devops.pull-request",
+                    "bitbucket.pull-request",
+                    "gitea.pull-request",
+                    "github.pull-request",
+                    "gitlab.merge-request"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "properties": {"action": {"enum": ["dismiss", "read", "submit"]}, "resource": {"properties": {"type": {"enum": ["github.review"]}}}}
+        },
+        {
+          "properties": {"action": {"enum": ["delete", "post", "write"]}, "resource": {"properties": {"type": {"enum": ["github.comment"]}}}}
+        },
+        {
+          "properties": {
+            "action": {"enum": ["configure", "disable"]},
+            "resource": {"properties": {"type": {"enum": ["dns.route", "github.webhook"]}}}
+          }
+        },
+        {
+          "properties": {
+            "action": {"enum": ["assign", "close", "create", "write"]},
+            "resource": {"properties": {"type": {"enum": ["tracker.issue"]}}}
+          }
+        },
+        {"properties": {"action": {"enum": ["plan", "write"]}, "resource": {"properties": {"type": {"enum": ["tracker.cycle"]}}}}},
+        {
+          "properties": {"action": {"enum": ["close", "create"]}, "resource": {"properties": {"type": {"enum": ["tracker.milestone"]}}}}
+        },
+        {"properties": {"action": {"enum": ["read", "reorder"]}, "resource": {"properties": {"type": {"enum": ["tracker.board"]}}}}},
+        {"properties": {"action": {"enum": ["read", "trigger"]}, "resource": {"properties": {"type": {"enum": ["ci.workflow"]}}}}},
+        {
+          "properties": {
+            "action": {"enum": ["cancel", "read"]},
+            "resource": {"properties": {"type": {"enum": ["ai.job", "ci.run", "schedule.run"]}}}
+          }
+        },
+        {"properties": {"action": {"enum": ["read", "retry"]}, "resource": {"properties": {"type": {"enum": ["ci.job"]}}}}},
+        {"properties": {"action": {"enum": ["download", "promote"]}, "resource": {"properties": {"type": {"enum": ["ci.artifact"]}}}}},
+        {
+          "properties": {"action": {"enum": ["read", "register", "retire"]}, "resource": {"properties": {"type": {"enum": ["ci.runner"]}}}}
+        },
+        {"properties": {"action": {"enum": ["install", "read"]}, "resource": {"properties": {"type": {"enum": ["package.package"]}}}}},
+        {
+          "properties": {
+            "action": {"enum": ["deprecate", "download", "publish"]},
+            "resource": {"properties": {"type": {"enum": ["package.version"]}}}
+          }
+        },
+        {"properties": {"action": {"enum": ["move", "read"]}, "resource": {"properties": {"type": {"enum": ["package.tag"]}}}}},
+        {"properties": {"action": {"enum": ["pull", "push"]}, "resource": {"properties": {"type": {"enum": ["package.image"]}}}}},
+        {
+          "properties": {"action": {"enum": ["draft", "publish"]}, "resource": {"properties": {"type": {"enum": ["release.release"]}}}}
+        },
+        {
+          "properties": {"action": {"enum": ["deploy", "read"]}, "resource": {"properties": {"type": {"enum": ["release.environment"]}}}}
+        },
+        {
+          "properties": {
+            "action": {"enum": ["promote", "read", "rollback"]},
+            "resource": {"properties": {"type": {"enum": ["release.deployment"]}}}
+          }
+        },
+        {
+          "properties": {"action": {"enum": ["read", "toggle"]}, "resource": {"properties": {"type": {"enum": ["release.feature-flag"]}}}}
+        },
+        {"properties": {"action": {"enum": ["read", "rename"]}, "resource": {"properties": {"type": {"enum": ["dev.symbol"]}}}}},
+        {
+          "properties": {"action": {"enum": ["attach", "step", "stop"]}, "resource": {"properties": {"type": {"enum": ["dev.debug-session"]}}}}
+        },
+        {
+          "properties": {"action": {"enum": ["disable", "install"]}, "resource": {"properties": {"type": {"enum": ["dev.extension"]}}}}
+        },
+        {"properties": {"action": {"enum": ["read", "restart"]}, "resource": {"properties": {"type": {"enum": ["host.machine"]}}}}},
+        {
+          "properties": {"action": {"enum": ["read", "reload", "stop"]}, "resource": {"properties": {"type": {"enum": ["host.service"]}}}}
+        },
+        {
+          "properties": {
+            "action": {"enum": ["provision", "read"]},
+            "resource": {"properties": {"type": {"enum": ["host.user", "identity.principal"]}}}
+          }
+        },
+        {"properties": {"action": {"enum": ["mount", "unmount"]}, "resource": {"properties": {"type": {"enum": ["host.volume"]}}}}},
+        {
+          "properties": {
+            "action": {"enum": ["execute", "read", "start", "stop"]},
+            "resource": {"properties": {"type": {"enum": ["container.container"]}}}
+          }
+        },
+        {
+          "properties": {"action": {"enum": ["attach", "delete", "read"]}, "resource": {"properties": {"type": {"enum": ["container.volume"]}}}}
+        },
+        {
+          "properties": {"action": {"enum": ["connect", "disconnect"]}, "resource": {"properties": {"type": {"enum": ["container.network"]}}}}
+        },
+        {
+          "properties": {
+            "action": {"enum": ["connect", "read"]},
+            "resource": {"properties": {"type": {"enum": ["database.database", "kubernetes.cluster"]}}}
+          }
+        },
+        {"properties": {"action": {"enum": ["execute", "logs"]}, "resource": {"properties": {"type": {"enum": ["kubernetes.pod"]}}}}},
+        {
+          "properties": {"action": {"enum": ["deploy", "scale"]}, "resource": {"properties": {"type": {"enum": ["kubernetes.workload"]}}}}
+        },
+        {
+          "properties": {"action": {"enum": ["resize", "start", "stop"]}, "resource": {"properties": {"type": {"enum": ["cloud.instance"]}}}}
+        },
+        {"properties": {"action": {"enum": ["deploy", "invoke"]}, "resource": {"properties": {"type": {"enum": ["cloud.function"]}}}}},
+        {
+          "properties": {"action": {"enum": ["create", "restore"]}, "resource": {"properties": {"type": {"enum": ["cloud.snapshot"]}}}}
+        },
+        {"properties": {"action": {"enum": ["plan", "read"]}, "resource": {"properties": {"type": {"enum": ["infra.stack"]}}}}},
+        {"properties": {"action": {"enum": ["apply", "review"]}, "resource": {"properties": {"type": {"enum": ["infra.plan"]}}}}},
+        {"properties": {"action": {"enum": ["read", "restore"]}, "resource": {"properties": {"type": {"enum": ["infra.state"]}}}}},
+        {"properties": {"action": {"enum": ["read", "renew"]}, "resource": {"properties": {"type": {"enum": ["dns.certificate"]}}}}},
+        {"properties": {"action": {"enum": ["invalidate"]}, "resource": {"properties": {"type": {"enum": ["dns.cache"]}}}}},
+        {
+          "properties": {"action": {"enum": ["configure", "list"]}, "resource": {"properties": {"type": {"enum": ["storage.bucket"]}}}}
+        },
+        {"properties": {"action": {"enum": ["copy", "list"]}, "resource": {"properties": {"type": {"enum": ["storage.prefix"]}}}}},
+        {
+          "properties": {"action": {"enum": ["insert", "read", "write"]}, "resource": {"properties": {"type": {"enum": ["database.table"]}}}}
+        },
+        {
+          "properties": {"action": {"enum": ["query"]}, "resource": {"properties": {"type": {"enum": ["database.view", "observability.metric"]}}}}
+        },
+        {"properties": {"action": {"enum": ["execute"]}, "resource": {"properties": {"type": {"enum": ["database.routine"]}}}}},
+        {
+          "properties": {"action": {"enum": ["apply", "read"]}, "resource": {"properties": {"type": {"enum": ["database.migration"]}}}}
+        },
+        {
+          "properties": {"action": {"enum": ["expire", "read", "write"]}, "resource": {"properties": {"type": {"enum": ["store.key"]}}}}
+        },
+        {"properties": {"action": {"enum": ["query", "rebuild"]}, "resource": {"properties": {"type": {"enum": ["store.index"]}}}}},
+        {
+          "properties": {"action": {"enum": ["search", "upsert"]}, "resource": {"properties": {"type": {"enum": ["store.vector-collection"]}}}}
+        },
+        {"properties": {"action": {"enum": ["consume", "publish"]}, "resource": {"properties": {"type": {"enum": ["stream.topic"]}}}}},
+        {
+          "properties": {"action": {"enum": ["purge", "receive", "send"]}, "resource": {"properties": {"type": {"enum": ["stream.queue"]}}}}
+        },
+        {
+          "properties": {"action": {"enum": ["acknowledge", "read"]}, "resource": {"properties": {"type": {"enum": ["stream.subscription"]}}}}
+        },
+        {"properties": {"action": {"enum": ["assume", "read"]}, "resource": {"properties": {"type": {"enum": ["identity.role"]}}}}},
+        {"properties": {"action": {"enum": ["grant", "revoke"]}, "resource": {"properties": {"type": {"enum": ["identity.grant"]}}}}},
+        {
+          "properties": {"action": {"enum": ["export", "query"]}, "resource": {"properties": {"type": {"enum": ["observability.log-stream"]}}}}
+        },
+        {
+          "properties": {"action": {"enum": ["read", "silence"]}, "resource": {"properties": {"type": {"enum": ["observability.alert"]}}}}
+        },
+        {
+          "properties": {"action": {"enum": ["acknowledge", "resolve"]}, "resource": {"properties": {"type": {"enum": ["observability.incident"]}}}}
+        },
+        {
+          "properties": {"action": {"enum": ["disable", "enable", "read"]}, "resource": {"properties": {"type": {"enum": ["schedule.schedule"]}}}}
+        },
+        {
+          "properties": {"action": {"enum": ["pause", "trigger"]}, "resource": {"properties": {"type": {"enum": ["schedule.workflow"]}}}}
+        },
+        {"properties": {"action": {"enum": ["configure", "invoke"]}, "resource": {"properties": {"type": {"enum": ["ai.endpoint"]}}}}},
+        {"properties": {"action": {"enum": ["read", "upload"]}, "resource": {"properties": {"type": {"enum": ["ai.dataset"]}}}}},
+        {"properties": {"action": {"enum": ["post", "read"]}, "resource": {"properties": {"type": {"enum": ["chat.channel"]}}}}},
+        {
+          "properties": {
+            "action": {"enum": ["read", "reply"]},
+            "resource": {"properties": {"type": {"enum": ["chat.thread", "support.conversation"]}}}
+          }
+        },
+        {"properties": {"action": {"enum": ["list", "search"]}, "resource": {"properties": {"type": {"enum": ["email.mailbox"]}}}}},
+        {"properties": {"action": {"enum": ["archive", "read"]}, "resource": {"properties": {"type": {"enum": ["email.message"]}}}}},
+        {"properties": {"action": {"enum": ["send", "write"]}, "resource": {"properties": {"type": {"enum": ["email.draft"]}}}}},
+        {"properties": {"action": {"enum": ["read", "share"]}, "resource": {"properties": {"type": {"enum": ["calendar.calendar"]}}}}},
+        {
+          "properties": {"action": {"enum": ["cancel", "create", "write"]}, "resource": {"properties": {"type": {"enum": ["calendar.event"]}}}}
+        },
+        {
+          "properties": {"action": {"enum": ["join", "schedule"]}, "resource": {"properties": {"type": {"enum": ["calendar.meeting"]}}}}
+        },
+        {"properties": {"action": {"enum": ["list", "share"]}, "resource": {"properties": {"type": {"enum": ["drive.folder"]}}}}},
+        {
+          "properties": {"action": {"enum": ["download", "share", "write"]}, "resource": {"properties": {"type": {"enum": ["drive.file"]}}}}
+        },
+        {"properties": {"action": {"enum": ["export", "read"]}, "resource": {"properties": {"type": {"enum": ["design.asset"]}}}}},
+        {"properties": {"action": {"enum": ["publish", "read"]}, "resource": {"properties": {"type": {"enum": ["publish.account"]}}}}},
+        {"properties": {"action": {"enum": ["schedule", "write"]}, "resource": {"properties": {"type": {"enum": ["publish.draft"]}}}}},
+        {
+          "properties": {"action": {"enum": ["assign", "read", "resolve"]}, "resource": {"properties": {"type": {"enum": ["support.ticket"]}}}}
+        },
+        {"properties": {"action": {"enum": ["issue", "read"]}, "resource": {"properties": {"type": {"enum": ["billing.invoice"]}}}}},
+        {"properties": {"action": {"enum": ["read", "refund"]}, "resource": {"properties": {"type": {"enum": ["billing.payment"]}}}}},
+        {"properties": {"action": {"enum": ["fulfill", "read"]}, "resource": {"properties": {"type": {"enum": ["billing.order"]}}}}}
+      ]
+    },
+    "when": {
+      "type": "array",
+      "items": {"enum": ["change-window", "reviewed"]},
+      "minItems": 1,
+      "uniqueItems": true,
+      "description": "Optional additional facts. Mandatory facts live in catalog.requires and are applied even when this field is absent."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Lower the externally enforced maximum retry count for an assigned job and artifact."
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {"enum": ["ci.artifact", "package.image", "package.version"]},
+        "connection": {"$ref": "#/$defs/text"},
+        "id": {"$ref": "#/$defs/text"},
+        "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+      },
+      "required": ["type", "connection", "id", "digest"]
+    },
+    "scopedDeny": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"action": {"$ref": "#/$defs/action"}, "resource": {"$ref": "#/$defs/target"}},
+      "required": ["action", "resource"],
+      "allOf": [
+        {
+          "if": {
+            "properties": {"resource": {"anyOf": [{"const": "$task.branch"}, {"type": "array", "contains": {"const": "$task.branch"}}]}}
+          },
+          "then": {"properties": {"action": {"enum": ["create", "delete", "push"]}}}
+        },
+        {
+          "if": {"properties": {"resource": {"anyOf": [{"const": "$task.build"}, {"type": "array", "contains": {"const": "$task.build"}}]}}},
+          "then": {"properties": {"action": {"enum": ["read", "retry"]}}}
+        },
+        {
+          "if": {
+            "properties": {"resource": {"anyOf": [{"const": "$task.pull-request"}, {"type": "array", "contains": {"const": "$task.pull-request"}}]}}
+          },
+          "then": {"properties": {"action": {"enum": ["close", "merge", "read", "review", "write"]}}}
+        },
+        {
+          "if": {
+            "properties": {"resource": {"anyOf": [{"const": "$task.assignment"}, {"type": "array", "contains": {"const": "$task.assignment"}}]}}
+          },
+          "then": {"properties": {"action": {"enum": ["delegate", "cancel"]}}}
+        }
+      ]
+    },
+    "deny": {
+      "oneOf": [
+        {"$ref": "#/$defs/action"},
+        {"$ref": "#/$defs/scopedDeny"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"effect": {"enum": ["deletes", "deploys", "publishes", "reveals-secrets"]}},
+          "required": ["effect"]
+        }
+      ]
+    },
+    "resolvedDeny": {
+      "description": "One expanded action and target. A scoped delegation denial covers every worker role.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action", "resource"],
+      "properties": {"action": {"$ref": "#/$defs/action"}, "resource": {"$ref": "#/$defs/resource"}},
+      "allOf": [
+        {"$ref": "#/$defs/pairs"},
+        {
+          "if": {
+            "properties": {
+              "resource": {
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "azure-devops.pull-request",
+                      "bitbucket.pull-request",
+                      "gitea.pull-request",
+                      "github.pull-request",
+                      "gitlab.merge-request"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "if": {"properties": {"action": {"const": "open"}}},
+            "then": {"properties": {"resource": {"$ref": "#/$defs/newChange"}}},
+            "else": {"properties": {"resource": {"$ref": "#/$defs/connection"}}}
+          }
+        }
+      ]
+    }
+  }
+}

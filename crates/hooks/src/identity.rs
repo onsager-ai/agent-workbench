@@ -1,0 +1,861 @@
+//! Native identity-sensitive AWB policy. Identity comes from harness-owned
+//! fields, local enrollment, and the T3 projection, never from dispatch text.
+
+pub(crate) mod codex;
+mod dispatch;
+mod message;
+mod roster;
+mod schedule;
+mod signing;
+mod sqlite;
+mod state;
+mod turn;
+
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use state::{Paths, Profiles, Slot, Thread};
+
+/// Credential paths for shell, edit and transfer guards. Read only the configured
+/// path from trusted settings. The guard never needs the credential itself.
+pub fn decision_credentials(home: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut paths = vec![
+        home.join(".config/agent-workbench/decide.json"),
+        home.join(".local/state/agent-workbench/rust-install.pending.json"),
+    ];
+    let default = home.join(".awb");
+    let alternate = crate::env_path("AWB_HOME").filter(|dir| dir.is_absolute() && dir != &default);
+    for dir in std::iter::once(default).chain(alternate) {
+        paths.push(dir.join("decide.key"));
+        let Ok(bytes) = state::read(&dir.join("config.yml"), 10 * 1024 * 1024) else {
+            continue;
+        };
+        if let Ok(config) = serde_yaml::from_slice::<serde_yaml::Value>(&bytes) {
+            if let Some(key) = config
+                .get("decide")
+                .and_then(|value| value.get("api_key_file"))
+                .and_then(serde_yaml::Value::as_str)
+                .filter(|path| !path.trim().is_empty())
+            {
+                paths.push(dir.join(key));
+            }
+        }
+    }
+    paths
+}
+
+type Finding = (&'static str, &'static str, &'static str);
+type Findings = Vec<Finding>;
+const READ_ONLY: Finding = (
+    "read-only-worker",
+    "block",
+    "Read-only Workers cannot change files or state.",
+);
+
+pub(crate) fn inspect(
+    harness: &str,
+    event: &Map<String, Value>,
+    tool: &str,
+    input: &Value,
+    home: &std::path::Path,
+    state: &std::path::Path,
+) -> Vec<(&'static str, &'static str, &'static str)> {
+    if harness == "copilot" {
+        return Vec::new();
+    }
+    let paths = Paths::local(home, state);
+    inspect_at(harness, event, tool, input, &paths)
+}
+
+pub(crate) struct Location<'a> {
+    pub home: &'a std::path::Path,
+    pub state: &'a std::path::Path,
+    pub cwd: &'a std::path::Path,
+    pub workers: Option<&'a std::path::Path>,
+}
+
+pub(crate) struct Inspection {
+    pub findings: Findings,
+    pub updated_input: Option<Value>,
+    pub read_only: bool,
+    pub manager: bool,
+    pub work_approved: bool,
+    pub role: &'static str,
+    pub projection: Option<Value>,
+    pub approval_ref: Option<Value>,
+    pub approvals_used: Vec<Value>,
+    pub required_failover: Option<Value>,
+    pub codex_shell_read: bool,
+}
+
+#[derive(Default)]
+struct Effects {
+    input: Option<Value>,
+    approvals_used: Vec<Value>,
+    required_failover: Option<Value>,
+    codex_shell_read: bool,
+}
+
+pub(crate) fn inspect_pretool(
+    harness: &str,
+    event: &Map<String, Value>,
+    tool: &str,
+    input: &Value,
+    location: Location<'_>,
+) -> Inspection {
+    inspect_pretool_shell(harness, event, tool, input, location, &[], false)
+}
+
+pub(crate) fn inspect_pretool_shell(
+    harness: &str,
+    event: &Map<String, Value>,
+    tool: &str,
+    input: &Value,
+    location: Location<'_>,
+    commands: &[&codex::Command],
+    default_shell: bool,
+) -> Inspection {
+    if harness == "copilot" {
+        return Inspection {
+            findings: Vec::new(),
+            updated_input: None,
+            read_only: false,
+            manager: false,
+            work_approved: false,
+            role: "unknown",
+            projection: None,
+            approval_ref: None,
+            approvals_used: Vec::new(),
+            required_failover: None,
+            codex_shell_read: false,
+        };
+    }
+    let paths = Paths::local(location.home, location.state);
+    let ctx = Context::new(harness, event, &paths, location.workers, Some(location.cwd));
+    let mut effects = Effects::default();
+    let findings = evaluate(
+        &ctx,
+        tool,
+        input,
+        Some(&mut effects),
+        (commands, default_shell, location.cwd),
+    );
+    let (work_approved, approval_ref) = turn::current_approval(&ctx);
+    Inspection {
+        findings,
+        updated_input: effects.input,
+        read_only: ctx.read_only(),
+        manager: ctx.manager,
+        work_approved,
+        role: ctx.role(),
+        projection: ctx.audit_projection(),
+        approval_ref,
+        approvals_used: effects.approvals_used,
+        required_failover: effects.required_failover,
+        codex_shell_read: effects.codex_shell_read,
+    }
+}
+
+fn inspect_at(
+    harness: &str,
+    event: &Map<String, Value>,
+    tool: &str,
+    input: &Value,
+    paths: &Paths,
+) -> Findings {
+    evaluate(
+        &Context::new(harness, event, paths, None, None),
+        tool,
+        input,
+        None,
+        (&[], false, &paths.home),
+    )
+}
+
+fn evaluate(
+    ctx: &Context<'_>,
+    tool: &str,
+    input: &Value,
+    output: Option<&mut Effects>,
+    (commands, default_shell, cwd): (&[&codex::Command], bool, &std::path::Path),
+) -> Findings {
+    let (harness, event) = (ctx.harness, ctx.event);
+    let mut effects = Effects::default();
+    let mut findings = Vec::new();
+    match event.get("hook_event_name").and_then(Value::as_str) {
+        Some("UserPromptSubmit") => {
+            turn::prompt_submit(ctx, &mut findings);
+            return findings;
+        }
+        Some("Stop") => {
+            message::stop(ctx, &mut findings);
+            return findings;
+        }
+        Some("PostToolUse") => {
+            dispatch_post(ctx, tool, &mut findings);
+            return findings;
+        }
+        Some("PreToolUse") | None => {}
+        Some(_) => return findings,
+    }
+
+    let normalized = tool.replace('-', "_");
+    let route = route(&normalized);
+    // The outer wrapper has no identity-sensitive action. Its resolved
+    // members go through the same admission rules at the adapter boundary.
+    if matches!(
+        route,
+        "tool_call" | "call_mcp_tool" | "batch" | "batch_tools" | "parallel_tool_calls"
+    ) {
+        return findings;
+    }
+    roster::observe(ctx, &mut findings);
+    codex::check(
+        ctx,
+        commands,
+        default_shell,
+        cwd,
+        &mut findings,
+        &mut effects,
+    );
+    match route {
+        "t3_thread_list" | "t3_thread_read" => observe_thread(ctx, route, input, &mut findings),
+        "request_secret" if !ctx.native_authority() =>
+            block(&mut findings, "worker-secret", "Only Managers can request secrets. Report which secret is needed to your Manager."),
+        "t3_environment_link" | "t3_environment_unlink" if !ctx.native_authority() =>
+            block(&mut findings, "worker-environment-link", "Workers cannot link or unlink environments."),
+        "delegate_task" => dispatch::t3_delegate(ctx, input, &mut findings, &mut effects.approvals_used),
+        "t3_thread_launch" | "create_threads" | "t3_thread_configure" =>
+            dispatch::thread_model(ctx, route, input, &mut findings, &mut effects.approvals_used),
+        "spawn_agent" | "Agent" | "Task" => dispatch::native_dispatch(ctx, route, input, &mut findings, &mut effects.approvals_used),
+        "invoke_subagent" | "define_subagent" | "swarm" | "run_workflow" if harness == "antigravity" => {
+            advice(&mut findings, "native-subagent", "Dispatch Antigravity Workers with T3 delegate_task.");
+            if ctx.read_only() {
+                findings.push(READ_ONLY);
+            } else {
+                block(&mut findings, "worker-config", "Could not verify the model or permissions of a native Antigravity child.");
+            }
+        }
+        "ask_question" if harness == "antigravity" => match schedule::active_background(ctx) {
+            Some(false) => {},
+            Some(true) => block(&mut findings, "antigravity-ask-question",
+                "End your turn and ask after active delegated work or the watched pull request finishes."),
+            None => {
+                findings.push(("policy-error", "error", "The background work state could not be read."));
+                block(&mut findings, "antigravity-ask-question", "Could not verify whether background work can interrupt this question.");
+            }
+        },
+        "schedule_task" | "run_scheduled_task_now" | "delete_scheduled_task" => {
+            if let Some(key) = schedule::schedule(ctx, route, input, &mut findings) {
+                if output.is_some() && input.is_object() {
+                    let mut replacement = input.clone();
+                    replacement["clientRequestId"] = Value::String(key);
+                    effects.input = Some(replacement);
+                }
+            }
+        }
+        "CronCreate" | "ScheduleWakeup" => { schedule::schedule(ctx, route, input, &mut findings); }
+        "schedule" if harness == "antigravity" => { schedule::schedule(ctx, route, input, &mut findings); }
+        "Skill" if input["skill"] == "loop" => { schedule::schedule(ctx, route, input, &mut findings); }
+        "t3_thread_send" => message::check(ctx, input, output.is_some(), &mut findings, &mut effects),
+        "watch_pull_request" => watch(ctx, input, &mut findings),
+        _ => {},
+    }
+
+    let edit = is_edit(harness, route, input);
+    if edit && ctx.read_only() {
+        findings.push(READ_ONLY);
+    }
+    if !findings.iter().any(|(_, outcome, _)| *outcome == "block") {
+        let preview = route
+            .strip_prefix("t3_preview_")
+            .or_else(|| route.strip_prefix("preview_"));
+        turn::check(
+            ctx,
+            route,
+            input,
+            edit,
+            preview,
+            &mut findings,
+            &mut effects.approvals_used,
+        );
+    }
+    if let Some(output) = output {
+        output.codex_shell_read = effects.codex_shell_read;
+        if !findings.iter().any(|finding| finding.1 == "block") {
+            *output = effects;
+        }
+    }
+    findings.dedup();
+    findings
+}
+
+fn route(tool: &str) -> &str {
+    ["mcp__t3_code_direct__", "mcp__t3_code__", "mcp_t3_code_"]
+        .into_iter()
+        .find_map(|prefix| tool.strip_prefix(prefix))
+        .unwrap_or(tool)
+}
+
+fn is_edit(harness: &str, tool: &str, input: &Value) -> bool {
+    if matches!(
+        tool,
+        "Edit" | "Write" | "NotebookEdit" | "MultiEdit" | "apply_patch"
+    ) {
+        return true;
+    }
+    if harness != "antigravity" {
+        return false;
+    }
+    if matches!(tool, "manage_task" | "manage_subagents") {
+        let mut action = ["Action", "action"]
+            .into_iter()
+            .filter_map(|key| input.get(key));
+        let first = action.next().and_then(Value::as_str);
+        return action.next().is_some()
+            || !(first == Some("list") || (tool == "manage_task" && first == Some("status")));
+    }
+    matches!(
+        tool,
+        "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "generate_image"
+            | "write_file"
+            | "edit_file"
+            | "create_file"
+            | "delete_file"
+            | "file_delete"
+            | "client_edit_file"
+    )
+}
+
+fn observe_thread(ctx: &Context<'_>, tool: &str, input: &Value, findings: &mut Findings) {
+    let limits = &ctx.policy()["thread_limits"];
+    let bound = |name: &str, default: u64| {
+        limits[name]
+            .as_u64()
+            .filter(|limit| *limit > 0)
+            .map_or(default, |limit| limit.min(default))
+    };
+    let list = tool == "t3_thread_list";
+    let cap = if list {
+        bound("list_limit", 25)
+    } else {
+        bound("read_limit", 20)
+    };
+    let invalid = !input["limit"]
+        .as_u64()
+        .is_some_and(|limit| (1..=cap).contains(&limit));
+    let statuses = rows(&input["statuses"])
+        .filter_map(Value::as_str)
+        .any(|status| nonblank(status).is_some());
+    let reason = if invalid {
+        Some("Set a positive limit within the configured thread observation bound.")
+    } else if list && input["settled"] != false && !statuses {
+        Some("Set settled to false or include a nonempty statuses filter.")
+    } else if list
+        && flag(input, "allProjects")
+        && !statuses
+        && field(input, "titleContains").is_none()
+    {
+        Some("Filter all-project searches by title or status.")
+    } else if list && flag(input, "includeSubagents") && field(input, "projectId").is_none() {
+        Some("Set a project ID when including subagents.")
+    } else if !list
+        && input["runLimit"]
+            .as_f64()
+            .is_some_and(|limit| limit > bound("run_limit", 3) as f64)
+    {
+        Some("Reduce runLimit to the configured thread observation bound.")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        advice(findings, "thread-observation", reason);
+    }
+}
+
+fn watch(ctx: &Context<'_>, input: &Value, findings: &mut Findings) {
+    let target = field(input, "threadId").is_some()
+        || (field(input, "repository").is_some()
+            && input["number"].as_u64().is_some_and(|number| number > 0))
+        || field(input, "url").is_some_and(|url| {
+            let Some((_, rest)) = url.split_once("://") else {
+                return false;
+            };
+            let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+            !host.is_empty()
+                && path.split('/').filter(|part| !part.is_empty()).count() >= 4
+                && field(input, "host").is_none_or(|input_host| input_host == host)
+        });
+    if !target {
+        advice(findings, "pr-watch-target", "");
+    }
+    if !ctx.manager {
+        advice(findings, "worker-automation", "");
+    }
+}
+
+fn dispatch_post(ctx: &Context<'_>, tool: &str, findings: &mut Findings) {
+    if ctx.harness != "claude" || !matches!(tool, "Agent" | "Task") {
+        return;
+    }
+    let response = ctx.event.get("tool_response").unwrap_or(&Value::Null);
+    if !matches!(
+        response["status"].as_str(),
+        Some("async_launched" | "completed")
+    ) {
+        return;
+    }
+    let agent = field(response, "agentType").or_else(|| {
+        ctx.event
+            .get("tool_input")
+            .and_then(|input| field(input, "subagent_type"))
+    });
+    let tier = agent
+        .and_then(|name| ctx.config()["tiers"].get(name))
+        .unwrap_or(&Value::Null);
+    let expected = if tier["harness"] == "codex" {
+        field(tier, "claude_route")
+    } else {
+        field(tier, "model")
+    };
+    if expected
+        .zip(field(response, "resolvedModel"))
+        .is_some_and(|(expected, actual)| expected != actual)
+    {
+        advice(findings, "inherited-model", "");
+    }
+}
+
+struct Context<'a> {
+    harness: &'a str,
+    event: &'a Map<String, Value>,
+    paths: &'a Paths,
+    db: Slot<sqlite::Database>,
+    caller: Slot<Thread>,
+    profiles: Option<Profiles>,
+    profiles_error: bool,
+    environment: Option<String>,
+    roster: roster::Shadow,
+    session: Option<&'a str>,
+    native_worker: bool,
+    manager: bool,
+}
+
+impl<'a> Context<'a> {
+    fn new(
+        harness: &'a str,
+        event: &'a Map<String, Value>,
+        paths: &'a Paths,
+        workers: Option<&std::path::Path>,
+        cwd: Option<&std::path::Path>,
+    ) -> Self {
+        let session = event
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|id| session_id(id));
+        let native_worker = event.get("agent_id").is_some_and(|v| !v.is_null())
+            || event.get("agent_type").is_some_and(|v| !v.is_null());
+        let db = paths.database();
+        let caller = match (&db, harness) {
+            (Slot::Resolved(db), "antigravity") => {
+                paths.ambient.as_deref().map_or(Slot::Absent, |id| {
+                    let row = state::thread(db, id);
+                    // Custom provider instance IDs are valid. An explicit built-in
+                    // provider for another harness cannot enroll here.
+                    if row
+                        .get()
+                        .and_then(Thread::provider)
+                        .is_some_and(|provider| {
+                            matches!(provider, "codex" | "claude" | "claudeAgent" | "copilot")
+                        })
+                    {
+                        Slot::Invalid
+                    } else {
+                        row
+                    }
+                })
+            }
+            // Claude's native subagents can share the Manager's session ID.
+            (Slot::Resolved(_), "claude") if native_worker => Slot::Absent,
+            (Slot::Resolved(db), "claude" | "codex") => session.map_or(Slot::Absent, |id| {
+                state::native_thread(
+                    db,
+                    id,
+                    if harness == "codex" {
+                        "codex"
+                    } else {
+                        "claudeAgent"
+                    },
+                )
+            }),
+            (Slot::Invalid, _) => Slot::Invalid,
+            (Slot::Absent, "codex") if paths.ambient.is_some() => Slot::Invalid,
+            _ => Slot::Absent,
+        };
+        let manager = !native_worker
+            && match harness {
+                "antigravity" | "codex" => state::enrolled(paths, harness, session, &caller),
+                "claude" => match &caller {
+                    Slot::Resolved(row) => row.top(),
+                    Slot::Absent => true,
+                    Slot::Invalid | Slot::Ambiguous => false,
+                },
+                _ => false,
+            };
+        let profiles = Profiles::load(paths, event, workers, cwd);
+        let profiles_error = profiles.is_err();
+        Self {
+            harness,
+            event,
+            paths,
+            db,
+            caller,
+            profiles: profiles.ok().flatten(),
+            profiles_error,
+            environment: paths.environment(),
+            roster: roster::Shadow::load(paths),
+            session,
+            native_worker,
+            manager,
+        }
+    }
+
+    fn audit_projection(&self) -> Option<Value> {
+        if matches!(self.caller, Slot::Ambiguous) {
+            return Some(json!({
+                "t3_thread_id": null, "t3_environment_id": null, "lane_id": null,
+                "roster_generation": null, "ambiguous": true,
+            }));
+        }
+        let caller = self
+            .caller
+            .get()
+            .filter(|row| !self.native_worker || row.child())?;
+        let thread = safe_identifier(&caller.id)?;
+        let environment = self.environment.as_deref().and_then(safe_identifier);
+        let roster = self.roster.snapshot();
+        let lane = roster.and_then(|snapshot| roster::owner(self, snapshot));
+        Some(json!({
+            "t3_thread_id": thread,
+            "t3_environment_id": environment,
+            "lane_id": lane.and_then(|lane| field(lane, "id")),
+            "roster_generation": lane.and(roster).and_then(|snapshot| snapshot["generation"].as_u64()),
+            "ambiguous": false,
+        }))
+    }
+
+    fn role(&self) -> &'static str {
+        if self.manager {
+            "manager"
+        } else if self.native_worker
+            || self.harness == "codex"
+            || self.caller.get().is_some_and(Thread::child)
+        {
+            "worker"
+        } else {
+            "unknown"
+        }
+    }
+
+    fn config(&self) -> &Value {
+        self.profiles
+            .as_ref()
+            .map_or(&Value::Null, Profiles::selected)
+    }
+
+    fn policy(&self) -> &Value {
+        &self.config()["policy"]
+    }
+
+    fn base(&self) -> &Value {
+        self.profiles.as_ref().map_or(&Value::Null, Profiles::base)
+    }
+
+    fn native_authority(&self) -> bool {
+        self.manager
+            && (self.harness != "claude"
+                || (self.session.is_some()
+                    && (self.paths.ambient.is_none()
+                        || self.caller.get().is_some_and(Thread::top))))
+    }
+
+    fn registered_claude_manager(&self, caller: &Thread) -> bool {
+        caller.top()
+            && (contains(&self.policy()["manager_threads"], &caller.id)
+                || caller.model().is_some_and(|model| {
+                    rows(&self.policy()["manager_model_pairs"])
+                        .any(|pair| pair["thread"] == caller.id && pair["model"] == model)
+                }))
+    }
+
+    fn ambient_thread(&self) -> Slot<Thread> {
+        self.db
+            .get()
+            .zip(self.paths.ambient.as_deref())
+            .map_or(Slot::Absent, |(db, id)| state::thread(db, id))
+    }
+
+    fn read_only(&self) -> bool {
+        if self.harness == "antigravity" && self.manager {
+            return false;
+        }
+        let mapped_tier = self.caller.get().filter(|row| row.child()).and_then(|row| {
+            dispatch::match_tier(self.config(), row.model(), row.provider(), None).tier
+        });
+        if let Some((_, tier)) = mapped_tier {
+            return tier["access"] == "read-only";
+        }
+        if self.harness == "antigravity" {
+            return true;
+        }
+        if let Some(name) = self.event.get("agent_type").and_then(Value::as_str) {
+            let tier = &self.config()["tiers"][name];
+            return tier["provider"].is_null() && tier["access"] == "read-only";
+        }
+        false
+    }
+}
+
+fn rows(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
+}
+
+fn contains(value: &Value, needle: &str) -> bool {
+    rows(value).any(|item| item == needle)
+}
+
+fn has(value: &Value, key: &str) -> bool {
+    value.get(key).is_some()
+}
+
+fn flag(value: &Value, key: &str) -> bool {
+    value[key] == true
+}
+
+fn nonblank(text: &str) -> Option<&str> {
+    let text = text.trim();
+    (!text.is_empty()).then_some(text)
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str).and_then(nonblank)
+}
+
+// Native routing and model IDs are compared as exact tokens.
+fn exact_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| nonblank(value).is_some())
+}
+
+fn session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 255
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn sha256(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+fn advice(findings: &mut Findings, rule: &'static str, reason: &'static str) {
+    findings.push((rule, "advisory", reason));
+}
+
+fn block(findings: &mut Findings, rule: &'static str, reason: &'static str) {
+    findings.push((rule, "block", reason));
+}
+
+fn safe_identifier(value: &str) -> Option<&str> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte))
+    {
+        return None;
+    }
+    let lowered = value.to_ascii_lowercase();
+    let credential = [
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "sk-",
+        "xoxb-",
+        "xoxa-",
+        "xoxp-",
+        "xoxr-",
+        "xoxs-",
+    ]
+    .into_iter()
+    .any(|prefix| lowered.starts_with(prefix))
+        || (lowered.starts_with("akia") && value.len() == 20)
+        || (lowered.starts_with("eyj") && lowered.contains(".eyj"));
+    (!credential).then_some(value)
+}
+
+fn approval_reference(prompt: Option<&str>, prefix: &str) -> Option<String> {
+    let mut refs = prompt?
+        .lines()
+        .filter_map(|line| line.strip_prefix(prefix))
+        .filter(|reference| {
+            reference
+                .chars()
+                .next()
+                .is_some_and(|ch| !ch.is_whitespace())
+        });
+    let reference = refs.next()?.trim_end();
+    if refs.next().is_some() {
+        return None;
+    }
+    let reference = reference
+        .strip_prefix('<')
+        .and_then(|text| text.strip_suffix('>'))
+        .or_else(|| {
+            let (label, link) = reference.strip_prefix('[')?.split_once("](")?;
+            (!label.contains(['[', ']']) && !link.contains('('))
+                .then(|| link.strip_suffix(')'))
+                .flatten()
+        })
+        .unwrap_or(reference);
+    decision_reference(reference)
+}
+
+fn decision_reference(reference: &str) -> Option<String> {
+    if reference.len() > 128 || reference.contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
+        return None;
+    }
+    let reference = reference.to_ascii_lowercase();
+    let uuid = |value: &str| {
+        value.len() == 36
+            && value.bytes().enumerate().all(|(index, byte)| {
+                if matches!(index, 8 | 13 | 18 | 23) {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_hexdigit()
+                }
+            })
+    };
+    if let Some((environment, thread)) = reference
+        .strip_prefix("t3-thread://v2/")
+        .and_then(|refstr| refstr.split_once('/'))
+        .or_else(|| {
+            reference
+                .strip_prefix("t3-thread:")
+                .and_then(|refstr| refstr.split_once(':'))
+        })
+    {
+        return (uuid(environment) && uuid(thread))
+            .then(|| format!("t3-thread:{environment}:{thread}"));
+    }
+    if let Some(id) = reference
+        .strip_prefix("decision:")
+        .or_else(|| reference.strip_prefix("decision #"))
+        .or_else(|| reference.strip_prefix("decision "))
+    {
+        return receipt_number(id).then(|| format!("decision:{id}"));
+    }
+    reference
+        .split_once(':')
+        .is_some_and(|(thread, id)| {
+            thread.len() == 8
+                && thread.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && receipt_number(id)
+        })
+        .then_some(reference)
+}
+
+fn record_approval(approvals: &mut Vec<Value>, rule: &'static str, reference: Option<String>) {
+    let row = json!({"rule": rule, "group": "hard", "decision_ref": reference});
+    if !approvals.contains(&row) {
+        approvals.push(row);
+    }
+}
+
+fn receipt_number(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 16
+        && !id.starts_with('0')
+        && id.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn parse_timestamp(text: &str) -> Option<time::OffsetDateTime> {
+    let bytes = text.as_bytes();
+    let decimal = |start, end| {
+        let string = text.get(start..end)?;
+        string
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| string.parse::<u32>().ok())
+            .flatten()
+    };
+    if bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || bytes.get(10) != Some(&b'T')
+        || bytes.get(13) != Some(&b':')
+    {
+        return None;
+    }
+    let mut offset_start = 16;
+    let mut second = 0;
+    let mut nanos = 0;
+    if bytes.get(16) == Some(&b':') {
+        second = decimal(17, 19)?;
+        offset_start = 19;
+        if bytes.get(19) == Some(&b'.') {
+            offset_start = 20
+                + bytes
+                    .get(20..)?
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_digit())
+                    .count();
+            let length = (offset_start - 20).min(9);
+            if length == 0 {
+                return None;
+            }
+            nanos = decimal(20, 20 + length)? * 10_u32.pow((9 - length) as u32);
+        }
+    }
+    let offset = match text.get(offset_start..)? {
+        "Z" => time::UtcOffset::UTC,
+        part if part.len() == 6 && part.as_bytes()[3] == b':' => {
+            let sign = match part.as_bytes()[0] {
+                b'+' => 1,
+                b'-' => -1,
+                _ => return None,
+            };
+            time::UtcOffset::from_hms(
+                sign * decimal(offset_start + 1, offset_start + 3)? as i8,
+                sign * decimal(offset_start + 4, offset_start + 6)? as i8,
+                0,
+            )
+            .ok()?
+        }
+        _ => return None,
+    };
+    let date = time::Date::from_calendar_date(
+        decimal(0, 4)? as i32,
+        time::Month::try_from(decimal(5, 7)? as u8).ok()?,
+        decimal(8, 10)? as u8,
+    )
+    .ok()?;
+    let clock = time::Time::from_hms_nano(
+        decimal(11, 13)? as u8,
+        decimal(14, 16)? as u8,
+        second as u8,
+        nanos,
+    )
+    .ok()?;
+    Some(date.with_time(clock).assume_offset(offset))
+}
+
+#[cfg(test)]
+mod tests;

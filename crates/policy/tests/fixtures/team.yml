@@ -1,0 +1,106 @@
+extends:
+- awb/recommended
+connections:
+  project-github:
+    expect:
+      host: github.com
+      scope: repo-734
+  project-local:
+    expect:
+      host: workspace.example
+      scope: repo-734
+  analytics:
+    expect:
+      host: analytics.example
+      scope: db-05
+resources:
+  source:
+    type: filesystem.file
+    root: $task.workspace
+    path: src/**
+  proposal:
+    type: github.pull-request
+    connection: project-github
+    base: refs/heads/main
+    head: $task.branch
+  index:
+    type: git.index
+    connection: project-local
+    id: assigned-worktree
+  repo:
+    type: git.repository
+    connection: project-local
+    id: repo-734
+  usage-totals:
+    type: database.view
+    connection: analytics
+    id: usage_daily
+  model-rates:
+    type: database.view
+    connection: analytics
+    id: model_rates
+  drafts:
+    type: filesystem.file
+    root: $task.workspace
+    path: drafts/**
+agents:
+  manager:
+    owns: Coordinate the branch change and obtain an independent review.
+    can:
+    - resource: $task.assignment
+      action: delegate
+      role: migration
+    - resource: $task.assignment
+      action: delegate
+      role: reviewer
+    - resource: $task.build
+      action: read
+    - resource: $task.build
+      action: retry
+      limit: 1
+    deny:
+    - merge
+    - effect: deploys
+    - effect: publishes
+  migration:
+    owns: Prepare the storage migration for review.
+    can:
+    - resource: source
+      action: read
+    - resource: source
+      action: write
+    - resource: index
+      action: stage
+    - resource: repo
+      action: commit
+    - resource: $task.branch
+      action: push
+    - resource: proposal
+      action: open
+    deny:
+    - merge
+  reviewer:
+    owns: Read the assigned change and return findings to the caller.
+    access: read-only
+    can:
+    - resource: $task.pull-request
+      action: read
+  pricing:
+    owns: Explain model spend using aggregate data.
+    access: read-only
+    can:
+    - resource:
+      - usage-totals
+      - model-rates
+      action: query
+  editor:
+    owns: Prepare local drafts for the requested channels.
+    can:
+    - resource: drafts
+      action: read
+    - resource: drafts
+      action: write
+    deny:
+    - resource: $task.branch
+      action: push
+    - effect: publishes

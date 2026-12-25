@@ -4,8 +4,10 @@ use policy::{Finding, Observation, Policy, Sources};
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, UtcOffset};
 
+mod advisory;
 mod managed;
 
+pub use advisory::run as run_policy;
 pub use managed::run_managed;
 
 /// A complete revision supplied by the caller's authenticated publication channel.

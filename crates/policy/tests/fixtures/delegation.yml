@@ -1,0 +1,74 @@
+# The authenticated assignment supplies the roles and scopes allowed for this task.
+extends:
+- awb/recommended
+connections:
+  project-github:
+    expect:
+      host: github.com
+      scope: repo-734
+  project-local:
+    expect:
+      host: workspace.example
+      scope: repo-734
+resources:
+  source:
+    type: filesystem.file
+    root: $task.workspace
+    path: src/**
+  proposal:
+    type: github.pull-request
+    connection: project-github
+    base: refs/heads/main
+    head: $task.branch
+  index:
+    type: git.index
+    connection: project-local
+    id: assigned-worktree
+  repo:
+    type: git.repository
+    connection: project-local
+    id: repo-734
+agents:
+  # Omitting write keeps the Manager from editing. The authorized migration worker can write.
+  # Adding deny: [write] or access: read-only here would block writes by every descendant.
+  manager:
+    owns: Coordinate the branch change and obtain an independent review.
+    can:
+    - resource: $task.assignment
+      action: delegate
+      role: migration
+    - resource: $task.assignment
+      action: delegate
+      role: reviewer
+    - resource: $task.build
+      action: read
+    - resource: $task.build
+      action: retry
+      limit: 1
+    deny:
+    - merge
+    - effect: deploys
+    - effect: publishes
+  migration:
+    owns: Prepare the storage migration for review.
+    can:
+    - resource: source
+      action: read
+    - resource: source
+      action: write
+    - resource: index
+      action: stage
+    - resource: repo
+      action: commit
+    - resource: $task.branch
+      action: push
+    - resource: proposal
+      action: open
+    deny:
+    - merge
+  reviewer:
+    owns: Read the assigned change and return findings to the caller.
+    access: read-only
+    can:
+    - resource: $task.pull-request
+      action: read
