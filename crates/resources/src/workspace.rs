@@ -6,6 +6,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Workspace configuration protected by native edits, shell writes and downloads.
+pub const WORKSPACE_CONFIG: &[&str] = &[
+    ".agents/.skill-lock.json",
+    ".agents/hooks.json",
+    ".github/hooks/agent-workbench.json",
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".claude/agents",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathError {
     OutsideWorkspace,
@@ -112,6 +122,22 @@ impl<'a> Workspace<'a> {
 
 fn safe_workspace_path(root: &Path, path: &Path) -> bool {
     if !workspace_matches(root, path, "**") {
+        return false;
+    }
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    if WORKSPACE_CONFIG.iter().any(|protected| {
+        let mut actual = relative.components();
+        Path::new(protected).components().all(|part| {
+            actual.next().is_some_and(|component| {
+                component
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .eq_ignore_ascii_case(part.as_os_str().as_encoded_bytes())
+            })
+        })
+    }) {
         return false;
     }
     let mut parts = path.components().peekable();

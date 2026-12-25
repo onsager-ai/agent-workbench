@@ -1,7 +1,13 @@
 #![cfg(unix)]
 
-use hooks::workspace::{authorize, CommitContainment, WorkspaceDenial, WorkspaceHarness};
-use policy::{Access, Identity, LayeredPolicy, OperationBinding, PolicyLayer, Scope, TaskBinding};
+use hooks::{
+    execute_workspace,
+    workspace::{
+        AuthorizedWorkspaceInvocation, WorkspaceDenial, WorkspaceExecutor, WorkspaceHarness,
+        WorkspaceInvocation,
+    },
+};
+use policy::{Access, Identity, LayeredPolicy, PolicyLayer, Scope, TaskBinding};
 use resources::workspace::PathError;
 use serde_json::{json, Map, Value};
 use std::{
@@ -22,6 +28,10 @@ resources:
     root: $task.workspace
     path: docs/**
 agents:
+  manager:
+    can:
+    - {resource: $task.assignment, action: delegate, role: writer}
+  lead: {}
   writer:
     can:
     - {resource: docs, action: write}
@@ -93,16 +103,16 @@ impl Fixture {
         harness: WorkspaceHarness,
         event: Value,
         cwd: &Path,
-        host: Option<&dyn CommitContainment>,
+        host: Option<&TestHost>,
     ) -> Result<(), WorkspaceDenial> {
-        authorize(
+        execute_workspace(&TestExecutor {
             harness,
-            event.as_object().unwrap(),
+            event: event.as_object().unwrap(),
             cwd,
-            &self.task,
-            &policy(&[]),
+            task: Some(&self.task),
+            policy: &policy(&[]),
             host,
-        )
+        })
     }
 }
 
@@ -120,16 +130,35 @@ fn policy(layers: &[&str]) -> LayeredPolicy {
 #[derive(Default)]
 struct TestHost(RefCell<Vec<(String, PathBuf)>>);
 
-impl CommitContainment for TestHost {
-    fn covers(
+struct TestExecutor<'a> {
+    harness: WorkspaceHarness,
+    event: &'a Map<String, Value>,
+    cwd: &'a Path,
+    task: Option<&'a TaskBinding>,
+    policy: &'a LayeredPolicy,
+    host: Option<&'a TestHost>,
+}
+
+impl WorkspaceExecutor for TestExecutor<'_> {
+    type Output = ();
+
+    fn authenticated_invocation(&self) -> Option<WorkspaceInvocation<'_>> {
+        Some(WorkspaceInvocation {
+            harness: self.harness,
+            event: self.event,
+            cwd: self.cwd,
+            task: self.task?,
+            policy: self.policy,
+        })
+    }
+
+    fn execute_contained(
         &self,
-        _task: &TaskBinding,
-        _harness: WorkspaceHarness,
-        _event: &Map<String, Value>,
-        _cwd: &Path,
-        operations: &[OperationBinding],
-    ) -> bool {
-        *self.0.borrow_mut() = operations
+        approved: AuthorizedWorkspaceInvocation<'_>,
+    ) -> Result<Self::Output, WorkspaceDenial> {
+        let host = self.host.ok_or(WorkspaceDenial::MissingContainment)?;
+        *host.0.borrow_mut() = approved
+            .operations()
             .iter()
             .map(|operation| {
                 let Identity::Workspace { path, .. } = &operation.target.identity else {
@@ -138,7 +167,7 @@ impl CommitContainment for TestHost {
                 (operation.action.clone(), path.clone())
             })
             .collect();
-        true
+        Ok(())
     }
 }
 
@@ -214,14 +243,14 @@ fn patch_checks_create_delete_and_move_endpoints_as_one_request() {
 
     let restricted = policy(&["agents:\n  writer:\n    deny: [{effect: deletes}]"]);
     assert!(matches!(
-        authorize(
-            WorkspaceHarness::Codex,
-            codex_patch(patch).as_object().unwrap(),
-            &fixture.root,
-            &fixture.task,
-            &restricted,
-            Some(&host)
-        ),
+        execute_workspace(&TestExecutor {
+            harness: WorkspaceHarness::Codex,
+            event: codex_patch(patch).as_object().unwrap(),
+            cwd: &fixture.root,
+            task: Some(&fixture.task),
+            policy: &restricted,
+            host: Some(&host),
+        }),
         Err(WorkspaceDenial::Policy(_))
     ));
     assert_eq!(
@@ -271,6 +300,7 @@ fn rejects_links_path_aliases_protected_metadata_and_wrong_checkout() {
         "docs/.GIT/config",
         "docs/.agents/hooks.json",
         "docs/.awb/policy",
+        ".github/HOOKS/agent-workbench.json",
     ] {
         assert_eq!(
             fixture.check(
@@ -315,12 +345,167 @@ fn trusts_neither_an_uncontained_route_nor_a_payload_claim() {
         fixture.check(WorkspaceHarness::Claude, event.clone(), &fixture.root, None),
         Err(WorkspaceDenial::MissingContainment)
     );
+    let host = TestHost::default();
+    assert_eq!(
+        execute_workspace(&TestExecutor {
+            harness: WorkspaceHarness::Claude,
+            event: event.as_object().unwrap(),
+            cwd: &fixture.root,
+            task: None,
+            policy: &policy(&[]),
+            host: Some(&host),
+        }),
+        Err(WorkspaceDenial::MissingAssignment)
+    );
+    assert!(host.0.borrow().is_empty());
     fixture.task.role = "reviewer".into();
     fixture.task.native_read_only = true;
     assert!(matches!(
         fixture.check(WorkspaceHarness::Claude, event, &fixture.root, Some(&TestHost::default())),
         Err(WorkspaceDenial::Policy(reason)) if reason.contains("read-only")
     ));
+}
+
+#[test]
+fn writer_authority_is_separate_from_manager_and_inherits_ancestor_denials() {
+    let mut fixture = Fixture::new();
+    let mut event = claude_write("docs/a.md");
+    event["role"] = json!("writer");
+    event["session_id"] = json!("writer session");
+    let host = TestHost::default();
+
+    fixture.task.role = "manager".into();
+    assert!(matches!(
+        fixture.check(WorkspaceHarness::Claude, event.clone(), &fixture.root, Some(&host)),
+        Err(WorkspaceDenial::Policy(reason)) if reason.contains("no effective grant")
+    ));
+    assert!(host.0.borrow().is_empty());
+
+    fixture.task.role = "writer".into();
+    fixture.task.session_id = "writer session".into();
+    fixture.task.ancestors = vec!["manager".into(), "lead".into()];
+    assert_eq!(
+        fixture.check(
+            WorkspaceHarness::Claude,
+            event.clone(),
+            &fixture.root,
+            Some(&host)
+        ),
+        Ok(())
+    );
+    host.0.borrow_mut().clear();
+
+    let restricted = policy(&["agents: {manager: {deny: [{action: write, resource: docs}]}}"]);
+    assert!(matches!(
+        execute_workspace(&TestExecutor {
+            harness: WorkspaceHarness::Claude,
+            event: event.as_object().unwrap(),
+            cwd: &fixture.root,
+            task: Some(&fixture.task),
+            policy: &restricted,
+            host: Some(&host),
+        }),
+        Err(WorkspaceDenial::Policy(reason)) if reason.contains("explicitly denied")
+    ));
+    assert!(host.0.borrow().is_empty());
+
+    fixture.task.native_read_only = true;
+    assert!(matches!(
+        fixture.check(WorkspaceHarness::Claude, event, &fixture.root, Some(&host)),
+        Err(WorkspaceDenial::Policy(reason)) if reason.contains("read-only")
+    ));
+    assert!(host.0.borrow().is_empty());
+}
+
+#[test]
+fn executor_performs_the_checked_write_and_can_refuse_at_the_point_of_effect() {
+    use std::os::unix::fs::FileExt;
+
+    // Models a dispatcher with one pinned file in an isolated test checkout.
+    struct SingleWrite<'a> {
+        invocation: WorkspaceInvocation<'a>,
+        target: &'a Path,
+        file: Option<fs::File>,
+    }
+
+    impl WorkspaceExecutor for SingleWrite<'_> {
+        type Output = std::io::Result<usize>;
+
+        fn authenticated_invocation(&self) -> Option<WorkspaceInvocation<'_>> {
+            Some(self.invocation)
+        }
+
+        fn execute_contained(
+            &self,
+            approved: AuthorizedWorkspaceInvocation<'_>,
+        ) -> Result<Self::Output, WorkspaceDenial> {
+            let file = self
+                .file
+                .as_ref()
+                .ok_or(WorkspaceDenial::MissingContainment)?;
+            let invocation = approved.invocation();
+            assert!(std::ptr::eq(invocation.task, self.invocation.task));
+            assert!(std::ptr::eq(invocation.event, self.invocation.event));
+            assert_eq!(invocation.cwd, self.invocation.cwd);
+            let [binding] = approved.operations() else {
+                return Err(WorkspaceDenial::MissingContainment);
+            };
+            let Identity::Workspace { root, path } = &binding.target.identity else {
+                return Err(WorkspaceDenial::MissingContainment);
+            };
+            if binding.action != "write"
+                || root != &invocation.task.workspace
+                || path.as_path() != self.target
+            {
+                return Err(WorkspaceDenial::MissingContainment);
+            }
+            let content = invocation
+                .event
+                .get("tool_input")
+                .and_then(|input| input.get("content"))
+                .and_then(Value::as_str)
+                .unwrap();
+            Ok(file.write_at(content.as_bytes(), 0))
+        }
+    }
+
+    let fixture = Fixture::new();
+    let target = fixture.root.join("docs/a.md");
+    let mut event = claude_write("docs/a.md");
+    event["tool_input"]["content"] = json!("new\n");
+    let policy = policy(&[]);
+    let mut executor = SingleWrite {
+        invocation: WorkspaceInvocation {
+            harness: WorkspaceHarness::Claude,
+            event: event.as_object().unwrap(),
+            cwd: &fixture.root,
+            task: &fixture.task,
+            policy: &policy,
+        },
+        target: &target,
+        file: None,
+    };
+    assert!(matches!(
+        execute_workspace(&executor),
+        Err(WorkspaceDenial::MissingContainment)
+    ));
+    assert_eq!(fs::read_to_string(&target).unwrap(), "old\n");
+    executor.target = &fixture.outside;
+    executor.file = Some(
+        fs::OpenOptions::new()
+            .write(true)
+            .open(executor.target)
+            .unwrap(),
+    );
+    assert!(matches!(
+        execute_workspace(&executor),
+        Err(WorkspaceDenial::MissingContainment)
+    ));
+    assert_eq!(fs::read_to_string(&fixture.outside).unwrap(), "outside\n");
+    executor.target = &target;
+    executor.file = Some(fs::OpenOptions::new().write(true).open(&target).unwrap());
+    assert_eq!(execute_workspace(&executor).unwrap().unwrap(), 4);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "new\n");
 }
 
 #[test]
@@ -377,15 +562,29 @@ fn a_native_edit_batch_needs_permission_for_every_child() {
         ),
         Ok(())
     );
+    host.0.borrow_mut().clear();
     event["tool_input"]["tool_uses"][1]["parameters"]["file_path"] = json!("README");
     assert!(matches!(
-        fixture.check(WorkspaceHarness::Claude, event, &fixture.root, Some(&host)),
+        fixture.check(
+            WorkspaceHarness::Claude,
+            event.clone(),
+            &fixture.root,
+            Some(&host)
+        ),
         Err(WorkspaceDenial::Policy(_))
     ));
+    assert!(host.0.borrow().is_empty());
     assert_eq!(
         fs::read_to_string(fixture.root.join("docs/a.md")).unwrap(),
         "old\n"
     );
+    event["tool_input"]["tool_uses"][1]["parameters"]["file_path"] = json!("docs/new.md");
+    event["tool_input"]["tool_uses"][1]["cwd"] = json!(fixture.outside.parent().unwrap());
+    assert_eq!(
+        fixture.check(WorkspaceHarness::Claude, event, &fixture.root, Some(&host)),
+        Err(WorkspaceDenial::MalformedRequest)
+    );
+    assert!(host.0.borrow().is_empty());
 }
 
 #[test]
@@ -421,4 +620,28 @@ fn malformed_and_unsupported_requests_never_reach_the_host_check() {
         Err(WorkspaceDenial::UnsupportedRequest)
     );
     assert!(host.0.borrow().is_empty());
+}
+
+#[test]
+fn shell_and_wrapped_invocations_cannot_enter_the_assigned_write_executor() {
+    let fixture = Fixture::new();
+    let host = TestHost::default();
+    for event in [
+        json!({"tool_name": "Bash", "tool_input": {"command": "touch docs/new.md"}}),
+        json!({
+            "tool_name": "mcp__t3_code__tool_call",
+            "tool_input": {"name": "Write", "arguments": {"file_path": "docs/new.md", "content": ""}},
+        }),
+        json!({
+            "tool_name": "mcp__other__batch",
+            "tool_input": {"calls": [{"tool": "Write", "input": {"file_path": "docs/new.md", "content": ""}}]},
+        }),
+    ] {
+        assert_eq!(
+            fixture.check(WorkspaceHarness::Claude, event, &fixture.root, Some(&host)),
+            Err(WorkspaceDenial::UnsupportedRequest)
+        );
+    }
+    assert!(host.0.borrow().is_empty());
+    assert!(!fixture.root.join("docs/new.md").exists());
 }

@@ -2,7 +2,7 @@ verification: Packed AWB installation
 
 criteria:
   - id: AC-1
-    description: The npm artifact launches the project-local CLI. Skill discovery and Claude Code and Codex hook assets use the matching source checkout because skills ship separately.
+    description: The installed npm aliases run the bundled Rust CLI. Setup registers native Claude Code and Codex hooks and uses embedded skill content.
     checks:
       - id: AC-1.1
         description: Install the tarball in a clean project, run its npm launcher, and verify discovery and hooks with the matching skills.

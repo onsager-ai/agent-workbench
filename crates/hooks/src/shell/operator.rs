@@ -26,9 +26,10 @@ fn native_launcher(name: &str) -> bool {
     )
 }
 
-fn launcher(word: &str) -> bool {
+pub(super) fn launcher(word: &str) -> bool {
     let name = executable(word);
     native_launcher(&name)
+        || (name == "native.mjs" && word.replace('\\', "/").ends_with("bin/native.mjs"))
         || matches!(
             name.as_str(),
             "awb" | "agent-workbench" | "awb.mjs" | "workbench.mjs" | "workbench.py"

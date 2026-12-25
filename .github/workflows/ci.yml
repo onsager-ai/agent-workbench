@@ -13,65 +13,7 @@ concurrency:
 
 jobs:
   native:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            name: linux-x64
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            name: darwin-arm64
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            name: win32-x64
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Build native AWB
-        run: cargo build --locked --release --target ${{ matrix.target }} -p cli
-      - name: Test the native runtime on this platform
-        run: cargo test --locked --release --target ${{ matrix.target }} --workspace --all-targets
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22.20'
-      - name: Check the installed Rust hooks against the operator fixtures
-        env:
-          AWB_NATIVE_CLI: target/${{ matrix.target }}/release/awb${{ runner.os == 'Windows' && '.exe' || '' }}
-        run: node --test .github/operator-command.test.mjs
-      - name: Build and verify the platform npm package
-        shell: bash
-        env:
-          EXT: ${{ runner.os == 'Windows' && '.exe' || '' }}
-        run: |
-          package_dir="$RUNNER_TEMP/awb-native-package"
-          package_out="$RUNNER_TEMP/awb-native-package-out"
-          node .github/native-package.mjs build '${{ matrix.target }}' "target/${{ matrix.target }}/release/awb$EXT" "$package_dir"
-          node .github/native-package.mjs pack '${{ matrix.target }}' "$package_dir" "$package_out"
-          node .github/native-package.mjs exercise '${{ matrix.target }}' "$package_out/awb-native-package.tgz" "$package_dir"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: awb-platform-npm-${{ matrix.name }}
-          path: ${{ runner.temp }}/awb-native-package-out/awb-native-package.tgz
-          if-no-files-found: error
-      - name: Stage native AWB
-        shell: bash
-        env:
-          COPYFILE_DISABLE: "1"
-          EXT: ${{ runner.os == 'Windows' && '.exe' || '' }}
-        run: |
-          binary="awb-${{ matrix.name }}$EXT"
-          cp "target/${{ matrix.target }}/release/awb$EXT" "$binary"
-          chmod +x "$binary"
-          tar -cf "awb-native-${{ matrix.name }}.tar" "$binary"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: awb-native-${{ matrix.name }}
-          path: awb-native-${{ matrix.name }}.tar
-          if-no-files-found: error
+    uses: ./.github/workflows/native.yml
   operator-command:
     strategy:
       fail-fast: false
@@ -97,8 +39,8 @@ jobs:
           node-version: '22.20'
       - uses: actions/download-artifact@v4
         with:
-          name: awb-npm-tarball
-          path: ci-package
+          name: awb-platform-npm-linux-x64
+          path: ci-operator
       - uses: actions/checkout@v4
         with:
           repository: onsager-ai/agent-workbench
@@ -112,7 +54,7 @@ jobs:
         run: |
           curl --fail --silent --show-error --location --output "$RUNNER_TEMP/awb-0.3.5.tgz" \
             https://registry.npmjs.org/@onsager/awb/-/awb-0.3.5.tgz
-          node .github/validate.mjs operator-upgrade ci-package/awb.tgz .ci-awb-v0.3.5 "$RUNNER_TEMP/awb-0.3.5.tgz"
+          node .github/validate.mjs operator-upgrade ci-operator/awb-native-package.tgz .ci-awb-v0.3.5 "$RUNNER_TEMP/awb-0.3.5.tgz"
   package:
     needs: native
     runs-on: ubuntu-latest
@@ -133,7 +75,7 @@ jobs:
           for archive in ci-native/*.tar; do tar -xf "$archive" -C bin/native; done
       - name: Pack npm tarball and verify contents
         run: node .github/validate.mjs pack ci-package/awb.tgz
-      - name: Verify installed npm CLI and native policy preview
+      - name: Verify the bundled Rust CLI and npm entry points
         run: node .github/validate.mjs packed-cli ci-package/awb.tgz
       - uses: actions/upload-artifact@v4
         with:
@@ -175,7 +117,7 @@ jobs:
         run: node .github/validate.mjs discovery
       - name: Verify project-local copy installation
         run: node .github/validate.mjs copy
-      - name: Verify installed Claude Code and Codex hooks
+      - name: Verify reference Claude Code and Codex hooks
         if: ${{ !cancelled() && (github.event_name != 'pull_request' || matrix.os != 'ubuntu-latest') }}
         run: node .github/validate.mjs hook-smoke
       - name: Download and verify Duhem v0.9.7

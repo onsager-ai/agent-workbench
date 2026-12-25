@@ -769,32 +769,87 @@ fn pending_upgrade(scope: &Scope) -> Result<bool> {
     Ok(false)
 }
 
-fn native_package(executable: &Path) -> Option<String> {
-    let bin = executable.parent()?;
-    if bin.file_name()?.to_str()? != "bin" || executable.file_name()?.to_str()? != executable_name()
-    {
+const NPM_ENTRY: &str = "bin/native.mjs";
+
+struct NativePackage {
+    root: PathBuf,
+    executable: PathBuf,
+    version: String,
+}
+
+fn bundled_executable_name() -> Option<String> {
+    let platform = match env::consts::OS {
+        "linux" => "linux",
+        "macos" => "darwin",
+        "windows" => "win32",
+        _ => return None,
+    };
+    let arch = match env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        _ => return None,
+    };
+    let extension = env::consts::EXE_SUFFIX;
+    Some(format!("awb-{platform}-{arch}{extension}"))
+}
+
+fn native_package(path: &Path) -> Option<NativePackage> {
+    let file = path.file_name()?.to_str()?;
+    let parent = path.parent()?;
+    let (bin, universal) = if file == "native.mjs" {
+        (parent, true)
+    } else if file == executable_name() {
+        (parent, false)
+    } else if file == bundled_executable_name()?.as_str() && parent.ends_with("native") {
+        (parent.parent()?, true)
+    } else {
+        return None;
+    };
+    if !bin.ends_with("bin") {
         return None;
     }
-    let file = bin.parent()?.join("package.json");
-    let bytes = read_bounded(&file, FILE_LIMIT).ok()?;
+    let root = bin.parent()?;
+    let manifest_path = root.join("package.json");
+    if !fs::symlink_metadata(&manifest_path).ok()?.is_file() {
+        return None;
+    }
+    let bytes = read_bounded(&manifest_path, FILE_LIMIT).ok()?;
     let manifest = registration::checked_json(&bytes, "package.json").ok()?;
     let name = manifest["name"].as_str()?;
-    let artifact = format!("bin/{}", executable_name());
-    if !matches!(
-        name,
-        "@onsager/awb-linux-x64"
-            | "@onsager/awb-linux-arm64"
-            | "@onsager/awb-darwin-arm64"
-            | "@onsager/awb-darwin-x64"
-            | "@onsager/awb-win32-x64"
-    ) || manifest["bin"]["awb"] != artifact
-        || manifest["bin"]["agent-workbench"] != artifact
-    {
+    let (entry, executable) = if universal {
+        if name != "@onsager/awb" || !fs::symlink_metadata(root.join(NPM_ENTRY)).ok()?.is_file() {
+            return None;
+        }
+        let executable = bin.join("native").join(bundled_executable_name()?);
+        if fs::canonicalize(&executable).ok()? != executable
+            || (file != "native.mjs" && path != executable)
+        {
+            return None;
+        }
+        (NPM_ENTRY.to_owned(), executable)
+    } else {
+        if !matches!(
+            name,
+            "@onsager/awb-linux-x64"
+                | "@onsager/awb-linux-arm64"
+                | "@onsager/awb-darwin-arm64"
+                | "@onsager/awb-darwin-x64"
+                | "@onsager/awb-win32-x64"
+        ) {
+            return None;
+        }
+        (format!("bin/{file}"), path.to_path_buf())
+    };
+    if manifest["bin"]["awb"] != entry || manifest["bin"]["agent-workbench"] != entry {
         return None;
     }
     let version = manifest["version"].as_str()?;
     semver::Version::parse(version).ok()?;
-    Some(version.into())
+    Some(NativePackage {
+        root: root.to_path_buf(),
+        executable,
+        version: version.to_owned(),
+    })
 }
 
 fn executable_name() -> &'static str {
@@ -809,73 +864,200 @@ fn ephemeral(path: &Path) -> bool {
     path.components().any(|part| part.as_os_str() == "_npx")
 }
 
+impl NativePackage {
+    fn is_global(&self) -> bool {
+        if ephemeral(&self.root) {
+            return false;
+        }
+        let Some(scope) = self.root.parent().filter(|path| path.ends_with("@onsager")) else {
+            return false;
+        };
+        let Some(modules) = scope.parent() else {
+            return false;
+        };
+        // Unix npm puts global packages in <prefix>/lib/node_modules.
+        #[cfg(not(windows))]
+        return modules.ends_with("lib/node_modules");
+        // Windows shares the node_modules layout with projects. Global npm
+        // writes the command shims in the prefix itself, beside node_modules.
+        #[cfg(windows)]
+        {
+            modules.ends_with("node_modules")
+                && modules.parent().is_some_and(|prefix| {
+                    [
+                        "awb.cmd",
+                        "agent-workbench.cmd",
+                        "awb.ps1",
+                        "agent-workbench.ps1",
+                    ]
+                    .into_iter()
+                    .any(|name| {
+                        shim_package(&prefix.join(name))
+                            .is_some_and(|package| package.executable == self.executable)
+                    })
+                })
+        }
+    }
+}
+
+fn is_executable(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    metadata.is_file()
+}
+
 fn alias_paths(name: &str) -> Vec<PathBuf> {
+    alias_paths_for_shell(name, false)
+}
+
+fn alias_paths_for_shell(name: &str, powershell: bool) -> Vec<PathBuf> {
     let Some(path) = env::var_os("PATH") else {
         return Vec::new();
     };
+    let extensions = if cfg!(windows) {
+        let pathext = env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        let mut extensions: Vec<_> = pathext
+            .split(';')
+            .map(str::to_ascii_lowercase)
+            .filter(|ext| matches!(ext.as_str(), ".com" | ".exe" | ".bat" | ".cmd"))
+            .collect();
+        if powershell {
+            extensions.insert(0, ".ps1".into());
+        }
+        extensions
+    } else {
+        vec![String::new()]
+    };
     env::split_paths(&path)
         .flat_map(|directory| {
-            let extensions: &[&str] = if cfg!(windows) {
-                &[".exe", ".cmd", ".bat", ".ps1"]
-            } else {
-                &[""]
-            };
             extensions
                 .iter()
-                .map(|ext| directory.join(format!("{name}{ext}")))
-                .collect::<Vec<_>>()
+                .map(move |ext| directory.join(format!("{name}{ext}")))
         })
-        .filter(|path| {
-            let Ok(metadata) = fs::metadata(path) else {
-                return false;
-            };
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            }
-            #[cfg(not(unix))]
-            metadata.is_file()
-        })
+        .filter(|path| fs::metadata(path).is_ok_and(|metadata| is_executable(&metadata)))
         .collect()
 }
 
 #[cfg(windows)]
-fn npm_cmd_target(path: &Path) -> Option<PathBuf> {
-    if path.extension()?.to_str()? != "cmd" {
+fn npm_cmd_target(shim: &str) -> Option<&str> {
+    const HEAD: &str = "@ECHO off\nGOTO start\n:find_dp0\nSET dp0=%~dp0\nEXIT /b\n:start\nSETLOCAL\nCALL :find_dp0\n";
+    const DISPATCH: &str = "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & ";
+    const PATHEXT: &str = "PATHEXT=%PATHEXT:;.JS;=;%";
+    const NODE: &str = concat!(
+        "\n",
+        r#"IF EXIST "%dp0%\node.exe" ("#,
+        "\n",
+        r#"  SET "_prog=%dp0%\node.exe""#,
+        "\n) ELSE (\n",
+        r#"  SET "_prog=node""#,
+        "\n"
+    );
+    let body = shim.strip_prefix(HEAD)?;
+    let marker = r#""%dp0%\"#;
+    let (_, target) = body.rsplit_once(marker)?;
+    let target = target.split_once('"')?.0;
+    let invocation = format!(r#""%_prog%"  {marker}{target}" %*"#);
+    let current = format!("{NODE})\n\n{DISPATCH}set {PATHEXT} & {invocation}");
+    let previous = format!("{NODE}  SET {PATHEXT}\n)\n\n{DISPATCH}{invocation}");
+    let valid = if target.ends_with(r"\bin\native.mjs") {
+        body == current || body == previous
+    } else {
+        body == format!(r#"{marker}{target}"   %*"#)
+            || body == format!(r#"{DISPATCH}{marker}{target}" %*"#)
+    };
+    valid.then_some(target)
+}
+
+#[cfg(windows)]
+fn npm_powershell_target(shim: &str) -> Option<&str> {
+    const HEAD: &str = concat!(
+        "#!/usr/bin/env pwsh\n",
+        "$basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent\n\n",
+        "$exe=\"\"\nif ($PSVersionTable.PSVersion -lt \"6.0\" -or $IsWindows) {\n",
+        "  # Fix case when both the Windows and Linux builds of Node\n",
+        "  # are installed in the same directory\n  $exe=\".exe\"\n}\n"
+    );
+    let body = shim.strip_prefix(HEAD)?;
+    let (_, target) = body.rsplit_once(r#""$basedir/"#)?;
+    let target = target.split_once('"')?.0;
+    let valid = if target.ends_with("/bin/native.mjs") {
+        let branch = |node: &str| {
+            format!(
+            "  # Support pipeline input\n  if ($MyInvocation.ExpectingInput) {{\n    $input | & {node}  \"$basedir/{target}\" $args\n  }} else {{\n    & {node}  \"$basedir/{target}\" $args\n  }}\n  $ret=$LASTEXITCODE\n"
+        )
+        };
+        let local = r#""$basedir/node$exe""#;
+        let search = r#""node$exe""#;
+        body == format!(
+            "$ret=0\nif (Test-Path {local}) {{\n{}}} else {{\n{}}}\nexit $ret",
+            branch(local),
+            branch(search)
+        )
+    } else {
+        body == format!(
+            "# Support pipeline input\nif ($MyInvocation.ExpectingInput) {{\n  $input | & \"$basedir/{target}\"   $args\n}} else {{\n  & \"$basedir/{target}\"   $args\n}}\nexit $LASTEXITCODE"
+        )
+    };
+    valid.then_some(target)
+}
+
+#[cfg(windows)]
+fn shim_package(path: &Path) -> Option<NativePackage> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(extension.as_str(), "cmd" | "ps1") || !fs::metadata(path).ok()?.is_file() {
         return None;
     }
-    let text = String::from_utf8(read_bounded(path, 8_192).ok()?).ok()?;
-    if text.lines().next()? != "@ECHO off" {
-        return None;
-    }
-    let last = text.lines().rev().find(|line| !line.trim().is_empty())?;
-    let target = last
-        .strip_prefix(r#"endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%dp0%\"#)?
-        .strip_suffix(r#"" %*"#)?;
-    let target = Path::new(target);
-    if !target
-        .components()
-        .all(|part| matches!(part, Component::Normal(_)))
-        || !target.starts_with("node_modules")
+    let shim = String::from_utf8(read_bounded(path, 8_192).ok()?).ok()?;
+    let shim = shim.replace("\r\n", "\n");
+    let target = match extension.as_str() {
+        "cmd" => npm_cmd_target(shim.trim_end())?,
+        "ps1" => npm_powershell_target(shim.trim_end())?,
+        _ => return None,
+    };
+    if target
+        .chars()
+        .any(|ch| matches!(ch, '"' | '%' | '!' | '^' | ':' | '$' | '\u{60}') || ch.is_control())
     {
         return None;
     }
-    let executable = fs::canonicalize(path.parent()?.join(target)).ok()?;
-    native_package(&executable)?;
-    Some(executable)
+    let parent = path.parent()?;
+    let target = Path::new(target);
+    let (base, target) = if parent.ends_with("node_modules/.bin") {
+        (parent.parent()?, target.strip_prefix("..").ok()?)
+    } else {
+        (parent, target.strip_prefix("node_modules").ok()?)
+    };
+    if !target.starts_with("@onsager")
+        || !target
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return None;
+    }
+    native_package(&fs::canonicalize(base.join(target)).ok()?)
 }
 
-fn command_target(path: &Path) -> Option<PathBuf> {
+fn command_target(path: &Path) -> Option<(PathBuf, Option<NativePackage>)> {
+    let resolved = fs::canonicalize(path).ok()?;
     #[cfg(windows)]
-    if let Some(target) = npm_cmd_target(path) {
-        return Some(target);
-    }
-    fs::canonicalize(path).ok()
+    let package = shim_package(&resolved).or_else(|| native_package(&resolved));
+    #[cfg(not(windows))]
+    let package = native_package(&resolved);
+    Some((resolved, package))
 }
 
 fn resolves_to(path: &Path, executable: &Path) -> bool {
-    command_target(path).is_some_and(|target| target == executable)
+    command_target(path).is_some_and(|(target, package)| {
+        package.map_or(target, |package| package.executable) == executable
+    })
+}
+
+fn temporary_command(path: &Path, target: &Path, package: Option<&NativePackage>) -> bool {
+    ephemeral(path) || ephemeral(target) || package.is_some_and(|package| !package.is_global())
 }
 
 fn owned_legacy_launcher(legacy: Option<&Value>, rel: &str, before: &Snapshot) -> Result<bool> {
@@ -907,67 +1089,87 @@ fn runtime_plan(
     let bytes = read_bounded(invoked, BINARY_LIMIT)?;
     let digest = hash(&bytes);
     let mut package_binary = None;
-    let aliases = ["awb", "agent-workbench"];
+    let aliases = [("awb", LEGACY_AWB), ("agent-workbench", ALIAS)];
     if inspect_path {
-        for name in aliases {
-            let mut active = alias_paths(name).into_iter().filter(|path| {
-                !ephemeral(path) && !command_target(path).is_some_and(|path| ephemeral(&path))
-            });
-            if let Some(path) = active.next() {
-                let rel = if name == "awb" { LEGACY_AWB } else { ALIAS };
-                let managed_path = [scope.home.join(rel), binary.clone()]
-                    .iter()
-                    .any(|managed| {
-                        path == *managed
-                            || fs::canonicalize(&path).is_ok_and(|path| path == *managed)
-                    });
-                if managed_path {
-                    continue;
-                }
-                // A PATH-owned npm executable stays package-manager-owned.
-                let candidate = command_target(&path);
-                let candidate = candidate
-                    .as_deref()
-                    .filter(|candidate| native_package(candidate).as_deref() == Some(VERSION))
-                    .or_else(|| {
-                        (resolves_to(&path, invoked)
-                            && native_package(invoked).as_deref() == Some(VERSION))
-                        .then_some(invoked)
-                    });
-                if let Some(candidate) = candidate {
-                    if !package_binary
-                        .as_ref()
-                        .is_none_or(|current| current == candidate)
-                        || hash(&read_bounded(candidate, BINARY_LIMIT)?) != digest
-                    {
-                        return Err(format!("different AWB build owns {name} on PATH at {}; reconcile the npm installation first", path.display()));
+        let shells: &[bool] = if cfg!(windows) {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for (name, rel) in aliases {
+            for &powershell in shells {
+                let local = scope.home.join(rel);
+                for path in alias_paths_for_shell(name, powershell) {
+                    let (target, package) =
+                        command_target(&path).unwrap_or_else(|| (path.clone(), None));
+                    if temporary_command(&path, &target, package.as_ref()) {
+                        continue;
                     }
-                    package_binary = Some(candidate.to_path_buf());
-                } else {
-                    return Err(format!(
-                        "another command owns {name} on PATH at {}; resolve the alias before setup",
-                        path.display()
-                    ));
+                    if target == local || target == binary {
+                        break;
+                    }
+                    let Some(package) = package else {
+                        return Err(format!(
+                            "another command owns {name} on PATH at {}; resolve the alias before setup",
+                            path.display()
+                        ));
+                    };
+                    if package.version != VERSION {
+                        return Err(format!(
+                            "AWB {} owns {name} on PATH at {}; this invocation is {VERSION}",
+                            package.version,
+                            path.display()
+                        ));
+                    }
+                    let candidate = package.executable;
+                    if package_binary
+                        .as_ref()
+                        .is_some_and(|prior| prior != &candidate)
+                        || !fs::metadata(&candidate).is_ok_and(|metadata| is_executable(&metadata))
+                        || (candidate != invoked
+                            && hash(&read_bounded(&candidate, BINARY_LIMIT)?) != digest)
+                    {
+                        return Err(format!("different or unusable AWB build owns {name} on PATH at {}; reconcile the npm installation first", path.display()));
+                    }
+                    package_binary = Some(candidate);
+                    break;
                 }
             }
         }
     }
-    if package_binary.is_none()
-        && !ephemeral(invoked)
-        && native_package(invoked).as_deref() == Some(VERSION)
-        && invoked
-            .components()
-            .any(|part| part.as_os_str() == "node_modules")
+    if state.schema != 0 {
+        if state.executable_hash != digest || state.release != VERSION {
+            return Err(format!("installed runtime differs from this invocation (installed {}, available {VERSION}); use the pinned operator upgrade path", state.release));
+        }
+        if state.executable == binary {
+            package_binary = None;
+        } else {
+            ensure_runtime(scope, state)?;
+            if package_binary
+                .as_ref()
+                .is_some_and(|path| *path != state.executable)
+            {
+                return Err(format!(
+                    "PATH selects a different AWB installation from {}; reconcile the npm installations first",
+                    state.executable.display()
+                ));
+            }
+            package_binary = Some(state.executable.clone());
+        }
+    } else if package_binary.is_none()
+        && native_package(invoked)
+            .is_some_and(|package| package.version == VERSION && package.is_global())
     {
         package_binary = Some(invoked.to_path_buf());
     }
     let executable = package_binary.clone().unwrap_or_else(|| binary.clone());
-    if state.schema != 0
-        && (state.executable != executable
-            || state.executable_hash != digest
-            || state.release != VERSION)
+    if package_binary.is_some()
+        && !fs::symlink_metadata(&executable).is_ok_and(|metadata| is_executable(&metadata))
     {
-        return Err(format!("installed runtime differs from this invocation (installed {}, available {VERSION}); use the pinned operator upgrade path", state.release));
+        return Err(format!(
+            "npm AWB executable is not a regular executable file: {}",
+            executable.display()
+        ));
     }
 
     let before = scope.snapshot(BINARY)?;
@@ -1062,7 +1264,9 @@ fn runtime_plan(
 
 fn ensure_runtime(scope: &Scope, state: &State) -> Result<()> {
     if state.executable != scope.home.join(BINARY)
-        && native_package(&state.executable).as_deref() != Some(state.release.as_str())
+        && !native_package(&state.executable).is_some_and(|package| {
+            package.version == state.release && package.executable == state.executable
+        })
     {
         return Err(
             "registered executable is outside the managed home and lacks matching package metadata"
@@ -1074,12 +1278,8 @@ fn ensure_runtime(scope: &Scope, state: &State) -> Result<()> {
     if !metadata.is_file() || ephemeral(&state.executable) {
         return Err("registered executable is missing, not a regular file, or temporary".into());
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o111 == 0 {
-            return Err("registered executable is not executable".into());
-        }
+    if !is_executable(&metadata) {
+        return Err("registered executable is not executable".into());
     }
     let bytes = read_bounded(&state.executable, BINARY_LIMIT)?;
     if hash(&bytes) != state.executable_hash {
@@ -1365,7 +1565,9 @@ fn run_inner(args: &[String]) -> Result<i32> {
                 println!("Native setup is already absent");
                 return Ok(0);
             };
-            let package = (!state.artifacts.contains_key(BINARY)).then(|| state.executable.clone());
+            let package = (state.executable != scope.home.join(BINARY)
+                && state.executable.is_file())
+            .then(|| state.executable.clone());
             let retained = uninstall_state(&scope, state, &options)?;
             if scope.workspace.is_some() {
                 println!("Selected workspace registration removed");
@@ -1572,10 +1774,13 @@ mod tests {
     #[test]
     fn a_persistent_npm_artifact_is_the_only_native_executable() {
         let fixture = Fixture::new();
-        let package = fixture
-            .directory
-            .path()
-            .join("npm prefix/node_modules/@onsager/awb-linux-x64");
+        let prefix = fixture.directory.path().join("npm prefix");
+        let modules = if cfg!(windows) {
+            "node_modules"
+        } else {
+            "lib/node_modules"
+        };
+        let package = prefix.join(modules).join("@onsager/awb-linux-x64");
         let binary = package.join("bin").join(executable_name());
         fs::create_dir_all(binary.parent().unwrap()).unwrap();
         fs::write(&binary, b"native package fixture").unwrap();
@@ -1589,6 +1794,14 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        #[cfg(windows)]
+        fs::write(
+            prefix.join("awb.cmd"),
+            concat!(
+                "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n",
+                "\"%dp0%\\node_modules\\@onsager\\awb-linux-x64\\bin\\awb.exe\"   %*\r\n"
+            )
+        ).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

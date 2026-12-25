@@ -48,7 +48,7 @@ const parseCodexToml = (text, onStatement) => parseToml(text, { integersAsBigInt
 
 export const VERSION = "1";
 // Agent Workbench release; tests keep it equal to package.json.
-export const RELEASE = "0.4.0";
+export const RELEASE = "0.5.0";
 const SOURCE = "onsager-ai/agent-workbench";
 const RETIRED_PUBLIC_SKILLS = {
   "review-storybook": {

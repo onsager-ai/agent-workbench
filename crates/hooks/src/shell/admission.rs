@@ -26,10 +26,7 @@ impl Commands {
             let launcher = launcher
                 .split_once('@')
                 .map_or(launcher.as_str(), |(name, _)| name);
-            if matches!(
-                launcher,
-                "agent-workbench" | "awb" | "awb.mjs" | "workbench.mjs" | "workbench.py"
-            ) {
+            if super::operator::launcher(&word.text) || super::operator::launcher(launcher) {
                 let tail = &words[index + 1..];
                 self.one_shot |= tail.iter().any(|word| is_job_operation(&word.text));
                 self.share |= !matches!(launcher, "workbench.py")
@@ -62,12 +59,10 @@ impl Commands {
     pub(super) fn incomplete(&mut self, source: &str) {
         let mut tokens =
             source.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '.'));
-        self.one_shot |= tokens.by_ref().any(|word| {
-            matches!(
-                word,
-                "agent-workbench" | "awb" | "workbench.mjs" | "workbench.py" | "awb.mjs"
-            )
-        }) && tokens.any(is_job_operation);
+        self.one_shot |= tokens
+            .by_ref()
+            .any(|word| word == "native.mjs" || super::operator::launcher(word))
+            && tokens.any(is_job_operation);
     }
 }
 

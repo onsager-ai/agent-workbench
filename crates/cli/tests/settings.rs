@@ -307,10 +307,12 @@ fn typed_rules_resolve_legacy_yaml_and_report_exact_shadowing_locations() {
         "version: 1\nrules:\n  - id: chief-inbox\n    decide: deny\n",
     );
     let run = || {
-        fixture.rules("inbox.send").args([
+        let mut command = fixture.rules("inbox.send");
+        command.args([
             "--facts",
             r#"{"intakeEnabled":true,"messageKind":"status"}"#,
-        ])
+        ]);
+        command
     };
     let origins = success(run().arg("--show-origin").output().unwrap());
     assert_eq!(

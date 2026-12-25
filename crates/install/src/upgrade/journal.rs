@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -323,15 +323,19 @@ pub(super) fn lock(home: &Path) -> Result<File> {
 }
 
 const LEGACY_LOCK: &str = ".local/state/agent-workbench/lock.d";
+const NATIVE_LOCK_HOST: &str = "native-host.json";
 
-pub(super) struct LegacyLock(PathBuf);
+pub(super) struct LegacyLock {
+    path: PathBuf,
+    work: Work,
+}
 
 impl Drop for LegacyLock {
     fn drop(&mut self) {
         // The legacy installer also removes this lock only while its PID owns it.
-        if owner_pid(&self.0).ok() == Some(std::process::id()) {
-            let _ = fs::remove_file(self.0.join("pid"));
-            let _ = fs::remove_dir(&self.0);
+        if owner_pid(&self.path).ok() == Some(std::process::id()) {
+            let tomb = self.work.home.join(&self.work.rel).join("lock");
+            let _ = rename_new(&self.path, &tomb);
         }
     }
 }
@@ -349,19 +353,26 @@ fn owner_pid(lock: &Path) -> Result<u32> {
     Ok(pid)
 }
 
+fn native_lock_host(lock: &Path) -> Result<Option<super::Host>> {
+    let path = lock.join(NATIVE_LOCK_HOST);
+    let Some(info) = metadata(&path)? else {
+        return Ok(None);
+    };
+    check_owner(&path, &info)?;
+    Ok(Some(serde_json::from_slice(&read_regular(
+        &path,
+        64 * 1024,
+    )?)?))
+}
+
 pub(super) fn lock_legacy_install(home: &Path, host: &super::Host) -> Result<LegacyLock> {
     let rel = Path::new(LEGACY_LOCK);
     let path = home.join(rel);
     if checked_metadata(home, rel)?.is_some() {
         require_private_dir(home, rel)?;
         let pid = owner_pid(&path)?;
-        let prefix = format!("native-work-{pid}-");
-        let mut ours = false;
-        for record in [PENDING, LAST] {
-            if let Some(journal) = read_journal(home, record)? {
-                ours |= journal.binding.host == *host && journal.work.starts_with(&prefix);
-            }
-        }
+        let recorded_host = native_lock_host(&path)?;
+        let ours = recorded_host.as_ref() == Some(host);
         if !ours
             || unsafe { libc::kill(pid as i32, 0) } == 0
             || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
@@ -371,12 +382,22 @@ pub(super) fn lock_legacy_install(home: &Path, host: &super::Host) -> Result<Leg
                 &path,
             ));
         }
+        let files = fs::read_dir(&path)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<io::Result<BTreeSet<_>>>()?;
+        if files != BTreeSet::from([OsString::from("pid"), OsString::from(NATIVE_LOCK_HOST)]) {
+            return Err(Error::path("unexpected native legacy-lock contents", &path));
+        }
+        let original = identity(home, rel)?;
         // The old installer may also reclaim a dead owner. Recheck the directory
         // after moving it aside, and never delete a different lock.
         let scratch = Work::new(home)?;
-        let aside = home.join(&scratch.rel).join("legacy-lock");
+        let displaced = scratch.rel.join("legacy-lock");
+        let aside = home.join(&displaced);
         rename_new(&path, &aside)?;
-        if owner_pid(&aside).ok() != Some(pid) {
+        if owner_pid(&aside).ok() != Some(pid)
+            || identity(home, &displaced).ok().as_ref() != Some(&original)
+        {
             if let Err(error) = rename_new(&aside, &path) {
                 // Retain the displaced directory for its actual owner.
                 std::mem::forget(scratch);
@@ -384,20 +405,29 @@ pub(super) fn lock_legacy_install(home: &Path, host: &super::Host) -> Result<Leg
             }
             return Err(Error::path("the legacy installer lock changed", &path));
         }
-        fs::remove_file(aside.join("pid"))?;
-        fs::remove_dir(aside)?;
     }
-    private_dir(&path)?;
-    let guard = LegacyLock(path.clone());
-    if let Err(error) = write_new(
-        &path.join("pid"),
+    // A recovery process has its own PID and reuses the original journal. Bind
+    // its lock to the host in the lock itself so a second recovery can reclaim it.
+    let scratch = Work::new(home)?;
+    let staged = home.join(&scratch.rel).join("lock");
+    private_dir(&staged)?;
+    write_new(
+        &staged.join("pid"),
         std::process::id().to_string().as_bytes(),
         0o600,
-    ) {
-        let _ = fs::remove_dir(&path);
-        return Err(error);
-    }
-    sync_dir(&path)?;
+    )?;
+    write_new(
+        &staged.join(NATIVE_LOCK_HOST),
+        &serde_json::to_vec(host)?,
+        0o600,
+    )?;
+    sync_dir(&staged)?;
+    rename_new(&staged, &path)?;
+    let guard = LegacyLock {
+        path,
+        work: scratch,
+    };
+    sync_dir(&home.join(".local/state/agent-workbench"))?;
     Ok(guard)
 }
 

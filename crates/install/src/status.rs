@@ -6,6 +6,10 @@ use serde_json::json;
 
 pub(super) fn verify(scope: &Scope, state: &State) -> Result<()> {
     ensure_runtime(scope, state)?;
+    verify_installed(scope, state)
+}
+
+fn verify_installed(scope: &Scope, state: &State) -> Result<()> {
     for (name, installed) in &state.artifacts {
         if !installed.matches(&scope.snapshot(name)?) {
             return Err(format!("managed file is missing or changed: {name}"));
@@ -22,7 +26,7 @@ pub(super) fn verify(scope: &Scope, state: &State) -> Result<()> {
     Ok(())
 }
 
-fn launcher_report(scope: &Scope, state: Option<&State>) -> Value {
+fn launcher_report(scope: &Scope, state: Option<&State>, errors: &mut Vec<String>) -> Value {
     let mut aliases = serde_json::Map::new();
     for (name, local) in [("awb", BINARY), ("agent-workbench", ALIAS)] {
         let managed = match scope.snapshot(local) {
@@ -34,40 +38,76 @@ fn launcher_report(scope: &Scope, state: Option<&State>) -> Value {
             },
             Err(_) => "unsafe",
         };
-        let candidates: Vec<_> = alias_paths(name)
-            .into_iter()
-            .enumerate()
-            .map(|(index, path)| {
-                let own_launcher = managed == "managed"
-                    && fs::canonicalize(&path).ok().is_some_and(|resolved| {
-                        fs::canonicalize(scope.home.join(local))
-                            .is_ok_and(|installed| installed == resolved)
+        let local = scope.home.join(local);
+        let owned = (managed == "managed")
+            .then(|| fs::canonicalize(&local).ok())
+            .flatten();
+        let mut launcher = json!({"managed_path":local,"managed_state":managed});
+        let mut mismatches = Vec::new();
+        let shells: &[(&str, &str, bool)] = if cfg!(windows) {
+            &[
+                ("cmd", "path_candidates", false),
+                ("powershell", "powershell_path_candidates", true),
+            ]
+        } else {
+            &[("posix", "path_candidates", false)]
+        };
+        for &(shell, field, powershell) in shells {
+            let candidates: Vec<_> = alias_paths_for_shell(name, powershell)
+                .into_iter()
+                .enumerate()
+                .map(|(index, path)| {
+                    let (target, package) =
+                        command_target(&path).unwrap_or_else(|| (path.clone(), None));
+                    let executable = package.as_ref().map_or(&target, |package| &package.executable);
+                    let different_release = package.as_ref().zip(state).filter(|(package, state)| {
+                        package.version != state.release
                     });
-                let kind = if own_launcher
-                    || state.is_some_and(|state| resolves_to(&path, &state.executable))
-                {
-                    if ephemeral(&path) {
+                    let kind = if different_release.is_some() {
+                        "conflict"
+                    } else if temporary_command(&path, &target, package.as_ref()) {
                         "temporary"
-                    } else {
+                    } else if owned.as_ref() == Some(&target)
+                        || state.is_some_and(|state| state.executable == *executable)
+                    {
                         "matching"
+                    } else if package.is_some() {
+                        "npm"
+                    } else {
+                        "foreign"
+                    };
+                    if let Some((package, state)) = different_release.filter(|_| index == 0) {
+                        let action = format!(
+                            "{name} on {shell} PATH at {} uses npm AWB {}; the registered release is AWB {}",
+                            path.display(), package.version, state.release
+                        );
+                        if !mismatches.iter().any(|entry: &Value| entry["path"] == json!(path)) {
+                            errors.push(action.clone());
+                        }
+                        mismatches.push(json!({
+                            "shell":shell, "path":path, "package_version":package.version, "action":action,
+                        }));
                     }
-                } else if ephemeral(&path) {
-                    "temporary"
-                } else {
-                    "foreign"
-                };
-                json!({"path":path,"kind":kind,"shadowed":index != 0})
-            })
-            .collect();
-        aliases.insert(name.to_owned(), json!({
-            "managed_path":scope.home.join(local),"managed_state":managed,"path_candidates":candidates
-        }));
+                    let mut entry = json!({"path":path,"kind":kind,"shadowed":index != 0});
+                    if let Some(package) = package {
+                        entry["package_version"] = json!(package.version);
+                    }
+                    entry
+                })
+                .collect();
+            launcher[field] = json!(candidates);
+        }
+        if !mismatches.is_empty() {
+            launcher["path_release_mismatches"] = json!(mismatches);
+        }
+        aliases.insert(name.to_owned(), launcher);
     }
     json!({
         "executable":env::current_exe().ok(),
         "path":state.map(|state| &state.executable),
         "version":state.map(|state| &state.release),
-        "package_version":state.filter(|state| !state.artifacts.contains_key(BINARY)).map(|state| &state.release),
+        "package_version":state.filter(|state| state.executable != scope.home.join(BINARY))
+            .and_then(|state| native_package(&state.executable)).map(|package| package.version),
         "launchers":aliases
     })
 }
@@ -119,12 +159,18 @@ pub(super) fn show(scope: &Scope, options: &Options, roster: Option<Result<Value
         if let Err(error) = check_harness_homes(scope) {
             errors.push(error);
         }
-        if let Err(error) = verify(scope, state) {
-            errors.push(error);
+        let runtime = ensure_runtime(scope, state);
+        if let Err(error) = &runtime {
+            errors.push(error.clone());
         }
         if let Ok((actual_trust, registered)) = registration::verify(scope, state) {
-            trust = actual_trust;
             harnesses = registered;
+            if runtime.is_ok() {
+                trust = actual_trust;
+            }
+        }
+        if let Err(error) = verify_installed(scope, state) {
+            errors.push(error);
         }
         match context::status(scope, state) {
             Ok(report) => {
@@ -140,6 +186,7 @@ pub(super) fn show(scope: &Scope, options: &Options, roster: Option<Result<Value
             Err(error) => errors.push(error),
         }
     }
+    let runtime = launcher_report(scope, state.as_ref(), &mut errors);
     let setup_state = if !errors.is_empty() {
         "partial"
     } else if state.is_some() {
@@ -165,7 +212,6 @@ pub(super) fn show(scope: &Scope, options: &Options, roster: Option<Result<Value
                 .as_ref()
                 .and_then(|(_, state)| state["version"].as_str())
         });
-    let runtime = launcher_report(scope, state.as_ref());
     let roster = match roster {
         Some(Ok(roster)) => roster,
         Some(Err(error)) => json!({"roster":{"state":"unavailable","diagnostic":error}}),

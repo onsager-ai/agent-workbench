@@ -7,16 +7,8 @@ mod shell;
 pub mod workspace;
 
 pub use identity::decision_credentials;
-
-/// Workspace configuration protected by native edits, shell writes and downloads.
-pub const WORKSPACE_CONFIG: &[&str] = &[
-    ".agents/.skill-lock.json",
-    ".agents/hooks.json",
-    ".github/hooks/agent-workbench.json",
-    ".claude/settings.json",
-    ".claude/settings.local.json",
-    ".claude/agents",
-];
+pub use resources::workspace::WORKSPACE_CONFIG;
+pub use workspace::execute_workspace;
 
 use audit::{env_path, home, metadata_prefix, state_directory, Audit};
 use protocol::{additional_context, Children, Harness, Request};
@@ -46,6 +38,8 @@ type Finding = (&'static str, &'static str, &'static str);
 type JobAdmission = fn(&str, &Path, &Path) -> bool;
 
 /// Dispatches `awb hook <harness> ...` and returns its process status.
+/// Assigned workspace writes require the separate [execute_workspace] entry
+/// in the trusted native dispatcher.
 pub fn run(args: &[String]) -> i32 {
     run_hook(args, None)
 }
