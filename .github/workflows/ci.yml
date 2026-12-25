@@ -71,6 +71,13 @@ jobs:
           node-version: '22.20'
       - name: Run retained tests
         run: node .github/validate.mjs tests
+      - name: Verify the installed OpenCode 2.5.1 preview with a loopback model fixture
+        if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-latest'
+        timeout-minutes: 9
+        run: |
+          prefix="$RUNNER_TEMP/awb-opencode"
+          npm install --prefix "$prefix" --no-audit --no-fund @opencode/cli@2.5.1
+          node tests/opencode-cli-smoke.mjs "$prefix/node_modules/.bin/opencode"
       - name: Pack npm tarball and verify contents
         run: node .github/validate.mjs pack ci-package/awb.tgz
       - name: Verify installed npm CLI
