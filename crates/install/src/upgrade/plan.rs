@@ -9,7 +9,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use super::artifact::{self, Artifact, Content, Tree, PLATFORM_BIN, UNIVERSAL_BIN};
+use super::artifact::{self, Artifact, Tree, PLATFORM_BIN, UNIVERSAL_BIN};
 use super::journal::{self, Identity, Output};
 use super::operator::Request;
 use super::{digest, hex, Binding, Error, Host, Result, PUBLIC_SKILLS, SOURCE};
@@ -286,17 +286,24 @@ fn hook_probe(executable: &Path, scratch: &Path, command: &str) -> Result<Value>
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
-fn files_expected(tree: &Tree) -> BTreeMap<PathBuf, Identity> {
+fn files_expected(tree: &Tree, launcher: &str) -> BTreeMap<PathBuf, Identity> {
     tree.iter()
-        .map(|(path, content)| (path.clone(), file_identity(content)))
+        .map(|(path, content)| {
+            // npm makes the declared bin executable when linking both aliases.
+            // The v0.3 and v0.4 tarballs shipped that file as 0644.
+            let mode = match (launcher, content.mode) {
+                (artifact::LEGACY_BIN, 0o644) if path == Path::new(launcher) => 0o755,
+                _ => content.mode,
+            };
+            (
+                path.clone(),
+                Identity::File {
+                    sha256: digest(&content.bytes),
+                    mode,
+                },
+            )
+        })
         .collect()
-}
-
-fn file_identity(content: &Content) -> Identity {
-    Identity::File {
-        sha256: digest(&content.bytes),
-        mode: content.mode,
-    }
 }
 
 fn walk_files(
@@ -991,7 +998,7 @@ pub(super) fn build(
             "native and legacy npm packages both occupy the selected prefix",
         ));
     }
-    let package = files_expected(&target.files);
+    let package = files_expected(&target.files, PLATFORM_BIN);
     let has_legacy = !live_legacy.is_empty();
     let recorded_npm = if has_legacy {
         &live_legacy
@@ -1012,7 +1019,7 @@ pub(super) fn build(
             .ok_or("the installed npm package differs; supply --previous-package with its exact original archive")?;
         let old = artifact::load_previous(path)?;
         if (old.launcher != PLATFORM_BIN) != has_legacy
-            || files_expected(&old.artifact.files) != *recorded_npm
+            || files_expected(&old.artifact.files, old.launcher) != *recorded_npm
         {
             return Err(Error::message(
                 "previous archive does not exactly match the selected npm installation",

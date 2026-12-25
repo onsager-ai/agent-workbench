@@ -270,6 +270,14 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
   rejectPlan(withOption("--previous-personal", personalNew), /conflicts with the installed skill pin/);
   assert.deepEqual(snapshot(watched), original);
 
+  // npm adds execute bits to the declared launcher only. A mode change on a sibling is drift.
+  const sibling = path.join(npmRoot, "bin/prune.mjs");
+  assert.equal(fs.statSync(path.join(npmRoot, "bin/awb.mjs")).mode & 0o777, 0o755);
+  assert.equal(fs.statSync(sibling).mode & 0o777, 0o644);
+  fs.chmodSync(sibling, 0o755);
+  rejectPlan(upgrade, /previous archive does not exactly match/);
+  fs.chmodSync(sibling, 0o644);
+
   const fixtureLock = fs.readFileSync(lock);
   const githubLock = JSON.parse(fixtureLock);
   githubLock.skills[personal] = githubPersonal;

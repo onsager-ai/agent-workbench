@@ -264,7 +264,7 @@ export function nativeRuntimeUpgrade(tmp, env, tarball, oldSkills, oldNpm, { run
   installNpm(otherPrefix, oldTarball);
   stageSkills(oldSkills);
   assert.match(legacy("install"), /^installed$/m);
-  assert.match(legacy("trust"), /^Codex hooks trusted$/m);
+  // v0.3.1 requires a terminal to grant trust. Exercise automatic trust at Rust cutover.
   assert.equal(readJson(state).release, "0.3.1");
   for (const [order, expected] of [
     [[intendedBin, homeBin], "0.3.2"],
@@ -275,6 +275,8 @@ export function nativeRuntimeUpgrade(tmp, env, tarball, oldSkills, oldNpm, { run
       const status = JSON.parse(run(name, ["status", "--json"], options(...order)));
       assert.equal(status.installed_release, "0.3.1");
       assert.equal(status.available_release, "0.3.1");
+      const trust = Object.values(status.codex_trust);
+      assert.ok(trust.length > 0 && trust.every((value) => value === "untrusted"));
     }
   }
 
