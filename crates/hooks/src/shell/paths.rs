@@ -84,18 +84,11 @@ pub(super) fn resolved(path: &Path) -> Option<PathBuf> {
     Some(result)
 }
 
-fn key(path: &Path) -> PathBuf {
-    if cfg!(any(windows, target_os = "macos")) {
-        PathBuf::from(path.to_string_lossy().to_lowercase())
-    } else {
-        path.to_path_buf()
-    }
-}
-
 fn variants(path: &Path) -> impl Iterator<Item = PathBuf> {
+    use crate::runtime_paths::path_key;
     let lexical = normalize(path);
     let actual = resolved(if cfg!(windows) { &lexical } else { path });
-    [Some(key(&lexical)), actual.as_deref().map(key)]
+    [Some(path_key(&lexical)), actual.as_deref().map(path_key)]
         .into_iter()
         .flatten()
 }
@@ -244,6 +237,9 @@ impl Protected {
             })
         });
         let home = selected.or(real_home.as_deref());
+        for path in crate::runtime_paths::protected(home) {
+            policy.config.add(path);
+        }
         let Some(home) = home else { return policy };
         let installed = home.join(".local/state/agent-workbench");
         let default_config = home.join(".config/agent-workbench");

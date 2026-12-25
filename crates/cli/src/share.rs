@@ -99,6 +99,11 @@ fn encode(value: &str) -> String {
     out
 }
 
+fn canonical_get(pathname: &str, query: &str, host: &str) -> String {
+    // The host header has a terminating newline before the field separator.
+    format!("GET\n{pathname}\n{query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD")
+}
+
 fn presign(config: &Config, pathname: &str, date: &str) -> String {
     let credential = format!(
         "{}/{}/auto/s3/aws4_request",
@@ -106,10 +111,7 @@ fn presign(config: &Config, pathname: &str, date: &str) -> String {
         &date[..8]
     );
     let query = format!("X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={}&X-Amz-Date={date}&X-Amz-Expires={EXPIRY}&X-Amz-SignedHeaders=host", encode(&credential));
-    let canonical = format!(
-        "GET\n{pathname}\n{query}\nhost:{}\nhost\nUNSIGNED-PAYLOAD",
-        config.origin.host_str().unwrap()
-    );
+    let canonical = canonical_get(pathname, &query, config.origin.host_str().unwrap());
     let sig = signature(&config.secret_access_key, date, &canonical, "auto");
     format!("{}{pathname}?{query}&X-Amz-Signature={sig}", origin(config))
 }
@@ -767,10 +769,7 @@ mod tests {
             config.access_key_id
         );
         let query = format!("X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={}&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host", encode(&credential));
-        let canonical = format!(
-            "GET\n/test.txt\n{query}\nhost:{}\nhost\nUNSIGNED-PAYLOAD",
-            config.origin.host_str().unwrap()
-        );
+        let canonical = canonical_get("/test.txt", &query, config.origin.host_str().unwrap());
         assert_eq!(
             signature(
                 &config.secret_access_key,

@@ -35,7 +35,7 @@ awb status --json
 
 ## 检查 Codex 钩子的信任状态 {#codex-trust}
 
-Codex CLI 0.141 及以上版本支持 AWB 钩子。默认目录 `~/.codex` 存在时，AWB 会注册并自动信任自己管理的钩子。运行 `awb status --json`，查看 `codex_hooks` 中的注册状态（`applied`）和 `codex_trust` 中的信任状态（`trusted`）。
+Codex CLI 0.141 及以上版本支持 AWB 钩子。AWB 会在默认目录 `~/.codex` 下注册并自动信任自己管理的钩子。运行 `awb status --json`，确认 `setup_state` 为 `applied`，且 `codex_trust` 中的每个托管钩子都显示为 `trusted`。
 
 如果两项状态不一致，先用 `awb status --verbose` 查看详情。AWB 会保留手动修改过的信任记录。请检查有冲突的注册项或信任记录，确认钩子命令无误后，再在 `/hooks` 中逐项批准，或运行 `awb trust` 信任 AWB 管理的钩子。该命令不会再次询问。若有冲突，命令会停止写入并列出问题。解决冲突后，再次检查状态并新开 Codex 会话。
 

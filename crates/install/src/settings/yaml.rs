@@ -125,6 +125,7 @@ pub(super) enum Syntax {
 struct Parser<'a> {
     raw: yaml_parser_t,
     file: &'a Path,
+    source: &'a str,
     syntax: Syntax,
     anchors: BTreeMap<String, Node>,
 }
@@ -159,6 +160,7 @@ pub(super) fn parse(source: &str, file: &Path, syntax: Syntax) -> Result<Node, S
         Parser {
             raw: raw.assume_init(),
             file,
+            source,
             syntax,
             anchors: BTreeMap::new(),
         }
@@ -198,11 +200,27 @@ impl Parser<'_> {
             if yaml_parser_parse(&mut self.raw, raw.as_mut_ptr()).ok {
                 return Ok(Event(raw.assume_init()));
             }
-            let mark = if !self.raw.context.is_null() {
-                self.raw.context_mark
-            } else {
-                self.raw.problem_mark
-            };
+            let mut mark = self.raw.problem_mark;
+            // libyaml consumes the escape prefix before reporting malformed
+            // hexadecimal digits. Point at the escape, not the opening quote.
+            if mark.column >= 2
+                && !self.raw.problem.is_null()
+                && CStr::from_ptr(self.raw.problem as *const _)
+                    .to_bytes()
+                    .windows(11)
+                    .any(|part| part == b"hexadecimal")
+            {
+                let mut chars = self
+                    .source
+                    .lines()
+                    .nth(mark.line as usize)
+                    .unwrap_or("")
+                    .chars()
+                    .skip(mark.column as usize - 2);
+                if chars.next() == Some('\\') && matches!(chars.next(), Some('x' | 'u' | 'U')) {
+                    mark.column -= 2;
+                }
+            }
             Err(self.fail(mark.into(), "invalid YAML"))
         }
     }

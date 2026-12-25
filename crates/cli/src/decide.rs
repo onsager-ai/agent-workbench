@@ -124,9 +124,15 @@ fn read_config(selected: Option<&Path>) -> Result<Config, String> {
             key,
         });
     }
-    let legacy = home.join(".config/agent-workbench/decide.json");
+    let legacy = home
+        .join(".config")
+        .join("agent-workbench")
+        .join("decide.json");
     let migrated = home
-        .join(".local/state/agent-workbench/config-v3-migrated")
+        .join(".local")
+        .join("state")
+        .join("agent-workbench")
+        .join("config-v3-migrated")
         .exists();
     if legacy.exists() && !migrated {
         let data: Value = serde_json::from_reader(open_private(&legacy, false)?)

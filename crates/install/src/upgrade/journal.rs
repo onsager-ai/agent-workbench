@@ -578,7 +578,19 @@ pub(super) fn prepare(
     let mut entries = Vec::new();
     let mut new_dirs = BTreeMap::new();
     let mut ordered: Vec<_> = outputs.iter().collect();
-    ordered.sort_by_key(|(path, _)| publication_order(binding, path));
+    let workspace_paths = binding
+        .antigravity
+        .as_ref()
+        .map(|workspaces| workspaces.paths(home))
+        .transpose()?
+        .unwrap_or_default();
+    ordered.sort_by_key(|(path, _)| match workspace_paths.get(*path) {
+        // Switch the live hook after publishing the executable, then retire
+        // its legacy ownership record after the hook has switched.
+        Some(false) => 4,
+        Some(true) => 6,
+        None => publication_order(binding, path),
+    });
     for (path, output) in ordered {
         target(home, path)?;
         let before = identity(home, path)?;
@@ -783,6 +795,13 @@ fn verify_record(home: &Path, journal: &Journal) -> Result<PathBuf> {
         .join(super::artifact::package_name()?);
     let legacy = prefix.join("lib/node_modules/@onsager/awb");
     let aliases = [prefix.join("bin/awb"), prefix.join("bin/agent-workbench")];
+    let workspace_paths = journal
+        .binding
+        .antigravity
+        .as_ref()
+        .map(|binding| binding.paths(home))
+        .transpose()?
+        .unwrap_or_default();
     for entry in &journal.entries {
         target(home, &entry.target)?;
         let path = entry.target.as_path();
@@ -792,7 +811,25 @@ fn verify_record(home: &Path, journal: &Journal) -> Result<PathBuf> {
                 && (package.starts_with(path)
                     || legacy.starts_with(path)
                     || aliases.iter().any(|alias| alias.starts_with(path))));
-        let managed = path.to_str().is_some_and(crate::allowed_target);
+        let managed = path
+            .to_str()
+            .is_some_and(|name| !name.starts_with("@workspace/") && crate::allowed_target(name));
+        let workspace = workspace_paths.get(path);
+        let invalid_workspace = match workspace {
+            Some(true) if journal.binding.can_rollback() => !matches!(
+                (&entry.before, &entry.after),
+                (Identity::File { .. }, Identity::Absent)
+            ),
+            Some(true) => !matches!(
+                (&entry.before, &entry.after),
+                (Identity::Absent, Identity::File { .. })
+            ),
+            Some(false) => !matches!(
+                (&entry.before, &entry.after),
+                (Identity::File { .. }, Identity::File { .. })
+            ),
+            None => false,
+        };
         let directory = matches!(entry.before, Identity::Directory { .. })
             || matches!(entry.after, Identity::Directory { .. });
         let public_data = directory
@@ -800,7 +837,10 @@ fn verify_record(home: &Path, journal: &Journal) -> Result<PathBuf> {
                 Path::new(".agents/skills").join(name).starts_with(path)
                     && path.starts_with(".agents/skills")
             });
-        let config_dir = path == Path::new(crate::migration::CONFIG_DIR)
+        // A first profile installation stages the missing agents directory
+        // as one atomic entry, just like a new private configuration directory.
+        let config_dir = (path == Path::new(crate::migration::CONFIG_DIR)
+            || path == Path::new(".claude/agents"))
             && [&entry.before, &entry.after].iter().all(|identity| {
                 matches!(
                     identity,
@@ -817,7 +857,8 @@ fn verify_record(home: &Path, journal: &Journal) -> Result<PathBuf> {
                     Identity::Absent | Identity::File { mode: 0o600, .. }
                 )
             });
-        if (!inside_package && !managed && !public_data && !config_dir)
+        if (!inside_package && !managed && !public_data && !config_dir && workspace.is_none())
+            || invalid_workspace
             || invalid_private_identity
             || path == Path::new(crate::migration::CONFIG)
                 && [&entry.before, &entry.after]
@@ -827,8 +868,21 @@ fn verify_record(home: &Path, journal: &Journal) -> Result<PathBuf> {
             || entry.before == entry.after
             || !targets.insert(path)
         {
-            return Err(Error::message("invalid native upgrade journal entry"));
+            return Err(Error::path("invalid native upgrade journal entry", path));
         }
+    }
+    if journal
+        .binding
+        .antigravity
+        .as_ref()
+        .is_some_and(|binding| binding.legacy)
+        && workspace_paths
+            .keys()
+            .any(|path| !targets.contains(path.as_path()))
+    {
+        return Err(Error::message(
+            "incomplete legacy Antigravity workspace journal",
+        ));
     }
     for path in &targets {
         if path

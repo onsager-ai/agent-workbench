@@ -131,15 +131,18 @@ pub(crate) fn inspect_pretool_shell(
     }
     let paths = Paths::local(location.home, location.state);
     let ctx = Context::new(harness, event, &paths, location.workers, Some(location.cwd));
+    inspect_with_context(&ctx, tool, input, (commands, default_shell, location.cwd))
+}
+
+fn inspect_with_context(
+    ctx: &Context<'_>,
+    tool: &str,
+    input: &Value,
+    shell: (&[&codex::Command], bool, &std::path::Path),
+) -> Inspection {
     let mut effects = Effects::default();
-    let findings = evaluate(
-        &ctx,
-        tool,
-        input,
-        Some(&mut effects),
-        (commands, default_shell, location.cwd),
-    );
-    let (work_approved, approval_ref) = turn::current_approval(&ctx);
+    let findings = evaluate(ctx, tool, input, Some(&mut effects), shell);
+    let (work_approved, approval_ref) = turn::current_approval(ctx);
     Inspection {
         findings,
         updated_input: effects.input,

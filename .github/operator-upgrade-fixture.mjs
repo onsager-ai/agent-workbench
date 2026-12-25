@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { readConfig } from "../skills/workbench-setup/scripts/config-source.mjs";
 import { sha256 } from "../skills/workbench-setup/scripts/launchers.mjs";
 import { shellQuote } from "../skills/workbench-setup/scripts/workbench.mjs";
@@ -60,7 +61,7 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
   const gemini = path.join(home, ".gemini/AGENTS.md");
   const aliases = ["awb", "agent-workbench"];
   const source = "onsager-ai/agent-workbench";
-  const personalSource = "example/personal";
+  const personalSource = pathToFileURL(path.join(tmp, "unavailable personal checkout")).href;
   const personal = "example-workbench";
   const personalOld = "b".repeat(40);
   const personalNew = "c".repeat(40);
@@ -104,10 +105,12 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
   const priorEntry = (repository, name, skillFolderHash) =>
     ({ source: repository, sourceType: "github", ref: "main", skillPath: `skills/${name}/SKILL.md`, skillFolderHash });
   const foreignEntry = priorEntry("example/foreign", "foreign-skill", "e".repeat(40));
+  const githubPersonal = { ...priorEntry("example/personal", personal, "a".repeat(40)), ref: personalOld, commit: personalOld };
+  const personalEntry = { ...githubPersonal, source: personalSource, sourceType: "git", sourceUrl: personalSource };
   fs.writeFileSync(lock, JSON.stringify({ version: 3, skills: Object.fromEntries([
     ...publicSkills.map((name) => [name, priorEntry(source, name,
       run("git", ["-C", prior, "rev-parse", `HEAD:skills/${name}`], { env }).trim())]),
-    [personal, { ...priorEntry(personalSource, personal, "a".repeat(40)), ref: personalOld, commit: personalOld }],
+    [personal, personalEntry],
     ["foreign-skill", foreignEntry],
   ]) }));
 
@@ -261,17 +264,42 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
   rejectPlan(withOption("--sha256", "f".repeat(64)), /SHA-256/);
   rejectPlan(withOption("--public", publicOld), /matching embedded source metadata/);
   rejectPlan(withOption("--personal", personalNew), /personal skill changes require authenticated content staging/);
+  rejectPlan(withOption("--previous-personal", personalNew), /conflicts with the installed skill pin/);
   assert.deepEqual(snapshot(watched), original);
 
+  const fixtureLock = fs.readFileSync(lock);
+  const githubLock = JSON.parse(fixtureLock);
+  githubLock.skills[personal] = githubPersonal;
+  fs.writeFileSync(lock, JSON.stringify(githubLock));
+  failed(terminal(upgrade, { AWB_FIXTURE_DECLINE: "1" }), /operator upgrade declined/);
+  fs.writeFileSync(lock, fixtureLock);
+
+  const v04Archive = path.join(tmp, "awb-0.4.0.tgz");
+  run("curl", ["--fail", "--silent", "--show-error", "--location", "--max-filesize", "5000000",
+    "--output", v04Archive, "https://registry.npmjs.org/@onsager/awb/-/awb-0.4.0.tgz"], { env });
+  assert.equal(createHash("sha512").update(fs.readFileSync(v04Archive)).digest("base64"),
+    "FgOw8rWafP99XojMmKhCXo4CpyjFOCnEUYpgsi7AUm7ZOkgOldpzfXioM1pXfkCsUeouhmuTPt6cQqjaLjm4Qw==");
+  const v04Prefix = path.join(home, "npm-v04");
+  installArchive(v04Archive, v04Prefix);
+  const v04Package = path.join(v04Prefix, modulePath);
+  assert.equal(readJson(path.join(v04Package, "package.json")).version, "0.4.0");
+  const v04Args = withOption("--npm-prefix", v04Prefix);
+  const v04Env = { PATH: ciEnv(path.join(v04Prefix, "bin"), managedBin).PATH, AWB_FIXTURE_DECLINE: "1" };
+  failed(terminal(v04Args, v04Env), /previous archive does not exactly match/);
+  v04Args[v04Args.indexOf("--previous-package") + 1] = v04Archive;
+  failed(terminal(v04Args, v04Env), /operator upgrade declined/);
+  fs.rmSync(v04Prefix, { recursive: true });
+
+  const beforeDecline = snapshot(watched);
   const declined = terminal(upgrade, { AWB_FIXTURE_DECLINE: "1" });
   failed(declined, /operator upgrade declined/);
   const reviewedTrust = declined.output.split(/\r?\n/).filter((line) => line.startsWith("Approve Codex registration "));
   assert.equal(reviewedTrust.length, initialState.codex_trust.length);
   assert.equal(new Set(reviewedTrust).size, reviewedTrust.length);
-  assert.deepEqual(snapshot(watched), original);
+  assert.deepEqual(snapshot(watched), beforeDecline);
   assert.ok(!fs.existsSync(pending) && !fs.existsSync(last));
 
-  for (const file of [codex, override, config]) {
+  for (const file of [codex, override, config, lock, path.join(personalRoot, "SKILL.md")]) {
     const before = fs.readFileSync(file);
     failed(terminal(upgrade, { AWB_FIXTURE_EDIT_AT_REVIEW: file }), /upgrade review invalidated by a change/);
     assert.deepEqual(fs.readFileSync(file), Buffer.concat([before, Buffer.from("\n# Changed during review\n")]));
@@ -413,7 +441,7 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
   assert.match(codexText, /^model_auto_compact_token_limit = 400000$/m);
   const nextLock = readJson(lock);
   for (const name of publicSkills) assert.equal(nextLock.skills[name].commit, publicNew);
-  assert.equal(nextLock.skills[personal].commit, personalOld);
+  assert.deepEqual(nextLock.skills[personal], personalEntry);
   assert.deepEqual(nextLock.skills["foreign-skill"], foreignEntry);
   assert.equal(readJson(claude).env.FIXTURE_SETTING, "keep");
 
@@ -461,5 +489,24 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
   assert.equal(reversed.status, 0, reversed.output);
   assert.match(reversed.output, /Rolled back the last completed native AWB upgrade/);
   assertRestored();
-  console.log("Verified packaged Rust cutover from published 0.3.5, three interrupted activation phases, interrupted recovery, and reviewed rollback.");
+  // A one-shot installation may have only the managed pair on PATH. An empty
+  // staging prefix must not become its new, unreachable command directory.
+  const empty = path.join(home, "unused npm prefix");
+  fs.mkdirSync(empty);
+  const managedEnv = ciEnv(managedBin);
+  const localUpgrade = withOption("--npm-prefix", empty).slice(0, -2);
+  const local = terminal(localUpgrade, managedEnv);
+  assert.equal(local.status, 0, local.output);
+  assert.deepEqual(fs.readdirSync(empty), []);
+  for (const name of aliases) {
+    const localOptions = { ...options, env: managedEnv };
+    assert.equal(run(name, ["--version"], localOptions).trim(), version);
+    const report = JSON.parse(run(name, ["status", "--json"], localOptions));
+    assert.equal(report.runtime.path, path.join(managedBin, "awb"));
+    assert.equal(report.setup_state, "applied", report.setup_error);
+  }
+  const undoLocal = terminal(reverse, managedEnv);
+  assert.equal(undoLocal.status, 0, undoLocal.output);
+  assertRestored();
+  console.log("Verified the published 0.4.0 archive and the Rust cutover from 0.3.5 with a retained local skill, interrupted recovery, and reviewed rollback.");
 }

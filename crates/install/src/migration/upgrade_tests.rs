@@ -43,6 +43,7 @@ fn upgrade_binds_legacy_inputs_and_rolls_back_the_new_private_config_directory()
         personal: None,
         manifest: None,
         rollback_of: None,
+        antigravity: None,
     };
     let _lock = journal::lock(&home).unwrap();
     let work = journal::Work::new(&home).unwrap();

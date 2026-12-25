@@ -49,6 +49,9 @@ impl Fixture {
             .env("PATH", env::join_paths(paths).unwrap())
             .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
             .env_remove("AWB_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("AGENT_WORKBENCH_STATE_HOME")
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
             .current_dir(self.directory.path())
@@ -114,9 +117,12 @@ impl Package {
         #[cfg(windows)]
         {
             let relative = if global { "node_modules" } else { ".." };
-            let target = format!(r"{relative}\@onsager\awb\bin\native.mjs");
+            let target = format!("{relative}/@onsager/awb/bin/native.mjs");
+            let batch = npm_batch(&target.replace('/', "\\"));
+            let powershell = npm_powershell(&target);
             for name in ["awb", "agent-workbench"] {
-                fs::write(aliases.join(format!("{name}.cmd")), npm_batch(&target)).unwrap();
+                fs::write(aliases.join(format!("{name}.cmd")), &batch).unwrap();
+                fs::write(aliases.join(format!("{name}.ps1")), &powershell).unwrap();
             }
         }
         Self {
@@ -143,12 +149,48 @@ fn npm_batch(target: &str) -> String {
         r#"  SET "_prog=%dp0%\node.exe""#,
         ") ELSE (",
         r#"  SET "_prog=node""#,
+        "  SET PATHEXT=%PATHEXT:;.JS;=;%",
         ")",
         "",
-        &format!(r#"endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & "%_prog%"  "%dp0%\{target}" %*"#),
+        &format!(r#"endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\{target}" %*"#),
         "",
     ]
     .join("\r\n")
+}
+
+#[cfg(windows)]
+fn npm_powershell(target: &str) -> String {
+    format!(
+        r#"#!/usr/bin/env pwsh
+$basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent
+
+$exe=""
+if ($PSVersionTable.PSVersion -lt "6.0" -or $IsWindows) {{
+  # Fix case when both the Windows and Linux builds of Node
+  # are installed in the same directory
+  $exe=".exe"
+}}
+$ret=0
+if (Test-Path "$basedir/node$exe") {{
+  # Support pipeline input
+  if ($MyInvocation.ExpectingInput) {{
+    $input | & "$basedir/node$exe"  "$basedir/{target}" $args
+  }} else {{
+    & "$basedir/node$exe"  "$basedir/{target}" $args
+  }}
+  $ret=$LASTEXITCODE
+}} else {{
+  # Support pipeline input
+  if ($MyInvocation.ExpectingInput) {{
+    $input | & "node$exe"  "$basedir/{target}" $args
+  }} else {{
+    & "node$exe"  "$basedir/{target}" $args
+  }}
+  $ret=$LASTEXITCODE
+}}
+exit $ret
+"#
+    )
 }
 
 fn package_manifest(root: &Path, version: &str, compatibility: &str) {
@@ -227,14 +269,28 @@ fn global_setup_keeps_one_binary_and_repeats_without_changing_registrations() {
     assert_eq!(report["runtime"]["path"], json!(package.binary));
     assert_eq!(report["runtime"]["package_version"], VERSION);
     for name in ["awb", "agent-workbench"] {
-        let first = &report["runtime"]["launchers"][name]["path_candidates"][0];
+        let launcher = &report["runtime"]["launchers"][name];
+        let first = &launcher["path_candidates"][0];
         assert_eq!(first["kind"], "matching");
         assert_eq!(first["package_version"], VERSION);
+        #[cfg(windows)]
+        {
+            let first = &launcher["powershell_path_candidates"][0];
+            assert_eq!(
+                first["path"],
+                json!(package.aliases.join(format!("{name}.ps1")))
+            );
+            assert_eq!(first["kind"], "matching");
+            assert_eq!(first["package_version"], VERSION);
+        }
     }
     success(fixture.call(&package.binary, &path, "uninstall"));
     assert!(package.binary.is_file());
     assert!(package.root.join("bin/native.mjs").is_file());
-    assert_eq!(fs::read_dir(&package.aliases).unwrap().count(), 2);
+    assert_eq!(
+        fs::read_dir(&package.aliases).unwrap().count(),
+        if cfg!(windows) { 5 } else { 2 }
+    );
     assert!(!fixture.home.join(STATE).exists());
 }
 
@@ -342,17 +398,31 @@ fn manifest_and_shims_cannot_substitute_for_matching_release_bytes() {
     package_manifest(&package.root, VERSION, "bin/native.mjs");
     #[cfg(windows)]
     {
-        let shim = package.aliases.join("awb.cmd");
-        let valid = npm_batch(r"node_modules\@onsager\awb\bin\native.mjs");
-        fs::write(
-            &shim,
-            valid.replace("SETLOCAL", "SETLOCAL\r\nrem edited command"),
-        )
-        .unwrap();
-        let spoof = fixture.call(&direct, &[&package.aliases], "setup");
-        assert!(!spoof.status.success());
-        assert!(String::from_utf8_lossy(&spoof.stderr).contains("another command"));
-        fs::write(shim, valid).unwrap();
+        let batch = npm_batch(r"node_modules\@onsager\awb\bin\native.mjs");
+        let powershell = npm_powershell("node_modules/@onsager/awb/bin/native.mjs");
+        for (name, valid, edited) in [
+            (
+                "awb.cmd",
+                &batch,
+                batch.replace("SETLOCAL", "SETLOCAL\r\nrem edited command"),
+            ),
+            (
+                "awb.ps1",
+                &powershell,
+                powershell.replace("$ret=0", "$ret=0\n# edited command"),
+            ),
+        ] {
+            let shim = package.aliases.join(name);
+            fs::write(&shim, edited).unwrap();
+            let spoof = fixture.call(&direct, &[&package.aliases], "setup");
+            assert!(!spoof.status.success());
+            let error = String::from_utf8_lossy(&spoof.stderr);
+            assert!(
+                error.contains("another command") && error.contains(name),
+                "{error}"
+            );
+            fs::write(shim, valid).unwrap();
+        }
     }
     success(fixture.call(&package.binary, &[&package.aliases], "setup"));
     let before = [STATE, HOOKS, TRUST].map(|file| fixture.read(file));

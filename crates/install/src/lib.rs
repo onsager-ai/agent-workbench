@@ -7,6 +7,7 @@ pub mod settings;
 mod skills;
 mod status;
 mod upgrade;
+mod workspace;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
@@ -78,6 +79,8 @@ struct State {
     workspace: Option<PathBuf>,
     antigravity: Option<Value>,
     copilot: Option<Value>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    antigravity_workspaces: BTreeSet<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -284,6 +287,10 @@ fn check_owner(path: &Path, metadata: &fs::Metadata) -> Result<()> {
 }
 
 fn checked(root: &Path, relative: &str, allow_link: bool) -> Result<PathBuf> {
+    checked_path(root, relative, allow_link, false)
+}
+
+fn checked_path(root: &Path, relative: &str, allow_link: bool, directory: bool) -> Result<PathBuf> {
     if !Path::new(relative)
         .components()
         .all(|part| matches!(part, Component::Normal(_)))
@@ -310,7 +317,12 @@ fn checked(root: &Path, relative: &str, allow_link: bool) -> Result<PathBuf> {
         if path == target && allow_link && metadata.file_type().is_symlink() {
             continue;
         }
-        if path == target && !metadata.is_file() || path != target && !metadata.is_dir() {
+        let valid = if path == target && !directory {
+            metadata.is_file()
+        } else {
+            metadata.is_dir()
+        };
+        if !valid {
             return Err(format!("unsafe installation path: {}", path.display()));
         }
     }
@@ -1026,10 +1038,16 @@ fn shim_package(path: &Path) -> Option<NativePackage> {
     }
     let parent = path.parent()?;
     let target = Path::new(target);
-    let (base, target) = if parent.ends_with("node_modules/.bin") {
-        (parent.parent()?, target.strip_prefix("..").ok()?)
+    let (modules, target) = if parent.ends_with("node_modules/.bin") {
+        (
+            parent.parent()?.to_path_buf(),
+            target.strip_prefix("..").ok()?,
+        )
     } else {
-        (parent, target.strip_prefix("node_modules").ok()?)
+        (
+            parent.join("node_modules"),
+            target.strip_prefix("node_modules").ok()?,
+        )
     };
     if !target.starts_with("@onsager")
         || !target
@@ -1038,7 +1056,7 @@ fn shim_package(path: &Path) -> Option<NativePackage> {
     {
         return None;
     }
-    native_package(&fs::canonicalize(base.join(target)).ok()?)
+    native_package(&fs::canonicalize(modules.join(target)).ok()?)
 }
 
 fn command_target(path: &Path) -> Option<(PathBuf, Option<NativePackage>)> {
@@ -1308,7 +1326,10 @@ fn install_state(
     let legacy_doc = legacy.as_ref().map(|(_, state)| state);
     if options.workspace.is_none() && state.workspace.is_some() {
         registration::verify(scope, &state)?;
+    } else if !state.antigravity_workspaces.is_empty() {
+        workspace::verify(scope, &state)?;
     }
+    let prior_executable = state.executable.clone();
     runtime_plan(
         scope,
         invoked,
@@ -1317,6 +1338,12 @@ fn install_state(
         &mut changes,
         inspect_path,
     )?;
+    if !state.antigravity_workspaces.is_empty() && state.executable != prior_executable {
+        return Err(
+            "changing the executable for migrated Antigravity workspaces requires awb upgrade"
+                .into(),
+        );
+    }
     skills::install(scope, &mut state, &mut changes)?;
     profiles::plan_bundle(
         scope,
@@ -1328,7 +1355,7 @@ fn install_state(
     let agy = options.antigravity
         || legacy_doc.is_some_and(|value| value["antigravity_import"]["selected"] == true);
     skills::plan_instructions(scope, &mut state, legacy_doc, agy, false, &mut changes)?;
-    registration::plan_install(scope, &mut state, legacy_doc, options, &mut changes)?;
+    registration::plan_install(scope, &mut state, legacy_doc, options, false, &mut changes)?;
     if let Some((snapshot, _)) = legacy {
         let archived = scope.change(LEGACY_ARCHIVE, snapshot.clone())?;
         if archived.before != Snapshot::Missing {
@@ -1780,7 +1807,9 @@ mod tests {
         } else {
             "lib/node_modules"
         };
-        let package = prefix.join(modules).join("@onsager/awb-linux-x64");
+        let package_name = bundled_executable_name().unwrap();
+        let package_name = package_name.strip_suffix(env::consts::EXE_SUFFIX).unwrap();
+        let package = prefix.join(modules).join("@onsager").join(package_name);
         let binary = package.join("bin").join(executable_name());
         fs::create_dir_all(binary.parent().unwrap()).unwrap();
         fs::write(&binary, b"native package fixture").unwrap();
@@ -1788,7 +1817,7 @@ mod tests {
         fs::write(
             package.join("package.json"),
             json_bytes(&json!({
-                "name":"@onsager/awb-linux-x64","version":VERSION,
+                "name":format!("@onsager/{package_name}"),"version":VERSION,
                 "bin":{"awb":bin,"agent-workbench":bin}
             }))
             .unwrap(),
@@ -1797,9 +1826,9 @@ mod tests {
         #[cfg(windows)]
         fs::write(
             prefix.join("awb.cmd"),
-            concat!(
+            format!(
+                "{}\"%dp0%\\node_modules\\@onsager\\{package_name}\\bin\\awb.exe\"   %*\r\n",
                 "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n",
-                "\"%dp0%\\node_modules\\@onsager\\awb-linux-x64\\bin\\awb.exe\"   %*\r\n"
             )
         ).unwrap();
         #[cfg(unix)]

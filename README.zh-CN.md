@@ -56,7 +56,7 @@ Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话�
 
 ## 快速开始
 
-你需要 Linux、macOS 或 Windows、Node.js 22.20 或更高版本、Git，以及已安装并登录的 Claude Code 或 Codex CLI。
+你需要 Linux、macOS 或 Windows、Node.js 22.20 或更高版本、Git，以及已安装并登录的 Claude Code 或 Codex CLI。Codex 钩子要求 Codex CLI 0.141 或更高版本。在 Windows 上，Codex 钩子使用 Windows PowerShell，Claude Code 需要支持 exec 形式的钩子。
 
 以下步骤要求使用默认 Codex 主目录（`~/.codex`）。如果 `CODEX_HOME` 指向其他目录，请保留当前设置并停止操作。
 
@@ -67,9 +67,13 @@ Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话�
    awb setup
    ```
 
-   如果 setup 提示配置 PATH，请按提示操作并打开新终端。如果 `awb` 已被其他工具占用，后续命令统一用 `agent-workbench`。全局 npm 包只提供启动入口。setup 会安装主目录下的运行代码，并应用指令和钩子。
+   首次安装也可以用下面这条命令代替全局 npm 安装。
 
-   升级时，运行 `npm install -g @onsager/awb@latest`，然后运行 `awb update`。
+   ```sh
+   npx --yes @onsager/awb@latest setup
+   ```
+
+   `@onsager/awb` 通过一个小型 JavaScript 启动器选择随包提供的 Rust 可执行文件，其中内置了对应版本的公开技能。npm 包提供 `awb` 和 `agent-workbench` 两个命令。请先处理 setup 报出的 PATH 冲突。如果终端把 `awb` 解析为其他工具，请用 `agent-workbench`。setup 会应用指令和钩子，自动信任 AWB 管理的 Codex 钩子，并复用现有的全局 npm 启动器。如果提示配置 PATH，请按提示操作并新开终端。
 
    <img src="docs/media/demo.svg" alt="早期版本的终端演示，展示 setup 安装 skill、Worker 子智能体和策略钩子的过程。" width="720">
 
@@ -77,11 +81,14 @@ Agent Workbench 提供可移植的技能和策略钩子，也能记录跨会话�
 
    ```sh
    awb status --verbose
+   awb status --json
    ```
 
-   确认输出里有 `ok  Setup: v<version> is current`。使用 Claude Code 时，检查 `ok  Claude hook UserPromptSubmit: applied`，以及其余 `Claude hook` 是否显示为 `applied`。如果 AWB 注册的 Codex 钩子全部受信任，详细输出会显示 `ok  Codex hook trust: N/N trusted`，其中 `N` 是钩子数量。如果配置有效且 AWB 没有注册任何 Codex 钩子，状态输出会省略信任状态这一行。配置有误时仍可能显示 `action needed`。直接运行 `awb status` 时，`ok` 项只显示总数，其余项会逐项列出。
+   确认输出为 `Setup: applied`（JSON 中 `setup_state` 为 `"applied"`）。如果 AWB 注册了 Codex 钩子，请确认每条 `Codex <label>` 都显示 `trusted`，也可查看 JSON 中的 `codex_trust`。
 
-4. 启动新的 Manager 会话，使用 harness 自带的 subagent 工具分配工作。设置和配置说明见[参考文档](docs/reference.md)。
+3. 启动新的 Manager 会话，使用 harness 自带的 subagent 工具分配工作。设置和配置说明见[参考文档](docs/reference.md)。
+
+在已配置的主机上，`awb update` 重新应用当前版本内置的公开技能、指令、钩子和设置。请保留当前软件包。Linux 上跨版本升级时，请用 `awb upgrade`，并准备经独立校验的平台包、替换软件包时所需的旧版原始归档及固定提交。macOS 和 Windows 需要安排手动迁移。详见[升级和恢复指南](website/i18n/zh/docusaurus-plugin-content-docs/current/upgrade-rollback.md)。
 
 运行 `awb lanes` 查看你发起且仍处于打开状态的 PR，以及本地 worktree。
 
@@ -98,10 +105,10 @@ Claude Pro/Max、ChatGPT Plus/Pro 和 DeepSeek API 的 Worker 配置方法见[Wo
 | `~/.agents/skills`、`~/.claude/skills` | 下方列出的 skill |
 | `~/.agents/AGENTS.md` | [共享说明](skills/workbench-setup/assets/AGENTS.md)，从 `~/.claude/CLAUDE.md` 导入，并以标记区块添加到 `~/.codex/AGENTS.md`。这些文件中你自己的文本会保留。 |
 | `~/.claude/settings.json` | 策略 hook（见下文）和 300,000 token 的自动压缩目标 |
-| `~/.codex/hooks.json` | 策略 hook。设置时不会写入 hook 信任记录。 |
-| `~/.codex/config.toml` | Codex 配置目录存在时，设置会应用自动压缩目标和可选的上下文窗口。从 v0.2.65 首次升级时，如果已有 Workbench 管理的 Codex hook，则保留原配置。 |
+| `~/.codex/hooks.json` | AWB 管理的策略钩子 |
+| `~/.codex/config.toml` | AWB 管理的 Codex 钩子信任记录、自动压缩目标和可选的上下文窗口 |
 | `~/.claude/agents` | `haiku`、`sonnet` 和 `opus` Worker subagent |
-| `~/.local/bin` | `awb` 启动器和兼容命令 `agent-workbench` |
+| `~/.local/bin` | 未使用全局 npm 启动器时，在此安装 `awb` 和 `agent-workbench` |
 
 安装后的策略钩子会检查受支持的操作。
 
@@ -125,15 +132,17 @@ Claude Pro/Max、ChatGPT Plus/Pro 和 DeepSeek API 的 Worker 配置方法见[Wo
 awb uninstall
 ```
 
-托管卸载成功后，或者如果你只安装了技能，可以移除 AWB 的技能。
+托管卸载会移除 AWB 管理且未被修改的文件。如果还要移除用 Skills CLI 单独安装的公开技能，请只移除你安装过的 AWB 技能。以下命令适用于五项都装过的情况。
 
 ```sh
 npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup
 ```
 
-如需移除所有全局技能，请运行 `npx skills remove -g --all`。
+如果全局安装了 npm 包，在托管卸载成功后移除。未应用过托管配置时可直接卸载 npm 包。
 
-如果全局安装了 npm 包，可用 `npm uninstall -g @onsager/awb` 移除。
+```sh
+npm uninstall -g @onsager/awb
+```
 
 ## Skills
 

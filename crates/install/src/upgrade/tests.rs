@@ -6,6 +6,7 @@ use flate2::{write::GzEncoder, Compression};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 #[test]
@@ -52,6 +53,7 @@ fn binding(home: &Path) -> Binding {
         personal: None,
         manifest: None,
         rollback_of: None,
+        antigravity: None,
     }
 }
 
@@ -69,16 +71,17 @@ fn append(builder: &mut tar::Builder<GzEncoder<Vec<u8>>>, path: &str, bytes: &[u
         .unwrap();
 }
 
-fn archive(version: &str, commit: &str) -> (Vec<u8>, Vec<u8>) {
+fn linux_binary(machine: u8) -> Vec<u8> {
     let mut native = b"\x7fELF\x02\x01".to_vec();
     native.resize(32, 0);
-    native[18] = if std::env::consts::ARCH == "x86_64" {
-        62
-    } else {
-        183
-    };
+    native[18] = machine;
+    native
+}
+
+fn archive(version: &str, commit: &str) -> (Vec<u8>, Vec<u8>) {
     let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
     let (_, cpu) = artifact::platform().unwrap();
+    let native = linux_binary(if cpu == "x64" { 62 } else { 183 });
     let manifest = json!({
         "name":artifact::package_name().unwrap(),
         "version":version,
@@ -106,6 +109,49 @@ fn archive(version: &str, commit: &str) -> (Vec<u8>, Vec<u8>) {
     (tar.into_inner().unwrap().finish().unwrap(), native)
 }
 
+fn universal_files() -> artifact::Tree {
+    let manifest = json!({
+        "name":"@onsager/awb",
+        "version":"0.0.1",
+        "bin":{"awb":"bin/native.mjs","agent-workbench":"bin/native.mjs"},
+        "files":["bin/native.mjs","bin/native/"],
+    });
+    [
+        (
+            "package.json",
+            serde_json::to_vec(&manifest).unwrap(),
+            0o644,
+        ),
+        ("LICENSE", b"license".to_vec(), 0o644),
+        ("README.md", b"readme".to_vec(), 0o644),
+        ("README.zh-CN.md", b"readme".to_vec(), 0o644),
+        ("bin/native.mjs", b"launcher fixture".to_vec(), 0o755),
+        ("bin/native/awb-darwin-arm64", vec![1], 0o755),
+        ("bin/native/awb-darwin-x64", vec![1], 0o755),
+        ("bin/native/awb-linux-arm64", linux_binary(183), 0o755),
+        ("bin/native/awb-linux-x64", linux_binary(62), 0o755),
+        ("bin/native/awb-win32-x64.exe", vec![1], 0o644),
+    ]
+    .into_iter()
+    .map(|(path, bytes, mode)| (path.into(), artifact::Content { bytes, mode }))
+    .collect()
+}
+
+fn write_archive(path: &Path, files: &artifact::Tree) {
+    let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    for (file, content) in files {
+        append(
+            &mut tar,
+            file.to_str().unwrap(),
+            &content.bytes,
+            content.mode,
+        );
+    }
+    fs::write(path, tar.into_inner().unwrap().finish().unwrap()).unwrap();
+}
+
+const UNIVERSAL_ROOT: &str = "npm/lib/node_modules/@onsager/awb";
+
 struct Fixture {
     _temp: tempfile::TempDir,
     home: PathBuf,
@@ -116,6 +162,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_universal(false)
+    }
+
+    fn with_universal(universal: bool) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
         make_state_root(&home);
@@ -124,28 +174,52 @@ impl Fixture {
             home: home.clone(),
             workspace: None,
         };
-        let prior = b"prior native fixture";
-        let binary = crate::Snapshot::file(prior, 0o755);
-        let alias = crate::Snapshot::Link {
-            target: "awb".into(),
-        };
         let mut state = crate::State {
             schema: 2,
             release: "0.0.1".into(),
-            executable: home.join(crate::BINARY),
-            executable_hash: digest(prior),
             ..Default::default()
         };
-        state
-            .artifacts
-            .insert(crate::BINARY.into(), binary.fingerprint().unwrap());
-        state
-            .artifacts
-            .insert(crate::ALIAS.into(), alias.fingerprint().unwrap());
-        let mut changes = vec![
-            scope.change(crate::BINARY, binary).unwrap(),
-            scope.change(crate::ALIAS, alias).unwrap(),
-        ];
+        let mut changes = Vec::new();
+        let previous_package = if universal {
+            let files = universal_files();
+            let root = home.join(UNIVERSAL_ROOT);
+            for (file, content) in &files {
+                let dest = root.join(file);
+                fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                fs::write(&dest, &content.bytes).unwrap();
+                fs::set_permissions(&dest, fs::Permissions::from_mode(content.mode)).unwrap();
+            }
+            fs::create_dir(home.join("npm/bin")).unwrap();
+            for name in ["awb", "agent-workbench"] {
+                symlink(
+                    "../lib/node_modules/@onsager/awb/bin/native.mjs",
+                    home.join("npm/bin").join(name),
+                )
+                .unwrap();
+            }
+            state.executable = root.join(artifact::universal_executable().unwrap());
+            state.executable_hash = digest(&fs::read(&state.executable).unwrap());
+            let archive = temp.path().join("prior-universal.tgz");
+            write_archive(&archive, &files);
+            Some(archive)
+        } else {
+            let prior = b"prior native fixture";
+            let binary = crate::Snapshot::file(prior, 0o755);
+            let alias = crate::Snapshot::Link {
+                target: "awb".into(),
+            };
+            state.executable = home.join(crate::BINARY);
+            state.executable_hash = digest(prior);
+            state
+                .artifacts
+                .insert(crate::BINARY.into(), binary.fingerprint().unwrap());
+            state
+                .artifacts
+                .insert(crate::ALIAS.into(), alias.fingerprint().unwrap());
+            changes.push(scope.change(crate::BINARY, binary).unwrap());
+            changes.push(scope.change(crate::ALIAS, alias).unwrap());
+            None
+        };
         crate::skills::install(&scope, &mut state, &mut changes).unwrap();
         crate::skills::plan_instructions(&scope, &mut state, None, false, false, &mut changes)
             .unwrap();
@@ -190,7 +264,7 @@ impl Fixture {
             sha256: digest(&bytes),
             manifest: None,
             public,
-            previous_package: None,
+            previous_package,
             previous_public: Some("4".repeat(40)),
             personal: None,
             previous_personal: None,
@@ -205,6 +279,10 @@ impl Fixture {
     }
 
     fn plan(&self) -> plan::Plan {
+        self.try_plan().unwrap()
+    }
+
+    fn try_plan(&self) -> super::Result<plan::Plan> {
         let target = artifact::load(&self.request.package, Some(&self.request.sha256)).unwrap();
         let manifest = artifact::verify_source(&target, &self.request.public, None).unwrap();
         plan::build(
@@ -216,7 +294,13 @@ impl Fixture {
             &self.bootstrap,
             self.search.clone().into_os_string(),
         )
-        .unwrap()
+    }
+
+    fn personal_record(&self, record: &Value) {
+        let path = self.home.join(crate::SKILL_LOCK);
+        let mut lock: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        lock["skills"]["fixture-personal"] = record.clone();
+        fs::write(path, serde_json::to_vec(&lock).unwrap()).unwrap();
     }
 }
 
@@ -428,3 +512,192 @@ fn archive_digest_and_embedded_revision_must_both_match() {
     let artifact = artifact::load(&fixture.request.package, Some(&fixture.request.sha256)).unwrap();
     assert!(artifact::verify_source(&artifact, &"f".repeat(40), None).is_err());
 }
+
+#[test]
+fn previous_universal_requires_its_exact_inventory_and_launcher_manifest() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("prior.tgz");
+    let files = universal_files();
+    write_archive(&path, &files);
+    assert_eq!(
+        artifact::load_previous(&path).unwrap().launcher,
+        artifact::UNIVERSAL_BIN
+    );
+    assert!(artifact::load(&path, None).is_err());
+    for field in [
+        json!({"scripts":{"postinstall":"node bin/native.mjs"}}),
+        json!({"dependencies":{"fixture-dependency":"1.0.0"}}),
+        json!({"bin":{"awb":"bin/native.mjs","agent-workbench":"bin/awb.mjs"}}),
+    ] {
+        let mut files = universal_files();
+        let manifest = files.get_mut(Path::new("package.json")).unwrap();
+        let mut decoded: Value = serde_json::from_slice(&manifest.bytes).unwrap();
+        decoded
+            .as_object_mut()
+            .unwrap()
+            .extend(field.as_object().unwrap().clone());
+        manifest.bytes = serde_json::to_vec(&decoded).unwrap();
+        write_archive(&path, &files);
+        assert!(artifact::load_previous(&path).is_err(), "{field}");
+    }
+    let mut files = universal_files();
+    let win = files
+        .remove(Path::new("bin/native/awb-win32-x64.exe"))
+        .unwrap();
+    write_archive(&path, &files);
+    assert!(artifact::load_previous(&path).is_err());
+    files.insert("unexpected.exe".into(), win);
+    write_archive(&path, &files);
+    assert!(artifact::load_previous(&path).is_err());
+    let mut files = universal_files();
+    let binary = files
+        .get_mut(Path::new(artifact::universal_executable().unwrap()))
+        .unwrap();
+    binary.bytes[18] = 0;
+    write_archive(&path, &files);
+    assert!(artifact::load_previous(&path).is_err());
+
+    let commit = "d".repeat(40);
+    fs::write(&path, archive("0.0.1", &commit).0).unwrap();
+    let previous = artifact::load_previous(&path).unwrap();
+    assert_eq!(previous.launcher, artifact::PLATFORM_BIN);
+    assert_eq!(
+        previous.artifact.source_commit.as_deref(),
+        Some(commit.as_str())
+    );
+}
+
+#[test]
+fn pinned_local_skill_and_universal_install_survive_upgrade_review_and_rollback() {
+    let mut fixture = Fixture::with_universal(true);
+    let home = &fixture.home;
+    let personal = Path::new(".agents/skills/fixture-personal");
+    let installed = personal.join("SKILL.md");
+    fs::create_dir_all(home.join(personal)).unwrap();
+    fs::write(home.join(&installed), b"installed personal fixture").unwrap();
+    let config = home.join(crate::migration::CONFIG);
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "version: 3\npersonal_skill: fixture-personal\n").unwrap();
+    let pin = "b".repeat(40);
+    let record = json!({
+        "source":"file:///fixture/missing%20checkout",
+        "sourceUrl":"file:///fixture/missing%20checkout",
+        "sourceType":"git",
+        "commit":pin,
+        "ref":pin,
+        "skillPath":"skills/fixture-personal/SKILL.md",
+    });
+    fixture.request.personal = Some(pin.clone());
+    fixture.request.previous_personal = Some(pin.clone());
+    for fields in [
+        json!({"sourceUrl":"file:///fixture/other"}),
+        json!({"source":"file://remote/fixture","sourceUrl":"file://remote/fixture"}),
+        json!({"source":"file:///fixture/../private","sourceUrl":"file:///fixture/../private"}),
+        json!({"source":"file:///fixture/path%2Fpart","sourceUrl":"file:///fixture/path%2Fpart"}),
+        json!({"source":"file:///fixture/checkout?ref=main","sourceUrl":"file:///fixture/checkout?ref=main"}),
+        json!({"skillPath":"../fixture-personal/SKILL.md"}),
+        json!({"skillPath":"skills/fixture-personal/README.md"}),
+        json!({"commit":null,"ref":null}),
+        json!({"commit":pin,"ref":"c".repeat(40)}),
+    ] {
+        let mut invalid = record.clone();
+        invalid
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        fixture.personal_record(&invalid);
+        assert!(fixture.try_plan().is_err(), "{fields}");
+    }
+    fixture.personal_record(&record);
+    let installed_before = journal::identity(home, personal).unwrap();
+    let package = Path::new(UNIVERSAL_ROOT);
+    let package_before = journal::identity(home, package).unwrap();
+    let alias = home.join("npm/bin/agent-workbench");
+    let alias_before = fs::read_link(&alias).unwrap();
+    fs::remove_file(&alias).unwrap();
+    symlink("../lib/node_modules/@onsager/awb/package.json", &alias).unwrap();
+    assert!(fixture
+        .try_plan()
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("foreign npm launcher"));
+    fs::remove_file(&alias).unwrap();
+    symlink(&alias_before, &alias).unwrap();
+
+    let readme = home.join(package).join("README.md");
+    fs::write(&readme, b"edited readme").unwrap();
+    assert!(fixture
+        .try_plan()
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("does not exactly match"));
+    fs::write(&readme, b"readme").unwrap();
+    let lock = home.join(crate::SKILL_LOCK);
+    let lock_before = fs::read(&lock).unwrap();
+    let _guard = journal::lock(home).unwrap();
+    let work = Work::new(home).unwrap();
+    let plan = fixture.plan();
+    assert_eq!(plan.binding.personal.as_deref(), Some(pin.as_str()));
+    assert!(!plan.approvals.is_empty());
+    assert_eq!(
+        plan.binding.previous_artifact.as_deref(),
+        Some(
+            digest(&fs::read(fixture.request.previous_package.as_ref().unwrap()).unwrap()).as_str()
+        )
+    );
+    fs::write(home.join(&installed), b"edited during review").unwrap();
+    assert!(plan
+        .verify_inputs(home)
+        .unwrap_err()
+        .to_string()
+        .contains("invalidated"));
+    assert_eq!(
+        fs::read(home.join(&installed)).unwrap(),
+        b"edited during review"
+    );
+    fs::write(home.join(&installed), b"installed personal fixture").unwrap();
+
+    let entries = journal::prepare(home, &work, &plan.binding, &plan.outputs).unwrap();
+    journal::activate(
+        home,
+        &work,
+        plan.binding.clone(),
+        "a".repeat(64),
+        entries,
+        || plan.verify_inputs(home),
+        |entries| {
+            plan.observations.verify_retained(home, entries)?;
+            plan.verify_installed(home)
+        },
+    )
+    .unwrap();
+    let updated: Value = serde_json::from_slice(&fs::read(&lock).unwrap()).unwrap();
+    assert_eq!(updated["skills"]["fixture-personal"], record);
+    assert_eq!(journal::identity(home, personal).unwrap(), installed_before);
+    for name in super::PUBLIC_SKILLS {
+        assert_eq!(updated["skills"][name]["commit"], fixture.request.public);
+    }
+    let rollback = Work::new(home).unwrap();
+    let (binding, entries) = journal::rollback_plan(home, &host(home), &rollback).unwrap();
+    let observations = plan::rollback_observations(home, &binding).unwrap();
+    journal::activate(
+        home,
+        &rollback,
+        binding,
+        "c".repeat(64),
+        entries,
+        || observations.verify(home),
+        |entries| observations.verify_retained(home, entries),
+    )
+    .unwrap();
+    assert_eq!(fs::read(&lock).unwrap(), lock_before);
+    assert_eq!(journal::identity(home, personal).unwrap(), installed_before);
+    assert_eq!(journal::identity(home, package).unwrap(), package_before);
+    assert_eq!(fs::read_link(&alias).unwrap(), alias_before);
+    assert!(fixture.try_plan().is_ok());
+}
+
+#[path = "workspace_tests.rs"]
+mod workspace_tests;

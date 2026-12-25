@@ -66,19 +66,24 @@ Use the default Codex home (`~/.codex`) for the steps below. If `CODEX_HOME` poi
    awb setup
    ```
 
-   npm installs the `awb` command. Setup distributes the skills, applies instructions and hooks, and automatically trusts the AWB-managed Codex hooks. Follow any PATH hint and open a new shell. Use `agent-workbench` for subsequent commands if another tool owns `awb`.
+   For a one-shot fresh install, use this command instead of the global npm install.
 
-   To upgrade, run `npm install -g @onsager/awb@latest` followed by `awb update`. See the [upgrade and recovery guide](https://awb.onsager.ai/docs/upgrade-rollback).
+   ```sh
+   npx --yes @onsager/awb@latest setup
+   ```
+
+   `@onsager/awb` uses a small JavaScript launcher to select the bundled Rust executable with its matching embedded public skills. It provides both `awb` and `agent-workbench`. Resolve any PATH conflicts reported by setup and use `agent-workbench` when your shell selects another tool for `awb`. Setup applies instructions and hooks, automatically trusts AWB-managed Codex hooks, and uses the global npm launchers when present. Follow any PATH hint and open a new shell.
 
 2. Check the setup.
 
    ```sh
    awb status --verbose
+   awb status --json
    ```
 
-   Look for `ok  Setup: v<version> is current`. In Claude Code, look for `ok  Claude hook UserPromptSubmit: applied` and the other `Claude hook` rows marked `applied`. When all registered AWB Codex hooks are trusted, verbose status shows `ok  Codex hook trust: N/N trusted`, where `N` is the hook count. With valid configuration and zero AWB Codex hook registrations, status omits the trust row. Configuration errors can still show `action needed`. Plain `awb status` counts the `ok` rows and shows details for the remaining rows.
+   Confirm `Setup: applied` (`setup_state: "applied"` in JSON). For managed Codex hooks, check that each `Codex <label>` row shows `trusted`, or check the JSON `codex_trust` entries.
 
-4. Open a new Claude Code or Codex session in a Git repository with a small fix you can review. Try this prompt.
+3. Open a new Claude Code or Codex session in a Git repository with a small fix you can review. Try this prompt.
 
    > Delegate a small fix to a Worker. Have it fix a typo in this repository’s README on a new task branch. Review the diff and tell me what changed.
 
@@ -90,11 +95,13 @@ Use the default Codex home (`~/.codex`) for the steps below. If `CODEX_HOME` poi
    awb lanes
    ```
 
+On a configured host, `awb update` reapplies the currently installed release's embedded public skills, instructions, hooks, and settings. Keep the active package in place. For a cross-release upgrade on Linux, use `awb upgrade` with a separately verified platform artifact, the exact prior archive when replacing a package, and pinned commits. On macOS and Windows, plan a manual transition. See the [upgrade and recovery guide](https://awb.onsager.ai/docs/upgrade-rollback).
+
 For provider-specific setup with Claude Pro/Max, ChatGPT Plus/Pro, or DeepSeek API, see the [Worker provider setup guide](docs/worker-provider-setup.md). T3 is optional for local Claude Code and Codex. It adds cross-provider Worker delegation. For handoffs and comparisons with other tools, see the [overview](docs/overview.md). For manual and project-local installs, updates, and branch cleanup, see the [reference](docs/reference.md). It also explains how to set up [Worker profiles for switching providers](docs/reference.md#neutral-profile-for-provider-switching).
 
 ## What setup changes
 
-Setup writes to your home directory. It applies the installed skills, adds shared instructions while preserving your own text, and registers the policy hook. The npm package installs the `awb` launcher. It configures a default 300,000-token compaction target for Claude Code and for Codex when its config directory exists. The first upgrade from v0.2.65 with managed Codex hooks preserves the existing Codex config. Setup adds Haiku, Sonnet, and Opus Worker definitions for Claude Code. Setup automatically records trust for AWB-owned Codex hooks. See the [list of files and settings](docs/reference.md#apply-shared-global-instructions).
+Setup writes to your home directory. It installs the embedded public skills, adds shared instructions while preserving your own text, and registers the policy hook. It configures a default 300,000-token compaction target for Claude Code and for Codex when its config directory exists. Setup adds Haiku, Sonnet, and Opus Worker definitions for Claude Code. Setup automatically records trust for AWB-owned Codex hooks. See the [list of files and settings](docs/reference.md#apply-shared-global-instructions).
 
 ## What the policy hook checks
 
@@ -108,7 +115,7 @@ An opt-in preview for the local GitHub Copilot CLI checks protected-branch shell
 
 ## Skills
 
-The skills are published on [skills.sh](https://skills.sh/onsager-ai/agent-workbench). A skills-only install copies the skill files and leaves hooks and global instructions for you to apply. Run `awb setup` after installing the npm CLI, or run `awb install` if you already have the launcher and skill files.
+For standalone skill files, see [skills.sh](https://skills.sh/onsager-ai/agent-workbench). A skills-only install gives your agents the skill files. For the CLI, managed instructions, and hooks, use the fresh install steps above. AWB setup includes the public skills.
 
 - **manage-lane** keeps track of the task, what you approved, and handovers.
 - **orchestrate-harnesses** coordinates Workers and Managers.
@@ -132,15 +139,17 @@ With the default Codex home, roll back managed setup while the launcher and matc
 awb uninstall
 ```
 
-After managed uninstall succeeds, or if you only installed skills, remove the AWB skills.
+Managed uninstall removes the unmodified files it owns. If you separately installed the public skills with the Skills CLI and want to remove them, remove only the AWB skills you installed. For all five, use this command.
 
 ```sh
 npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup
 ```
 
-To remove every global skill, use `npx skills remove -g --all`.
+If you installed the npm package globally, remove it after managed uninstall succeeds or when you never applied managed setup.
 
-If you installed the npm CLI globally, remove it with `npm uninstall -g @onsager/awb`.
+```sh
+npm uninstall -g @onsager/awb
+```
 
 ## License
 

@@ -53,7 +53,7 @@ const CODEX_EVENTS: &[&str] = &[
     "SubagentStop",
     "Interrupt",
 ];
-const ANTIGRAVITY_MATCHER: &str = concat!(
+pub(super) const ANTIGRAVITY_MATCHER: &str = concat!(
     "^(write_file|edit_file|create_file|delete_file|file_delete|client_edit_file|",
     "schedule|manage_task|manage_subagents|run_command|write_to_file|replace_file_content|",
     "multi_replace_file_content|generate_image|view_file|list_dir|find_by_name|grep_search|read_url_content|",
@@ -87,7 +87,7 @@ pub(super) struct Trust {
     text: String,
 }
 
-fn shell_quote(text: &str) -> String {
+pub(super) fn shell_quote(text: &str) -> String {
     if !text.is_empty()
         && text
             .bytes()
@@ -197,7 +197,7 @@ fn desired(scope: &Scope, executable: &Path) -> Result<Vec<Hook>> {
     Ok(hooks)
 }
 
-fn desired_antigravity(scope: &Scope, executable: &Path) -> Result<Value> {
+pub(super) fn desired_antigravity(scope: &Scope, executable: &Path) -> Result<Value> {
     let handler = json!({"type":"command","command":command(scope, executable, "antigravity")?});
     Ok(json!({"enabled":true,"PreToolUse":[entry(Some(ANTIGRAVITY_MATCHER), &handler)]}))
 }
@@ -225,6 +225,7 @@ pub(super) fn validate_state(scope: &Scope, state: &State) -> Result<()> {
             return Err("invalid Copilot ownership state".into());
         }
     }
+    workspace::validate_state(scope, state)?;
     let file = path_text(&scope.home.join(CODEX))?;
     let mut keys = BTreeSet::new();
     for record in &state.trust {
@@ -995,71 +996,12 @@ fn plan_trust(scope: &Scope, plan: TrustPlan<'_>, changes: &mut Vec<Change>) -> 
     Ok(retained)
 }
 
-fn legacy_workspace(scope: &Scope, options: &Options) -> Result<Option<Value>> {
-    let dir = scope.home.join(LEGACY_ANTIGRAVITY_DIR);
-    let metadata = match fs::symlink_metadata(&dir) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io_err(&dir, error)),
-    };
-    check_owner(&dir, &metadata)?;
-    if !metadata.is_dir() {
-        return Err("unsafe legacy Antigravity ownership directory".into());
-    }
-    let mut entries = fs::read_dir(&dir).map_err(|e| io_err(&dir, e))?;
-    let Some(entry) = entries.next().transpose().map_err(|e| io_err(&dir, e))? else {
-        return Ok(None);
-    };
-    if entries.next().is_some() {
-        return Err("multiple legacy Antigravity workspaces are registered; remove those registrations with the legacy installer before migration".into());
-    }
-    if !options.antigravity
-        || scope.workspace.is_none()
-        || scope.path(LEGACY_ANTIGRAVITY_OWNER)? != entry.path()
-    {
-        return Err("a legacy Antigravity workspace is registered; specify its path with --antigravity --workspace to migrate it".into());
-    }
-    let snapshot = scope.snapshot(LEGACY_ANTIGRAVITY_OWNER)?;
-    let record = document(&snapshot, LEGACY_ANTIGRAVITY_OWNER)?;
-    let workspace = path_text(scope.workspace.as_deref().unwrap())?;
-    let group = &record["group"];
-    let handler = &group["PreToolUse"][0]["hooks"][0];
-    let adapter = path_text(
-        &scope
-            .home
-            .join(".agents/skills/orchestrate-harnesses/scripts/policy-hook"),
-    )?;
-    let workers = path_text(&scope.home.join(".local/state/agent-workbench/workers.json"))?;
-    let suffix = format!(
-        " {} --host antigravity --workers {}",
-        shell_quote(&adapter),
-        shell_quote(&workers)
-    );
-    let compatible = group["enabled"] == true
-        && group["PreToolUse"]
-            .as_array()
-            .is_some_and(|list| list.len() == 1)
-        && group["PreToolUse"][0]["matcher"] == ANTIGRAVITY_MATCHER
-        && group["PreToolUse"][0]["hooks"]
-            .as_array()
-            .is_some_and(|list| list.len() == 1)
-        && handler["type"] == "command"
-        && handler["command"].as_str().is_some_and(|command| {
-            command
-                .strip_suffix(&suffix)
-                .is_some_and(|node| node.starts_with("'") || Path::new(node).is_absolute())
-        });
-    if record["schema"] != 1 || record["workspace"] != workspace || !compatible {
-        return Err("unsupported legacy Antigravity workspace policy; restore its existing protection before migration".into());
-    }
-    Ok(Some(group.clone()))
-}
-
 fn plan_workspace(
     scope: &Scope,
     state: &mut State,
     options: &Options,
     uninstall: bool,
+    migrate: bool,
     changes: &mut Vec<Change>,
 ) -> Result<()> {
     let select_agy = options.antigravity && scope.workspace.is_some();
@@ -1071,6 +1013,22 @@ fn plan_workspace(
         .workspace
         .as_ref()
         .ok_or("workspace registrations require --workspace")?;
+    let migrated = select_agy && state.antigravity_workspaces.contains(workspace);
+    if migrated {
+        if select_copilot
+            && state
+                .workspace
+                .as_ref()
+                .is_some_and(|prior| prior != workspace)
+        {
+            return Err("another workspace owns this installation's Copilot registration".into());
+        }
+        workspace::plan_selected(scope, state, uninstall, changes)?;
+        if !select_copilot {
+            return Ok(());
+        }
+    }
+    let select_agy = select_agy && !migrated;
     if state
         .workspace
         .as_ref()
@@ -1087,7 +1045,7 @@ fn plan_workspace(
         let map = root.as_object_mut().unwrap();
         let owned = state.antigravity.as_ref();
         let current = map.get("agent-workbench");
-        if current.is_some() && owned != current {
+        if (current.is_some() || migrate) && owned != current {
             return Err(
                 "Antigravity workspace AWB hook is unowned or edited; retained hooks.json".into(),
             );
@@ -1163,7 +1121,7 @@ pub(super) fn plan(
     action: &str,
     changes: &mut Vec<Change>,
 ) -> Result<()> {
-    plan_registration(scope, state, legacy, options, action, None, changes)
+    plan_registration(scope, state, legacy, options, action, None, changes, false)
 }
 
 pub(super) fn plan_install(
@@ -1171,6 +1129,7 @@ pub(super) fn plan_install(
     state: &mut State,
     legacy: Option<&Value>,
     options: &Options,
+    operator: bool,
     changes: &mut Vec<Change>,
 ) -> Result<()> {
     let desired = context::Values::staged(changes)?;
@@ -1182,6 +1141,7 @@ pub(super) fn plan_install(
         "install",
         Some(&desired),
         changes,
+        operator,
     )
 }
 
@@ -1193,16 +1153,19 @@ fn plan_registration(
     action: &str,
     desired_context: Option<&context::Values>,
     changes: &mut Vec<Change>,
+    operator: bool,
 ) -> Result<()> {
-    let legacy_workspace = if legacy.is_some() {
-        legacy_workspace(scope, options)?
+    let legacy_workspace = if legacy.is_some() && !operator {
+        workspace::selected_legacy(scope, options)?
     } else {
         None
     };
     if action == "workspace-uninstall" {
-        return plan_workspace(scope, state, options, true, changes);
+        return plan_workspace(scope, state, options, true, false, changes);
     }
-    if action == "uninstall" && state.workspace.is_some() {
+    if action == "uninstall"
+        && (state.workspace.is_some() || !state.antigravity_workspaces.is_empty())
+    {
         return Err("remove the workspace hook registrations with uninstall --workspace before uninstalling the runtime".into());
     }
     let uninstall = action == "uninstall";
@@ -1311,12 +1274,17 @@ fn plan_registration(
     }
     state.hooks = desired;
     if !uninstall && !trust_only {
-        if let Some(group) = legacy_workspace {
+        let migrate = legacy_workspace.is_some();
+        if let Some((group, before)) = legacy_workspace {
             state.antigravity = Some(group);
             state.workspace = scope.workspace.clone();
-            changes.push(scope.change(LEGACY_ANTIGRAVITY_OWNER, Snapshot::Missing)?);
+            changes.push(Change {
+                target: LEGACY_ANTIGRAVITY_OWNER.into(),
+                before,
+                after: Snapshot::Missing,
+            });
         }
-        plan_workspace(scope, state, options, false, changes)?;
+        plan_workspace(scope, state, options, false, migrate, changes)?;
     }
     Ok(())
 }
@@ -1365,6 +1333,10 @@ pub(super) fn verify(
         if document(&workspace.snapshot(ANTIGRAVITY)?, ANTIGRAVITY)?["agent-workbench"] != *group {
             return Err("Antigravity workspace registration is missing or edited".into());
         }
+        harnesses.insert("antigravity");
+    }
+    if !state.antigravity_workspaces.is_empty() {
+        workspace::verify(scope, state)?;
         harnesses.insert("antigravity");
     }
     if let Some(config) = &state.copilot {

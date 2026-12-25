@@ -230,7 +230,7 @@ fn diagnostics_treat_symlinked_exception_files_and_claims_as_invalid() {
 fn status_uses_only_verified_installed_rules_and_reports_dependencies() {
     let fixture = tempfile::tempdir().unwrap();
     let scope = Scope {
-        home: fixture.path().to_path_buf(),
+        home: canonical_dir(fixture.path()).unwrap(),
         workspace: None,
     };
     let mut state = State::default();

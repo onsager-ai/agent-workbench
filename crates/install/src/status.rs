@@ -155,7 +155,18 @@ pub(super) fn show(scope: &Scope, options: &Options, roster: Option<Result<Value
     let mut trust = BTreeMap::new();
     let mut harnesses = BTreeSet::new();
     let mut native_settings = BTreeMap::new();
+    let mut antigravity_workspaces = BTreeMap::new();
     if let Some(state) = &state {
+        antigravity_workspaces = workspace::report(scope, state);
+        if let Some(root) = scope.workspace.as_ref().filter(|_| options.antigravity) {
+            if !antigravity_workspaces.contains_key(root) {
+                errors.push(format!(
+                    "Antigravity workspace is not registered: {}",
+                    root.display()
+                ));
+                antigravity_workspaces.insert(root.clone(), "unregistered");
+            }
+        }
         if let Err(error) = check_harness_homes(scope) {
             errors.push(error);
         }
@@ -232,6 +243,9 @@ pub(super) fn show(scope: &Scope, options: &Options, roster: Option<Result<Value
             "registered_harnesses":harnesses, "pending_recovery":pending || upgrade_pending,
             "codex_trust":trust, "native_settings":native_settings,
         });
+        if !antigravity_workspaces.is_empty() {
+            report["antigravity_workspaces"] = json!(antigravity_workspaces);
+        }
         if let Some(fields) = roster.as_object() {
             report.as_object_mut().unwrap().extend(fields.clone());
         }
@@ -277,6 +291,9 @@ pub(super) fn show(scope: &Scope, options: &Options, roster: Option<Result<Value
             }
         }
         if options.verbose {
+            for (root, status) in &antigravity_workspaces {
+                println!("Antigravity workspace {}: {status}", root.display());
+            }
             for (client, settings) in &native_settings {
                 for (key, status) in settings {
                     if *status == "applied" {

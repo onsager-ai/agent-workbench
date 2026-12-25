@@ -10,6 +10,16 @@ use super::{digest, hex, journal, Error, Result, SOURCE};
 
 const MAX_EXPANDED: u64 = 256 * 1024 * 1024;
 const MAX_ENTRIES: usize = 8192;
+pub(super) const PLATFORM_BIN: &str = "bin/awb";
+pub(super) const LEGACY_BIN: &str = "bin/awb.mjs";
+pub(super) const UNIVERSAL_BIN: &str = "bin/native.mjs";
+const UNIVERSAL_EXECUTABLES: [&str; 5] = [
+    "bin/native/awb-darwin-arm64",
+    "bin/native/awb-darwin-x64",
+    "bin/native/awb-linux-arm64",
+    "bin/native/awb-linux-x64",
+    "bin/native/awb-win32-x64.exe",
+];
 
 #[derive(Debug)]
 pub(super) struct Content {
@@ -66,7 +76,7 @@ pub(super) struct Artifact {
 
 impl Artifact {
     pub fn binary(&self) -> &Content {
-        &self.files[Path::new("bin/awb")]
+        &self.files[Path::new(PLATFORM_BIN)]
     }
 }
 
@@ -222,7 +232,7 @@ fn native(files: Tree, sha256: String) -> Result<Artifact> {
         || manifest.bin.len() != 2
         || ["awb", "agent-workbench"]
             .iter()
-            .any(|name| manifest.bin.get(*name).map(String::as_str) != Some("bin/awb"))
+            .any(|name| manifest.bin.get(*name).map(String::as_str) != Some(PLATFORM_BIN))
         || manifest.files.as_slice() != ["bin/", "share/"]
         || !manifest.version.build.is_empty()
     {
@@ -238,19 +248,11 @@ fn native(files: Tree, sha256: String) -> Result<Artifact> {
         return Err(Error::message("invalid native package source revision"));
     }
     let binary = files
-        .get(Path::new("bin/awb"))
+        .get(Path::new(PLATFORM_BIN))
         .ok_or("native package has no AWB executable")?;
-    let machine = if target == "linux-x64" { 62 } else { 183 };
-    if binary.mode != 0o755
-        || binary.bytes.get(..6) != Some(b"\x7fELF\x02\x01")
-        || binary.bytes.get(18..20) != Some([machine, 0].as_slice())
-    {
-        return Err(Error::message(
-            "native package executable has the wrong format, mode or architecture",
-        ));
-    }
+    check_linux_binary(binary, target)?;
     for (path, content) in &files {
-        if path != Path::new("bin/awb")
+        if path != Path::new(PLATFORM_BIN)
             && (content.mode & 0o111 != 0
                 || (path != Path::new("package.json") && !good_data_path(path)))
         {
@@ -270,6 +272,19 @@ fn native(files: Tree, sha256: String) -> Result<Artifact> {
         files,
         source_commit: manifest.release.map(|release| release.public_commit),
     })
+}
+
+fn check_linux_binary(binary: &Content, target: &str) -> Result<()> {
+    let machine = if target == "linux-x64" { 62 } else { 183 };
+    if binary.mode != 0o755
+        || binary.bytes.get(..6) != Some(b"\x7fELF\x02\x01")
+        || binary.bytes.get(18..20) != Some([machine, 0].as_slice())
+    {
+        return Err(Error::message(
+            "native package executable has the wrong format, mode or architecture",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn verify_source(
@@ -325,7 +340,38 @@ mod semver_text {
 
 pub(super) struct Previous {
     pub artifact: Artifact,
-    pub legacy: bool,
+    pub launcher: &'static str,
+}
+
+pub(super) fn universal_executable() -> Result<&'static str> {
+    match platform()?.0 {
+        "linux-x64" => Ok("bin/native/awb-linux-x64"),
+        _ => Ok("bin/native/awb-linux-arm64"),
+    }
+}
+
+fn check_universal(files: &Tree) -> Result<()> {
+    let data = ["package.json", "LICENSE", "README.md", "README.zh-CN.md"];
+    if files.len() != data.len() + UNIVERSAL_EXECUTABLES.len() + 1
+        || data.iter().any(|name| {
+            files
+                .get(Path::new(name))
+                .is_none_or(|file| file.mode & 0o111 != 0)
+        })
+        || files
+            .get(Path::new(UNIVERSAL_BIN))
+            .is_none_or(|file| file.mode != 0o755)
+        || UNIVERSAL_EXECUTABLES.iter().any(|name| {
+            files.get(Path::new(name)).is_none_or(|file| {
+                file.bytes.is_empty() || (!name.ends_with(".exe") && file.mode != 0o755)
+            })
+        })
+    {
+        return Err(Error::message(
+            "unexpected previous universal AWB package inventory",
+        ));
+    }
+    check_linux_binary(&files[Path::new(universal_executable()?)], platform()?.0)
 }
 
 pub(super) fn load_previous(path: &Path) -> Result<Previous> {
@@ -340,7 +386,7 @@ pub(super) fn load_previous(path: &Path) -> Result<Previous> {
     if manifest["name"] != "@onsager/awb" {
         return Ok(Previous {
             artifact: native(files, sha256)?,
-            legacy: false,
+            launcher: PLATFORM_BIN,
         });
     }
     let version = manifest["version"]
@@ -349,12 +395,21 @@ pub(super) fn load_previous(path: &Path) -> Result<Previous> {
         .and_then(|text| {
             Version::parse(text).map_err(|_| "invalid previous AWB package version")
         })?;
+    let launcher = match manifest["bin"]["awb"].as_str() {
+        Some(LEGACY_BIN) => LEGACY_BIN,
+        Some(UNIVERSAL_BIN) => UNIVERSAL_BIN,
+        _ => return Err(Error::message("unsupported previous AWB launcher")),
+    };
     if manifest["bin"]
         .as_object()
         .is_none_or(|bins| bins.len() != 2)
-        || manifest["bin"]["awb"] != "bin/awb.mjs"
-        || manifest["bin"]["agent-workbench"] != "bin/awb.mjs"
-        || !files.contains_key(Path::new("bin/awb.mjs"))
+        || manifest["bin"]["agent-workbench"] != launcher
+        || !files.contains_key(Path::new(launcher))
+        || manifest.get("scripts").is_some_and(|scripts| {
+            !scripts
+                .as_object()
+                .is_some_and(|entries| entries.is_empty())
+        })
         || [
             "dependencies",
             "optionalDependencies",
@@ -370,9 +425,10 @@ pub(super) fn load_previous(path: &Path) -> Result<Previous> {
             })
         })
     {
-        return Err(Error::message(
-            "unsupported previous legacy AWB package manifest",
-        ));
+        return Err(Error::message("unsupported previous AWB package manifest"));
+    }
+    if launcher == UNIVERSAL_BIN {
+        check_universal(&files)?;
     }
     Ok(Previous {
         artifact: Artifact {
@@ -381,6 +437,6 @@ pub(super) fn load_previous(path: &Path) -> Result<Previous> {
             files,
             source_commit: None,
         },
-        legacy: true,
+        launcher,
     })
 }

@@ -8,6 +8,7 @@ fn explicit_home_selects_config_even_when_awb_home_is_set() {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let selected = tempfile::tempdir().unwrap();
+    let home = std::path::absolute(selected.path()).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_awb"))
         .arg("--home")
         .arg(selected.path())
@@ -28,13 +29,10 @@ fn explicit_home_selects_config_even_when_awb_home_is_set() {
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
-        error.contains(
-            &selected
-                .path()
-                .join(".awb/config.yml")
-                .display()
-                .to_string()
-        ),
+        error.contains(&format!(
+            "{}: configure decide.endpoint and decide.model",
+            home.join(".awb").join("config.yml").display()
+        )),
         "{error}"
     );
 }

@@ -7,7 +7,7 @@ import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 import {AgentPrompt, Step, Steps} from '@site/src/components/DocsBlocks';
 
-先用 npm 安装命令行工具，再运行 `awb setup` 配置 Claude Code 或 Codex。你可以[直接在终端安装](#install)，也可以把下面的提示词发给 Agent。
+首次安装时，先用 npm 安装命令行工具，再运行 `awb setup` 配置 Claude Code 或 Codex。你可以[直接在终端安装](#install)，也可以把下面的提示词发给 Agent。已有安装请参阅[升级指南](./upgrade-rollback.md#upgrade)。
 
 ## Agent 安装提示词 {#agent-prompt}
 
@@ -16,6 +16,8 @@ import {AgentPrompt, Step, Steps} from '@site/src/components/DocsBlocks';
 检查是否已安装 Node.js 22.20+、Git，以及 Claude Code 或 Codex CLI 是否已安装并登录。Codex 钩子要求 0.141+。在 Windows 上，Codex 使用 Windows PowerShell，Claude 需要支持 exec 形式的钩子。
 
 检查 CODEX_HOME。如果它指向默认目录（~/.codex）以外的位置，请停下来告诉我，并保留当前设置。
+
+先检查这是否为首次安装。如果已有 AWB 安装，请参阅升级指南。
 
 先告诉我配置会改动主目录里的哪些文件、哪些工具会注册钩子，以及 AWB 会自动信任哪些 Codex 钩子。等我确认后，按顺序运行以下命令。如果策略要求由操作者执行，请把命令交给我在终端里运行。
 
@@ -26,7 +28,7 @@ awb setup
 
 用 awb --version 和 awb status --verbose 检查实际运行的版本、配置和钩子。如果 Codex 仍有未受信任的 AWB 钩子，请告诉我具体原因，保留已有的信任记录。提醒我新开会话加载更改。
 
-如果我要求回滚，按指南中的顺序执行。只移除明确列出的五个 AWB 公开技能。
+如果我要求回滚，按指南中的顺序执行。如果还要移除单独安装的技能，只针对明确列出的 AWB 技能。
 
 </AgentPrompt>
 
@@ -50,7 +52,7 @@ npm install -g @onsager/awb
 awb setup
 ```
 
-npm 一次安装就提供 `awb` 和 `agent-workbench` 两个命令。如果其他工具已占用 `awb`，后续命令请改用 `agent-workbench`。只需要命令行工具时，执行第一行即可。
+npm 一次安装就提供 `awb` 和 `agent-workbench` 两个命令。如果终端把 `awb` 解析为其他工具，请使用 `agent-workbench`，并处理 setup 报出的 PATH 冲突。只需要命令行工具时，执行第一行即可。
 
 </TabItem>
 <TabItem value="npx" label="单次运行（npx）">
@@ -68,12 +70,12 @@ npx --yes @onsager/awb@latest setup
 npx skills add onsager-ai/agent-workbench -g -a codex -a claude-code --skill '*' -y
 ```
 
-这个命令只复制技能。如果已经有启动器，且使用默认 Codex 主目录，之后可运行 `awb install` 来应用共享指令并注册钩子。
+这条命令适用于只需要技能文件的用户。要使用 AWB 命令、共享指令和托管钩子，请选择前两个选项之一，setup 会安装配套公开技能。
 
 </TabItem>
 </Tabs>
 
-`awb setup` 会下载公开技能，在保留个人指令的同时添加共享指令，并为已安装的工具注册钩子。它会自动信任由 AWB 管理的 Codex 钩子。如果 npm 已提供启动器，配置时不会再创建一份。已有安装请参阅[升级指南](./upgrade-rollback.md#upgrade)。
+`@onsager/awb` 通过小型 JavaScript 启动器选择随包提供的 Rust 可执行文件，其中内置了对应版本的公开技能。`awb setup` 安装这些技能，保留个人指令并添加共享指令，为已安装的工具注册钩子。它会自动信任 AWB 管理的 Codex 钩子，并复用全局 npm 启动器。已有安装请参阅[升级指南](./upgrade-rollback.md#upgrade)。
 
 ## 用户配置 {#user-config}
 
@@ -89,9 +91,9 @@ awb status --verbose
 awb status --json
 ```
 
-检查 `Setup` 是否为 `current`，钩子是否为 `applied`。如果已注册 Codex 钩子，详细状态中的 `Codex hook trust` 应显示全部受信任，JSON 输出中对应的 `codex_trust` 值应为 `trusted`。新开会话使配置生效。
+确认输出为 `Setup: applied`（JSON 中 `setup_state` 为 `"applied"`）。如果 AWB 注册了 Codex 钩子，请确认每条 `Codex <label>` 都显示 `trusted`，也可查看 JSON 中的 `codex_trust`。新开会话使配置生效。
 
-通常无需再运行 `awb trust`。如果状态显示 `action needed`，请先[检查钩子注册和信任记录](./troubleshooting.md#codex-trust)。
+通常无需再运行 `awb trust`。如果状态显示 `Action needed`，请先[检查钩子注册和信任记录](./troubleshooting.md#codex-trust)。
 
 ## 回滚与卸载 {#rollback}
 
@@ -116,7 +118,9 @@ awb uninstall
 只有成功卸载托管配置，或只安装过技能且从未应用托管配置，才可继续。如果已应用托管配置，但跳过了卸载、命令提示未执行任何操作，或卸载失败，请停止并保留技能和启动器。
 
 </Step>
-<Step number={3} title="移除 AWB 的五个公开技能">
+<Step number={3} title="移除单独安装的技能">
+
+托管卸载会移除 AWB 管理且未被修改的文件。如果还要移除用 Skills CLI 单独安装的公开技能，请只移除你安装过的 AWB 技能。以下命令适用于五项都装过的情况。
 
 ```sh
 npx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup

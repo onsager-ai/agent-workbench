@@ -3,6 +3,7 @@
 mod audit;
 mod identity;
 mod protocol;
+mod runtime_paths;
 mod shell;
 pub mod workspace;
 
@@ -1253,6 +1254,7 @@ impl ProtectedPaths {
             skills.join("orchestrate-harnesses/scripts"),
             skills.join("workbench-setup/scripts"),
         ];
+        trusted.extend(runtime_paths::protected(Some(selected_home)));
         trusted.extend(WORKSPACE_CONFIG.iter().map(|name| cwd.join(name)));
         if cwd != context.cwd {
             trusted.extend(WORKSPACE_CONFIG.iter().map(|name| context.cwd.join(name)));
@@ -1411,13 +1413,7 @@ fn path_variants(path: &Path) -> impl Iterator<Item = PathBuf> {
     [Some(initial), resolution]
         .into_iter()
         .flatten()
-        .map(|path| {
-            if cfg!(any(windows, target_os = "macos")) {
-                PathBuf::from(path.to_string_lossy().to_lowercase())
-            } else {
-                path
-            }
-        })
+        .map(|path| runtime_paths::path_key(&path))
 }
 
 // Preserve the kernel's ordering of symlink resolution and "..", including

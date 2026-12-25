@@ -196,6 +196,8 @@ mod operator {
         pub personal: Option<String>,
         pub manifest: Option<String>,
         pub rollback_of: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub antigravity: Option<crate::workspace::OperatorTargets>,
     }
 
     impl Binding {
@@ -494,7 +496,7 @@ mod operator {
         }
         let _legacy_install_lock = if journal::present(home, crate::LEGACY)?
             || journal::present(home, journal::PENDING)?
-            || matches!(&operation, Operation::Rollback)
+            || matches!(&operation, Operation::Rollback | Operation::Recover)
         {
             Some(journal::lock_legacy_install(home, &host)?)
         } else {
@@ -573,7 +575,7 @@ mod operator {
             }
             Operation::Rollback => {
                 let (binding, entries) = journal::rollback_plan(home, &host, &work)?;
-                let observations = plan::rollback_observations(home)?;
+                let observations = plan::rollback_observations(home, &binding)?;
                 display(&binding, &entries)?;
                 let approval = accept_review(&binding, &entries, &observations, |id| {
                     approved(&terminal, "rollback", id)

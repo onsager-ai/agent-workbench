@@ -1,6 +1,6 @@
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -9,15 +9,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use super::artifact::{self, Artifact, Content, Tree};
+use super::artifact::{self, Artifact, Content, Tree, PLATFORM_BIN, UNIVERSAL_BIN};
 use super::journal::{self, Identity, Output};
 use super::operator::Request;
 use super::{digest, hex, Binding, Error, Host, Result, PUBLIC_SKILLS, SOURCE};
 
 const SKILL_ROOT: &str = ".agents/skills";
 const PUBLIC_DATA: &str = "share/awb/skills";
-const PACKAGE_BIN: &str = "bin/awb";
-const LEGACY_BIN: &str = "bin/awb.mjs";
 const ALIASES: [&str; 2] = ["awb", "agent-workbench"];
 
 #[derive(Default, Serialize)]
@@ -26,6 +24,8 @@ pub(super) struct Observations {
     files: BTreeMap<PathBuf, String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     external_config: Vec<crate::migration::Input>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    legacy_workspace_records: Option<BTreeSet<PathBuf>>,
 }
 
 impl Observations {
@@ -79,10 +79,12 @@ impl Observations {
                 ));
             }
         }
+        self.verify_workspace_records(home, entries)?;
         Ok(())
     }
 
     pub fn verify(&self, home: &Path) -> Result<()> {
+        self.verify_workspace_records(home, &[])?;
         for input in &self.external_config {
             input.verify(home)?;
         }
@@ -101,6 +103,31 @@ impl Observations {
         }
         Ok(())
     }
+
+    fn verify_workspace_records(&self, home: &Path, entries: &[journal::Entry]) -> Result<()> {
+        let Some(mut expected) = self.legacy_workspace_records.clone() else {
+            return Ok(());
+        };
+        for entry in entries {
+            if entry.target.parent() == Some(Path::new(crate::LEGACY_ANTIGRAVITY_DIR)) {
+                if entry.after == Identity::Absent {
+                    expected.remove(&entry.target);
+                } else {
+                    expected.insert(entry.target.clone());
+                }
+            }
+        }
+        let scope = crate::Scope {
+            home: home.to_owned(),
+            workspace: None,
+        };
+        if crate::workspace::legacy_inventory(&scope)? != expected {
+            return Err(Error::message(
+                "legacy Antigravity ownership records changed during upgrade",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct Plan {
@@ -111,11 +138,20 @@ pub(super) struct Plan {
     native_root: PathBuf,
     old_root: PathBuf,
     package: BTreeMap<PathBuf, Identity>,
+    local_only: bool,
     executable: String,
     search: OsString,
 }
 
 impl Plan {
+    fn launcher_dir(&self, home: &Path) -> PathBuf {
+        if self.local_only {
+            home.join(".local/bin")
+        } else {
+            home.join(&self.binding.prefix).join("bin")
+        }
+    }
+
     pub fn verify_inputs(&self, home: &Path) -> Result<()> {
         self.observations.verify(home)?;
         self.verify_path(home)
@@ -131,7 +167,7 @@ impl Plan {
             .tempdir_in(home.join(&work.rel))?;
         let scratch = sandbox.path();
         for name in ALIASES {
-            let executable = home.join(&self.binding.prefix).join("bin").join(name);
+            let executable = self.launcher_dir(home).join(name);
             let output = Command::new(&executable)
                 .arg("--version")
                 .env_clear()
@@ -149,7 +185,7 @@ impl Plan {
                 ));
             }
         }
-        let executable = home.join(&self.native_root).join(PACKAGE_BIN);
+        let executable = self.launcher_dir(home).join("awb");
         let allowed = hook_probe(&executable, scratch, "git status --short")?;
         let denied = hook_probe(&executable, scratch, "awb upgrade --recover")?;
         if allowed["hookSpecificOutput"]["permissionDecision"] == "deny"
@@ -198,14 +234,18 @@ impl Plan {
         verify_native(
             &scope,
             &state,
-            &home.join(&self.native_root).join(PACKAGE_BIN),
+            &home.join(&self.native_root).join(PLATFORM_BIN),
         )?;
         for name in ALIASES {
-            let link = self.binding.prefix.join("bin").join(name);
-            if fs::canonicalize(home.join(link))? != home.join(&self.native_root).join(PACKAGE_BIN)
-            {
+            let link = self.launcher_dir(home).join(name);
+            let expected = if self.local_only {
+                home.join(crate::BINARY)
+            } else {
+                home.join(&self.native_root).join(PLATFORM_BIN)
+            };
+            if fs::canonicalize(link)? != expected {
                 return Err(Error::message(
-                    "activated npm launcher points outside the verified native package",
+                    "activated launcher points outside the verified runtime",
                 ));
             }
         }
@@ -361,16 +401,6 @@ fn prefix(home: &Path, requested: &Path) -> Result<PathBuf> {
     }
 }
 
-fn alias_target(legacy: bool) -> Result<PathBuf> {
-    let binary = if legacy { LEGACY_BIN } else { PACKAGE_BIN };
-    let package = if legacy {
-        "@onsager/awb".to_owned()
-    } else {
-        artifact::package_name()?
-    };
-    Ok(Path::new("../lib/node_modules").join(package).join(binary))
-}
-
 fn installed_alias_is(home: &Path, path: &Path, package_root: &Path, binary: &str) -> Result<bool> {
     if !matches!(journal::identity(home, path)?, Identity::Link { .. }) {
         return Ok(false);
@@ -423,6 +453,23 @@ fn lock_pin(record: &Value) -> Option<&str> {
         .find(|pin| hex(pin, 40))
 }
 
+fn local_checkout_source(source: &str) -> bool {
+    // Validate the recorded URL lexically. The installed files are the only skill input.
+    if !source.starts_with("file:///") {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(source) else {
+        return false;
+    };
+    let Ok(path) = url.to_file_path() else {
+        return false;
+    };
+    path.to_str()
+        .and_then(|path| path.strip_prefix('/'))
+        .is_some_and(|path| journal::relative(Path::new(path)))
+        && url::Url::from_file_path(&path).is_ok_and(|canonical| canonical.as_str() == source)
+}
+
 fn check_personal(
     home: &Path,
     request: &Request,
@@ -448,35 +495,52 @@ fn check_personal(
         ));
     }
     let record = &lock["skills"][name];
-    let source = record["source"]
-        .as_str()
-        .and_then(|source| source.split_once('/'));
-    if record["sourceType"] != "github"
-        || !source.is_some_and(|(owner, repo)| {
-            [owner, repo].into_iter().all(|part| {
-                !part.is_empty()
-                    && part != "."
-                    && part != ".."
-                    && part.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+    let source = record["source"].as_str();
+    let local = record["sourceType"] == "git";
+    let supported = if local {
+        source.is_some_and(|source| record["sourceUrl"] == source && local_checkout_source(source))
+    } else {
+        record["sourceType"] == "github"
+            && source
+                .and_then(|source| source.split_once('/'))
+                .is_some_and(|(owner, repo)| {
+                    [owner, repo].into_iter().all(|part| {
+                        !part.is_empty()
+                            && part != "."
+                            && part != ".."
+                            && part.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+                            })
                     })
-            })
-        })
-    {
+                })
+    };
+    if !supported {
         return Err(Error::message("unsupported personal skill ownership"));
     }
-    let skill_file = Path::new(
-        record["skillPath"]
-            .as_str()
-            .ok_or("personal skill lock has no path")?,
-    );
+    let skill_path = record["skillPath"]
+        .as_str()
+        .ok_or("personal skill lock has no path")?;
+    let skill_file = Path::new(skill_path);
     if !journal::relative(skill_file)
+        || (local
+            && skill_path
+                .bytes()
+                .any(|byte| matches!(byte, b'\\' | b':') || byte.is_ascii_control()))
         || skill_file.file_name().and_then(|file| file.to_str()) != Some("SKILL.md")
     {
         return Err(Error::message("invalid personal skill source path"));
     }
     let pinned = lock_pin(record)
         .ok_or("personal skill needs a verified immutable installed pin before native upgrade")?;
+    if local
+        && ["commit", "ref"]
+            .iter()
+            .any(|key| record.get(*key).is_some_and(|value| value != pinned))
+    {
+        return Err(Error::message(
+            "installed personal skill commit and ref must agree on the immutable pin",
+        ));
+    }
     if request
         .previous_personal
         .as_deref()
@@ -491,15 +555,20 @@ fn check_personal(
     }
     let path = Path::new(SKILL_ROOT).join(name);
     if !matches!(
-        observations.remember(home, path)?,
+        observations.remember(home, &path)?,
         Identity::Directory { .. }
-    ) {
+    ) || (local
+        && !matches!(
+            observations.remember(home, path.join("SKILL.md"))?,
+            Identity::File { .. }
+        ))
+    {
         return Err(Error::message("configured personal skill is missing"));
     }
     Ok(())
 }
 
-pub(super) fn rollback_observations(home: &Path) -> Result<Observations> {
+pub(super) fn rollback_observations(home: &Path, binding: &Binding) -> Result<Observations> {
     let scope = crate::Scope {
         home: home.to_owned(),
         workspace: None,
@@ -508,6 +577,15 @@ pub(super) fn rollback_observations(home: &Path) -> Result<Observations> {
     crate::status::verify(&scope, &state)?;
     let mut observations = Observations::default();
     observe_setup(home, &mut observations)?;
+    if let Some(workspaces) = &binding.antigravity {
+        for path in workspaces.paths(home)?.keys() {
+            observations.remember(home, path)?;
+        }
+        if workspaces.legacy {
+            observations.legacy_workspace_records = Some(Default::default());
+            observations.verify_workspace_records(home, &[])?;
+        }
+    }
     Ok(observations)
 }
 
@@ -535,11 +613,6 @@ fn observe_setup(home: &Path, observations: &mut Observations) -> Result<()> {
 }
 
 fn verify_native(scope: &crate::Scope, state: &crate::State, package_binary: &Path) -> Result<()> {
-    if state.workspace.is_some() {
-        return Err(Error::message(
-            "operator upgrade of workspace-owned hooks requires workspace transaction support",
-        ));
-    }
     if state.executable == scope.home.join(crate::BINARY) {
         if !matches!(state.artifacts.get(crate::BINARY), Some(crate::Fingerprint::File { sha256, .. }) if sha256 == &state.executable_hash)
             || !matches!(state.artifacts.get(crate::ALIAS), Some(crate::Fingerprint::Link { target }) if target == Path::new("awb"))
@@ -622,17 +695,36 @@ fn adopt_verified_skills(
     scope: &crate::Scope,
     state: &mut crate::State,
     old: Option<&artifact::Previous>,
+    lock: &Value,
+    prior_commit: Option<&str>,
 ) -> Result<()> {
-    let Some(old) = old else { return Ok(()) };
-    let root = Path::new(if old.legacy { "skills" } else { PUBLIC_DATA });
+    // The JS packages shipped scripts separately from public skill data. Each
+    // entry is SHA-256 of git show <commit>:skills/<path> for the pinned
+    // v0.3.5 and v0.4.0 migrations. A lock entry alone cannot prove ownership.
+    let released: Value = serde_json::from_str(include_str!("legacy-skills.json"))?;
+    let platform = old.filter(|old| old.launcher == PLATFORM_BIN);
     for (name, _) in crate::skills::DATA {
-        let file = format!("{SKILL_ROOT}/{name}");
-        let Some(content) = old.artifact.files.get(&root.join(name)) else {
+        let skill = name.split_once('/').expect("public skill path").0;
+        if lock["skills"][skill].is_null() {
             continue;
-        };
+        }
+        let file = format!("{SKILL_ROOT}/{name}");
+        if state.artifacts.contains_key(&file) {
+            continue;
+        }
         let live = scope.snapshot(&file)?;
-        if live.bytes()?.as_deref() == Some(content.bytes.as_slice()) {
-            state.artifacts.entry(file).or_insert(live.fingerprint()?);
+        let Some(bytes) = live.bytes()? else { continue };
+        let verified = if let Some(old) = platform {
+            old.artifact
+                .files
+                .get(&Path::new(PUBLIC_DATA).join(name))
+                .is_some_and(|content| content.bytes == bytes)
+        } else {
+            prior_commit
+                .is_some_and(|pin| released[pin][*name].as_str() == Some(digest(&bytes).as_str()))
+        };
+        if verified {
+            state.artifacts.insert(file, live.fingerprint()?);
         }
     }
     Ok(())
@@ -836,9 +928,8 @@ pub(super) fn build(
     if legacy.is_some() && native.is_some() {
         return Err(Error::message("native and legacy install ownership overlap; reconcile the installation before upgrade"));
     }
-    let package_binary = home.join(&native_root).join(PACKAGE_BIN);
+    let package_binary = home.join(&native_root).join(PLATFORM_BIN);
     let prior_release = if let Some(state) = &native {
-        verify_native(&scope, state, &package_binary)?;
         state.release.as_str()
     } else if let Some((_, prior)) = &legacy {
         verify_legacy(home, prior, &mut observations)?;
@@ -906,11 +997,22 @@ pub(super) fn build(
     } else {
         &live_native
     };
+    // The archive supplies the runtime even on hosts that never installed
+    // npm aliases. Keep both managed names on their existing PATH there.
+    let local_only = recorded_npm.is_empty()
+        && (native
+            .as_ref()
+            .is_some_and(|state| state.executable == home.join(crate::BINARY))
+            || (legacy.is_some()
+                && scope.snapshot(crate::BINARY)? != crate::Snapshot::Missing
+                && scope.snapshot(crate::ALIAS)? != crate::Snapshot::Missing));
     let previous = if !recorded_npm.is_empty() && (has_legacy || *recorded_npm != package) {
         let path = request.previous_package.as_deref()
             .ok_or("the installed npm package differs; supply --previous-package with its exact original archive")?;
         let old = artifact::load_previous(path)?;
-        if old.legacy != has_legacy || files_expected(&old.artifact.files) != *recorded_npm {
+        if (old.launcher != PLATFORM_BIN) != has_legacy
+            || files_expected(&old.artifact.files) != *recorded_npm
+        {
             return Err(Error::message(
                 "previous archive does not exactly match the selected npm installation",
             ));
@@ -935,6 +1037,17 @@ pub(super) fn build(
     } else {
         None
     };
+    if let Some(state) = &native {
+        let prior_binary = if previous
+            .as_ref()
+            .is_some_and(|old| old.launcher == UNIVERSAL_BIN)
+        {
+            home.join(&old_root).join(artifact::universal_executable()?)
+        } else {
+            package_binary.clone()
+        };
+        verify_native(&scope, state, &prior_binary)?;
+    }
     let mut outputs = BTreeMap::new();
     for file in live_legacy.keys() {
         outputs.insert(old_root.join(file), Output::Absent);
@@ -946,20 +1059,27 @@ pub(super) fn build(
         outputs.insert(native_root.join(file), Output::Absent);
     }
     for (file, content) in &target.files {
-        if live_native.get(file) != package.get(file) {
+        if !local_only && live_native.get(file) != package.get(file) {
             outputs.insert(
                 native_root.join(file),
                 Output::File(content.bytes.clone(), content.mode),
             );
         }
     }
+    let alias_target = Path::new("..")
+        .join(
+            native_root
+                .strip_prefix(&prefix)
+                .expect("package is inside prefix"),
+        )
+        .join(PLATFORM_BIN);
     for name in ALIASES {
         let path = prefix.join("bin").join(name);
         match observations.remember(home, &path)? {
             Identity::Absent if recorded_npm.is_empty() => {}
             Identity::Link { .. } if !recorded_npm.is_empty() => {
                 let root = if has_legacy { &old_root } else { &native_root };
-                let bin = if has_legacy { LEGACY_BIN } else { PACKAGE_BIN };
+                let bin = previous.as_ref().map_or(PLATFORM_BIN, |old| old.launcher);
                 if !installed_alias_is(home, &path, root, bin)? {
                     return Err(Error::path(
                         "foreign npm launcher retained",
@@ -974,17 +1094,19 @@ pub(super) fn build(
                 ))
             }
         }
-        outputs.insert(path, Output::Link(alias_target(false)?));
+        if !local_only {
+            outputs.insert(path, Output::Link(alias_target.clone()));
+        }
     }
 
     let mut changes = Vec::new();
     let mut state = native.unwrap_or_default();
+    let prior_executable = state.executable.clone();
     let legacy_document = legacy.as_ref().map(|(_, document)| document);
     state.schema = 2;
     state.release = target.version.to_string();
     state.executable_hash = executable.clone();
     if let Some(legacy) = legacy_document {
-        state.executable = package_binary;
         for file in [crate::BINARY, crate::ALIAS] {
             let before = scope.snapshot(file)?;
             if before != crate::Snapshot::Missing {
@@ -994,10 +1116,24 @@ pub(super) fn build(
                         &home.join(file),
                     ));
                 }
+                let after = if !local_only {
+                    crate::Snapshot::Missing
+                } else if file == crate::BINARY {
+                    crate::Snapshot::file(&target.binary().bytes, target.binary().mode)
+                } else {
+                    crate::Snapshot::Link {
+                        target: "awb".into(),
+                    }
+                };
+                if local_only {
+                    state
+                        .artifacts
+                        .insert(file.to_owned(), after.fingerprint()?);
+                }
                 changes.push(crate::Change {
                     target: file.to_owned(),
                     before,
-                    after: crate::Snapshot::Missing,
+                    after,
                 });
             }
         }
@@ -1008,7 +1144,18 @@ pub(super) fn build(
             .insert(crate::BINARY.to_owned(), binary.fingerprint()?);
         changes.push(scope.change(crate::BINARY, binary)?);
     }
-    adopt_verified_skills(&scope, &mut state, previous.as_ref())?;
+    if local_only {
+        state.executable = home.join(crate::BINARY);
+    } else if legacy_document.is_some() || state.executable != home.join(crate::BINARY) {
+        state.executable = package_binary;
+    }
+    adopt_verified_skills(
+        &scope,
+        &mut state,
+        previous.as_ref(),
+        &skill_lock,
+        previous_public.as_deref(),
+    )?;
     crate::skills::install(&scope, &mut state, &mut changes)?;
     crate::profiles::plan_bundle(
         &scope,
@@ -1033,8 +1180,29 @@ pub(super) fn build(
         trust: true,
         ..Default::default()
     };
-    crate::registration::plan_install(&scope, &mut state, legacy_document, &options, &mut changes)?;
-    let approvals = if let Some((snapshot, _)) = legacy {
+    let legacy_records = crate::workspace::legacy_inventory(&scope)?;
+    if legacy_document.is_none() && !legacy_records.is_empty() {
+        return Err(Error::message(
+            "legacy Antigravity workspace records remain beside the native installation",
+        ));
+    }
+    observations.legacy_workspace_records = Some(legacy_records);
+    let antigravity = crate::workspace::plan_operator(
+        &scope,
+        &mut state,
+        &prior_executable,
+        legacy_document.and(observations.legacy_workspace_records.as_ref()),
+        &mut changes,
+    )?;
+    crate::registration::plan_install(
+        &scope,
+        &mut state,
+        legacy_document,
+        &options,
+        true,
+        &mut changes,
+    )?;
+    if let Some((snapshot, _)) = legacy {
         let archived = scope.change(crate::LEGACY_ARCHIVE, snapshot.clone())?;
         if archived.before != crate::Snapshot::Missing {
             return Err(Error::message(
@@ -1047,6 +1215,8 @@ pub(super) fn build(
             before: snapshot,
             after: crate::Snapshot::Missing,
         });
+    }
+    let approvals = if state.executable != prior_executable {
         record_approvals(&state)?
     } else {
         Vec::new()
@@ -1100,13 +1270,15 @@ pub(super) fn build(
             personal: request.personal.clone(),
             manifest,
             rollback_of: None,
+            antigravity,
         },
         observations,
         outputs,
         approvals,
         native_root,
         old_root,
-        package,
+        package: if local_only { BTreeMap::new() } else { package },
+        local_only,
         executable,
         search,
     })

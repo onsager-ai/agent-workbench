@@ -3,17 +3,16 @@ title: CLI 参考
 description: 查询 awb 命令、状态字段和退出码。
 ---
 
-import {Step, Steps} from '@site/src/components/DocsBlocks';
-
 运行 `npm install -g @onsager/awb` 即可安装 `awb` 和 `agent-workbench` 两个命令。用 `awb --help` 查看命令列表，用 `awb help COMMAND` 查看某个命令的选项。
 
 ## 命令 {#commands}
 
 | 命令 | 用途 |
 | --- | --- |
-| `awb setup` | 下载公开技能，应用共享指令并注册钩子。 |
-| `awb install` | 直接应用磁盘上的技能和配置。 |
-| `awb update` | 更新已安装的技能并重新应用配置。要更新 CLI，请用 [npm](./upgrade-rollback.md#upgrade)。 |
+| `awb setup` | 安装内置的公开技能、应用共享指令、注册钩子并自动信任 AWB 管理的 Codex 钩子。 |
+| `awb install` | 应用内置的公开技能和本地配置。用 `awb install --recover` 恢复中断的安装。 |
+| `awb update` | 重新应用当前版本内置的公开技能和托管配置。 |
+| `awb upgrade` | 在 Linux 上审核并应用[固定版本的升级](./upgrade-rollback.md#operator-upgrade)，也可恢复或回滚升级。 |
 | `awb status [--json] [--verbose]` | 查看配置、钩子和 Codex 钩子信任状态。 |
 | `awb lanes [--cwd PATH] [--json]` | 列出打开的拉取请求和本地 worktree。 |
 | `awb trust` | 为 AWB 安装的 Codex 钩子写入信任记录，无需再次确认。 |
@@ -27,9 +26,9 @@ import {Step, Steps} from '@site/src/components/DocsBlocks';
 | `awb escalate` | 团队功能，用于上报待决事项或阻塞。 |
 | `awb share` | 团队功能，通过已配置的私有存储传输文件。 |
 | `awb triage` | 团队功能，用于查看本地 Claude 提示词分流报告。 |
-| `awb version` 或 `awb --version` | 显示启动器版本。 |
+| `awb version` 或 `awb --version` | 显示 Rust 运行时版本。 |
 
-在子命令前加 `--home <path>` 可指定主目录。通过 npm 启动器执行 `setup` 时，可用 `--skills-cmd <command>` 指定技能管理命令。更新非默认主目录时，须在已安装的 Workbench 脚本（`workbench.mjs`）上显式指定该选项。
+用 `awb install --home PATH` 等命令指定已有的主目录。
 
 ## 清理范围 {#cleanup-scope}
 
@@ -39,14 +38,14 @@ import {Step, Steps} from '@site/src/components/DocsBlocks';
 
 ## 状态与钩子信任 {#status-and-trust}
 
-`awb status --json` 包含 `installed_release`、`available_release`、旧版字段 `installed_version` 和 `available_version`，以及 `codex_hooks` 和 `codex_trust`。旧配置可能返回 `installed_release: null`。
+`awb status --verbose` 在配置成功时显示 `Setup: applied`，并逐项报告 Codex 钩子信任状态。`awb status --json` 提供 `setup_state`、`installed_release`、`available_release`、`codex_trust` 和 `pending_recovery`。
 
 使用默认 Codex 主目录时，`awb setup`、`awb install` 和 `awb update` 会自动信任由 AWB 管理的 Codex 钩子。若仍有钩子未受信任，请先[检查信任记录](./troubleshooting.md#codex-trust)。确认后可运行 `awb trust`。该命令失败时会以状态码 `1` 退出，并列出仍未受信任或无法验证的 AWB 钩子。
 
 ## 退出码与 Linux 温度管理 {#exit-codes}
 
 - `0` 表示成功，查看帮助或版本也返回此值。
-- `1` 表示执行失败，例如命令依赖的安装文件缺失。安装也会原样返回子进程的失败码。
+- `1` 表示执行失败，例如命令依赖的安装文件缺失。
 - `2` 表示用法有误，例如子命令不存在或缺少选项值。
 - 温度管理依赖 Linux、受支持的 sysfs 温度传感器、`flock` 和 `setsid`。可选日志记录器依赖用户级 systemd。相关退出码包括 `64`（用法错误）、`69`（平台或传感器不受支持）、`75`（超过温度阈值或温度读取失败）和 `124`（执行超时）。受监控的命令正常结束时，返回该命令的退出码。
 

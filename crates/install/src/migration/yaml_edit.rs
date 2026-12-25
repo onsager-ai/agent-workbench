@@ -34,7 +34,7 @@ fn load(source: &str) -> Result<Document> {
 }
 
 struct Edit {
-    index: usize,
+    position: (u64, u64),
     flow: bool,
     nonempty: bool,
     additions: Mapping,
@@ -93,7 +93,7 @@ unsafe fn collect(
                 first.ok_or_else(|| format!("{CONFIG}: could not locate the first authored key"))?
             };
             edits.push(Edit {
-                index: mark.index as usize,
+                position: (mark.line, mark.column),
                 flow,
                 nonempty,
                 additions: entries,
@@ -112,8 +112,24 @@ pub(super) fn insert(source: &str, additions: &mut Additions) -> Result<String> 
     if !additions.is_empty() {
         return Err(format!("{CONFIG}: could not locate all authored settings"));
     }
-    edits.sort_by_key(|edit| edit.index);
-    let mut positions = source.char_indices().map(|(byte, _)| byte).enumerate();
+    edits.sort_by_key(|edit| edit.position);
+    // Marks count logical lines and Unicode characters. Keep byte offsets in
+    // the original text so CRLF, a BOM and multibyte comments survive edits.
+    let (mut line, mut column, mut cr) = (0, 0, false);
+    let mut positions = source.char_indices().map(|(byte, ch)| {
+        let position = (line, column);
+        match ch {
+            '\u{feff}' if byte == 0 => {}
+            '\n' if cr => {}
+            '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}' => {
+                line += 1;
+                column = 0;
+            }
+            _ => column += 1,
+        }
+        cr = ch == '\r';
+        (position, byte, ch)
+    });
     let mut cursor = 0;
     let mut output = String::with_capacity(source.len());
     let newline = if source.contains("\r\n") {
@@ -122,8 +138,10 @@ pub(super) fn insert(source: &str, additions: &mut Additions) -> Result<String> 
         "\n"
     };
     for edit in edits {
-        let (_, mut byte) = positions
-            .find(|(index, _)| *index == edit.index)
+        let (_, mut byte, _) = positions
+            .find(|(pos, byte, ch)| {
+                *pos == edit.position && !(*byte == 0 && *ch == '\u{feff}') && *ch != '\n'
+            })
             .ok_or_else(|| format!("{CONFIG}: could not locate YAML edit position"))?;
         if edit.flow {
             if source.as_bytes().get(byte) != Some(&b'{') {

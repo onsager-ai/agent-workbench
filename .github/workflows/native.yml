@@ -33,17 +33,23 @@ jobs:
         with:
           persist-credentials: false
       - name: Build native AWB
+        id: build
         run: cargo build --locked --release --target ${{ matrix.target }} -p cli
-      - name: Test the native runtime on this platform
-        run: cargo test --locked --release --target ${{ matrix.target }} --workspace --all-targets --no-fail-fast
       - uses: actions/setup-node@v4
+        id: node
         with:
           node-version: '22.20'
+      - name: Test the native runtime on this platform
+        run: cargo test --quiet --locked --release --target ${{ matrix.target }} --workspace --all-targets --no-fail-fast
+      # Run the independent checks even if a test failed. A failed check
+      # still fails the job and prevents publishing the build artifacts.
       - name: Check the installed Rust hooks against the operator fixtures
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.node.outcome == 'success' }}
         env:
           AWB_NATIVE_CLI: target/${{ matrix.target }}/release/awb${{ runner.os == 'Windows' && '.exe' || '' }}
         run: node --test .github/operator-command.test.mjs
       - name: Build and verify the platform npm package
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.node.outcome == 'success' }}
         shell: bash
         env:
           EXT: ${{ runner.os == 'Windows' && '.exe' || '' }}

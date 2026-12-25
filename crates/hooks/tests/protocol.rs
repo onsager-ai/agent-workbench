@@ -119,6 +119,7 @@ fn reply(output: Output) -> Value {
     }
 }
 
+#[track_caller]
 fn denied(harness: &str, output: Output) -> Value {
     let result = reply(output);
     let permission = match harness {
@@ -126,7 +127,7 @@ fn denied(harness: &str, output: Output) -> Value {
         "copilot" => &result["permissionDecision"],
         _ => &result["hookSpecificOutput"]["permissionDecision"],
     };
-    assert_eq!(permission, "deny", "{result}");
+    assert_eq!(permission, "deny", "{harness}: {result}");
     result
 }
 
@@ -712,6 +713,10 @@ fn selected_home_and_rewrite() {
     let turns: Vec<_> = fs::read_dir(state.join("manager-turns"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
         .collect();
     assert_eq!(turns.len(), 1);
     let turn: Value = serde_json::from_slice(&fs::read(&turns[0]).unwrap()).unwrap();

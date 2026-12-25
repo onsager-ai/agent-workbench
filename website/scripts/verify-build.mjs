@@ -47,22 +47,36 @@ for (const locale of locales) {
 
   const install = nonempty(prefix + '/docs/install.md');
   const upgrade = nonempty(prefix + '/docs/upgrade-rollback.md');
+  assert.ok(install.includes('\nnpx --yes @onsager/awb@latest setup\n'),
+    'Missing one-shot fresh install in ' + locale);
   for (const guide of [install, upgrade]) {
-    assert.ok(guide.includes('\nnpx --yes @onsager/awb@latest setup\n'), 'Missing setup command in ' + locale);
     const uninstall = guide.indexOf('\nawb uninstall\n');
     const removeSkills = guide.indexOf('\nnpx skills remove -g manage-lane orchestrate-harnesses prompt-for-decisions host-ops workbench-setup\n');
     const removeLauncher = guide.indexOf('\nnpm uninstall -g @onsager/awb\n');
     assert.ok(uninstall !== -1 && uninstall < removeSkills && removeSkills < removeLauncher,
       'Rollback must uninstall managed setup before removing skills and the npm launcher in ' + locale);
+    assert.ok(!/^\s*npx skills remove .+--all\b/m.test(guide),
+      'Found a blanket skill removal command in ' + locale);
   }
   const setup = '\nnpm install -g @onsager/awb\nawb setup\n';
   assert.ok(install.includes(setup) && install.indexOf(setup) !== install.lastIndexOf(setup),
     'Expected npm install and setup in both the agent prompt and install steps in ' + locale);
-  assert.ok(upgrade.includes('\nnpm install -g @onsager/awb@latest\nawb update\nawb status --verbose\n'),
-    'Missing npm and skill upgrade steps in ' + locale);
-  assert.ok(upgrade.includes('\nnpm install -g --prefix "/path/to/npm-prefix" @onsager/awb@latest\n'),
-    'Missing npm launcher upgrade command in ' + locale);
-  assert.ok(install.includes('\nawb status --verbose\n'), 'Missing verification command in ' + locale);
+  const status = '\nawb status --verbose\nawb status --json\n';
+  assert.ok(install.includes(status), 'Missing verification commands in ' + locale);
+  for (const command of [
+    '\nawb update' + status,
+    '\nbootstrap=$(mktemp -d)\n',
+    '\nnpm install -g --prefix "$bootstrap" --ignore-scripts "$TARGET_ARCHIVE"\n' +
+      '"$bootstrap/bin/awb" upgrade --npm-prefix "$ACTIVE_PREFIX" ',
+    '\n  --package "$TARGET_ARCHIVE" --sha256 "$TARGET_SHA256" --public "$PUBLIC_COMMIT"\n',
+    '\n"$bootstrap/bin/awb" upgrade --recover\n',
+    '\nawb upgrade --rollback\n',
+    '\nawb install --recover\n',
+  ]) {
+    assert.ok(upgrade.includes(command), 'Missing upgrade or recovery command in ' + locale + ': ' + command.trim());
+  }
+  assert.ok(!/^\s*(?:npm install .*@onsager\/awb@latest|npx .*@onsager\/awb@latest setup)\s*$/m.test(upgrade),
+    'Found an unpinned npm replacement command in ' + locale);
 }
 
 // Keep blocked identifiers out of public source by storing their SHA-256 hashes.
