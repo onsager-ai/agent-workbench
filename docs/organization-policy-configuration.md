@@ -95,3 +95,15 @@ Version the authored pack schema independently of AWB releases. Validate input u
 Run the new reader alongside the existing one. First compare dry-run effective values and installed projections, and report matches, drift, and unknowns. Resolve unknown or unintended differences before switching an affected scope. Then observe candidate decisions while current guards remain active, review the differences, and promote verified scopes one at a time using the exact reviewed snapshot. Preserve legacy inputs, private sources, and unmanaged text during rollout. Older installs continue using their existing formats and retain their existing drift status, including unknown when there is no verified reference. Roll back by reinstalling the prior reviewed revision or selecting the prior snapshots and guards through the existing setup path.
 
 The rule for resuming sessions from launch-bound policy snapshots remains open for a later owner decision.
+
+### Carrying forward policy review receipts
+
+An exact-head receipt records policy review for one pull request at its full head commit SHA, with references to the canonical decisions cited for that review. Until carry-forward enforcement is available, record these receipts by hand and obtain a fresh receipt whenever the head changes.
+
+The approved `policy.receipt.carry_forward` rule will be enforced in the existing **Policy decision record** workflow. That workflow may accept an earlier receipt for the current head only when all of these conditions hold:
+
+- The canonical cited decisions are unchanged from the original receipt.
+- An independent reviewer attests `No policy change` for the exact delta from the previously covered head SHA to the current head SHA. Verify the reviewer through the authenticated identity attached to the review and establish that it is distinct from the identity responsible for the change. A name in review text or separate sessions using the same shared identity cannot establish independence.
+- Every step links its prior covered SHA to its reviewed SHA, forming an unbroken chain within the pull request from the original exact-head receipt to the current head. Retain the original receipt and the authenticated review reference for each step.
+
+Require a new exact-head receipt if the policy rules or cited decisions change, or if any required evidence is missing or unverifiable. The new receipt starts a new chain.
