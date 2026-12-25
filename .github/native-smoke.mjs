@@ -16,7 +16,7 @@ const writeJson = (file, value) => fs.writeFileSync(file, JSON.stringify(value) 
 
 function bundledBinary(entry) {
   const platform = `${process.platform}-${process.arch}`;
-  return fs.realpathSync(path.join(path.dirname(entry), "native", `awb-${platform}${windows ? ".exe" : ""}`));
+  return fs.realpathSync.native(path.join(path.dirname(entry), "native", `awb-${platform}${windows ? ".exe" : ""}`));
 }
 
 function aliasOutput(bin, name, args, options) {
@@ -32,9 +32,10 @@ function expectNativeStatus(status, home, executable, version, installed = execu
   assert.equal(status.setup_state, "applied", status.setup_error);
   assert.equal(status.installed_release, version);
   assert.equal(status.available_release, version);
-  assert.equal(fs.realpathSync(status.state_file), fs.realpathSync(path.join(stateDir(home), "rust-install.json")));
-  assert.equal(fs.realpathSync(status.runtime.path), installed);
-  assert.equal(fs.realpathSync(status.runtime.executable), executable);
+  // Rust canonicalization can return extended-length Windows paths.
+  assert.equal(fs.realpathSync.native(status.state_file), fs.realpathSync.native(path.join(stateDir(home), "rust-install.json")));
+  assert.equal(fs.realpathSync.native(status.runtime.path), installed);
+  assert.equal(fs.realpathSync.native(status.runtime.executable), executable);
   assert.equal(status.runtime.version, version);
   assert.equal(status.runtime.package_version, installed === executable ? version : null);
   assert.equal(status.pending_recovery, false);
@@ -184,7 +185,7 @@ export function nativeHookSmoke(home, env, entry, project, { run }) {
   const executable = bundledBinary(entry);
   assert.match(awb("install"), /setup verified/);
   // A project-local npm installation can disappear with the project. Hooks use the durable home copy.
-  const installed = fs.realpathSync(path.join(home, ".local/bin", windows ? "awb.exe" : "awb"));
+  const installed = fs.realpathSync.native(path.join(home, ".local/bin", windows ? "awb.exe" : "awb"));
   assert.ok(fs.readFileSync(installed).equals(fs.readFileSync(executable)), "Installed AWB differs from the packed executable");
   run("git", ["init", "--quiet"], options);
   assert.match(awb("rules", "test", "--action", "worker.dispatch", "--fixture", "demo", "--repo", project), /Decision: ask/);
