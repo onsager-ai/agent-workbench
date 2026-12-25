@@ -654,7 +654,7 @@ fn inspect_request(
         None
     };
     let _ = context.policy.load();
-    let identity_findings = if context.harness == Harness::Copilot {
+    let mut identity_findings = if context.harness == Harness::Copilot {
         identity::inspect(
             context.harness.name(),
             context.event,
@@ -900,6 +900,10 @@ fn inspect_request(
             ] {
                 if writes_protected(paths, kind, patch, request, &cwd) {
                     result.deny(rule, reason);
+                    // A protected edit never reaches the routine Manager write rule.
+                    identity_findings.retain(|(id, outcome, _)| {
+                        (*id, *outcome) != ("manager-edit", "advisory")
+                    });
                     break;
                 }
             }

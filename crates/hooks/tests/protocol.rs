@@ -619,8 +619,16 @@ fn edit_and_patch() {
     let target = fixture.workspace.join(".agents/hooks.json");
     let read = json!({"tool_name": "Read", "tool_input": {"file_path": target}});
     assert!(reply(fixture.invoke("claude", read)).is_null());
+    let ordinary = json!({"tool_name": "Write", "tool_input": {"file_path": "notes.md"}});
+    assert!(reply(fixture.invoke("claude", ordinary)).is_null());
     let edit = json!({"tool_name": "Write", "tool_input": {"file_path": target}});
     denied("claude", fixture.invoke("claude", edit));
+    let rows = receipts(&fixture.state(), "denials");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["rule"], "manager-edit");
+    assert_eq!(rows[0]["decision"], "would-deny");
+    assert_eq!(rows[1]["rule"], "protected-config-write");
+    assert_eq!(rows[1]["outcome"], "block");
     for (dir, file) in [
         (".", ".github/hooks/agent-workbench.json"),
         ("nested", ".github/hooks/agent-workbench.json"),
