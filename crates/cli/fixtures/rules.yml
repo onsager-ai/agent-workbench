@@ -1,0 +1,7 @@
+agents:
+  coordinator:
+    rules:
+      late-work:
+        resource: objectives
+        when: [open, overdue]
+        warn: Check what is blocking delivery.

@@ -1,0 +1,18 @@
+[package]
+name = "cli"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "awb"
+path = "src/main.rs"
+
+[dependencies]
+policy = { path = "../policy" }
+serde.workspace = true
+serde_json.workspace = true
+time = { version = "0.3", features = ["serde", "parsing", "formatting"] }
+tempfile = "3"
+sha2 = "0.10"
+serde_yaml = "0.9"

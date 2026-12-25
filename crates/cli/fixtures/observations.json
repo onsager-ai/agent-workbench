@@ -1,0 +1,14 @@
+{
+  "scope": "example",
+  "role": "coordinator",
+  "sources": {"objectives": ["open", "overdue"]},
+  "observations": [
+    {"id":"A","resource":"objectives","current":true, "held":false,"facts":{"open":true, "overdue":true}},
+    {"id":"B","resource":"objectives","current":true, "held":true, "facts":{"open":true, "overdue":true}},
+    {"id":"C","resource":"objectives","current":true, "held":false,"facts":{"open":false,"overdue":true}},
+    {"id":"D","resource":"objectives","current":true, "held":false,"facts":{"open":true, "overdue":false}},
+    {"id":"E","resource":"objectives","current":true, "held":false,"facts":{"open":true}},
+    {"id":"F","resource":"objectives","current":false,"held":false,"facts":{"open":true, "overdue":true}},
+    {"id":"G","resource":"objectives","current":false,"held":false,"facts":{"open":true, "overdue":true}}
+  ]
+}
