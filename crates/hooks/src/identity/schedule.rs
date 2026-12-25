@@ -1,26 +1,27 @@
 use super::state::Thread;
 use super::{block, field, flag, has, parse_timestamp, sha256, Context, Finding, Findings};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 
 const SCOPE: Finding = (
     "schedule-scope",
     "block",
-    "Use a task bound to your current T3 environment, project, and thread.",
+    Cow::Borrowed("Use a task bound to your current T3 environment, project, and thread."),
 );
 const LOOP: Finding = (
     "schedule-loop",
     "block",
-    "Use a separate Manager turn to schedule or run work.",
+    Cow::Borrowed("Use a separate Manager turn to schedule or run work."),
 );
 const DUPLICATE: Finding = (
     "schedule-duplicate",
     "block",
-    "An equivalent schedule already exists. Update the existing task by ID.",
+    Cow::Borrowed("An equivalent schedule already exists. Update the existing task by ID."),
 );
 const OVERLAP: Finding = (
     "schedule-overlap",
     "block",
-    "This task already has an unfinished run.",
+    Cow::Borrowed("This task already has an unfinished run."),
 );
 
 fn pause_only(input: &Value) -> bool {
@@ -63,13 +64,13 @@ pub(super) fn schedule(
         findings.push((
             advisory,
             "advisory",
-            "Persistent automation requires an enrolled Manager.",
+            "Persistent automation requires an enrolled Manager.".into(),
         ));
         block(findings, "worker-automation", "Only registered Managers can create, change, enable, or trigger persistent automation.");
         return None;
     }
     if !remote {
-        findings.push(("schedule-authority", "advisory", ""));
+        findings.push(("schedule-authority", "advisory", "".into()));
     }
     let result = match caller {
         Some(caller) if remote => check(
@@ -96,7 +97,7 @@ pub(super) fn schedule(
                 findings.push((
                     "schedule",
                     "advisory",
-                    "Use T3 schedule_task for a reliable wakeup.",
+                    "Use T3 schedule_task for a reliable wakeup.".into(),
                 ));
             }
             key
@@ -229,13 +230,13 @@ fn check(
     } else {
         false
     };
-    findings.push(("schedule-authority", "advisory", ""));
+    findings.push(("schedule-authority", "advisory", "".into()));
     let previous = &task["schedule"];
     if previous["type"] == "webhook" || requested["type"] == "webhook" {
         return Err((
             "schedule-scope",
             "block",
-            "Manager schedules must be time-based.",
+            "Manager schedules must be time-based.".into(),
         ));
     }
     if state["scheduledRun"] == 1 {
@@ -307,7 +308,7 @@ fn check(
             || (has(input, "freshSession")
                 && input["freshSession"].as_bool() != Some(flag(preference, "fresh_session")))
         {
-            findings.push(("schedule", "advisory", ""));
+            findings.push(("schedule", "advisory", "".into()));
         }
     }
     Ok(create_key)

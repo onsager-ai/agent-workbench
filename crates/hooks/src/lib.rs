@@ -35,7 +35,6 @@ const OPERATOR_ERROR: &str = "Could not verify the AWB command. Use literal AWB 
 const STOP_WARNING: &str = "WB_MSG footers belong only in t3_thread_send message bodies. Remove the footer from this reply.";
 const FAILOVER_RECEIPT_ERROR: &str =
     "Could not record the Chief PM failover audit event. Send through the Coordinator.";
-type Finding = (&'static str, &'static str, &'static str);
 type JobAdmission = fn(&str, &Path, &Path) -> bool;
 
 /// Dispatches `awb hook <harness> ...` and returns its process status.
@@ -160,7 +159,13 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
                         .then(|| context.policy.denial_model(&event, &cwd))
                         .flatten();
                     audit.block(rule, role, model.as_deref());
-                    ("block", Some(harness.deny(reason)))
+                    let reply = match decision.enrolment_hint {
+                        Some(hint) if rule != "operator-command" => {
+                            harness.deny(&format!("{reason} {hint}"))
+                        }
+                        _ => harness.deny(&reason),
+                    };
+                    ("block", Some(reply))
                 } else if decision.protocol_error {
                     audit.finish(&state, "error", policy.revision());
                     return copilot_error();
@@ -168,13 +173,13 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
                     let overwrite = changed_fields(&request.input, &updated);
                     (
                         "allow",
-                        Some(harness.rewrite(updated, overwrite, &decision.warnings)),
+                        Some(harness.rewrite(updated, overwrite, &decision.warnings.join(" "))),
                     )
                 } else {
                     let reply = if !has_request && harness != Harness::Antigravity {
                         None
                     } else {
-                        harness.allow(&decision.warnings)
+                        harness.allow(&decision.warnings.join(" "))
                     };
                     ("allow", reply)
                 }
@@ -439,8 +444,9 @@ struct Context<'a> {
 
 #[derive(Default)]
 struct Evaluation {
-    block: Option<(&'static str, &'static str)>,
-    warnings: Vec<&'static str>,
+    block: Option<(&'static str, String)>,
+    enrolment_hint: Option<String>,
+    warnings: Vec<String>,
     visited: usize,
     protocol_error: bool,
     role: Option<&'static str>,
@@ -448,12 +454,13 @@ struct Evaluation {
 }
 
 impl Evaluation {
-    fn deny(&mut self, rule: &'static str, reason: &'static str) {
-        self.block.get_or_insert((rule, reason));
+    fn deny(&mut self, rule: &'static str, reason: &str) {
+        self.block.get_or_insert_with(|| (rule, reason.to_owned()));
     }
 
-    fn record(&mut self, findings: &[Finding], audit: &mut Audit) {
-        for &(rule, outcome, reason) in findings {
+    fn record(&mut self, findings: &[(&'static str, &str, impl AsRef<str>)], audit: &mut Audit) {
+        for &(rule, outcome, ref reason) in findings {
+            let reason = reason.as_ref();
             match outcome {
                 "advisory" => {
                     let group = match rule {
@@ -468,8 +475,9 @@ impl Evaluation {
                         _ => "default",
                     };
                     audit.advisory(rule, group, None);
-                    if !reason.is_empty() && !self.warnings.contains(&reason) {
-                        self.warnings.push(reason);
+                    if !reason.is_empty() && !self.warnings.iter().any(|warning| warning == reason)
+                    {
+                        self.warnings.push(reason.to_owned());
                     }
                 }
                 "block" => self.deny(rule, reason),
@@ -486,14 +494,16 @@ impl Evaluation {
                 }
                 "error" if rule == "policy-error" => {
                     audit.advisory(rule, "monitored", None);
-                    if !reason.is_empty() && !self.warnings.contains(&reason) {
-                        self.warnings.push(reason);
+                    if !reason.is_empty() && !self.warnings.iter().any(|warning| warning == reason)
+                    {
+                        self.warnings.push(reason.to_owned());
                     }
                 }
                 "error" => {
                     audit.rule(rule, "monitored", "error", None);
-                    if !reason.is_empty() && !self.warnings.contains(&reason) {
-                        self.warnings.push(reason);
+                    if !reason.is_empty() && !self.warnings.iter().any(|warning| warning == reason)
+                    {
+                        self.warnings.push(reason.to_owned());
                     }
                 }
                 _ => {}
@@ -712,11 +722,12 @@ fn inspect_request(
             inspection.findings.extend(schedule);
         }
         result.role.get_or_insert(inspection.role);
+        result.enrolment_hint = inspection.enrolment_hint;
         audit.project(inspection.projection);
         // Preserve the caller-specific denial before applying the generic write guard.
-        for &(rule, outcome, reason) in &inspection.findings {
+        for &(rule, outcome, ref reason) in &inspection.findings {
             if rule == "read-only-worker" && outcome == "block" {
-                result.deny(rule, reason);
+                result.deny(rule, reason.as_ref());
             }
         }
         let share_help = default_shell && only_command.is_some_and(admission::share_help);
@@ -804,7 +815,14 @@ fn inspect_request(
         if inspection.read_only && (shell_write || commands.len() > 1) {
             result.deny("read-only-worker", "Read-only Workers cannot edit files or run shell commands that change files or state.");
         }
-        if inspection.manager && shell_write && !has_share {
+        // A hard shell denial ends the request before Manager write advice.
+        if inspection.manager
+            && shell_write
+            && !has_share
+            && !shell_findings
+                .iter()
+                .any(|(_, outcome, _)| *outcome == "block")
+        {
             let allow_memory = context.harness == Harness::Claude && mutation_dialect == "posix";
             let needs_approval = |command: &&str| {
                 mutates(command, allow_memory)
@@ -859,7 +877,7 @@ fn inspect_request(
         }
         inspection.findings.into_iter().map(|finding| {
             if automation && finding.0 == "worker-automation" && finding.1 == "block" {
-                ("worker-automation", "block", "Only registered Managers can create, change, enable, or trigger schedules or persistent automation. Ask your Manager to schedule the work.")
+                ("worker-automation", "block", "Only registered Managers can create, change, enable, or trigger schedules or persistent automation. Ask your Manager to schedule the work.".into())
             } else {
                 finding
             }

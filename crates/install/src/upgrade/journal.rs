@@ -676,7 +676,12 @@ fn copy_backup(home: &Path, source: &Path, dest: &Path, expected: &Identity) -> 
 
 fn backup(home: &Path, work: &Work, entries: &[Entry]) -> Result<()> {
     for (index, entry) in entries.iter().enumerate() {
-        assert_identity(home, &entry.target, &entry.before)?;
+        if identity(home, &entry.target)? != entry.before {
+            return Err(Error::path(
+                "upgrade review invalidated by a change",
+                &home.join(&entry.target),
+            ));
+        }
         assert_identity(home, &work.slot("new", index), &entry.after)?;
         copy_backup(
             home,

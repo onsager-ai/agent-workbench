@@ -251,7 +251,7 @@ pub(super) fn prompt_submit(ctx: &Context<'_>, findings: &mut Findings) {
         findings.push((
             "policy-error",
             "error",
-            "Could not record the current Manager turn.",
+            "Could not record the current Manager turn.".into(),
         ));
     }
 }
@@ -287,7 +287,7 @@ pub(super) fn check(
                         findings.push((
                             "policy-error",
                             "error",
-                            "Could not verify the current Manager turn.",
+                            "Could not verify the current Manager turn.".into(),
                         ));
                     }
                 }
@@ -418,7 +418,7 @@ fn count(ctx: &Context<'_>, turn: &Turn, tool: &str, input: &Value, findings: &m
         Err(_) => findings.push((
             "policy-error",
             "error",
-            "Could not update the Manager work count.",
+            "Could not update the Manager work count.".into(),
         )),
     }
 }

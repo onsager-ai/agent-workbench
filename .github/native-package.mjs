@@ -161,10 +161,10 @@ function exercise(tarball, target, packageDirectory) {
   const home = path.join(temp, "home");
   const cache = path.join(temp, "npm-cache");
   const prefix = path.join(temp, "global-prefix");
-  const config = path.join(temp, "npmrc");
+  const npmrc = path.join(temp, "npmrc");
   fs.mkdirSync(home);
   fs.mkdirSync(cache);
-  fs.writeFileSync(config, "");
+  fs.writeFileSync(npmrc, "");
   const env = {
     ...process.env,
     PATH: process.env.PATH,
@@ -173,7 +173,7 @@ function exercise(tarball, target, packageDirectory) {
     APPDATA: path.join(home, "AppData", "Roaming"),
     LOCALAPPDATA: path.join(home, "AppData", "Local"),
     npm_config_cache: cache,
-    npm_config_userconfig: config,
+    npm_config_userconfig: npmrc,
     npm_config_update_notifier: "false",
   };
   for (const key of ["AWB_HOME", "AGENT_WORKBENCH_STATE_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "T3CODE_HOME"]) {

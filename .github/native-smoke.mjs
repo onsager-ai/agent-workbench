@@ -80,11 +80,27 @@ function installedHook(home, harness, event, matcher) {
   return matches[0].hooks[0];
 }
 
-function invokeHook(run, handler, options, payload, powershell = false) {
+function invokeHook(run, harness, handler, options, payload, powershell = false) {
   const input = JSON.stringify({
     cwd: options.cwd, session_id: "native-smoke-worker", turn_id: "fixture-turn", ...payload,
   });
-  const execution = { ...options, input, timeout: 30_000 };
+  const { referenceHome, ...native } = options;
+  const execution = { ...native, input, timeout: 30_000 };
+  // Replay only the synthetic hook envelope. Neither hook executes the requested tool.
+  if (referenceHome) {
+    const reference = run(process.execPath, [
+      path.resolve("skills/orchestrate-harnesses/scripts/policy-hook.mjs"),
+      "--host", harness, "--workers", path.join(stateDir(referenceHome), "workers.json"),
+    ], { ...execution, env: { ...native.env, HOME: referenceHome, USERPROFILE: referenceHome } });
+    const output = runHandler(run, handler, execution, powershell);
+    const reply = (text) => text.trim() ? JSON.parse(text) : null;
+    assert.deepEqual(reply(output), reply(reference), `${harness} ${payload.tool_name ?? payload.hook_event_name} reply`);
+    return output;
+  }
+  return runHandler(run, handler, execution, powershell);
+}
+
+function runHandler(run, handler, execution, powershell) {
   assert.equal(handler.type, "command");
   assert.ok(handler.command);
   if (handler.args) return run(handler.command, handler.args, execution);
@@ -101,10 +117,10 @@ function expectShellPolicy(run, home, options) {
   ];
   if (windows) shellHooks.push(["codex", "^(PowerShell|powershell)$", "PowerShell", true]);
   for (const [harness, matcher, toolName, powershell] of shellHooks) {
-    invokeHook(run, installedHook(home, harness, "UserPromptSubmit"), options,
+    invokeHook(run, harness, installedHook(home, harness, "UserPromptSubmit"), options,
       { hook_event_name: "UserPromptSubmit", prompt: "Review the local setup." }, powershell);
     const handler = installedHook(home, harness, "PreToolUse", matcher);
-    const shell = (command) => invokeHook(run, handler, options, {
+    const shell = (command) => invokeHook(run, harness, handler, options, {
       hook_event_name: "PreToolUse", tool_name: toolName, tool_input: { command },
     }, powershell);
     assert.equal(shell(windows ? "Get-Location" : "pwd").trim(), "", `${harness} read`);
@@ -119,7 +135,7 @@ function expectShellPolicy(run, home, options) {
 function expectIntake(run, home, options, coordinator) {
   for (const [harness, matcher] of [["claude", ".*"], ["codex", `^${sendTool}$`]]) {
     const handler = installedHook(home, harness, "PreToolUse", matcher);
-    const send = (threadId, mode, message) => invokeHook(run, handler, options, {
+    const send = (threadId, mode, message) => invokeHook(run, harness, handler, options, {
       hook_event_name: "PreToolUse", agent_id: "intake-smoke-worker", tool_name: sendTool,
       tool_input: { threadId, environmentId: coordinator.environment, mode, message },
     });
@@ -129,7 +145,7 @@ function expectIntake(run, home, options, coordinator) {
     assert.match(advice.additionalContext, /Ostrom lane record/);
     const denied = JSON.parse(send(coordinator.thread, "steer", routine)).hookSpecificOutput;
     assert.equal(denied.permissionDecision, "deny", harness);
-    assert.match(denied.permissionDecisionReason, /must use queue mode/);
+    assert.match(denied.permissionDecisionReason, /must use mode: "queue"/);
     assert.equal(send("unrelated-thread", "queue", "Fixture message.").trim(), "", harness);
   }
   const denials = path.join(stateDir(home), "denials");
@@ -182,8 +198,23 @@ export function nativeHookSmoke(home, env, entry, project, { run }) {
     assert.equal(launcher.path_candidates[0]?.kind, "temporary");
     expectCodexTrust(home, status, codex);
   }
-  expectShellPolicy(run, home, options);
-  expectIntake(run, home, options, coordinator);
+  // Use identical compiled policy and separate state so no receipt or session
+  // created by one implementation can influence the other's decision.
+  const referenceHome = path.join(path.dirname(home), "reference-home");
+  fs.mkdirSync(stateDir(referenceHome), { recursive: true });
+  fs.copyFileSync(path.join(stateDir(home), "workers.json"), path.join(stateDir(referenceHome), "workers.json"));
+  const replay = { ...options, referenceHome };
+  expectShellPolicy(run, home, replay);
+  expectIntake(run, home, replay, coordinator);
+  const receipts = (root, directory) => {
+    const dir = path.join(stateDir(root), directory);
+    return fs.readdirSync(dir).sort().flatMap((file) =>
+      fs.readFileSync(path.join(dir, file), "utf8").trim().split("\n").map(JSON.parse)
+        .map(({ harness, rule, group, outcome, decision }) => ({ harness, rule, group, outcome, decision })));
+  };
+  for (const directory of ["invocations", "denials"]) {
+    assert.deepEqual(receipts(home, directory), receipts(referenceHome, directory), `Hook ${directory} differ`);
+  }
   assert.equal(fs.existsSync(path.join(project, "smoke.txt")), false, "Hook probes must never execute the tool request");
   console.log("Verified packed Rust hooks, Codex trust, and intake policy");
 }

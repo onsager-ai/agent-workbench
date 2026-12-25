@@ -411,7 +411,8 @@ test("permission decisions, file digests, and audit receipts", async (t) => {
   for (const host of ["codex", "claude"]) {
     successful(invoke(host, { hook_event_name: "UserPromptSubmit", session_id: approvedSession(host), turn_id: "operator-ci-turn",
       prompt: "Manager work approval: Decision 42" }));
-    assert.equal(json(path.join(state, "manager-turns", `${approvedSession(host)}.json`)).approved, true);
+    const turn = native ? `${host}-${hash(approvedSession(host))}` : approvedSession(host);
+    assert.equal(json(path.join(state, "manager-turns", `${turn}.json`)).approved, true);
   }
   await acrossHosts(t, [
     { label: "read with an approval marker", command: "awb rules list", claimedApproval: true },

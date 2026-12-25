@@ -26,6 +26,21 @@ const KINDS: [&str; 15] = [
     "progress",
     "ack",
 ];
+const INBOX_KINDS: &[&str] = &[
+    "decision-request",
+    "blocked",
+    "alert",
+    "result",
+    "status",
+    "eta",
+    "progress",
+    "ack",
+    "other",
+];
+const ROUTINE_INBOX_REASON: &str =
+    "Record routine status, ETAs, progress, and acknowledgments in your Ostrom lane record.";
+const CHECKPOINT_INBOX_REASON: &str =
+    "Record routine results and acknowledgments with `ostrom checkpoint add`.";
 
 pub(super) struct Footer<'a> {
     pub kind: Option<&'a str>,
@@ -141,7 +156,7 @@ fn eta_valid(text: &str) -> bool {
     text.len() == 17 && text.ends_with('Z') && super::parse_timestamp(text).is_some()
 }
 
-fn eta<'a>(parsed: &Footer<'a>) -> (Option<&'a str>, bool) {
+fn eta<'a>(parsed: &Footer<'a>, can_infer: bool) -> (Option<&'a str>, bool) {
     if let Some(candidate) = parsed.eta {
         let valid = !parsed.repeated_eta && eta_valid(candidate);
         return (valid.then_some(candidate), !valid);
@@ -149,7 +164,9 @@ fn eta<'a>(parsed: &Footer<'a>) -> (Option<&'a str>, bool) {
     if parsed.kind == Some("plan") {
         return (None, true);
     }
-    if matches!(parsed.kind, Some("status" | "result")) && parsed.re.is_some_and(|re| re != "none")
+    if can_infer
+        && matches!(parsed.kind, Some("status" | "result"))
+        && parsed.re.is_some_and(|re| re != "none")
     {
         let bytes = parsed.body.as_bytes();
         let mut candidates = bytes.windows(3).enumerate().filter_map(|(index, word)| {
@@ -332,7 +349,7 @@ pub(super) fn check(
             findings.push((
                 "policy-error",
                 "error",
-                "The Chief inbox routing could not be verified.",
+                "The Chief inbox routing could not be verified.".into(),
             ));
         } else if !rows(&routing["chief"]["allowed_senders"]).any(|sender| {
             address(
@@ -372,7 +389,7 @@ pub(super) fn check(
             block(
                 findings,
                 "worker-send-mode",
-                "Worker sends to a Manager must use queue mode to preserve pending questions.",
+                r#"Worker sends to a Manager must use mode: "queue" to preserve pending questions. Retry with mode: "queue"."#,
             );
             return;
         }
@@ -385,7 +402,11 @@ pub(super) fn check(
             return;
         }
     }
-    let (eta, eta_issue) = parsed.map_or((None, false), self::eta);
+    let worker_without_sender =
+        ctx.native_worker && (caller.is_none() || ctx.environment.is_none());
+    let (eta, eta_issue) = parsed.map_or((None, false), |footer| {
+        self::eta(footer, !worker_without_sender)
+    });
     if eta_issue {
         advice(
             findings,
@@ -401,15 +422,12 @@ pub(super) fn check(
             chief_admits(target, parsed, &Value::Null, eta.is_some(), !queue_inbox)
         });
     let result = !sending_worker && (to_chief || to_coordinator) && kind == Some("result");
-    if (queue_inbox && routine)
-        || (!legacy && !result)
+    if let Some(reason) = routine {
+        advice(findings, "chief-inbox", reason.to_owned());
+    } else if (!legacy && !result)
         || (result && base["manager_result_checkpoint"] == "ostrom" && ostrom_available())
     {
-        advice(
-            findings,
-            "chief-inbox",
-            "Record routine results and acknowledgments in the Ostrom lane record.",
-        );
+        advice(findings, "chief-inbox", CHECKPOINT_INBOX_REASON);
     }
     super::roster::observe_chief(ctx, target, environment, parsed, eta.is_some(), legacy);
     if require_failover && (!rewrite || caller.is_none() || ctx.environment.is_none()) {
@@ -431,7 +449,9 @@ pub(super) fn check(
         updated["mode"] = json!("queue");
     }
     let default_request = !sending_worker && manager_target && !malformed;
-    if parsed.is_some() || default_request {
+    if worker_without_sender && parsed.is_some() {
+        advice(findings, "wb-msg-footer", "");
+    } else if parsed.is_some() || default_request {
         match stamp(ctx, caller, target.zip(environment), message, parsed, eta) {
             Ok((stamped, id)) => {
                 updated["message"] = json!(stamped);
@@ -446,7 +466,7 @@ pub(super) fn check(
                 }
             }
             Err(_) => {
-                findings.push(("policy-error", "error", ""));
+                findings.push(("policy-error", "error", "".into()));
                 advice(
                     findings,
                     "wb-msg-footer",
@@ -458,38 +478,62 @@ pub(super) fn check(
     effects.input = (&updated != input).then_some(updated);
 }
 
-fn routine_intake(rules: &Value, intake: bool, kind: Option<&str>) -> bool {
+fn routine_intake<'a>(rules: &'a Value, intake: bool, kind: Option<&str>) -> Option<&'a str> {
     if !intake {
-        return false;
+        return None;
     }
-    let normalized = match kind {
-        Some(
-            kind @ ("decision-request" | "blocked" | "alert" | "result" | "status" | "eta"
-            | "progress" | "ack"),
-        ) => kind,
-        _ => "other",
-    };
-    let fallback = matches!(normalized, "status" | "eta" | "progress" | "ack");
-    let Some(rule) = rows(rules).find(|rule| {
+    let normalized = kind
+        .filter(|kind| INBOX_KINDS.contains(kind))
+        .unwrap_or("other");
+    let fallback =
+        matches!(normalized, "status" | "eta" | "progress" | "ack").then_some(ROUTINE_INBOX_REASON);
+    let rule = rows(rules).find(|rule| {
         rule["id"] == "chief-inbox" && rule["action"] == "inbox.send" && rule["decide"] == "deny"
-    }) else {
+    });
+    let Some((reason, when)) = rule.and_then(intake_rule) else {
         return fallback;
     };
-    let Some(when) = rule["when"].as_object().filter(|when| !when.is_empty()) else {
-        return fallback;
-    };
-    let matches = |choices: &Value, fact: &Value| {
-        choices
-            .as_array()
-            .map_or(choices == fact, |list| list.contains(fact))
-    };
-    when.iter().all(|(name, choices)| match name.as_str() {
-        "intakeEnabled" => matches(choices, &Value::Bool(true)),
-        "messageKind" => matches(choices, &json!(normalized)),
-        // Only these two normalized facts were supplied by the legacy inbox
-        // check. Other conditions cannot authorize a known rule match.
-        _ => false,
-    })
+    when.iter()
+        .all(|(name, value)| {
+            choices(value).iter().any(|choice| match name.as_str() {
+                "intakeEnabled" => *choice == true,
+                "messageKind" => *choice == normalized,
+                _ => false, // The legacy adapter supplied only these two facts.
+            })
+        })
+        .then_some(reason)
+}
+
+fn choices(value: &Value) -> &[Value] {
+    value
+        .as_array()
+        .map_or(std::slice::from_ref(value), Vec::as_slice)
+}
+
+fn intake_rule(rule: &Value) -> Option<(&str, &serde_json::Map<String, Value>)> {
+    let reason = super::exact_field(rule, "reason")?;
+    let when = rule["when"].as_object()?;
+    if rule.as_object()?.len() != 5 || when.is_empty() {
+        return None;
+    }
+    when.iter()
+        .all(|(name, value)| {
+            let values = choices(value);
+            !values.is_empty()
+                && values.iter().all(|value| match name.as_str() {
+                    "toChief" | "intakeEnabled" | "hasFinalFooter" | "hasChiefReference"
+                    | "hasValidEta" => value.is_boolean(),
+                    "messageKind" => value
+                        .as_str()
+                        .is_some_and(|kind| INBOX_KINDS.contains(&kind)),
+                    "senderRole" => matches!(value.as_str(), Some("manager" | "worker")),
+                    "sendMode" => {
+                        matches!(value.as_str(), Some("auto" | "queue" | "steer" | "restart"))
+                    }
+                    _ => false,
+                })
+        })
+        .then_some((reason, when))
 }
 
 fn valid_send(input: &Value, enrolled: bool) -> bool {

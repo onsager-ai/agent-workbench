@@ -861,6 +861,90 @@ fn claude_prompt_triage() {
     assert!(rows.iter().all(|row| row.get("prompt").is_none()));
 }
 
+fn worker_inbox_intake() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    fs::create_dir_all(&state).unwrap();
+    let mut bundle = json!({
+        "select": [],
+        "base": {
+            "tiers": {"sol": {"harness": "codex", "model": "gpt-6.2-sol"}},
+            "ladder": [{"level": "L2", "tiers": ["sol"]}],
+            "policy": {
+                "chief_pm": {"environment": "fixture-env", "thread": "fixture-chief"},
+                "inbox_intake": {"coordinator": {"environment": "fixture-env", "thread": "fixture-coordinator"}},
+            },
+        },
+    });
+    let mut rule = json!({
+        "id": "chief-inbox", "action": "inbox.send", "decide": "deny",
+        "when": {"intakeEnabled": true, "messageKind": ["status"]},
+        "reason": "Use the configured routine status guidance.",
+    });
+    let save_rules = |bundle: &mut Value, rules: Value| {
+        bundle["base"]["policy"]["rules"] = rules;
+        fs::write(state.join("workers.json"), bundle.to_string()).unwrap();
+    };
+    let send = |thread, mode, message| {
+        json!({
+            "hook_event_name": "PreToolUse", "agent_id": "intake-smoke-worker",
+            "tool_name": "mcp__t3_code__t3_thread_send",
+            "tool_input": {"threadId": thread, "environmentId": "fixture-env", "mode": mode, "message": message},
+        })
+    };
+    let status = "Fixture status.\n\n-- WB_MSG kind=status re=none";
+    let queued = send("fixture-coordinator", "queue", status);
+    save_rules(&mut bundle, json!([rule]));
+    for harness in ["claude", "codex"] {
+        assert_eq!(
+            reply(fixture.invoke(harness, queued.clone())),
+            json!({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "additionalContext": "Use the configured routine status guidance.",
+            }})
+        );
+        let blocked = denied(
+            harness,
+            fixture.invoke(harness, send("fixture-coordinator", "steer", status)),
+        );
+        assert_eq!(
+            blocked["hookSpecificOutput"]["permissionDecisionReason"],
+            r#"Worker sends to a Manager must use mode: "queue" to preserve pending questions. Retry with mode: "queue"."#
+        );
+        assert!(blocked["hookSpecificOutput"].get("updatedInput").is_none());
+        assert!(reply(fixture.invoke(
+            harness,
+            send("unrelated-thread", "queue", "Fixture message.")
+        ))
+        .is_null());
+
+        let rows = receipts(&state, "denials");
+        for (rule, group, outcome) in [
+            ("chief-inbox", "default", "override"),
+            ("worker-send-mode", "hard", "block"),
+        ] {
+            assert!(rows.iter().any(|row| row["harness"] == harness
+                && row["rule"] == rule
+                && row["group"] == group
+                && row["outcome"] == outcome));
+        }
+    }
+
+    rule["when"]["senderRole"] = json!("worker");
+    save_rules(&mut bundle, json!([rule]));
+    assert!(reply(fixture.invoke("codex", queued.clone())).is_null());
+    rule["when"]["senderRole"] = json!(false);
+    for rules in [json!([rule]), json!([])] {
+        save_rules(&mut bundle, rules);
+        let response = reply(fixture.invoke("codex", queued.clone()));
+        assert_eq!(
+            response["hookSpecificOutput"]["additionalContext"],
+            "Record routine status, ETAs, progress, and acknowledgments in your Ostrom lane record."
+        );
+        assert!(response["hookSpecificOutput"].get("updatedInput").is_none());
+    }
+}
+
 fn required_failover_receipt() {
     let fixture = Fixture::new();
     let state = fixture.state();
@@ -1054,6 +1138,7 @@ fn main() {
     selected_home_and_rewrite();
     non_pretool_and_malformed();
     claude_prompt_triage();
+    worker_inbox_intake();
     required_failover_receipt();
     #[cfg(unix)]
     audit_file_permissions();

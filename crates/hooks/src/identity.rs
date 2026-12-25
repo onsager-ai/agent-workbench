@@ -14,6 +14,7 @@ mod turn;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use state::{Paths, Profiles, Slot, Thread};
+use std::borrow::Cow;
 
 /// Credential paths for shell, edit and transfer guards. Read only the configured
 /// path from trusted settings. The guard never needs the credential itself.
@@ -43,12 +44,12 @@ pub fn decision_credentials(home: &std::path::Path) -> Vec<std::path::PathBuf> {
     paths
 }
 
-type Finding = (&'static str, &'static str, &'static str);
+pub(crate) type Finding = (&'static str, &'static str, Cow<'static, str>);
 type Findings = Vec<Finding>;
 const READ_ONLY: Finding = (
     "read-only-worker",
     "block",
-    "Read-only Workers cannot change files or state.",
+    Cow::Borrowed("Read-only Workers cannot change files or state."),
 );
 
 pub(crate) fn inspect(
@@ -58,7 +59,7 @@ pub(crate) fn inspect(
     input: &Value,
     home: &std::path::Path,
     state: &std::path::Path,
-) -> Vec<(&'static str, &'static str, &'static str)> {
+) -> Findings {
     if harness == "copilot" {
         return Vec::new();
     }
@@ -80,6 +81,7 @@ pub(crate) struct Inspection {
     pub manager: bool,
     pub work_approved: bool,
     pub role: &'static str,
+    pub enrolment_hint: Option<String>,
     pub projection: Option<Value>,
     pub approval_ref: Option<Value>,
     pub approvals_used: Vec<Value>,
@@ -122,6 +124,7 @@ pub(crate) fn inspect_pretool_shell(
             manager: false,
             work_approved: false,
             role: "unknown",
+            enrolment_hint: None,
             projection: None,
             approval_ref: None,
             approvals_used: Vec::new(),
@@ -150,6 +153,7 @@ fn inspect_with_context(
         manager: ctx.manager,
         work_approved,
         role: ctx.role(),
+        enrolment_hint: ctx.enrolment_hint(),
         projection: ctx.audit_projection(),
         approval_ref,
         approvals_used: effects.approvals_used,
@@ -243,7 +247,7 @@ fn evaluate(
             Some(true) => block(&mut findings, "antigravity-ask-question",
                 "End your turn and ask after active delegated work or the watched pull request finishes."),
             None => {
-                findings.push(("policy-error", "error", "The background work state could not be read."));
+                findings.push(("policy-error", "error", "The background work state could not be read.".into()));
                 block(&mut findings, "antigravity-ask-question", "Could not verify whether background work can interrupt this question.");
             }
         },
@@ -549,6 +553,31 @@ impl<'a> Context<'a> {
         }))
     }
 
+    fn enrolment_hint(&self) -> Option<String> {
+        if self.manager || self.native_worker {
+            return None;
+        }
+        match (self.harness, &self.caller) {
+            ("codex", caller) => {
+                let session = safe_identifier(self.session?)?;
+                let target = match caller {
+                    Slot::Absent => format!("session {session}"),
+                    Slot::Resolved(thread) if thread.top() => format!(
+                        "T3 thread {} under threads in codex-managers.json",
+                        safe_identifier(&thread.id)?
+                    ),
+                    _ => return None,
+                };
+                Some(format!("This top-level Codex session is not enrolled as a Manager. To use Manager rules, ask the harness owner to enrol {target}."))
+            }
+            ("antigravity", Slot::Resolved(thread)) if thread.top() => Some(format!(
+                "This top-level Antigravity thread is not enrolled as a Manager, so Worker rules apply. To use Manager rules, ask the harness owner to enrol thread {}.",
+                safe_identifier(&thread.id)?
+            )),
+            _ => None,
+        }
+    }
+
     fn role(&self) -> &'static str {
         if self.manager {
             "manager"
@@ -666,12 +695,12 @@ fn sha256(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
-fn advice(findings: &mut Findings, rule: &'static str, reason: &'static str) {
-    findings.push((rule, "advisory", reason));
+fn advice(findings: &mut Findings, rule: &'static str, reason: impl Into<Cow<'static, str>>) {
+    findings.push((rule, "advisory", reason.into()));
 }
 
 fn block(findings: &mut Findings, rule: &'static str, reason: &'static str) {
-    findings.push((rule, "block", reason));
+    findings.push((rule, "block", reason.into()));
 }
 
 fn safe_identifier(value: &str) -> Option<&str> {

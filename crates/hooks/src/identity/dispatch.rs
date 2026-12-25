@@ -182,7 +182,7 @@ fn policy_available(
         findings.push((
             "policy-error",
             "error",
-            "The installed Worker policy could not be evaluated.",
+            "The installed Worker policy could not be evaluated.".into(),
         ));
     }
     if invalid || (!present && protected) {

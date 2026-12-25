@@ -112,14 +112,13 @@ impl Harness {
         }))
     }
 
-    pub(crate) fn allow(self, warnings: &[&str]) -> Option<Value> {
-        let context = warnings.join(" ");
+    pub(crate) fn allow(self, context: &str) -> Option<Value> {
         match self {
             Self::Copilot => None,
             Self::Antigravity if context.is_empty() => Some(json!({"decision": "allow"})),
             Self::Antigravity => Some(json!({"decision": "allow", "reason": context})),
             _ if context.is_empty() => None,
-            _ => Some(additional_context("PreToolUse", &context)),
+            _ => Some(additional_context("PreToolUse", context)),
         }
     }
 
@@ -136,12 +135,11 @@ impl Harness {
         }
     }
 
-    pub(crate) fn rewrite(self, updated: Value, overwrite: Value, warnings: &[&str]) -> Value {
-        let context = warnings.join(" ");
+    pub(crate) fn rewrite(self, updated: Value, overwrite: Value, context: &str) -> Value {
         if self == Self::Antigravity {
             let mut reply = json!({"decision": "allow", "overwrite": overwrite});
             if !context.is_empty() {
-                reply["reason"] = Value::String(context);
+                reply["reason"] = json!(context);
             }
             return reply;
         }
@@ -150,7 +148,7 @@ impl Harness {
             reply["permissionDecision"] = json!("allow");
         }
         if !context.is_empty() {
-            reply["additionalContext"] = Value::String(context);
+            reply["additionalContext"] = json!(context);
         }
         json!({"hookSpecificOutput": reply})
     }
@@ -548,11 +546,11 @@ mod tests {
 
     #[test]
     fn safe_pretool_response_preserves_native_permissions() {
-        assert!(Harness::Claude.allow(&[]).is_none());
-        assert!(Harness::Codex.allow(&[]).is_none());
-        assert!(Harness::Copilot.allow(&["warning"]).is_none());
+        assert!(Harness::Claude.allow("").is_none());
+        assert!(Harness::Codex.allow("").is_none());
+        assert!(Harness::Copilot.allow("warning").is_none());
         assert_eq!(
-            Harness::Antigravity.allow(&[]),
+            Harness::Antigravity.allow(""),
             Some(json!({"decision": "allow"}))
         );
     }
@@ -562,19 +560,19 @@ mod tests {
         let input = json!({"original": true, "rewritten": true});
         let overwrite = json!({"rewritten": true});
         assert_eq!(
-            Harness::Claude.rewrite(input.clone(), overwrite.clone(), &["warning"]),
+            Harness::Claude.rewrite(input.clone(), overwrite.clone(), "warning"),
             json!({"hookSpecificOutput": {
                 "hookEventName": "PreToolUse", "updatedInput": input, "additionalContext": "warning",
             }}),
         );
         assert_eq!(
-            Harness::Codex.rewrite(input.clone(), overwrite.clone(), &[]),
+            Harness::Codex.rewrite(input.clone(), overwrite.clone(), ""),
             json!({"hookSpecificOutput": {
                 "hookEventName": "PreToolUse", "permissionDecision": "allow", "updatedInput": input,
             }}),
         );
         assert_eq!(
-            Harness::Antigravity.rewrite(input, overwrite, &[]),
+            Harness::Antigravity.rewrite(input, overwrite, ""),
             json!({"decision": "allow", "overwrite": {"rewritten": true}}),
         );
     }
