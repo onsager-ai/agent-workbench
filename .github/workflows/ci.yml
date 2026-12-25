@@ -12,6 +12,40 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            name: linux-x64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            name: darwin-arm64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            name: win32-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build native policy CLI
+        run: cargo build --locked --release --target ${{ matrix.target }} -p cli
+      - name: Stage native policy CLI
+        shell: bash
+        run: |
+          mkdir -p bin/native
+          cp target/${{ matrix.target }}/release/awb${{ matrix.os == 'windows-latest' && '.exe' || '' }} bin/native/awb-${{ matrix.name }}${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+          chmod +x bin/native/awb-${{ matrix.name }}${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+          tar -cf "$RUNNER_TEMP/awb-native-${{ matrix.name }}.tar" -C bin/native awb-${{ matrix.name }}${{ matrix.os == 'windows-latest' && '.exe' || '' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: awb-native-${{ matrix.name }}
+          path: ${{ runner.temp }}/awb-native-${{ matrix.name }}.tar
+          if-no-files-found: error
   operator-command:
     strategy:
       fail-fast: false
@@ -26,6 +60,7 @@ jobs:
       - name: Verify operator policy through the four installed hook entry points
         run: node --test .github/operator-command.test.mjs
   operator-upgrade:
+    needs: package
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,6 +70,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.20'
+      - uses: actions/download-artifact@v4
+        with:
+          name: awb-npm-tarball
+          path: ci-package
       - uses: actions/checkout@v4
         with:
           repository: onsager-ai/agent-workbench
@@ -47,9 +86,38 @@ jobs:
         run: |
           curl --fail --silent --show-error --location --output "$RUNNER_TEMP/awb-0.3.5.tgz" \
             https://registry.npmjs.org/@onsager/awb/-/awb-0.3.5.tgz
-          node .github/validate.mjs pack "$RUNNER_TEMP/awb-target.tgz"
-          node .github/validate.mjs operator-upgrade "$RUNNER_TEMP/awb-target.tgz" .ci-awb-v0.3.5 "$RUNNER_TEMP/awb-0.3.5.tgz"
+          node .github/validate.mjs operator-upgrade ci-package/awb.tgz .ci-awb-v0.3.5 "$RUNNER_TEMP/awb-0.3.5.tgz"
+  package:
+    needs: native
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.20'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: awb-native-*
+          path: ci-native
+          merge-multiple: true
+      - name: Restore bundled native CLIs
+        shell: bash
+        run: |
+          mkdir -p bin/native
+          for archive in ci-native/*.tar; do tar -xf "$archive" -C bin/native; done
+      - name: Run retained tests
+        run: node .github/validate.mjs tests
+      - name: Pack npm tarball and verify contents
+        run: node .github/validate.mjs pack ci-package/awb.tgz
+      - name: Verify installed npm CLI and native policy preview
+        run: node .github/validate.mjs packed-cli ci-package/awb.tgz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: awb-npm-tarball
+          path: ci-package/awb.tgz
+          if-no-files-found: error
   validate:
+    needs: [native, package]
     strategy:
       fail-fast: false
       matrix:
@@ -57,6 +125,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: awb-npm-tarball
+          path: ci-package
       - name: Lint Owner decisions workflow
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -69,10 +141,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.20'
-      - name: Run retained tests
-        run: node .github/validate.mjs tests
-      - name: Pack npm tarball and verify contents
-        run: node .github/validate.mjs pack ci-package/awb.tgz
       - name: Verify installed npm CLI
         if: github.event_name != 'pull_request' || matrix.os != 'ubuntu-latest'
         run: node .github/validate.mjs packed-cli ci-package/awb.tgz

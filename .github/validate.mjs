@@ -131,6 +131,27 @@ function installedCli(tmp, tarball, env) {
     assert.equal(help.status, 0, help.stderr);
     assert.match(help.stdout, /rules list/);
   }
+  const nativeName = process.platform === "linux" && process.arch === "x64" ? "awb-linux-x64"
+    : process.platform === "darwin" && process.arch === "arm64" ? "awb-darwin-arm64"
+      : process.platform === "win32" && process.arch === "x64" ? "awb-win32-x64.exe" : null;
+  assert.ok(nativeName, `no bundled policy CLI for ${process.platform}/${process.arch}`);
+  const native = path.join(pkg, "bin", "native", nativeName);
+  const policyArgs = ["policy", "preview", path.resolve("crates/cli/fixtures/rules.yml"),
+    path.resolve("crates/cli/fixtures/observations.json")];
+  const preview = (command, name) => {
+    const awbHome = path.join(tmp, `policy-${name}`);
+    const result = command === "native"
+      ? spawnSync(native, policyArgs, { encoding: "utf8", env: { ...env, AWB_HOME: awbHome } })
+      : runLauncher(path.join(project, "node_modules", ".bin", launcherName(command)), policyArgs,
+        { encoding: "utf8", cwd: project, env: { ...env, AWB_HOME: awbHome } });
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).findings[0].outcome, "matched");
+    return result.stdout;
+  };
+  const policyOutput = preview("awb", "awb");
+  assert.equal(preview("agent-workbench", "agent-workbench"), policyOutput);
+  assert.equal(preview("native", "native"), policyOutput);
   const npmRead = npm("npm", ["exec", "--offline", "--yes", "false", "--package", "@onsager/awb", "--",
     "awb", "rules", "show", "operator-command", "--json"], options);
   const npxRead = npm("npx", ["--offline", "--package", "@onsager/awb", "--",
@@ -664,6 +685,7 @@ if (check === "tests") {
       const expected = [
         ...vendorFiles,
         "LICENSE", "README.md", "README.zh-CN.md", "bin/awb.mjs", "bin/prune.mjs", "package.json",
+        "bin/native/awb-darwin-arm64", "bin/native/awb-linux-x64", "bin/native/awb-win32-x64.exe",
         "skills/workbench-setup/scripts/chief-routing.mjs",
         "skills/workbench-setup/scripts/claude-hook-matchers.mjs",
         "skills/workbench-setup/scripts/cli.mjs",
@@ -693,6 +715,10 @@ if (check === "tests") {
         "skills/workbench-setup/scripts/thermal",
       ];
       assert.deepEqual(files, expected.sort());
+      for (const name of ["awb-darwin-arm64", "awb-linux-x64"]) {
+        const native = tarball.files.find((item) => item.path === `bin/native/${name}`);
+        assert.equal(native.mode & 0o111, 0o111, `${name} must remain executable in the npm tarball`);
+      }
       fs.renameSync(path.join(directory, tarball.filename), destination);
     } else if (check === "packed-cli" || check === "packed-smoke") {
       const { entry, home, project } = installedCli(tmp, process.argv[3], env);

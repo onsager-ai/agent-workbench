@@ -17,6 +17,7 @@
   "files": [
     "bin/awb.mjs",
     "bin/prune.mjs",
+    "bin/native/",
     "skills/workbench-setup/scripts/chief-routing.mjs",
     "skills/workbench-setup/scripts/cli.mjs",
     "skills/workbench-setup/scripts/claude-hook-matchers.mjs",

@@ -264,6 +264,24 @@ Options:
 }
 
 const argv = process.argv.slice(2);
+if (argv[0] === "policy") {
+  const platform = process.platform;
+  const architecture = process.arch;
+  const target = platform === "linux" && architecture === "x64" ? "linux-x64"
+    : platform === "darwin" && architecture === "arm64" ? "darwin-arm64"
+      : platform === "win32" && architecture === "x64" ? "win32-x64" : null;
+  if (!target) {
+    console.error(`awb: policy is not supported on ${platform}/${architecture}; supported platforms are linux/x64, darwin/arm64, and win32/x64`);
+    process.exitCode = 1;
+  } else {
+    const binary = path.join(path.dirname(fileURLToPath(import.meta.url)), "native", `awb-${target}${platform === "win32" ? ".exe" : ""}`);
+    const result = spawnSync(binary, argv, { stdio: "inherit" });
+    if (result.error) {
+      console.error(`awb: cannot run bundled policy CLI: ${result.error.message}`);
+      process.exitCode = 1;
+    } else process.exitCode = result.status ?? 1;
+  }
+} else {
 const operator = interpretWorkbenchCommand(argv);
 if (operator?.kind === "invalid") {
   console.error(invalidWorkbenchCommand(operator));
@@ -288,4 +306,5 @@ if (operator?.kind === "invalid") {
     console.error(`awb: ${error.message}`);
     process.exitCode = 1;
   }
+}
 }

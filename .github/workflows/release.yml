@@ -13,7 +13,44 @@ permissions:
   contents: read
 
 jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            name: linux-x64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            name: darwin-arm64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            name: win32-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build native policy CLI
+        run: cargo build --locked --release --target ${{ matrix.target }} -p cli
+      - name: Stage native policy CLI
+        shell: bash
+        run: |
+          mkdir -p bin/native
+          cp target/${{ matrix.target }}/release/awb${{ matrix.os == 'windows-latest' && '.exe' || '' }} bin/native/awb-${{ matrix.name }}${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+          chmod +x bin/native/awb-${{ matrix.name }}${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+          tar -cf "$RUNNER_TEMP/awb-native-${{ matrix.name }}.tar" -C bin/native awb-${{ matrix.name }}${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: awb-native-${{ matrix.name }}
+          path: ${{ runner.temp }}/awb-native-${{ matrix.name }}.tar
+          if-no-files-found: error
   pack:
+    needs: native
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,6 +59,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: awb-native-*
+          path: ci-native
+          merge-multiple: true
+      - name: Restore bundled native CLIs
+        shell: bash
+        run: |
+          mkdir -p bin/native
+          for archive in ci-native/*.tar; do tar -xf "$archive" -C bin/native; done
       - name: Check the release tag matches package.json
         if: github.event_name == 'release'
         env:
