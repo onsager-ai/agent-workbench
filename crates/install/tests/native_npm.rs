@@ -3,12 +3,17 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::RwLock,
 };
 
 const VERSION: &str = env!("AWB_PACKAGE_VERSION");
 const STATE: &str = ".local/state/agent-workbench/rust-install.json";
 const HOOKS: &str = ".codex/hooks.json";
 const TRUST: &str = ".codex/config.toml";
+
+// A concurrent fork can inherit the writable copy descriptor until exec,
+// causing Linux to reject a launch of the new binary with ETXTBSY.
+static EXECUTABLE_ACCESS: RwLock<()> = RwLock::new(());
 
 #[test]
 fn installer_child() {
@@ -41,6 +46,7 @@ impl Fixture {
     }
 
     fn call(&self, executable: &Path, paths: &[&Path], command: &str) -> Output {
+        let _launch = EXECUTABLE_ACCESS.read().unwrap();
         Command::new(executable)
             .args(["--exact", "installer_child", "--nocapture"])
             .env("AWB_TEST_NPM_COMMAND", command)
@@ -56,7 +62,7 @@ impl Fixture {
             .env_remove("CODEX_HOME")
             .current_dir(self.directory.path())
             .output()
-            .unwrap()
+            .unwrap_or_else(|error| panic!("launch {executable:?} {command}: {error}"))
     }
 
     fn read(&self, path: &str) -> Vec<u8> {
@@ -101,7 +107,10 @@ impl Package {
             .join("bin/native")
             .join(format!("awb-{platform}-{arch}{ext}"));
         fs::create_dir_all(binary.parent().unwrap()).unwrap();
-        fs::copy(env::current_exe().unwrap(), &binary).unwrap();
+        {
+            let _copy = EXECUTABLE_ACCESS.write().unwrap();
+            fs::copy(env::current_exe().unwrap(), &binary).unwrap();
+        }
         let entry = root.join("bin/native.mjs");
         fs::write(&entry, b"#!/usr/bin/env node\n").unwrap();
         package_manifest(&root, version, "bin/native.mjs");
