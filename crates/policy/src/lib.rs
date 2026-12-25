@@ -54,6 +54,11 @@ pub struct Rule {
 /// The trusted set of resource names and their supported boolean facts.
 pub type Sources = BTreeMap<String, Vec<String>>;
 
+/// Read the resource contract without accepting duplicate resource names.
+pub fn deserialize_sources<'de, D: Deserializer<'de>>(input: D) -> Result<Sources, D::Error> {
+    unique_map(input)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Observation {

@@ -165,6 +165,22 @@ fn denial_precedes_parsing_private_fact_values() {
 }
 
 #[test]
+fn preview_rejects_duplicate_source_names() {
+    let local = Local::new();
+    let context = include_str!("../fixtures/observations.json");
+    let duplicate = context.replacen(r#""sources": {"#, r#""sources": {"objectives": [], "#, 1);
+    fs::write(local.0.path().join("facts.json"), duplicate).unwrap();
+
+    let output = local.run(&["preview", "rules.yml", "facts.json"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .contains("invalid local context"));
+    assert_eq!(local.ok(&["history"])["history"], json!([]));
+}
+
+#[test]
 fn managed_and_local_evaluate_the_same_revision() {
     let local = Local::new();
     local.activate(&local.ok(&["preview", "empty.yml", "facts.json"]));

@@ -19,6 +19,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 struct Input {
     scope: String,
     role: String,
+    #[serde(deserialize_with = "policy::deserialize_sources")]
     sources: Sources,
     publication: Publication,
     observations: Vec<Observation>,
@@ -99,14 +100,17 @@ pub fn run_managed(
     let previous = consumer.stale_revision();
     let mut applied =
         consumer.load_authenticated(&input.publication, input.now, &input.observations, &[])?;
+    // Keep full clock precision for validation and use milliseconds on the wire and disk.
     let applied_at = applied.receipt.applied_at;
-    applied.receipt.applied_at = applied_at.replace_millisecond(applied_at.millisecond())?;
+    let applied_at = applied_at.replace_millisecond(applied_at.millisecond())?;
+    applied.receipt.applied_at = applied_at;
     let result = serde_json::to_value(applied)?;
 
     if previous != Some(input.publication.revision) {
-        let loaded = consumer
+        let mut loaded = consumer
             .loaded
             .expect("successful application loads the revision");
+        loaded.applied_at = applied_at;
         let journal = Journal {
             digest: journal_digest(&key, &loaded)?,
             loaded,

@@ -21,6 +21,7 @@ const USAGE: &str = "awb policy preview RULES.yml CONTEXT.json | approve REV DIG
 #[serde(deny_unknown_fields)]
 struct EvaluationInput {
     role: String,
+    #[serde(deserialize_with = "policy::deserialize_sources")]
     sources: Sources,
     #[serde(rename = "agents", deserialize_with = "Policy::from_agents")]
     policy: Policy,
@@ -44,6 +45,7 @@ fn evaluate_stdin() -> Result<Value> {
 struct Context {
     scope: String,
     role: String,
+    #[serde(deserialize_with = "policy::deserialize_sources")]
     sources: Sources,
     observations: Box<serde_json::value::RawValue>,
     #[serde(default)]
@@ -252,18 +254,23 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let home = env::var_os("AWB_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::home_dir().map(|p| p.join(".awb")));
-    let result = match (home, words.as_slice()) {
-        (_, ["policy", "evaluate"]) => evaluate_stdin(),
-        (_, ["policy", "managed", target, scope, role, dir]) => {
+    let result = match words.as_slice() {
+        ["policy", "evaluate"] => evaluate_stdin(),
+        ["policy", "managed", target, scope, role, dir] => {
             cli::run_managed(target, scope, role, Path::new(dir), io::stdin().lock())
         }
-        (Some(root), ["policy", tail @ ..]) if root.is_absolute() => {
-            run(&root.join("advisories/local"), tail)
+        ["policy", "evaluate" | "managed", ..] => Err(format!("Usage: {USAGE}").into()),
+        _ => {
+            let home = env::var_os("AWB_HOME")
+                .map(PathBuf::from)
+                .or_else(|| env::home_dir().map(|p| p.join(".awb")));
+            match (home, words.as_slice()) {
+                (Some(root), ["policy", tail @ ..]) if root.is_absolute() => {
+                    run(&root.join("advisories/local"), tail)
+                }
+                _ => Err(format!("an absolute AWB home is required. Usage: {USAGE}").into()),
+            }
         }
-        _ => Err(format!("an absolute AWB home is required. Usage: {USAGE}").into()),
     };
     match result {
         Ok(result) => {
