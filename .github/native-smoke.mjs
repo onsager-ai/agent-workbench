@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { launcherName, runLauncher } from "../tests/fixtures/executables.mjs";
+import { launcherName, prependPath, runLauncher } from "../tests/fixtures/executables.mjs";
 import { codexHookHash, codexHookKey } from "../skills/workbench-setup/scripts/workbench.mjs";
 import { parse as parseToml } from "../skills/workbench-setup/vendor/smol-toml/index.js";
 
@@ -170,9 +170,7 @@ export function nativeHookSmoke(home, env, entry, project, { run }) {
     delete hookEnv[key];
   }
   const bin = path.join(project, "node_modules", ".bin");
-  const pathKey = Object.keys(hookEnv).find((key) => key.toLowerCase() === "path");
-  assert.ok(pathKey, "The environment must contain PATH");
-  hookEnv[pathKey] = bin + path.delimiter + hookEnv[pathKey];
+  prependPath(hookEnv, bin);
   const options = { cwd: project, env: hookEnv };
   const awb = (...args) => run(process.execPath, [entry, ...args], options);
   const version = readJson(path.join(path.dirname(entry), "../package.json")).version;

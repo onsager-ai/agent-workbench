@@ -6,7 +6,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { NATIVE_SKILLS, npmInvocation } from "../skills/workbench-setup/scripts/cli.mjs";
 import { nativeHookSmoke, nativeRuntimeUpgrade } from "./native-smoke.mjs";
-import { launcherName, runLauncher } from "../tests/fixtures/executables.mjs";
+import { launcherName, prependPath, runLauncher } from "../tests/fixtures/executables.mjs";
 
 const skills = ["host-ops", "manage-lane", "orchestrate-harnesses", "prompt-for-decisions", "workbench-setup"];
 
@@ -67,7 +67,8 @@ function verifyDelivery(tmp, env, tarball, version, nativeName) {
   const before = globalSnapshot(home);
   npm("npm", ["install", "--global", "--prefix", prefix, "--offline", "--ignore-scripts",
     "--omit=optional", "--no-audit", "--no-fund", tarball], { cwd: tmp, env: isolated });
-  const globalEnv = { ...isolated, PATH: [bin, env.PATH].join(path.delimiter) };
+  const globalEnv = { ...isolated };
+  prependPath(globalEnv, bin);
   const invoke = (alias, ...args) => {
     const result = runLauncher(path.join(bin, launcherName(alias)), args, { cwd: tmp, env: globalEnv, encoding: "utf8" });
     if (result.error) throw result.error;
@@ -299,9 +300,7 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
     const marker = path.join(home, "ostrom-was-run.txt");
     fs.mkdirSync(shim);
     fs.writeFileSync(path.join(shim, "ostrom.cmd"), `@echo off\r\necho invoked>${marker}\r\n`);
-    const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path");
-    assert.ok(pathKey, "The Windows environment must contain PATH");
-    env[pathKey] = shim + path.delimiter + env[pathKey];
+    prependPath(env, shim);
     const handler = codex.PreToolUse.find((entry) => entry.matcher === "^(PowerShell|powershell)$")?.hooks[0];
     assert.ok(handler?.command, "Missing native PowerShell Codex hook");
     call(handler, { hook_event_name: "UserPromptSubmit", prompt: "Review the local setup." }, true);

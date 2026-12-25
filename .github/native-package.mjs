@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { prependPath } from "../tests/fixtures/executables.mjs";
 
 const [command, ...args] = process.argv.slice(2);
 
@@ -168,7 +169,6 @@ function exercise(tarball, target, packageDirectory) {
   fs.writeFileSync(npmrc, "");
   const env = {
     ...process.env,
-    PATH: process.env.PATH,
     HOME: home,
     USERPROFILE: home,
     APPDATA: path.join(home, "AppData", "Roaming"),
@@ -202,7 +202,8 @@ function exercise(tarball, target, packageDirectory) {
     assert.ok(!fs.existsSync(path.join(home, relative)), `package installation or help wrote ${relative}`);
   }
 
-  const platformEnv = { ...env, PATH: [path.dirname(commandPath("awb")), env.PATH].join(path.delimiter) };
+  const platformEnv = { ...env };
+  prependPath(platformEnv, path.dirname(commandPath("awb")));
   const installed = (...args) => run(commandPath("awb"), args, {
     cwd: temp, env: platformEnv, shell: process.platform === "win32",
   });
