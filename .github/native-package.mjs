@@ -157,7 +157,8 @@ function exercise(tarball, target, packageDirectory) {
   const expectedBinary = path.join(packageDirectory, "bin", binaryName);
   const expectedHash = sha256(expectedBinary);
   const expectedVersion = packageVersion();
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "awb-native-npm-"));
+  // Match the installer's canonical home when setting AWB_HOME through macOS's /var alias.
+  const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "awb-native-npm-")));
   const home = path.join(temp, "home");
   const cache = path.join(temp, "npm-cache");
   const prefix = path.join(temp, "global-prefix");
