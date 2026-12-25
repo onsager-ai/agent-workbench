@@ -1,5 +1,4 @@
-//! Local advisory revisions. The calling OS account owns this local scope.
-//! No managed publisher, command execution, or access-control mutation here.
+//! Advisory evaluation and local revisions.
 use policy::{evaluate, Finding, Observation, Policy, Sources};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -7,13 +6,32 @@ use sha2::{Digest, Sha256};
 use std::env;
 use std::error::Error;
 use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use tempfile::NamedTempFile;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const USAGE: &str = "awb policy preview RULES.yml CONTEXT.json | approve REV DIGEST | apply REV CONTEXT.json | inspect CONTEXT.json | history | rollback REV CONTEXT.json";
+const USAGE: &str = "awb policy preview RULES.yml CONTEXT.json | approve REV DIGEST | apply REV CONTEXT.json | inspect CONTEXT.json | history | rollback REV CONTEXT.json\n\
+    awb policy evaluate  (read evaluation JSON from stdin)";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EvaluationInput {
+    role: String,
+    sources: Sources,
+    #[serde(rename = "agents", deserialize_with = "Policy::from_agents")]
+    policy: Policy,
+    observations: Vec<Observation>,
+}
+
+fn evaluate_stdin() -> Result<Value> {
+    let input: EvaluationInput =
+        serde_json::from_reader(io::stdin().lock()).map_err(|_| "invalid evaluation input")?;
+    let findings = evaluate(&input.policy, &input.sources, &input.role, &input.observations)?;
+    Ok(json!({"findings": findings}))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -232,6 +250,7 @@ fn main() -> ExitCode {
         .map(PathBuf::from)
         .or_else(|| env::home_dir().map(|p| p.join(".awb")));
     let result = match (home, words.as_slice()) {
+        (_, ["policy", "evaluate"]) => evaluate_stdin(),
         (Some(root), ["policy", tail @ ..]) if root.is_absolute() => {
             run(&root.join("advisories/local"), tail)
         }
