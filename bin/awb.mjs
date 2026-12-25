@@ -37,6 +37,7 @@ Commands:
   escalate   Prepare an escalation for the Coordinator or Chief PM
   share      Transfer files through a private R2 bucket
   rules      List, inspect, or dry-run policy rules
+  policy     Preview, approve, and apply advisory policies
   decide     Evaluate an advisory decision from JSON on stdin
   sync       Fetch and validate the Ostrom lane roster snapshot
   mode       Set lane identity mode (legacy or shadow)
@@ -263,8 +264,7 @@ Options:
   return 2;
 }
 
-const argv = process.argv.slice(2);
-if (argv[0] === "policy") {
+function runPolicy(args) {
   const platform = process.platform;
   const architecture = process.arch;
   const target = platform === "linux" && architecture === "x64" ? "linux-x64"
@@ -275,15 +275,21 @@ if (argv[0] === "policy") {
     process.exitCode = 1;
   } else {
     const binary = path.join(path.dirname(fileURLToPath(import.meta.url)), "native", `awb-${target}${platform === "win32" ? ".exe" : ""}`);
-    const result = spawnSync(binary, argv, { stdio: "inherit" });
+    const result = spawnSync(binary, args, { stdio: "inherit" });
     if (result.error) {
       console.error(`awb: cannot run bundled policy CLI: ${result.error.message}`);
       process.exitCode = 1;
     } else process.exitCode = result.status ?? 1;
   }
-} else {
+}
+
+const argv = process.argv.slice(2);
 const operator = interpretWorkbenchCommand(argv);
-if (operator?.kind === "invalid") {
+if (argv[0] === "policy") {
+  runPolicy(argv);
+} else if (argv.length === 2 && argv[0] === "help" && argv[1] === "policy") {
+  runPolicy(["policy", "--help"]);
+} else if (operator?.kind === "invalid") {
   console.error(invalidWorkbenchCommand(operator));
   process.exitCode = 2;
 } else if (operator?.kind === "inventory") {
@@ -306,5 +312,4 @@ if (operator?.kind === "invalid") {
     console.error(`awb: ${error.message}`);
     process.exitCode = 1;
   }
-}
 }

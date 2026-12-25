@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { NATIVE_SKILLS, npmInvocation } from "../skills/workbench-setup/scripts/cli.mjs";
+import { LIMIT, NATIVE_SKILLS, npmInvocation } from "../skills/workbench-setup/scripts/cli.mjs";
 import { sameFile } from "../skills/workbench-setup/scripts/launchers.mjs";
 import { launcherName, runLauncher } from "../tests/fixtures/executables.mjs";
 
@@ -138,20 +138,39 @@ function installedCli(tmp, tarball, env) {
   const native = path.join(pkg, "bin", "native", nativeName);
   const policyArgs = ["policy", "preview", path.resolve("crates/cli/fixtures/rules.yml"),
     path.resolve("crates/cli/fixtures/observations.json")];
-  const preview = (command, name) => {
-    const awbHome = path.join(tmp, `policy-${name}`);
+  const policy = (command, args) => {
+    const awbHome = path.join(tmp, `policy-${command}`);
+    const opts = { encoding: "utf8", cwd: project, env: { ...env, AWB_HOME: awbHome } };
     const result = command === "native"
-      ? spawnSync(native, policyArgs, { encoding: "utf8", env: { ...env, AWB_HOME: awbHome } })
-      : runLauncher(path.join(project, "node_modules", ".bin", launcherName(command)), policyArgs,
-        { encoding: "utf8", cwd: project, env: { ...env, AWB_HOME: awbHome } });
+      ? spawnSync(native, args, opts)
+      : runLauncher(path.join(project, "node_modules", ".bin", launcherName(command)), args, opts);
     if (result.error) throw result.error;
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(JSON.parse(result.stdout).findings[0].outcome, "matched");
-    return result.stdout;
+    return { status: result.status, stdout: result.stdout, stderr: result.stderr };
   };
-  const policyOutput = preview("awb", "awb");
-  assert.equal(preview("agent-workbench", "agent-workbench"), policyOutput);
-  assert.equal(preview("native", "native"), policyOutput);
+  const preview = policy("native", policyArgs);
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.equal(JSON.parse(preview.stdout).findings[0].outcome, "matched");
+  const help = policy("native", ["policy", "--help"]);
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /awb policy preview/);
+  const invalid = policy("native", ["policy", "invalid"]);
+  assert.ok(invalid.status > 0);
+  assert.match(invalid.stderr, /awb policy/);
+  for (const alias of ["awb", "agent-workbench"]) {
+    assert.match(policy(alias, ["--help"]).stdout, /^  policy +/m);
+    assert.deepEqual(policy(alias, ["help", "policy"]), help);
+    assert.deepEqual(policy(alias, policyArgs), preview);
+    assert.deepEqual(policy(alias, ["policy", "invalid"]), invalid);
+  }
+  const saved = native + ".saved";
+  fs.renameSync(native, saved);
+  try {
+    const missing = policy("awb", ["policy", "--help"]);
+    assert.ok(missing.status > 0);
+    assert.match(missing.stderr, /cannot run bundled policy CLI/);
+  } finally {
+    fs.renameSync(saved, native);
+  }
   const npmRead = npm("npm", ["exec", "--offline", "--yes", "false", "--package", "@onsager/awb", "--",
     "awb", "rules", "show", "operator-command", "--json"], options);
   const npxRead = npm("npx", ["--offline", "--package", "@onsager/awb", "--",
@@ -677,6 +696,8 @@ if (check === "tests") {
       fs.mkdirSync(directory, { recursive: true });
       const output = npm("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", directory], { env });
       const [tarball] = JSON.parse(output);
+      console.log(`Packed AWB: ${tarball.size} bytes (operator upgrade limit: ${LIMIT} bytes)`);
+      assert.ok(tarball.size <= LIMIT, "npm tarball exceeds the operator upgrade limit");
       const files = tarball.files.map((item) => item.path).sort();
       const vendorFiles = ["yaml", "smol-toml"].flatMap((name) =>
         fs.readdirSync(path.join("skills/workbench-setup/vendor", name), { recursive: true, withFileTypes: true }))
