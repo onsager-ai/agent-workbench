@@ -496,7 +496,10 @@ mod tests {
     }
 }
 
+pub mod dispatch;
 mod enforcement;
+mod loading;
+pub use loading::load_layers;
 
 // The v0.4 advisory reader above retains its existing observe-only contract.
 pub use enforcement::*;

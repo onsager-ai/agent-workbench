@@ -247,6 +247,12 @@ impl Audit {
         }
     }
 
+    /// Record the expected pin separately from the observed v3 policy.
+    /// This stays meaningful even if reading or matching a layer fails.
+    pub(crate) fn guard_revision(&mut self, digest: &str) {
+        self.base["guard_revision"] = json!(digest);
+    }
+
     pub(crate) fn capture(&mut self, event: &Row, home: &Path, wrapper: bool) {
         let hook_event = self.harness.hook_event(event).filter(|name| {
             matches!(
