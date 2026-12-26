@@ -156,6 +156,19 @@ mod linux {
                 .map(|write| PendingWrite::pin(self.root, workspace, write))
                 .collect::<Result<Vec<_>, _>>()?;
             self.host.revalidate(invocation)?;
+            let current = self
+                .host
+                .authenticated_invocation()
+                .ok_or(WorkspaceDenial::MissingAssignment)?;
+            if current.task != invocation.task || current.policy != invocation.policy {
+                return Err(WorkspaceDenial::MissingAssignment);
+            }
+            if current.harness != invocation.harness
+                || current.cwd.as_os_str() != invocation.cwd.as_os_str()
+                || current.event != invocation.event
+            {
+                return Err(WorkspaceDenial::MissingContainment);
+            }
             verify_root(self.root, workspace)?;
             let current_cwd = open_beneath(self.root, cwd, DIRECTORY).map_err(path_denial)?;
             if identity(&initial_cwd)? != identity(&current_cwd)? {

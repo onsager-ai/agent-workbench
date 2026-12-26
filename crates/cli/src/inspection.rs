@@ -14,6 +14,7 @@ pub(super) fn guard(
     workspace: &str,
     file: &str,
     restrictions: &[&str],
+    selected_home: Option<&str>,
 ) -> Result<Value, String> {
     if !cfg!(unix) || !matches!(harness, "claude" | "codex" | "antigravity") {
         return Err("workspace guards require Claude, Codex or Antigravity on Unix".into());
@@ -46,7 +47,14 @@ pub(super) fn guard(
     let digest = LayeredPolicy::new(base, restrictions)?.digest()?;
     let exe = std::env::current_exe().map_err(|err| err.to_string())?;
     let exe = exe.to_str().ok_or("guard executable path must be UTF-8")?;
-    let args = [exe, "hook", harness, "--guard", &digest, role, &root, &file];
+    let mut args = vec![exe, "hook", harness];
+    if let Some(home) = selected_home {
+        if !Path::new(home).is_absolute() {
+            return Err("guard --home requires an absolute path".into());
+        }
+        args.extend(["--home", home]);
+    }
+    args.extend(["--guard", &digest, role, &root, &file]);
     let command = args
         .into_iter()
         .chain(layers)

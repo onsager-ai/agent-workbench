@@ -123,7 +123,10 @@ fn edit(path: &str) -> Value {
 fn launch(workspace: &Path) -> (Host, BoundDelegation) {
     let layer = PolicyLayer::from_yaml(BASE).unwrap();
     let run = ConfirmedRun {
-        settings: layer.agents["writer"].run.clone().unwrap(),
+        settings: policy::RunChoice {
+            llm_provider: Some("test-provider".into()),
+            ..layer.agents["writer"].run.clone().unwrap()
+        },
         isolated_hold: true,
         native_read_only: false,
     };
@@ -248,6 +251,28 @@ fn delegated_edit_requires_live_host_authority_through_the_effect() {
     assert_policy_denial(contained::execute(&host), "no effective grant");
     assert_eq!(read("docs/allowed.md"), "before\n");
     host.initial.child.task = writer;
+
+    // Even the direct (non-delegated) executor must notice a changed
+    // assignment or policy after the host refreshes its native permissions.
+    host.before_effect.child.task.session_id = "other".into();
+    assert!(matches!(
+        contained::execute(&host),
+        Err(WorkspaceDenial::MissingAssignment)
+    ));
+    host.rechecked.set(false);
+    host.set_event("docs/allowed.md");
+    host.before_effect.policy = LayeredPolicy::new(
+        PolicyLayer::from_yaml(BASE).unwrap(),
+        vec![PolicyLayer::from_yaml("agents: {writer: {deny: [write]}}").unwrap()],
+    )
+    .unwrap();
+    assert!(matches!(
+        contained::execute(&host),
+        Err(WorkspaceDenial::MissingAssignment)
+    ));
+    assert_eq!(read("docs/allowed.md"), "before\n");
+    host.rechecked.set(false);
+    host.set_event("docs/allowed.md");
 
     // The event still claims the bound writer, but the host observes a sibling.
     host.initial.child.task.session_id = "sibling-session".into();

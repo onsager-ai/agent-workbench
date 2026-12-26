@@ -173,7 +173,10 @@ fn run(args: &[String]) -> i32 {
                     let Ok(path) = path::absolute(selected) else {
                         return usage_error("could not resolve hook --home");
                     };
-                    tail.extend(["--home".into(), path.to_string_lossy().into_owned()]);
+                    if tail.is_empty() {
+                        return usage_error("hook requires a harness");
+                    }
+                    tail.splice(1..1, ["--home".into(), path.to_string_lossy().into_owned()]);
                 }
                 #[cfg(target_os = "linux")]
                 return hooks::run_with_job_admission(&tail, ops::hook_job_admitted);

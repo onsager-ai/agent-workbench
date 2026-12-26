@@ -184,7 +184,7 @@ fn authorize_batch(observation: &ServiceObservation) -> Result<Vec<RetryLimit>, 
         ));
     }
 
-    let mut retry_limits = Vec::new();
+    let mut retry_limits: Vec<RetryLimit> = Vec::new();
     for (index, operation) in observation.operations.iter().enumerate() {
         if !matches!(
             operation.binding.target.identity,
@@ -227,6 +227,18 @@ fn authorize_batch(observation: &ServiceObservation) -> Result<Vec<RetryLimit>, 
             }
         };
         if let Some(max_retries) = permit.limit {
+            // The catalog permits at most one retry of the assigned job and
+            // artifact. A batch cannot spend that allowance twice, even when
+            // the same job was addressed through different policy selectors.
+            if retry_limits.iter().any(|prior| {
+                prior.binding.target == permit.binding.target
+                    && prior.binding.digest == permit.binding.digest
+            }) {
+                return Err(DispatchError::Denied {
+                    operation: index,
+                    reason: "duplicate retry exceeds the shared operation limit".into(),
+                });
+            }
             retry_limits.push(RetryLimit {
                 binding: permit.binding,
                 max_retries,

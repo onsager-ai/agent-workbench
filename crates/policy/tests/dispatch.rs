@@ -323,6 +323,16 @@ fn dispatch_publishes_the_bound_release_and_returns_the_service_receipt() {
 }
 
 #[test]
+fn native_read_only_blocks_even_a_fully_approved_publish() {
+    let mut publisher = task("publisher");
+    let publish = publish(&publisher);
+    publisher.native_read_only = true;
+    let mut service = TestService::new(policy(RELEASE, &[]), publisher, vec![publish]);
+    denied(&mut service, 0, "native read-only");
+    assert_eq!(service.entered_commit, 0);
+}
+
+#[test]
 fn dispatch_rechecks_release_evidence_and_current_policy_at_commit() {
     let publisher = task("publisher");
     let publish = publish(&publisher);
@@ -435,13 +445,8 @@ fn dispatch_withholds_an_entire_batch_when_ci_cannot_reserve_every_retry() {
         vec![first, retry.clone(), retry],
     );
 
-    assert_eq!(
-        dispatch(&mut service, "actual-request"),
-        Err(DispatchError::Unavailable(
-            "CI retry budget exhausted".into()
-        ))
-    );
-    assert!(service.applied.is_empty());
+    denied(&mut service, 2, "duplicate retry");
+    assert_eq!(service.entered_commit, 0);
     assert_eq!(service.ci_used, 0);
 
     service.operations.truncate(2);

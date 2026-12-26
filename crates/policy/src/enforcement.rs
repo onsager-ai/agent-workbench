@@ -192,7 +192,7 @@ pub enum Decision {
     Deny(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayeredPolicy {
     base: PolicyLayer,
     restrictions: Vec<PolicyLayer>,
@@ -346,7 +346,7 @@ impl LayeredPolicy {
             return Err("operation is outside the authenticated assignment".into());
         }
 
-        let read_only = self.read_only(&task.role, &task.ancestors);
+        let read_only = task.native_read_only || self.read_only(&task.role, &task.ancestors);
         if read_only && (!task.native_read_only || (!read_action(action) && action != "delegate")) {
             return Err("role requires native read-only enforcement".into());
         }

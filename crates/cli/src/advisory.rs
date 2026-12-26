@@ -264,10 +264,11 @@ fn run_local(dir: &Path, args: &[&str]) -> Result<Value> {
 
 /// Execute policy commands and preserve the CLI's JSON and error contracts.
 pub fn run(args: &[String]) -> i32 {
-    let (home, args) = match args {
-        [flag, home, tail @ ..] if flag == "--home" => (Some(Path::new(home).join(".awb")), tail),
+    let (selected_home, args) = match args {
+        [flag, home, tail @ ..] if flag == "--home" => (Some(home.as_str()), tail),
         _ => (None, args),
     };
+    let home = selected_home.map(|path| Path::new(path).join(".awb"));
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     if matches!(
         words.as_slice(),
@@ -283,7 +284,8 @@ pub fn run(args: &[String]) -> i32 {
         }
         ["schema"] => schema::agent_schema().map_err(Into::into),
         ["guard", harness, role, workspace, file, restrictions @ ..] => {
-            inspection::guard(harness, role, workspace, file, restrictions).map_err(Into::into)
+            inspection::guard(harness, role, workspace, file, restrictions, selected_home)
+                .map_err(Into::into)
         }
         ["check"] => match awb_home(home) {
             Some(root) => inspection::check(&root.join("agents.yml"), &[]).map_err(Into::into),

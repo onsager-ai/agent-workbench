@@ -32,6 +32,49 @@ fn run_hook(command: &str, cwd: &Path, event: Value) -> Value {
 }
 
 #[test]
+fn explicit_home_follows_the_registration_and_global_hook_flag() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let selected = root.join("operator's home");
+    fs::create_dir_all(&selected).unwrap();
+    let policy = root.join("rules.yml");
+    fs::write(&policy, "agents: {writer: {}}").unwrap();
+    let generated = Command::new(env!("CARGO_BIN_EXE_awb"))
+        .args(["policy", "--home"])
+        .arg(&selected)
+        .args(["guard", "claude", "writer"])
+        .args([&root, &policy])
+        .output()
+        .unwrap();
+    assert!(generated.status.success());
+    let config: Value = serde_json::from_slice(&generated.stdout).unwrap();
+    let command = config["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    let event = json!({"hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"README","content":"test"}});
+    let reply = run_hook(command, &root, event.clone());
+    assert_eq!(reply["hookSpecificOutput"]["permissionDecision"], "deny");
+    let logs = selected.join(".local/state/agent-workbench/invocations");
+    let path = fs::read_dir(&logs).unwrap().next().unwrap().unwrap().path();
+    let log = fs::read_to_string(&path).unwrap();
+    let row: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert!(row["guard_revision"]
+        .as_str()
+        .unwrap()
+        .starts_with("sha256:"));
+    assert_eq!(
+        row["provenance"]["guard_revision"]["linkage_status"],
+        "ambient_hint"
+    );
+    let global = command
+        .replace("'hook' 'claude' '--home'", "'--home'")
+        .replace("'--guard'", "'hook' 'claude' '--guard'");
+    assert_ne!(command, global);
+    assert_eq!(run_hook(&global, &root, event), reply);
+    assert!(!root.join(".local/state/agent-workbench").exists());
+}
+
+#[test]
 fn generated_registration_pins_real_hook_scope_role_and_layers() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp

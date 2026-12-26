@@ -424,6 +424,11 @@ fn reviewer_uses_the_default_run_and_native_read_only() {
     let target = file("src/storage.rs");
     let request = dispatch(&parent, "reviewer", vec![exact("read", target.clone())]);
     let run = route("reviewer");
+    let mut unresolved = run.clone();
+    unresolved.settings.llm_provider = None;
+    assert!(policy
+        .prepare_delegation(&parent, &request, &unresolved)
+        .is_err());
     let mut unavailable = run.clone();
     unavailable.native_read_only = false;
     assert!(policy
@@ -431,6 +436,7 @@ fn reviewer_uses_the_default_run_and_native_read_only() {
         .is_err());
     let prepared = policy.prepare_delegation(&parent, &request, &run).unwrap();
     assert_eq!(prepared.run().model, "worker/default-v1");
+    assert_eq!(prepared.run(), &run.settings);
     assert!(prepared.run().instance.is_none());
     let mut reviewer = held(&prepared, &parent, run.clone());
     reviewer.task.native_read_only = false;

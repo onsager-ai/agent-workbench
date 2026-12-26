@@ -17,7 +17,6 @@ const INVALID_CWD: &str =
     "Could not verify the tool working directory against the configured workspace.";
 const POLICY_DRIFT: &str = "The declarative guard policy revision differs from the configured pin.";
 const UNKNOWN_ROLE: &str = "The declarative guard role does not match the configured policy.";
-const DENIED: &str = "The declarative guard does not permit this tool request.";
 
 pub(crate) struct Guard<'a> {
     pub(crate) home: Option<&'a Path>,
@@ -43,6 +42,13 @@ impl<'a> Guard<'a> {
     fn parse_enrolled(harness: Harness, args: &'a [String]) -> Result<Self, &'static str> {
         let (home, tail) = match args {
             [flag, home, tail @ ..] if flag == "--home" && absolute(home) => {
+                (Some(Path::new(home)), tail)
+            }
+            [flag, tail @ ..] if flag.starts_with("--home=") => {
+                let home = flag
+                    .strip_prefix("--home=")
+                    .filter(|home| absolute(home))
+                    .ok_or(INVALID_CONFIG)?;
                 (Some(Path::new(home)), tail)
             }
             _ => (None, args),
@@ -116,12 +122,12 @@ impl<'a> Guard<'a> {
         harness: Harness,
         request: &Request,
         workspace: &Workspace<'_>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), String> {
         let mut paths = BTreeSet::new();
         for path in std::iter::once(self.base).chain(self.restrictions.iter().map(Path::new)) {
             let actual = fs::canonicalize(path).map_err(|_| INVALID_POLICY)?;
             if !paths.insert(actual) {
-                return Err(INVALID_CONFIG);
+                return Err(INVALID_CONFIG.into());
             }
         }
         let (base, restrictions) =
@@ -129,15 +135,24 @@ impl<'a> Guard<'a> {
         let known_role = base.agents.contains_key(self.role);
         let policy = LayeredPolicy::new(base, restrictions).map_err(|_| INVALID_POLICY)?;
         if policy.digest().map_err(|_| INVALID_POLICY)? != self.digest {
-            return Err(POLICY_DRIFT);
+            return Err(POLICY_DRIFT.into());
         }
         if !known_role {
-            return Err(UNKNOWN_ROLE);
+            return Err(UNKNOWN_ROLE.into());
         }
-        for binding in workspace::preflight(harness, request, workspace).map_err(|_| DENIED)? {
+        let operations = workspace::preflight(harness, request, workspace)
+            .map_err(|reason| format!("Workspace guard refused this request. {reason}"))?;
+        for (index, binding) in operations.iter().enumerate() {
             policy
-                .restrict_workspace(self.role, &binding)
-                .map_err(|_| DENIED)?;
+                .restrict_workspace(self.role, binding)
+                .map_err(|reason| {
+                    format!(
+                        "Workspace guard blocked operation {} ({} on {}). {reason}.",
+                        index + 1,
+                        binding.action,
+                        binding.target.type_name
+                    )
+                })?;
         }
         Ok(())
     }
@@ -195,10 +210,14 @@ agents:
             )
         };
         assert_eq!(check("docs/page.md"), Ok(()));
-        assert_eq!(check("docs/private/draft.md"), Err(DENIED));
-        assert_eq!(check("README.md"), Err(DENIED));
+        assert!(check("docs/private/draft.md")
+            .unwrap_err()
+            .contains("explicitly denied"));
+        assert!(check("README.md")
+            .unwrap_err()
+            .contains("no effective grant"));
         fs::write(&base, "agents: {writer: {}}").unwrap();
-        assert_eq!(check("docs/page.md"), Err(POLICY_DRIFT));
+        assert_eq!(check("docs/page.md"), Err(POLICY_DRIFT.into()));
     }
 
     #[test]

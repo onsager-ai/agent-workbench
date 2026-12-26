@@ -4,7 +4,8 @@ use super::{AuthorizedChild, Decision, LayeredPolicy, Operation, TaskBinding};
 pub use schema::RunChoice;
 
 /// The selected host confirms this exact run, including support for every
-/// option and the ability to keep the worker inert until its assignment is
+/// option, the resolved LLM provider (even if defaulted in YAML), and
+/// the ability to keep the worker inert until its assignment is
 /// bound. Obtain this from the adapter, never from the tool request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmedRun {
@@ -32,14 +33,13 @@ pub struct HeldChild {
 pub struct PreparedDelegation {
     policy_digest: String,
     parent: TaskBinding,
-    requested_run: RunChoice,
     confirmed_run: ConfirmedRun,
     child: AuthorizedChild,
 }
 
 impl PreparedDelegation {
     pub fn run(&self) -> &RunChoice {
-        &self.requested_run
+        &self.confirmed_run.settings
     }
 
     pub fn child(&self) -> &AuthorizedChild {
@@ -102,7 +102,7 @@ impl LayeredPolicy {
                 .settings
                 .llm_provider
                 .as_deref()
-                .is_some_and(|provider| provider.trim().is_empty())
+                .is_none_or(|provider| provider.trim().is_empty())
             || requested_run
                 .llm_provider
                 .as_ref()
@@ -115,7 +115,6 @@ impl LayeredPolicy {
         Ok(PreparedDelegation {
             policy_digest: self.digest()?,
             parent: parent.clone(),
-            requested_run: requested_run.clone(),
             confirmed_run: confirmed.clone(),
             child,
         })

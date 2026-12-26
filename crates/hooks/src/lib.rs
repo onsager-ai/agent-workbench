@@ -186,10 +186,10 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
                 {
                     let checked = match (&request, &updated) {
                         (Some(request), None) => guard.check(harness, request, workspace),
-                        _ => Err("Could not verify the declarative guard tool request."),
+                        _ => Err("Could not verify the declarative guard tool request.".into()),
                     };
                     if let Err(reason) = checked {
-                        decision.deny(guard::RULE, reason);
+                        decision.deny(guard::RULE, &reason);
                     }
                 }
                 if decision.block.is_none()

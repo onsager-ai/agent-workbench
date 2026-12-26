@@ -401,7 +401,7 @@ impl Audit {
         } else {
             ambient("t3_thread_id", "t3_environment_variable", None)
         };
-        let sources = json!({
+        let mut sources = json!({
             "invocation_id": provenance("hook_runtime", Some(SCHEMA), "verified"),
             "harness": provenance("hook_registration", Some(SCHEMA), "verified"),
             "origin_id": unavailable(), "lane": ambient("lane", "workspace_label", Some(SCHEMA)),
@@ -418,6 +418,9 @@ impl Audit {
             "tool_namespace": native("tool_namespace", "hook_tool_adapter"),
             "policy_revision": revision.map(|value| provenance("compiled_workers", Some(value), "verified")).unwrap_or_else(unavailable),
         });
+        if let Some(pin) = base.get("guard_revision").and_then(Value::as_str) {
+            sources["guard_revision"] = provenance("hook_registration", Some(pin), "ambient_hint");
+        }
         base.insert("policy_revision".into(), json!(revision));
         base.insert("provenance".into(), sources);
         base
