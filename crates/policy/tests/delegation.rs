@@ -53,7 +53,7 @@ fn policy(restrictions: &[&str]) -> LayeredPolicy {
 
 fn workspace() -> PathBuf {
     if cfg!(windows) {
-        PathBuf::from("C:/work/demo")
+        PathBuf::from(r"C:\work\demo")
     } else {
         PathBuf::from("/work/demo")
     }
@@ -64,7 +64,7 @@ fn file(path: &str) -> Resource {
         type_name: "filesystem.file".into(),
         identity: Identity::Workspace {
             root: workspace(),
-            path: workspace().join(path),
+            path: workspace().join(path.replace('/', std::path::MAIN_SEPARATOR_STR)),
         },
     }
 }
@@ -94,7 +94,7 @@ fn operation(action: &str, target: Resource) -> Operation {
 fn file_operation(action: &str, path: &str) -> Operation {
     let mut operation = operation(action, file(path));
     operation.workspace_proof = Some(WorkspaceProof {
-        absolute_request: workspace().join(path),
+        absolute_request: workspace().join(path.replace('/', std::path::MAIN_SEPARATOR_STR)),
         verified: true,
     });
     operation

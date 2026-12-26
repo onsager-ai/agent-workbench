@@ -169,6 +169,13 @@ mod linux {
             {
                 return Err(WorkspaceDenial::MissingContainment);
             }
+            let current_root = self
+                .host
+                .isolated_root()
+                .ok_or(WorkspaceDenial::MissingContainment)?;
+            if identity(current_root)? != identity(self.root)? {
+                return Err(WorkspaceDenial::MissingContainment);
+            }
             verify_root(self.root, workspace)?;
             let current_cwd = open_beneath(self.root, cwd, DIRECTORY).map_err(path_denial)?;
             if identity(&initial_cwd)? != identity(&current_cwd)? {

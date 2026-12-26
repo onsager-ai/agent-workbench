@@ -8,6 +8,7 @@ use policy::{Access, LayeredPolicy, PolicyLayer, Scope, TaskBinding};
 use resources::workspace::PathError;
 use serde_json::{json, Value};
 use std::{
+    cell::Cell,
     fs::{self, File},
     path::PathBuf,
 };
@@ -35,6 +36,7 @@ struct Host {
     temp: tempfile::TempDir,
     root: PathBuf,
     descriptor: Option<File>,
+    isolation_revoked: Cell<bool>,
     cwd: PathBuf,
     event: Value,
     assignment: Option<TaskBinding>,
@@ -82,6 +84,7 @@ impl Host {
             harness: WorkspaceHarness::Claude,
             temp: temp,
             descriptor: Some(File::open(&root).unwrap()),
+            isolation_revoked: Cell::new(false),
             cwd: root.clone(),
             root,
             event,
@@ -112,7 +115,9 @@ impl ContainedHost for Host {
     }
 
     fn isolated_root(&self) -> Option<&File> {
-        self.descriptor.as_ref()
+        self.descriptor
+            .as_ref()
+            .filter(|_| !self.isolation_revoked.get())
     }
 
     fn revalidate(&self, _: &WorkspaceInvocation<'_>) -> Result<(), WorkspaceDenial> {
@@ -312,6 +317,14 @@ fn missing_isolation_and_stale_or_revoked_assignments_refuse_effects() {
     ));
     host.recheck = |_| Err(WorkspaceDenial::Policy("Native permission revoked.".into()));
     assert!(matches!(host.execute(), Err(WorkspaceDenial::Policy(_))));
+    host.recheck = |host| {
+        host.isolation_revoked.set(true);
+        Ok(())
+    };
+    assert!(matches!(
+        host.execute(),
+        Err(WorkspaceDenial::MissingContainment)
+    ));
     assert_eq!(host.read("docs/old.md"), "original text\n");
 }
 

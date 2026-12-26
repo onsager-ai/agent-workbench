@@ -3,7 +3,7 @@
 use super::{
     minimum_effects, Catalog, LayeredPolicy, OperationBinding, Target, TaskBinding, TaskTarget,
 };
-use crate::{evaluate, Agent, Finding, Observation, Policy, Rule, Sources};
+use crate::{evaluate_agent, validate_rule, Agent, Finding, Observation, Rule, Sources};
 use std::collections::{BTreeMap, BTreeSet};
 
 const READ_DENIED: &str = "Read access denied.";
@@ -92,6 +92,9 @@ impl LayeredPolicy {
             let definition = catalog
                 .definition(&binding.target.type_name)
                 .map_err(|_| READ_DENIED)?;
+            binding
+                .check_revision(task, definition, target.revision.as_deref())
+                .map_err(|_| READ_DENIED)?;
             self.check_denials(
                 &task.role,
                 &task.ancestors,
@@ -131,28 +134,19 @@ impl LayeredPolicy {
                 observations.push(item.clone());
             }
         }
-        let policy = Policy {
-            agents: BTreeMap::from([(
-                task.role.clone(),
-                Agent {
-                    rules: agent
-                        .rules
-                        .iter()
-                        .map(|(name, rule)| {
-                            (
-                                name.clone(),
-                                Rule {
-                                    resource: rule.resource.as_str().to_owned(),
-                                    when: rule.when.clone(),
-                                    warn: rule.warn.clone(),
-                                },
-                            )
-                        })
-                        .collect(),
-                },
-            )]),
-        };
-        let findings = evaluate(&policy, &contracts, &task.role, &observations)?;
+        // The agent schema has already checked these names. Retain its
+        // grammar while applying the same live fact contracts as local rules.
+        let mut rules = BTreeMap::new();
+        for (name, advisory) in &agent.rules {
+            let rule = Rule {
+                resource: advisory.resource.as_str().to_owned(),
+                when: advisory.when.clone(),
+                warn: advisory.warn.clone(),
+            };
+            validate_rule(&task.role, name, &rule, &contracts)?;
+            rules.insert(name.clone(), rule);
+        }
+        let findings = evaluate_agent(&Agent { rules }, &contracts, &observations)?;
         Ok(findings
             .into_iter()
             .map(|finding| {

@@ -171,6 +171,70 @@ fn named_board_assesses_visible_items_without_a_read_grant() {
 }
 
 #[test]
+fn build_observations_need_complete_revision_and_digest_even_when_the_assignment_agrees() {
+    let policy = policy(&[]);
+    let supported = ["failed".into(), "runner-lost".into()];
+    let digest = format!("sha256:{}", "a".repeat(64));
+    for (revision, digest) in [
+        (None, Some(digest.as_str())),
+        (Some(" "), Some(digest.as_str())),
+        (Some("r1"), None),
+        (Some("r1"), Some("bad-digest")),
+    ] {
+        let mut task = assignment("maintainer");
+        let mut job = object("ci.job", "ci.example", "delivery", "attempt-1");
+        job.revision = revision.map(str::to_owned);
+        job.digest = digest.map(str::to_owned);
+        task.selectors.insert("$task.build".into(), job.clone());
+        let sources =
+            BTreeMap::from([("$task.build".into(), visible(&task, &job, &supported, &[]))]);
+        assert_eq!(
+            policy.evaluate_responsibilities(&task, &sources),
+            Err(DENIED.into())
+        );
+    }
+}
+
+#[test]
+fn compiled_names_survive_evaluation_and_named_jobs_cannot_bypass_the_assigned_revision() {
+    let yaml = r#"
+connections:
+  planning: {expect: {host: planning.example, scope: delivery}}
+resources:
+  Build.Main: {type: ci.job, connection: planning, id: attempt-1}
+agents:
+  manager: {}
+  TeamLead:
+    rules:
+      Check.CI:
+        resource: Build.Main
+        when: [failed]
+        warn: Check the failure.
+"#;
+    let policy = LayeredPolicy::new(PolicyLayer::from_yaml(yaml).unwrap(), vec![]).unwrap();
+    let mut task = assignment("TeamLead");
+    let mut job = object("ci.job", "planning.example", "delivery", "attempt-1");
+    job.revision = Some("r1".into());
+    job.digest = Some(format!("sha256:{}", "a".repeat(64)));
+    task.selectors.insert("$task.build".into(), job.clone());
+    let supported = ["failed".into()];
+    let items = [observation("Build.Main", "attempt-1", &[("failed", true)])];
+    let evaluate = |job: &TaskTarget| {
+        let sources =
+            BTreeMap::from([("Build.Main".into(), visible(&task, job, &supported, &items))]);
+        policy.evaluate_responsibilities(&task, &sources)
+    };
+    let findings = evaluate(&job).unwrap();
+    assert_eq!(findings[0].finding.rule, "Check.CI");
+    assert_eq!(findings[0].finding.outcome, Outcome::Matched);
+    job.revision = Some("r2".into());
+    assert_eq!(evaluate(&job), Err(DENIED.into()));
+    job.revision = Some("r1".into());
+    job.digest = Some(format!("sha256:{}", "b".repeat(64)));
+    assert_eq!(evaluate(&job), Err(DENIED.into()));
+}
+
+#[test]
 fn build_advice_uses_the_assigned_attempt_and_grants_no_retry() {
     let policy = policy(&[]);
     let mut task = assignment("maintainer");

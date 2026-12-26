@@ -44,6 +44,53 @@ pub struct OperationBinding {
     pub source: Option<Source>,
 }
 
+impl OperationBinding {
+    // A named alias of a task-bound target has the same revision requirements.
+    fn check_revision(
+        &self,
+        task: &TaskBinding,
+        definition: &Definition,
+        revision: Option<&str>,
+    ) -> Result<(), String> {
+        if self
+            .digest
+            .as_deref()
+            .is_some_and(|value| !schema::valid_digest(value))
+        {
+            return Err("invalid observed digest".into());
+        }
+        if definition.selector == resources::Selector::Artifact && self.digest.is_none() {
+            return Err("artifact digest is missing".into());
+        }
+        for (selector, bound) in &task.selectors {
+            if bound.resource != self.target {
+                continue;
+            }
+            if (matches!(selector.as_str(), TASK_BUILD | TASK_PULL_REQUEST)
+                && bound
+                    .revision
+                    .as_deref()
+                    .is_none_or(|r| r.trim().is_empty()))
+                || (selector == TASK_BUILD && bound.digest.is_none())
+                || bound
+                    .revision
+                    .as_deref()
+                    .is_some_and(|r| revision != Some(r))
+                || bound
+                    .digest
+                    .as_ref()
+                    .is_some_and(|digest| self.digest.as_ref() != Some(digest))
+            {
+                return Err(
+                    "observed revision or digest differs from the authenticated task binding"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewProof {
     pub binding: OperationBinding,
@@ -293,43 +340,12 @@ impl LayeredPolicy {
             return Err("trusted assignment or role ancestry is incomplete".into());
         }
         target.validate(catalog, task, action, operation.workspace_proof.as_ref())?;
-        if binding
-            .digest
-            .as_deref()
-            .is_some_and(|value| !schema::valid_digest(value))
-        {
-            return Err("invalid observed digest".into());
-        }
         let definition = catalog.definition(&target.type_name)?;
-        if definition.selector == resources::Selector::Artifact && binding.digest.is_none() {
-            return Err("artifact digest is missing".into());
-        }
-        for (selector, bound) in &task.selectors {
-            if &bound.resource != target {
-                continue;
-            }
-            let observed_revision = binding
-                .source
-                .as_ref()
-                .map(|source| source.revision.as_str());
-            if (matches!(selector.as_str(), TASK_BUILD | TASK_PULL_REQUEST)
-                && bound.revision.is_none())
-                || (selector == TASK_BUILD && bound.digest.is_none())
-                || bound
-                    .revision
-                    .as_deref()
-                    .is_some_and(|revision| observed_revision != Some(revision))
-                || bound
-                    .digest
-                    .as_deref()
-                    .is_some_and(|digest| binding.digest.as_deref() != Some(digest))
-            {
-                return Err(
-                    "observed revision or digest differs from the authenticated task binding"
-                        .into(),
-                );
-            }
-        }
+        binding.check_revision(
+            task,
+            definition,
+            binding.source.as_ref().map(|s| s.revision.as_str()),
+        )?;
         if action == "retry"
             && task
                 .selectors
