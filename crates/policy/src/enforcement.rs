@@ -14,6 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[path = "delegation.rs"]
 mod delegation;
 pub use delegation::*;
+#[path = "responsibilities.rs"]
+mod responsibilities;
+pub use responsibilities::*;
 
 /// Authenticated source identity. Branch labels alone cannot identify a revision.
 #[derive(Debug, Clone, PartialEq, Eq)]

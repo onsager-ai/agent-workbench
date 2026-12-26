@@ -180,15 +180,12 @@ fn workspace_restrictions_require_a_supported_type_action_and_path() {
 
 #[test]
 fn workspace_restrictions_reject_unavailable_conditions_and_limits() {
-    for clause in ["when: [reviewed]", "limit: 1"] {
+    for (clause, reason) in [
+        ("when: [reviewed]", "unsupported additional fact"),
+        ("limit: 1", "expected 0 or 1 for retry"),
+    ] {
         let yaml =
             format!("agents: {{editor: {{can: [{{action: write, resource: source, {clause}}}]}}}}");
-        let result = LayeredPolicy::new(
-            PolicyLayer::from_yaml(BASE).unwrap(),
-            vec![PolicyLayer::from_yaml(&yaml).unwrap()],
-        );
-        assert!(result
-            .unwrap_err()
-            .contains("unsupported condition or limit"));
+        assert!(PolicyLayer::from_yaml(&yaml).unwrap_err().contains(reason));
     }
 }

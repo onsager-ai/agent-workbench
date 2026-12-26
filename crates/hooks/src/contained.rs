@@ -3,6 +3,9 @@
 use crate::workspace::{WorkspaceDenial, WorkspaceInvocation};
 use std::{fs::File, io};
 
+#[cfg(target_os = "linux")]
+mod patch;
+
 /// Trusted host of one pending native invocation. Implement this at the
 /// dispatcher boundary, with the native permission checks and hook guards
 /// still in force.
@@ -53,10 +56,10 @@ impl std::error::Error for ContainedIoError {
 }
 
 /// Authorize and perform the pending operation synchronously. Linux with
-/// `openat2` supports Claude Write and Edit on distinct regular files under
-/// existing directories. All members of a batch must pass before work
-/// starts. A native I/O failure during commit can leave earlier effects in
-/// place. Other platforms and operations are unavailable.
+/// `openat2` supports Claude Write and Edit, a strict subset of Codex
+/// apply_patch, and Antigravity write_to_file on distinct regular files
+/// under existing directories. All members of a batch must pass before work
+/// starts. A native I/O failure during commit can leave earlier effects in place.
 pub fn execute<H: ContainedHost>(
     host: &H,
 ) -> Result<Result<(), ContainedIoError>, WorkspaceDenial> {
@@ -117,15 +120,18 @@ mod linux {
             approved: AuthorizedWorkspaceInvocation<'_>,
         ) -> Result<Self::Output, WorkspaceDenial> {
             let invocation = approved.invocation();
-            if invocation.harness != WorkspaceHarness::Claude {
-                return Err(WorkspaceDenial::UnsupportedRequest);
-            }
-            let request = Harness::Claude
+            let harness = match invocation.harness {
+                WorkspaceHarness::Claude => Harness::Claude,
+                WorkspaceHarness::Codex => Harness::Codex,
+                WorkspaceHarness::Antigravity => Harness::Antigravity,
+                WorkspaceHarness::Copilot => return Err(WorkspaceDenial::UnsupportedRequest),
+            };
+            let request = harness
                 .request(invocation.event)
                 .map_err(|_| WorkspaceDenial::MalformedRequest)?
                 .ok_or(WorkspaceDenial::MalformedRequest)?;
             let mut writes = Vec::new();
-            collect_writes(&request, invocation.cwd, &mut writes)?;
+            collect_writes(harness, &request, invocation.cwd, &mut writes)?;
             // The exact approved effects must be one file write per member.
             // Missing parents would add directory-create effects.
             let mut paths = BTreeSet::new();
@@ -184,23 +190,27 @@ mod linux {
 
     enum Change {
         Replace(String),
+        Create(String),
+        Overwrite(String),
         Edit { old: String, new: String, all: bool },
+        Patch(patch::Update),
     }
 
     // execute_workspace has already validated the complete native envelope,
     // including the depth, size, fields and membership of nested batches.
     fn collect_writes(
+        harness: Harness,
         request: &Request,
         cwd: &Path,
         output: &mut Vec<Effect>,
     ) -> Result<(), WorkspaceDenial> {
         match request
-            .children(Harness::Claude)
+            .children(harness)
             .map_err(|_| WorkspaceDenial::MalformedRequest)?
         {
             Children::Batch { requests, .. } => {
                 for member in &requests {
-                    collect_writes(member, cwd, output)?;
+                    collect_writes(harness, member, cwd, output)?;
                 }
                 return Ok(());
             }
@@ -214,21 +224,53 @@ mod linux {
                 .and_then(serde_json::Value::as_str)
                 .ok_or(WorkspaceDenial::MalformedRequest)
         };
-        let change = match request.tool.as_str() {
-            "Write" => Change::Replace(string("content")?.to_owned()),
-            "Edit" => Change::Edit {
-                old: string("old_string")?.to_owned(),
-                new: string("new_string")?.to_owned(),
-                all: request
-                    .input
-                    .get("replace_all")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-            },
+        let flag = |key| request.input.get(key).and_then(serde_json::Value::as_bool) == Some(true);
+        let (path, change) = match (harness, request.tool.as_str()) {
+            (Harness::Claude, "Write") => (
+                string("file_path")?,
+                Change::Replace(string("content")?.to_owned()),
+            ),
+            (Harness::Claude, "Edit") => (
+                string("file_path")?,
+                Change::Edit {
+                    old: string("old_string")?.to_owned(),
+                    new: string("new_string")?.to_owned(),
+                    all: flag("replace_all"),
+                },
+            ),
+            (Harness::Codex, "apply_patch") => {
+                let text = match request.input.as_str() {
+                    Some(text) => text,
+                    None => string("command")?,
+                };
+                for (path, change) in patch::parse(text)? {
+                    let change = match change {
+                        patch::FileChange::Add(content) => Change::Create(content),
+                        patch::FileChange::Update(update) => Change::Patch(update),
+                    };
+                    output.push(Effect {
+                        path: cwd.join(path),
+                        change,
+                    });
+                }
+                return Ok(());
+            }
+            (Harness::Antigravity, "write_to_file") => {
+                let content = string("CodeContent")?;
+                if flag("EmptyFile") != content.is_empty() {
+                    return Err(WorkspaceDenial::UnsupportedRequest);
+                }
+                let change = if flag("Overwrite") {
+                    Change::Overwrite(content.to_owned())
+                } else {
+                    Change::Create(content.to_owned())
+                };
+                (string("TargetFile")?, change)
+            }
             _ => return Err(WorkspaceDenial::UnsupportedRequest),
         };
         output.push(Effect {
-            path: cwd.join(string("file_path")?),
+            path: cwd.join(path),
             change,
         });
         Ok(())
@@ -266,7 +308,8 @@ mod linux {
             let existing = if let Some(revision) = observed {
                 let access = match &request.change {
                     Change::Replace(_) => libc::O_WRONLY,
-                    Change::Edit { .. } => libc::O_RDWR,
+                    Change::Create(_) => return Err(WorkspaceDenial::UnsupportedRequest),
+                    Change::Overwrite(_) | Change::Edit { .. } | Change::Patch(_) => libc::O_RDWR,
                 };
                 // Opening without O_TRUNC preserves the file until all members
                 // and the live host state have been revalidated.
@@ -279,7 +322,9 @@ mod linux {
             } else {
                 None
             };
-            if existing.is_none() && matches!(&request.change, Change::Edit { .. }) {
+            if existing.is_none()
+                && matches!(&request.change, Change::Edit { .. } | Change::Patch(_))
+            {
                 return Err(WorkspaceDenial::MissingTarget);
             }
             Ok(Self {
@@ -293,10 +338,33 @@ mod linux {
 
         fn prepare(&mut self, change: &'a Change) -> io::Result<()> {
             self.content = match change {
-                Change::Replace(content) => Cow::Borrowed(content.as_bytes()),
+                Change::Replace(content) | Change::Create(content) => {
+                    Cow::Borrowed(content.as_bytes())
+                }
+                Change::Overwrite(content) => {
+                    if let Some((file, revision)) = &mut self.existing {
+                        if revision.size == content.len() as u64 {
+                            let mut previous = vec![0; content.len()];
+                            file.read_exact(&mut previous)?;
+                            if previous == content.as_bytes() {
+                                return Err(io::Error::new(
+                                    ErrorKind::InvalidInput,
+                                    "The requested overwrite would leave the file unchanged.",
+                                ));
+                            }
+                        }
+                    }
+                    Cow::Borrowed(content.as_bytes())
+                }
                 Change::Edit { old, new, all } => {
                     let (file, _) = self.existing.as_mut().ok_or(ErrorKind::NotFound)?;
                     Cow::Owned(edit_content(file, old, new, *all)?)
+                }
+                Change::Patch(update) => {
+                    let (file, _) = self.existing.as_mut().ok_or(ErrorKind::NotFound)?;
+                    let mut current = String::new();
+                    file.read_to_string(&mut current)?;
+                    Cow::Owned(update.apply(&current)?.into_bytes())
                 }
             };
             Ok(())

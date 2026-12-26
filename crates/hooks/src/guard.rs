@@ -152,6 +152,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn antigravity_filter_checks_scoped_writes_independently_of_native_enrollment() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("docs/private")).unwrap();
+        let base = root.join("agents.yml");
+        fs::write(
+            &base,
+            r#"
+resources:
+  pages: { type: filesystem.file, root: $task.workspace, path: 'docs/**' }
+  private: { type: filesystem.file, root: $task.workspace, path: 'docs/private/**' }
+agents:
+  writer:
+    can: [{ action: write, resource: pages }]
+    deny: [{ action: write, resource: private }]
+"#,
+        )
+        .unwrap();
+        let (layer, restrictions) = policy::load_layers(&base, &[]).unwrap();
+        let digest = LayeredPolicy::new(layer, restrictions)
+            .unwrap()
+            .digest()
+            .unwrap();
+        let guard = Guard {
+            home: None,
+            digest: &digest,
+            role: "writer",
+            workspace: &root,
+            base: &base,
+            restrictions: vec![],
+        };
+        let harness = Harness::Antigravity;
+        let check = |path: &str| {
+            let event = serde_json::json!({"toolCall":{"name":"write_to_file","args":{"TargetFile":path,"CodeContent":"text"}}});
+            let event = event.as_object().unwrap();
+            let workspace = guard.workspace(harness, event, &root)?;
+            guard.check(
+                harness,
+                &harness.request(event).unwrap().unwrap(),
+                &workspace,
+            )
+        };
+        assert_eq!(check("docs/page.md"), Ok(()));
+        assert_eq!(check("docs/private/draft.md"), Err(DENIED));
+        assert_eq!(check("README.md"), Err(DENIED));
+        fs::write(&base, "agents: {writer: {}}").unwrap();
+        assert_eq!(check("docs/page.md"), Err(POLICY_DRIFT));
+    }
+
+    #[test]
     fn malformed_registrations_cannot_select_the_legacy_hook() {
         let digest = format!("sha256:{}", "0".repeat(64));
         let args = ["--guard", &digest, "writer", "/checkout", "/policy.yml"];

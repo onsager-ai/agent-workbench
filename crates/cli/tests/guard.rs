@@ -50,7 +50,7 @@ resources:
   drafts: { type: filesystem.file, root: $task.workspace, path: 'docs/private/**' }
 agents:
   writer:
-    can: [{ action: write, resource: pages }]
+    can: [{ action: write, resource: pages }, { action: read, resource: pages }]
   manager: {}
 "#,
     )
@@ -89,13 +89,46 @@ agents:
             event["cwd"] = json!(root);
             event["role"] = json!("manager");
             let reply = run_hook(command, &root, event);
+            if harness == "antigravity" {
+                // No enrolled writer identity exists in this isolated home.
+                // A guard role must never override the native read-only check.
+                assert!(
+                    reply["reason"].as_str().unwrap().contains("Read-only"),
+                    "{reply}"
+                );
+            }
             reply["decision"] == "deny"
                 || reply["hookSpecificOutput"]["permissionDecision"] == "deny"
         };
-        assert!(!write("docs/page.md"), "{harness}");
+        assert_eq!(write("docs/page.md"), harness == "antigravity", "{harness}");
         assert!(!root.join("docs/page.md").exists());
         assert!(write("docs/private/draft.md"), "{harness}");
         assert!(write("README.md"), "{harness}");
+        if harness == "claude" {
+            fs::write(root.join("docs/read.md"), "visible").unwrap();
+            fs::write(root.join("README.md"), "outside").unwrap();
+            let denied = |event| {
+                run_hook(command, &root, event)["hookSpecificOutput"]["permissionDecision"]
+                    == "deny"
+            };
+            let read = |path: &str| json!({"hook_event_name":"PreToolUse", "tool_name":"Read", "tool_input":{"file_path":path}});
+            assert!(!denied(read("docs/read.md")));
+            assert!(denied(read("README.md")));
+            let mut redirected = read("docs/read.md");
+            redirected["cwd"] = json!(temp.path());
+            assert!(denied(redirected));
+            assert!(denied(json!({})));
+            assert!(denied(
+                json!({"hook_event_name":"PreToolUse", "tool_name":"Bash", "tool_input":{"command":"pwd"}})
+            ));
+            assert!(denied(json!({
+                "hook_event_name":"PreToolUse", "tool_name":"multi_tool_use.parallel",
+                "tool_input":{"tool_uses":[
+                    {"recipient_name":"functions.Write","parameters":{"file_path":"docs/page.md","content":"ok"}},
+                    {"recipient_name":"functions.Write","parameters":{"file_path":"docs/private/draft.md","content":"no"}}
+                ]}
+            })));
+        }
         fs::write(&local, "agents: {writer: {}}").unwrap();
         assert!(write("docs/page.md"), "changed layer on {harness}");
         fs::remove_file(&local).unwrap();

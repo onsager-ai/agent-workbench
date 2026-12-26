@@ -26,10 +26,12 @@ agents:
   writer:
     can:
     - {resource: docs, action: write}
+    - {resource: docs, action: delete}
     - {resource: directories, action: create}
 "#;
 
 struct Host {
+    harness: WorkspaceHarness,
     temp: tempfile::TempDir,
     root: PathBuf,
     descriptor: Option<File>,
@@ -61,6 +63,7 @@ impl Host {
             ancestors: Vec::new(),
             ceiling: [
                 ("write", "filesystem.file"),
+                ("delete", "filesystem.file"),
                 ("create", "filesystem.directory"),
             ]
             .into_iter()
@@ -76,6 +79,7 @@ impl Host {
             native_read_only: false,
         };
         Self {
+            harness: WorkspaceHarness::Claude,
             temp: temp,
             descriptor: Some(File::open(&root).unwrap()),
             cwd: root.clone(),
@@ -99,7 +103,7 @@ impl Host {
 impl ContainedHost for Host {
     fn authenticated_invocation(&self) -> Option<WorkspaceInvocation<'_>> {
         Some(WorkspaceInvocation {
-            harness: WorkspaceHarness::Claude,
+            harness: self.harness,
             event: self.event.as_object().unwrap(),
             cwd: &self.cwd,
             task: self.assignment.as_ref()?,
@@ -330,4 +334,172 @@ fn wrong_checkout_descriptor_and_unimplemented_directory_creation_refuse_effects
         Err(WorkspaceDenial::UnsupportedRequest)
     ));
     assert!(!host.root.join("docs/new").exists());
+}
+
+fn codex_patch(input: Value) -> Value {
+    request("apply_patch", input)
+}
+
+fn agy_write(args: Value) -> Value {
+    json!({"toolCall": {"name": "write_to_file", "args": args}})
+}
+
+#[test]
+fn codex_applies_exact_adds_and_ordered_updates_from_the_host_directory() {
+    let mut host = Host::new(codex_patch(json!({"command": concat!(
+        "*** Begin Patch\n",
+        "*** Add File: new.md\n+first\n+\n+  last  \n",
+        "*** Update File: old.md\n@@\n keep\n-original text\n+edited\n",
+        "@@\n-last\n+end\n*** End of File\n",
+        "*** End Patch\n",
+    )})));
+    host.harness = WorkspaceHarness::Codex;
+    host.cwd = host.root.join("docs");
+    host.event["cwd"] = json!(host.root);
+    fs::write(
+        host.cwd.join("old.md"),
+        "keep\noriginal text\nmiddle\nlast\n",
+    )
+    .unwrap();
+
+    host.execute().unwrap().unwrap();
+    assert_eq!(host.read("docs/new.md"), "first\n\n  last  \n");
+    assert_eq!(host.read("docs/old.md"), "keep\nedited\nmiddle\nend\n");
+    assert!(!host.root.join("new.md").exists());
+
+    host.event = codex_patch(json!(concat!(
+        "*** Begin Patch\n*** Update File: old.md\n-edited\n+changed\n*** End Patch",
+    )));
+    host.execute().unwrap().unwrap();
+    assert_eq!(host.read("docs/old.md"), "keep\nchanged\nmiddle\nend\n");
+}
+
+#[test]
+fn codex_prepares_all_updates_before_creating_any_file() {
+    let mut host = Host::new(Value::Null);
+    host.harness = WorkspaceHarness::Codex;
+    for (current, update) in [
+        ("old\nold\n", "@@\n-old\n+new\n"),
+        ("old\n", "@@\n-missing\n+new\n"),
+        ("old\nother\n", "@@\n-old\n+new\n*** End of File\n"),
+        ("old\nother\n", "@@\n-other\n+new\n@@\n-old\n+new\n"),
+        ("old\nother\n", "@@\n-old\n+new\n other\n@@\n-other\n+new\n"),
+        ("old\r\n", "@@\n-old\n+new\n"),
+        ("old", "@@\n-old\n+new\n"),
+    ] {
+        fs::write(host.root.join("docs/old.md"), current).unwrap();
+        host.event = codex_patch(json!(format!(
+            "*** Begin Patch\n*** Add File: docs/new.md\n+added\n*** Update File: docs/old.md\n{update}*** End Patch"
+        )));
+        assert_eq!(host.execute().unwrap().unwrap_err().completed, 0);
+        assert_eq!(host.read("docs/old.md"), current);
+        assert!(!host.root.join("docs/new.md").exists());
+    }
+}
+
+#[test]
+fn codex_rejects_unsupported_effects_and_duplicate_bindings_before_any_write() {
+    let mut host = Host::new(Value::Null);
+    host.harness = WorkspaceHarness::Codex;
+    for change in [
+        "*** Add File: docs/old.md\n+overwritten\n",
+        "*** Add File: docs/new.md\n+duplicate\n",
+        "*** Add File: docs/dir/file\n+extra directory\n",
+        "*** Delete File: docs/old.md\n",
+        "*** Update File: docs/old.md\n*** Move to: docs/moved.md\n@@\n-original text\n+after\n",
+        "*** Update File: docs/old.md\n@@ named\n-original text\n+after\n",
+        "*** Update File: docs/old.md\n@@\n+unanchored\n",
+        "*** Update File: docs/old.md\n@@\n-original text\n+original text\n",
+    ] {
+        host.event = codex_patch(json!(format!(
+            "*** Begin Patch\n*** Add File: docs/new.md\n+added\n{change}*** End Patch"
+        )));
+        assert_eq!(
+            host.execute().unwrap_err(),
+            WorkspaceDenial::UnsupportedRequest,
+            "{change}"
+        );
+        assert_eq!(host.read("docs/old.md"), "original text\n");
+        assert!(!host.root.join("docs/new.md").exists());
+        assert!(!host.root.join("docs/moved.md").exists());
+        assert!(!host.root.join("docs/dir").exists());
+    }
+
+    host.event = codex_patch(json!(concat!(
+        "*** Begin Patch\n*** Add File: docs/new.md\n+allowed\n",
+        "*** Update File: README\n-outside scope\n+denied\n*** End Patch",
+    )));
+    assert!(matches!(host.execute(), Err(WorkspaceDenial::Policy(_))));
+    assert_eq!(host.read("README"), "outside scope\n");
+    assert!(!host.root.join("docs/new.md").exists());
+}
+
+#[test]
+fn codex_rejects_files_changed_during_revalidation() {
+    let mut host = Host::new(codex_patch(json!(concat!(
+        "*** Begin Patch\n*** Add File: docs/new.md\n+added\n",
+        "*** Update File: docs/old.md\n-original text\n+edited\n*** End Patch",
+    ))));
+    host.harness = WorkspaceHarness::Codex;
+    host.recheck = |host| {
+        fs::write(host.root.join("docs/old.md"), "changed before commit\n").unwrap();
+        Ok(())
+    };
+    assert_eq!(
+        host.execute().unwrap_err(),
+        WorkspaceDenial::MissingContainment
+    );
+    assert_eq!(host.read("docs/old.md"), "changed before commit\n");
+    assert!(!host.root.join("docs/new.md").exists());
+
+    host.recheck = |host| {
+        fs::write(host.root.join("docs/new.md"), "appeared before commit\n").unwrap();
+        Ok(())
+    };
+    assert_eq!(
+        host.execute().unwrap_err(),
+        WorkspaceDenial::MissingContainment
+    );
+    assert_eq!(host.read("docs/new.md"), "appeared before commit\n");
+}
+
+#[test]
+fn antigravity_writes_require_explicit_overwrite_and_empty_intent() {
+    let mut host = Host::new(agy_write(json!({
+        "TargetFile":"new.md", "CodeContent":"new text"
+    })));
+    host.harness = WorkspaceHarness::Antigravity;
+    host.cwd = host.root.join("docs");
+    host.event["cwd"] = json!(host.root);
+    host.execute().unwrap().unwrap();
+    assert_eq!(host.read("docs/new.md"), "new text");
+
+    for args in [
+        json!({"TargetFile":"old.md", "CodeContent":"next", "Overwrite":false}),
+        json!({"TargetFile":"old.md", "CodeContent":"next"}),
+        json!({"TargetFile":"old.md", "CodeContent":"next", "EmptyFile":true, "Overwrite":true}),
+        json!({"TargetFile":"old.md", "CodeContent":"", "Overwrite":true}),
+    ] {
+        host.event = agy_write(args);
+        assert_eq!(
+            host.execute().unwrap_err(),
+            WorkspaceDenial::UnsupportedRequest
+        );
+        assert_eq!(host.read("docs/old.md"), "original text\n");
+    }
+
+    host.event = agy_write(json!({
+        "TargetFile":"old.md", "CodeContent":"short", "Overwrite":true
+    }));
+    host.execute().unwrap().unwrap();
+    assert_eq!(host.read("docs/old.md"), "short");
+    assert_eq!(host.execute().unwrap().unwrap_err().completed, 0);
+
+    for (path, overwrite) in [("old.md", true), ("empty.md", false)] {
+        host.event = agy_write(json!({
+            "TargetFile":path, "CodeContent":"", "EmptyFile":true, "Overwrite":overwrite
+        }));
+        host.execute().unwrap().unwrap();
+        assert_eq!(host.read(&format!("docs/{path}")), "");
+    }
 }
