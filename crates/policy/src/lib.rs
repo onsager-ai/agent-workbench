@@ -109,32 +109,37 @@ fn validate_roles<'a>(
             ) {
                 validate_name("resource", &rule.resource)?;
             }
-            if rule.warn.trim().is_empty() {
-                return Err(format!("rule {role}/{name} has no warning text"));
-            }
-            let supported = sources.get(&rule.resource).ok_or_else(|| {
-                format!(
-                    "rule {role}/{name} uses unknown resource {:?}",
-                    rule.resource
-                )
-            })?;
+            validate_rule(role, name, rule, sources)?;
+        }
+    }
+    Ok(())
+}
 
-            if rule.when.is_empty() {
-                return Err(format!("rule {role}/{name} has no conditions"));
-            }
-            let mut seen = BTreeSet::new();
-            for (index, fact) in rule.when.iter().enumerate() {
-                validate_name("fact", fact)?;
-                if !supported.contains(fact) {
-                    return Err(format!(
+fn validate_rule(role: &str, name: &str, rule: &Rule, sources: &Sources) -> Result<(), String> {
+    if rule.warn.trim().is_empty() {
+        return Err(format!("rule {role}/{name} has no warning text"));
+    }
+    let supported = sources.get(&rule.resource).ok_or_else(|| {
+        format!(
+            "rule {role}/{name} uses unknown resource {:?}",
+            rule.resource
+        )
+    })?;
+
+    if rule.when.is_empty() {
+        return Err(format!("rule {role}/{name} has no conditions"));
+    }
+    let mut seen = BTreeSet::new();
+    for (index, fact) in rule.when.iter().enumerate() {
+        validate_name("fact", fact)?;
+        if !supported.contains(fact) {
+            return Err(format!(
                         "agents.{role}.rules.{name}.when[{index}]: unknown fact {fact:?} for {}. Supported: {supported:?}",
                         rule.resource
                     ));
-                }
-                if !seen.insert(fact) {
-                    return Err(format!("rule {role}/{name} repeats fact {fact:?}"));
-                }
-            }
+        }
+        if !seen.insert(fact) {
+            return Err(format!("rule {role}/{name} repeats fact {fact:?}"));
         }
     }
     Ok(())
@@ -172,6 +177,14 @@ pub fn evaluate(
     // The publisher validates the full policy. Each reader has only its own sources.
     validate_roles(std::iter::once((name, agent)), sources)?;
 
+    evaluate_agent(agent, sources, observations)
+}
+
+fn evaluate_agent(
+    agent: &Agent,
+    sources: &Sources,
+    observations: &[Observation],
+) -> Result<Vec<Finding>, String> {
     let mut items = BTreeMap::new();
     for observation in observations {
         if observation.id.trim().is_empty() {
@@ -496,7 +509,10 @@ mod tests {
     }
 }
 
+pub mod dispatch;
 mod enforcement;
+mod loading;
+pub use loading::load_layers;
 
 // The v0.4 advisory reader above retains its existing observe-only contract.
 pub use enforcement::*;

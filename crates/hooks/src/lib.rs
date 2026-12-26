@@ -1,6 +1,9 @@
 //! Native adapters for the supported harness hook protocols.
 
 mod audit;
+pub mod contained;
+pub mod delegated;
+mod guard;
 mod identity;
 mod protocol;
 mod runtime_paths;
@@ -54,15 +57,20 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
         eprintln!("agent-workbench: usage: awb hook <claude|codex|antigravity|copilot>");
         return 2;
     };
-    let selected_home = match hook_argument(args, "--home") {
-        Some(value) if Path::new(value).is_absolute() => Some(PathBuf::from(value)),
-        Some(_) => {
-            eprintln!("agent-workbench: hook --home requires an absolute path.");
-            return 2;
-        }
-        None => None,
+    let guard = guard::Guard::parse(harness, &args[1..]);
+    let selected_home = match &guard {
+        Some(Ok(guard)) => guard.home.map(Path::to_path_buf),
+        Some(Err(_)) => None,
+        None => match hook_argument(args, "--home") {
+            Some(value) if Path::new(value).is_absolute() => Some(PathBuf::from(value)),
+            Some(_) => {
+                eprintln!("agent-workbench: hook --home requires an absolute path.");
+                return 2;
+            }
+            None => None,
+        },
     };
-    if args.iter().skip(1).any(|arg| arg == "--print-config") {
+    if guard.is_none() && args.iter().skip(1).any(|arg| arg == "--print-config") {
         return print_config(harness, selected_home.as_deref());
     }
     let mut audit = Audit::new(harness);
@@ -73,6 +81,14 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
     } else {
         state_directory(&home)
     };
+    let guard = match guard {
+        Some(Ok(guard)) => {
+            audit.guard_revision(guard.digest);
+            Some(guard)
+        }
+        Some(Err(reason)) => return deny_guard(harness, audit, &state, reason),
+        None => None,
+    };
     let event = io::stdin()
         .lock()
         .take(MAX_INPUT + 1)
@@ -81,6 +97,14 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
         .filter(|_| bytes.len() as u64 <= MAX_INPUT)
         .and_then(|_| serde_json::from_slice::<Map<String, Value>>(&bytes).ok());
     let Some(event) = event else {
+        if guard.is_some() {
+            return deny_guard(
+                harness,
+                audit,
+                &state,
+                "Could not read the declarative guard PreToolUse event.",
+            );
+        }
         audit.finish(&state, "error", None);
         return if harness == Harness::Copilot {
             copilot_error()
@@ -89,11 +113,22 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
         };
     };
     let process_cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let cwd = event
-        .get("cwd")
-        .and_then(Value::as_str)
-        .filter(|cwd| !cwd.is_empty())
-        .map_or_else(|| process_cwd.clone(), |cwd| process_cwd.join(cwd));
+    let workspace = match &guard {
+        Some(guard) => match guard.workspace(harness, &event, &process_cwd) {
+            Ok(workspace) => Some(workspace),
+            Err(reason) => return deny_guard(harness, audit, &state, reason),
+        },
+        None => None,
+    };
+    let cwd = if workspace.is_some() {
+        process_cwd.clone()
+    } else {
+        event
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|cwd| !cwd.is_empty())
+            .map_or_else(|| process_cwd.clone(), |cwd| process_cwd.join(cwd))
+    };
     let workers = Some(
         hook_argument(args, "--workers").map_or_else(|| state.join("workers.json"), PathBuf::from),
     );
@@ -144,6 +179,19 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
                         0,
                     )
                 });
+                if let Some((guard, workspace)) = guard
+                    .as_ref()
+                    .zip(workspace.as_ref())
+                    .filter(|_| decision.block.is_none())
+                {
+                    let checked = match (&request, &updated) {
+                        (Some(request), None) => guard.check(harness, request, workspace),
+                        _ => Err("Could not verify the declarative guard tool request.".into()),
+                    };
+                    if let Err(reason) = checked {
+                        decision.deny(guard::RULE, &reason);
+                    }
+                }
                 if decision.block.is_none()
                     && !decision.protocol_error
                     && !decision.required.is_empty()
@@ -160,7 +208,7 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
                         .flatten();
                     audit.block(rule, role, model.as_deref());
                     let reply = match decision.enrolment_hint {
-                        Some(hint) if rule != "operator-command" => {
+                        Some(hint) if !matches!(rule, "operator-command" | guard::RULE) => {
                             harness.deny(&format!("{reason} {hint}"))
                         }
                         _ => harness.deny(&reason),
@@ -202,6 +250,12 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
     let status = reply.as_ref().map_or(0, emit);
     audit.finish(&state, outcome, policy.revision());
     status
+}
+
+fn deny_guard(harness: Harness, mut audit: Audit, state: &Path, reason: &str) -> i32 {
+    audit.rule(guard::RULE, "hard", "block", None);
+    audit.finish(state, "block", None);
+    emit(&harness.deny(reason))
 }
 
 fn copilot_error() -> i32 {

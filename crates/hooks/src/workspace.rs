@@ -170,28 +170,14 @@ fn authorize(
         .request(event)
         .map_err(|_| WorkspaceDenial::MalformedRequest)?
         .ok_or(WorkspaceDenial::MalformedRequest)?;
-    let mut targets = Vec::new();
-    let mut visited = 0;
-    collect_targets(native, &request, 0, &mut visited, &mut targets)?;
+    let targets = request_targets(native, &request, false)?;
     if task.native_read_only {
         return Err(WorkspaceDenial::Policy(
             "Native session is read-only.".into(),
         ));
     }
     let workspace = Workspace::open(&task.workspace, cwd).map_err(WorkspaceDenial::InvalidPath)?;
-    let mut operations = Vec::new();
-    for target in targets {
-        let resolved = workspace
-            .file(&target.path)
-            .map_err(WorkspaceDenial::InvalidPath)?;
-        if target.must_exist && !resolved.exists {
-            return Err(WorkspaceDenial::MissingTarget);
-        }
-        for parent in resolved.missing_parents {
-            operations.push(operation("create", parent));
-        }
-        operations.push(operation(target.action, resolved.file));
-    }
+    let operations = resolve_operations(&workspace, targets)?;
 
     for binding in &operations {
         let Identity::Workspace { path, .. } = &binding.target.identity else {
@@ -215,6 +201,52 @@ fn authorize(
     Ok(operations)
 }
 
+/// Preflight only. These bindings describe resolved paths, without assignment
+/// authority or a guarantee that the native effect will use those paths.
+pub(crate) fn preflight(
+    harness: Harness,
+    request: &Request,
+    workspace: &Workspace<'_>,
+) -> Result<Vec<OperationBinding>, WorkspaceDenial> {
+    let targets = request_targets(harness, request, true)?;
+    // The native harness can interpret a leading tilde as a home directory.
+    if targets.iter().any(|target| target.path.starts_with('~')) {
+        return Err(WorkspaceDenial::InvalidPath(PathError::UnsafePath));
+    }
+    resolve_operations(workspace, targets)
+}
+
+fn request_targets(
+    harness: Harness,
+    request: &Request,
+    allow_reads: bool,
+) -> Result<Vec<edits::Target>, WorkspaceDenial> {
+    let mut targets = Vec::new();
+    let mut visited = 0;
+    collect_targets(harness, request, allow_reads, 0, &mut visited, &mut targets)?;
+    Ok(targets)
+}
+
+fn resolve_operations(
+    workspace: &Workspace<'_>,
+    targets: Vec<edits::Target>,
+) -> Result<Vec<OperationBinding>, WorkspaceDenial> {
+    let mut operations = Vec::new();
+    for target in targets {
+        let resolved = workspace
+            .file(&target.path)
+            .map_err(WorkspaceDenial::InvalidPath)?;
+        if target.must_exist && !resolved.exists {
+            return Err(WorkspaceDenial::MissingTarget);
+        }
+        for parent in resolved.missing_parents {
+            operations.push(operation("create", parent));
+        }
+        operations.push(operation(target.action, resolved.file));
+    }
+    Ok(operations)
+}
+
 fn operation(action: &str, target: Resource) -> OperationBinding {
     OperationBinding {
         action: action.into(),
@@ -227,6 +259,7 @@ fn operation(action: &str, target: Resource) -> OperationBinding {
 fn collect_targets(
     harness: Harness,
     request: &Request,
+    allow_reads: bool,
     depth: usize,
     visited: &mut usize,
     targets: &mut Vec<edits::Target>,
@@ -239,6 +272,10 @@ fn collect_targets(
         .children(harness)
         .map_err(|_| WorkspaceDenial::MalformedRequest)?
     {
+        Children::None if allow_reads && harness == Harness::Claude && request.tool == "Read" => {
+            targets.push(read_target(&request.input)?);
+            Ok(())
+        }
         Children::None => edits::targets(harness, request, targets),
         Children::Batch { requests, field } => {
             if request.tool.contains("__") {
@@ -261,10 +298,30 @@ fn collect_targets(
                 return Err(WorkspaceDenial::MalformedRequest);
             }
             for child in &requests {
-                collect_targets(harness, child, depth + 1, visited, targets)?;
+                collect_targets(harness, child, allow_reads, depth + 1, visited, targets)?;
             }
             Ok(())
         }
         Children::Wrapped { .. } => Err(WorkspaceDenial::UnsupportedRequest),
     }
+}
+
+fn read_target(input: &Value) -> Result<edits::Target, WorkspaceDenial> {
+    let input = input.as_object().ok_or(WorkspaceDenial::MalformedRequest)?;
+    if !input.iter().all(|(key, value)| match key.as_str() {
+        "file_path" | "pages" => value.is_string(),
+        "limit" | "offset" => value.as_u64().is_some(),
+        _ => false,
+    }) {
+        return Err(WorkspaceDenial::MalformedRequest);
+    }
+    let path = input
+        .get("file_path")
+        .and_then(Value::as_str)
+        .ok_or(WorkspaceDenial::MalformedRequest)?;
+    Ok(edits::Target {
+        path: path.into(),
+        action: "read",
+        must_exist: true,
+    })
 }

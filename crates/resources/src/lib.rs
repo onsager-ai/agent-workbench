@@ -243,6 +243,12 @@ impl Effect {
 }
 
 impl Resource {
+    /// Check the lexical shape of a workspace target. The caller must preflight
+    /// the filesystem separately.
+    pub fn has_workspace_path(&self) -> bool {
+        matches!(&self.identity, Identity::Workspace { root, path } if workspace_matches(root, path, "**"))
+    }
+
     pub fn validate(
         &self,
         catalog: &Catalog,
@@ -260,7 +266,7 @@ impl Resource {
                     && path_proof.is_some_and(|proof| {
                         proof.verified && proof.absolute_request.as_os_str() == path.as_os_str()
                     })
-                    && workspace_matches(root, path, "**")
+                    && self.has_workspace_path()
             }
             (
                 Identity::Object {
@@ -317,16 +323,42 @@ pub fn matches_target(
     observed: &Resource,
     digest: Option<&str>,
 ) -> Result<bool, String> {
+    matches_target_in_scope(layer, Some(task), target, action, observed, digest)
+}
+
+/// Match a declaration against a preflighted workspace target without task
+/// identity. Task selectors for other resource types are nonmatches.
+pub fn matches_workspace_target(
+    layer: &PolicyLayer,
+    target: &Target,
+    action: &str,
+    observed: &Resource,
+) -> Result<bool, String> {
+    if !matches!(observed.identity, Identity::Workspace { .. }) {
+        return Err("expected a workspace target".into());
+    }
+    matches_target_in_scope(layer, None, target, action, observed, None)
+}
+
+fn matches_target_in_scope(
+    layer: &PolicyLayer,
+    task: Option<&TaskBinding>,
+    target: &Target,
+    action: &str,
+    observed: &Resource,
+    digest: Option<&str>,
+) -> Result<bool, String> {
     match target {
         Target::Task(selector) => {
             if selector == TASK_ASSIGNMENT {
-                return Ok(observed == &task.assignment());
+                return Ok(task.is_some_and(|task| observed == &task.assignment()));
             }
             let catalog = Catalog::bundled()?;
             if catalog.definition(&observed.type_name)?.task.as_deref() != Some(selector.as_str()) {
                 return Ok(false);
             }
             let bound = task
+                .ok_or("task selector is unavailable in workspace restrictions")?
                 .selectors
                 .get(selector)
                 .ok_or("task selector is not bound")?;
@@ -353,6 +385,7 @@ pub fn matches_target(
                     if declaration.id.as_ref() != Some(id) {
                         return Ok(false);
                     }
+                    let task = task.ok_or("connection requires an authenticated assignment")?;
                     Ok(connection_matches(layer, task, declaration, connection)?
                         && declaration
                             .digest
@@ -367,6 +400,7 @@ pub fn matches_target(
                     if action != "open" || declaration.base.as_ref() != Some(base) {
                         return Ok(false);
                     }
+                    let task = task.ok_or("task branch requires an authenticated assignment")?;
                     let branch = task
                         .selectors
                         .get(TASK_BRANCH)

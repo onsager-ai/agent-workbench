@@ -22,6 +22,7 @@ const USAGE: &str = "awb policy preview RULES.yml CONTEXT.json | approve REV DIG
     awb policy managed TARGET SCOPE ROLE STATE_DIR  (read authenticated publication and facts JSON from stdin)\n\
     awb policy schema  (print the agent policy JSON Schema)\n\
     awb policy check [FILE [RESTRICTION...]]  (compile a draft without applying it)\n\
+    awb policy guard HARNESS ROLE WORKSPACE FILE [RESTRICTION...]  (print a pinned PreToolUse filter, no grants)\n\
       FILE defaults to $AWB_HOME/agents.yml or ~/.awb/agents.yml.";
 
 fn awb_home(explicit: Option<PathBuf>) -> Option<PathBuf> {
@@ -263,14 +264,15 @@ fn run_local(dir: &Path, args: &[&str]) -> Result<Value> {
 
 /// Execute policy commands and preserve the CLI's JSON and error contracts.
 pub fn run(args: &[String]) -> i32 {
-    let (home, args) = match args {
-        [flag, home, tail @ ..] if flag == "--home" => (Some(Path::new(home).join(".awb")), tail),
+    let (selected_home, args) = match args {
+        [flag, home, tail @ ..] if flag == "--home" => (Some(home.as_str()), tail),
         _ => (None, args),
     };
+    let home = selected_home.map(|path| Path::new(path).join(".awb"));
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     if matches!(
         words.as_slice(),
-        ["--help" | "-h"] | ["schema" | "check", "--help" | "-h"]
+        ["--help" | "-h"] | ["schema" | "check" | "guard", "--help" | "-h"]
     ) {
         println!("{USAGE}");
         return 0;
@@ -281,6 +283,10 @@ pub fn run(args: &[String]) -> i32 {
             run_managed(target, scope, role, Path::new(dir), io::stdin().lock())
         }
         ["schema"] => schema::agent_schema().map_err(Into::into),
+        ["guard", harness, role, workspace, file, restrictions @ ..] => {
+            inspection::guard(harness, role, workspace, file, restrictions, selected_home)
+                .map_err(Into::into)
+        }
         ["check"] => match awb_home(home) {
             Some(root) => inspection::check(&root.join("agents.yml"), &[]).map_err(Into::into),
             None => Err("an absolute AWB home is required to find agents.yml".into()),
@@ -288,7 +294,7 @@ pub fn run(args: &[String]) -> i32 {
         ["check", file, restrictions @ ..] => {
             inspection::check(Path::new(file), restrictions).map_err(Into::into)
         }
-        ["evaluate" | "managed" | "schema", ..] => Err(format!("Usage: {USAGE}").into()),
+        ["evaluate" | "managed" | "schema" | "guard", ..] => Err(format!("Usage: {USAGE}").into()),
         _ => match awb_home(home) {
             Some(root) => run_local(&root.join("advisories/local"), &words),
             None => Err(format!("an absolute AWB home is required. Usage: {USAGE}").into()),

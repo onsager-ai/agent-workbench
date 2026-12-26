@@ -1,63 +1,83 @@
 //! Read-only inspection of agent policy drafts.
 
 use policy::LayeredPolicy;
-use schema::{Deny, PolicyLayer, Target};
+use schema::{Deny, Target};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Read;
 use std::path::Path;
 
-const MAX_DRAFT_BYTES: usize = 1024 * 1024;
-
-fn read_layer(path: &Path, remaining: &mut usize) -> Result<PolicyLayer, String> {
-    let error = |message: &str| format!("{}: {message}", path.display());
-    let too_large = || error("policy inputs exceed the combined 1 MiB limit");
-    let metadata = fs::metadata(path).map_err(|err| error(&err.to_string()))?;
-    if !metadata.is_file() {
-        return Err(error("expected a regular file"));
+/// Emit only the additional, scope-specific preflight. The caller keeps the
+/// installed hooks and native permissions, and controls the registration.
+pub(super) fn guard(
+    harness: &str,
+    role: &str,
+    workspace: &str,
+    file: &str,
+    restrictions: &[&str],
+    selected_home: Option<&str>,
+) -> Result<Value, String> {
+    if !cfg!(unix) || !matches!(harness, "claude" | "codex" | "antigravity") {
+        return Err("workspace guards require Claude, Codex or Antigravity on Unix".into());
     }
-    if metadata.len() > *remaining as u64 {
-        return Err(too_large());
+    let canonical = |path: &str| -> Result<String, String> {
+        std::fs::canonicalize(path)
+            .map_err(|err| format!("{path}: {err}"))?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "guard paths must be UTF-8".into())
+    };
+    let root = canonical(workspace)?;
+    if !Path::new(&root).is_dir() {
+        return Err("expected a workspace directory".into());
     }
-
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // If the path changes to a FIFO before open, the read must not hang.
-        options.custom_flags(libc::O_NONBLOCK);
+    let file = canonical(file)?;
+    let layers = restrictions
+        .iter()
+        .map(|s| canonical(s))
+        .collect::<Result<Vec<_>, _>>()?;
+    let layers: Vec<_> = layers.iter().map(String::as_str).collect();
+    let mut paths = BTreeSet::from([file.as_str()]);
+    if layers.iter().any(|layer| !paths.insert(*layer)) {
+        return Err("the same policy file cannot be pinned twice".into());
     }
-    let file = options.open(path).map_err(|err| error(&err.to_string()))?;
-    if !file
-        .metadata()
-        .map_err(|err| error(&err.to_string()))?
-        .is_file()
-    {
-        return Err(error("expected a regular file"));
+    let (base, restrictions) = policy::load_layers(Path::new(&file), &layers)?;
+    if role.starts_with('-') || !base.agents.contains_key(role) {
+        return Err("expected an existing role without a leading dash".into());
     }
-    let mut bytes = Vec::new();
-    file.take(*remaining as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|err| error(&err.to_string()))?;
-    if bytes.len() > *remaining {
-        return Err(too_large());
+    let digest = LayeredPolicy::new(base, restrictions)?.digest()?;
+    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+    let exe = exe.to_str().ok_or("guard executable path must be UTF-8")?;
+    let mut args = vec![exe, "hook", harness];
+    if let Some(home) = selected_home {
+        if !Path::new(home).is_absolute() {
+            return Err("guard --home requires an absolute path".into());
+        }
+        args.extend(["--home", home]);
     }
-    *remaining -= bytes.len();
-    let yaml = std::str::from_utf8(&bytes).map_err(|_| error("expected UTF-8 YAML"))?;
-    PolicyLayer::from_yaml(yaml).map_err(|err| error(&err))
+    args.extend(["--guard", &digest, role, &root, &file]);
+    let command = args
+        .into_iter()
+        .chain(layers)
+        .map(|s| {
+            if s.chars().any(char::is_control) {
+                return Err("guard arguments cannot contain control characters");
+            }
+            Ok(format!("'{}'", s.replace('\'', "'\\''")))
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .join(" ");
+    let guard = json!([{"matcher":".*", "hooks":[{"type":"command", "command":command}]}]);
+    Ok(if harness == "antigravity" {
+        json!({"enabled":true, "PreToolUse":guard})
+    } else {
+        json!({"hooks":{"PreToolUse":guard}})
+    })
 }
 
 pub(super) fn check(path: &Path, restriction_paths: &[&str]) -> Result<Value, String> {
-    let mut remaining = MAX_DRAFT_BYTES;
-    let base = read_layer(path, &mut remaining)?;
-    let restrictions: Vec<_> = restriction_paths
-        .iter()
-        .map(|file| read_layer(Path::new(file), &mut remaining))
-        .collect::<Result<_, _>>()?;
+    let (base, restrictions) = policy::load_layers(path, restriction_paths)?;
 
-    let roles: Vec<_> = base.agents.keys().collect();
+    let roles: Vec<_> = base.agents.keys().cloned().collect();
     let named: BTreeMap<_, _> = base
         .resources
         .iter()
@@ -99,5 +119,23 @@ pub(super) fn check(path: &Path, restriction_paths: &[&str]) -> Result<Value, St
     summary["digest"] = json!(policy
         .digest()
         .map_err(|err| format!("{}: {err}", path.display()))?);
+    // Options are provider-specific and can contain private values.
+    let runs: BTreeMap<_, _> = roles
+        .iter()
+        .map(|role| {
+            let run = policy.configured_run(role).map(|run| {
+                json!({
+                    "via": run.via.as_deref().unwrap_or("native"),
+                    "instance": run.instance,
+                    "harness": run.harness,
+                    "llmProvider": run.llm_provider,
+                    "model": run.model,
+                    "optionNames": run.options.keys().collect::<Vec<_>>(),
+                })
+            });
+            (role, run)
+        })
+        .collect();
+    summary["runs"] = json!(runs);
     Ok(summary)
 }
