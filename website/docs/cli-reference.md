@@ -24,6 +24,9 @@ description: Look up awb commands, status fields, and exit codes.
 | `awb rules list [--json]` | Lists shipped policy checks and their local modes. |
 | `awb rules show ID [--json]` | Describes the checks for one rule. |
 | `awb rules test` | Evaluates repository policy rules as a dry run. |
+| `awb policy schema` | Prints the JSON Schema for agent policies. |
+| `awb policy check [FILE [RESTRICTION...]]` | Checks a draft and reports roles, configured runs, targets and the policy digest. Defaults to `$AWB_HOME/agents.yml` or `~/.awb/agents.yml`. |
+| [`awb policy guard HARNESS ROLE WORKSPACE FILE [RESTRICTION...]`](./policy-hooks.md#declarative-guard) | Prints a workspace hook that restricts structured file operations on Unix. Requires the new build. |
 | `awb mode legacy` or `awb mode shadow` | Sets the lane identity mode. |
 | [`awb decide`](./decide-config.md) | Reads a JSON item or array on stdin and returns advisory choices as JSON. |
 | `awb escalate` | Team feature for reporting a decision or blocker. |

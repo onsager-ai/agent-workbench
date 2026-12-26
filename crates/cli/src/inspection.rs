@@ -69,7 +69,7 @@ pub(super) fn guard(
 pub(super) fn check(path: &Path, restriction_paths: &[&str]) -> Result<Value, String> {
     let (base, restrictions) = policy::load_layers(path, restriction_paths)?;
 
-    let roles: Vec<_> = base.agents.keys().collect();
+    let roles: Vec<_> = base.agents.keys().cloned().collect();
     let named: BTreeMap<_, _> = base
         .resources
         .iter()
@@ -111,5 +111,23 @@ pub(super) fn check(path: &Path, restriction_paths: &[&str]) -> Result<Value, St
     summary["digest"] = json!(policy
         .digest()
         .map_err(|err| format!("{}: {err}", path.display()))?);
+    // Options are provider-specific and can contain private values.
+    let runs: BTreeMap<_, _> = roles
+        .iter()
+        .map(|role| {
+            let run = policy.configured_run(role).map(|run| {
+                json!({
+                    "via": run.via.as_deref().unwrap_or("native"),
+                    "instance": run.instance,
+                    "harness": run.harness,
+                    "llmProvider": run.llm_provider,
+                    "model": run.model,
+                    "optionNames": run.options.keys().collect::<Vec<_>>(),
+                })
+            });
+            (role, run)
+        })
+        .collect();
+    summary["runs"] = json!(runs);
     Ok(summary)
 }

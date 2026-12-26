@@ -22,6 +22,9 @@ description: 查询 awb 命令、状态字段和退出码。
 | `awb ops thermal` | 查看温度管理命令。`now` 读取温度，`gate` 在温度约束下执行命令，`status` 查看状态，`install` 和 `uninstall` 管理可选的日志记录器。 |
 | `awb ops run-once JOB` | 在启用了用户级 systemd 和 cgroup v2 CPU 配额的 Linux 上执行一次已配置的任务。 |
 | `awb rules test` | 试运行仓库策略规则。 |
+| `awb policy schema` | 输出智能体策略的 JSON Schema。 |
+| `awb policy check [FILE [RESTRICTION...]]` | 检查草稿，列出角色、运行配置、目标和策略摘要。默认读取 `$AWB_HOME/agents.yml` 或 `~/.awb/agents.yml`。 |
+| [`awb policy guard HARNESS ROLE WORKSPACE FILE [RESTRICTION...]`](./policy-hooks.md#declarative-guard) | 生成限制工作区文件操作的 Unix 钩子配置。需使用新版本。 |
 | [`awb decide`](./decide-config.md) | 从标准输入读取一个 JSON 对象或数组，输出 JSON 格式的决策建议。 |
 | `awb escalate` | 团队功能，用于上报待决事项或阻塞。 |
 | `awb share` | 团队功能，通过已配置的私有存储传输文件。 |

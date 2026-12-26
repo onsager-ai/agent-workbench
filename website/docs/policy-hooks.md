@@ -24,6 +24,44 @@ The hook checks each recognized Codex invocation in a shell call and each thread
 
 An eligible Worker can request a fresh incognito tab for a public URL. Later preview calls require a verified browser assignment because implicit tab selection can fall back to another session's tab. An enrolled Manager can browse within the session's native permissions, subject to the private-profile checks.
 
+## Restrict one workspace with YAML {#declarative-guard}
+
+The new `guard` command requires a build newer than 0.5.0. Use it for a session dedicated to structured file operations. It matches **every tool** and blocks unsupported calls, including shell commands, delegation and MCP tools. Keep it local to that session or checkout.
+
+Suppose a writer maintains public documentation. Save this policy outside the checkout as `~/agents.yml`. Run the commands from the checkout root with an existing `docs/` directory.
+
+```yaml
+resources:
+  pages: { type: filesystem.file, root: $task.workspace, path: 'docs/**' }
+  private: { type: filesystem.file, root: $task.workspace, path: 'docs/private/**' }
+agents:
+  writer:
+    can:
+      - { action: read, resource: pages }
+      - { action: write, resource: pages }
+    deny:
+      - { action: write, resource: private }
+```
+
+```sh
+awb policy check ~/agents.yml
+awb policy guard claude writer "$PWD" ~/agents.yml
+```
+
+The writer can update `docs/start.md`. A batch that also changes `docs/private/notes.md` is refused in full. Creating missing directories would require a separate `create` grant for `filesystem.directory`. The example permits reading private pages.
+
+1. Inspect the draft. Each Worker entry in `runs` shows the role's complete choice or the default, with option names only. A null entry means no run was configured. The Manager retains its current model. Checking a draft never launches a Worker. Optional restriction files after the base file can narrow roles. The combined size limit is 1 MiB.
+2. Review the generated JSON. It pins the compiled policy digest, role, workspace, file paths and installed executable path. Use a stable installation. Add only its `PreToolUse` entry alongside existing hooks in a configuration the agent cannot modify. Keep native permissions and [Codex trust checks](./troubleshooting.md#codex-trust) in place.
+3. On a missing file or changed policy digest, the guard blocks calls. Restore the pinned policy or review and regenerate the entry. Remove only that entry to return to the previous hooks.
+
+| Unix harness | Structured calls the filter understands |
+| --- | --- |
+| `claude` | File reads, writes, edits, multi-edits and notebook edits |
+| `codex` | Local `apply_patch` operations, including both ends of a move |
+| `antigravity` | File creation, writes, replacements and deletes. An unidentified Worker remains read-only. |
+
+The filter can refuse a request. Only the trusted host can verify an assignment and keep the target isolated through a write. The Linux executor supports Claude `Write` and `Edit`, Codex adds and exact unambiguous updates, and Antigravity `write_to_file` in existing directories. It checks the whole batch before writing. An I/O failure can leave partial changes. Host integration is separate from registering a hook. Windows and Copilot lack this filter.
+
 ## Registered job admission {#job-admission}
 
 On a host with jobs registered in `policy.one_shot_jobs`, the hook can block a recognized direct `systemd-run` call. An eligible T3 Worker can run an unexpired job registered for that host and parent thread using a standalone foreground `agent-workbench ops run-once <job-id>` call. The runner uses the registered command, applies its CPU quota and timeout, and applies thermal checks on hosts configured for them.
@@ -57,6 +95,7 @@ Every hook execution writes one `invocation` row, including a clean pre-tool all
 | `harness_session_id`, `turn_id`, `call_id`, `parent_call_id` | Native IDs, each a string or `null`. The table below lists the exact input fields. |
 | `t3_environment_id`, `t3_thread_id`, `t3_run_id` | T3 IDs, each a string or `null`. Check provenance before using any of them to join records. This producer has no call-to-run binding and emits `t3_run_id: null`. |
 | `policy_revision` | Lowercase hex SHA-256 of the exact compiled `workers.json` bytes read for policy evaluation. It is `null` when those bytes were unused, unavailable, or could not be parsed as an object. It describes the compiled bundle, including whitespace. |
+| `guard_revision` | Pinned policy digest on guarded calls, even if loading the policy fails. A refusal by this filter records `declarative-guard`. |
 | `provenance` | Object with a source record for each link listed below. |
 
 | Optional legacy fields | When present |

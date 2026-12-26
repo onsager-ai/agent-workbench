@@ -22,6 +22,44 @@ description: 查看受保护的操作、策略提醒、默认做法和各客户�
 
 钩子会逐一检查 shell 调用里可识别的 Codex 调用，以及 T3 批量创建的各个线程。模型需要审批时，把审批记录写进该次调用的任务说明或该线程的提示词。T3 启动调用沿用当前模型时，钩子检查调用方已记录的模型。
 
+## 用 YAML 限制单个工作区 {#declarative-guard}
+
+`guard` 是 0.5.0 之后新增的命令。它会检查**每次工具调用**，只放行能识别的结构化文件操作。Shell 命令、任务委派和 MCP 工具都会被拒绝。只给专门处理文件的会话或工作区启用这条钩子。
+
+假设有个角色负责维护公开文档。把下面的策略保存在仓库外的 `~/agents.yml`，然后在已有 `docs/` 目录的仓库根目录执行命令。
+
+```yaml
+resources:
+  pages: { type: filesystem.file, root: $task.workspace, path: 'docs/**' }
+  private: { type: filesystem.file, root: $task.workspace, path: 'docs/private/**' }
+agents:
+  writer:
+    can:
+      - { action: read, resource: pages }
+      - { action: write, resource: pages }
+    deny:
+      - { action: write, resource: private }
+```
+
+```sh
+awb policy check ~/agents.yml
+awb policy guard claude writer "$PWD" ~/agents.yml
+```
+
+这个角色可以修改 `docs/start.md`。如果同一批操作还会改动 `docs/private/notes.md`，整批都会被拒绝。新建缺失的目录需要单独授予 `filesystem.directory` 的 `create` 权限。这个例子仍然允许读取非公开文档。
+
+1. 检查草稿。输出中的 `runs` 列出各 Worker 选用的整套运行配置，未指定时沿用默认配置。选项只显示名称，空值表示没有配置运行方式。Manager 沿用当前模型。检查草稿不会启动 Worker。基础文件后可追加限制文件来收紧权限，所有文件合计不能超过 1 MiB。
+2. 核对生成的 JSON。它固定了编译后的策略摘要、角色、工作区、文件路径和可执行文件路径。请使用安装位置稳定的版本。把其中的 `PreToolUse` 条目追加到智能体无法修改的配置中，保留原有钩子、客户端权限和 [Codex 信任检查](./troubleshooting.md#codex-trust)。
+3. 策略文件缺失或摘要变化时，钩子会拒绝调用。可以恢复原策略，也可以核对新策略后重新生成配置。要停用这项限制，只需删除追加的条目。
+
+| Unix 客户端 | 钩子能识别的结构化调用 |
+| --- | --- |
+| `claude` | 读取、写入、编辑、批量编辑文件和编辑笔记本 |
+| `codex` | 本地 `apply_patch` 操作，移动文件时同时检查源路径和目标路径 |
+| `antigravity` | 新建、写入、替换和删除文件。身份未经确认的 Worker 仍然只读。 |
+
+钩子可以拒绝请求。只有可信宿主能核验任务分配，并在写入期间持续隔离目标。Linux 执行器支持在已有目录中执行 Claude 的 `Write` 和 `Edit`、Codex 的新增文件和能唯一精确匹配的更新，以及 Antigravity 的 `write_to_file`。写入前会先检查整批操作。遇到 I/O 错误时，可能已有部分内容写入。配置钩子不会自动接入宿主执行器。Windows 和 Copilot 暂不支持这项过滤功能。
+
 ## 已登记任务的准入规则 {#job-admission}
 
 如果当前主机在 `policy.one_shot_jobs` 中有已登记的任务，钩子可以拦截它识别到的直接 `systemd-run` 调用。符合条件的 T3 Worker 可以单独在前台调用 `agent-workbench ops run-once <job-id>`，运行登记给当前主机和父线程、且仍在有效期内的任务。运行器执行登记的命令，应用 CPU 配额和超时限制，并在配置了温度门槛的主机上检查温度。
@@ -43,6 +81,7 @@ description: 查看受保护的操作、策略提醒、默认做法和各客户�
 | `decision_ref` | `decision: "approval-used"` 记录中的规范化审批引用。引用不可用时为 `null`。 |
 | `harness_session_id`、`turn_id`、`call_id`、`parent_call_id` | 客户端提供的原生标识。缺失时为 `null`。重试时会生成新的 `invocation_id`，原生标识以客户端为准。 |
 | `policy_revision` | 计算策略时实际读取的 `workers.json` 字节的 SHA-256。没有可用的策略文件时为 `null`。 |
+| `guard_revision` | 启用工作区限制时固定的策略摘要，策略加载失败时也会记录。该钩子拒绝请求时，规则名为 `declarative-guard`。 |
 | `provenance` | 每个关联字段的来源、版本和核验状态。T3 标识来自环境提示时，仅供参考。接收端核验注册来源后可填写 `origin_id`。 |
 
 记录只包含元数据。旧记录可能缺少新增字段。`awb status` 读取 `denials` 中的每日文件，每个文件最多读取 9 MiB，统计拦截规则和旧格式的拒绝记录。

@@ -62,6 +62,21 @@ impl BoundDelegation {
 }
 
 impl LayeredPolicy {
+    /// The complete configured choice for a known role, before the host
+    /// verifies availability, isolation and the assignment. Never combine
+    /// individual fields from different harnesses or fall back on failure.
+    pub fn configured_run(&self, role: &str) -> Option<&RunChoice> {
+        if role == "manager" {
+            return None;
+        }
+        self.base
+            .agents
+            .get(role)?
+            .run
+            .as_ref()
+            .or(self.base.defaults.run.as_ref())
+    }
+
     /// Authorize before provisioning any child. The adapter supplies the
     /// current parent and independent approval, then provisions a held
     /// session with the complete selected settings from the trusted base.
@@ -79,10 +94,8 @@ impl LayeredPolicy {
             Decision::Allow(permit) => permit.child.ok_or("delegate authorization is missing")?,
             Decision::Deny(reason) => return Err(reason),
         };
-        let requested_run = self.base.agents[&child.role]
-            .run
-            .as_ref()
-            .or(self.base.defaults.run.as_ref())
+        let requested_run = self
+            .configured_run(&child.role)
             .ok_or("worker has no configured execution settings")?;
         if !same_run(requested_run, &confirmed.settings)
             || confirmed
