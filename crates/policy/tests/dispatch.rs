@@ -1,8 +1,10 @@
 use policy::dispatch::{
-    dispatch, CommitChecks, DispatchError, ServiceAdapter, ServiceCommit, ServiceObservation,
+    dispatch, dispatch_delegated, CommitChecks, CurrentDelegation, DispatchError, ServiceAdapter,
+    ServiceCommit, ServiceObservation,
 };
 use policy::{
-    Access, Actor, CiProof, Effect, Evidence, FactEvidence, Identity, LayeredPolicy, Operation,
+    Access, Actor, BoundDelegation, CiProof, ConfirmedRun, DelegationApproval, DelegationRequest,
+    Effect, Evidence, FactEvidence, HeldChild, Identity, LayeredPolicy, Operation,
     OperationBinding, PolicyLayer, Resource, RetryState, ReviewProof, Scope, Source, TaskBinding,
     TaskTarget, TrustedConnection,
 };
@@ -12,6 +14,24 @@ const RELEASE: &str = include_str!("fixtures/release.yml");
 const ZONES: &str = include_str!("fixtures/control-zones.yml");
 const SHA: &str = "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
 const OTHER_SHA: &str = "sha256:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+const DELEGATED_SERVICE: &str = r#"
+connections:
+  project-deploy:
+    expect: {host: deploy.example, scope: project-21}
+resources:
+  staging: {type: release.environment, connection: project-deploy, id: env-42}
+agents:
+  manager:
+    can:
+    - {action: delegate, resource: '$task.assignment', role: worker}
+    deny:
+    - {effect: deletes}
+  worker:
+    run: {harness: codex, model: test-worker}
+    can:
+    - {action: read, resource: staging}
+    - {action: retry, resource: '$task.build'}
+"#;
 
 fn policy(base: &str, restrictions: &[&str]) -> LayeredPolicy {
     LayeredPolicy::new(
@@ -177,6 +197,7 @@ struct TestService {
     policy: LayeredPolicy,
     task: TaskBinding,
     operations: Vec<Operation>,
+    delegation: Option<CurrentDelegation>,
     inspect_commit: fn(&mut ServiceObservation),
     entered_commit: usize,
     applied: Vec<OperationBinding>,
@@ -197,6 +218,7 @@ impl TestService {
             policy,
             task,
             operations,
+            delegation: None,
             inspect_commit: |_| {},
             entered_commit: 0,
             applied: vec![],
@@ -222,6 +244,7 @@ impl TestService {
             policy: self.policy.clone(),
             task: self.task.clone(),
             operations,
+            delegation: self.delegation.clone(),
         })
     }
 }
@@ -309,6 +332,247 @@ fn denied(service: &mut TestService, operation: usize, reason: &str) {
         decision => panic!("unexpected dispatch result: {decision:?}"),
     }
     assert!(service.applied.is_empty());
+}
+
+fn delegated_service() -> (TestService, BoundDelegation) {
+    let policy = policy(DELEGATED_SERVICE, &[]);
+    let mut parent = task("manager");
+    let retry = retry(&mut parent);
+    let read = operation(
+        "read",
+        "release.environment",
+        parent.connections["project-deploy"].clone(),
+        "env-42",
+    );
+    let assignment = parent.assignment();
+    parent.ceiling.push(Access {
+        action: "delegate".into(),
+        target: Scope::Exact(assignment.clone()),
+    });
+    let mut service = TestService::new(
+        policy,
+        TaskBinding {
+            session_id: "worker-session".into(),
+            principal: "worker-principal".into(),
+            role: "worker".into(),
+            ceiling: vec![],
+            ..parent.clone()
+        },
+        vec![read, retry],
+    );
+    let mut dispatch = operation("delegate", "agent.assignment", github(), &parent.task_id);
+    dispatch.binding.target = assignment;
+    dispatch.child = Some(DelegationRequest {
+        role: service.task.role.clone(),
+        scope: parent.scope.clone(),
+        workspace: parent.workspace.clone(),
+        ceiling: service.task.ceiling.clone(),
+        isolated_launch_supported: false,
+        native_read_only_supported: false,
+    });
+    dispatch.evidence.delegation = Some(DelegationApproval {
+        authority: parent.authority.clone(),
+        task_id: parent.task_id.clone(),
+        parent_role: parent.role.clone(),
+        parent_session: parent.session_id.clone(),
+        role: service.task.role.clone(),
+        scope: parent.scope.clone(),
+        workspace: parent.workspace.clone(),
+        ceiling: service.task.ceiling.clone(),
+        current_user_approval: true,
+    });
+    let mut settings = service.policy.configured_run("worker").unwrap().clone();
+    settings.llm_provider = Some("worker-provider".into());
+    let run = ConfirmedRun {
+        settings,
+        isolated_hold: true,
+        native_read_only: false,
+    };
+    let prepared = service
+        .policy
+        .prepare_delegation(&parent, &dispatch, &run)
+        .unwrap();
+    service
+        .task
+        .ancestors
+        .clone_from(&prepared.child().ancestors);
+    let child = HeldChild {
+        held: true,
+        parent_session: parent.session_id.clone(),
+        task: service.task.clone(),
+        run,
+    };
+    let bound = service
+        .policy
+        .bind_delegation(prepared, &parent, &dispatch, child.clone())
+        .unwrap();
+    service.delegation = Some(CurrentDelegation {
+        parent,
+        dispatch,
+        child,
+    });
+    (service, bound)
+}
+
+fn delegation_unavailable(service: &mut TestService, bound: &BoundDelegation, reason: &str) {
+    let result = dispatch_delegated(service, "actual-request", bound);
+    assert!(
+        matches!(&result, Err(DispatchError::Unavailable(message)) if message.contains(reason)),
+        "{result:?}"
+    );
+    assert!(service.applied.is_empty());
+    assert_eq!(service.ci_used, 0);
+}
+
+#[test]
+fn delegated_dispatch_requires_current_authority_and_the_retained_binding() {
+    let (mut service, bound) = delegated_service();
+    service.task.ancestors.clear();
+    assert!(matches!(
+        dispatch(&mut service, "actual-request"),
+        Err(DispatchError::Unavailable(_))
+    ));
+    service.task = bound.task().clone();
+    let delegation = service.delegation.take().unwrap();
+    assert!(matches!(
+        dispatch(&mut service, "actual-request"),
+        Err(DispatchError::Unavailable(_))
+    ));
+    delegation_unavailable(
+        &mut service,
+        &bound,
+        "current delegation authority is missing",
+    );
+
+    service.delegation = Some(delegation);
+    let original = std::mem::replace(
+        &mut service.policy,
+        policy(DELEGATED_SERVICE, &["agents: {worker: {deny: [deploy]}}"]),
+    );
+    delegation_unavailable(&mut service, &bound, "policy, parent or assignment changed");
+    service.policy = original;
+
+    service.task.session_id = "sibling-session".into();
+    delegation_unavailable(&mut service, &bound, "differs from the held child");
+    service.delegation.as_mut().unwrap().child.task = service.task.clone();
+    delegation_unavailable(&mut service, &bound, "differs from its bound session");
+    assert_eq!(service.entered_commit, 0);
+}
+
+#[test]
+fn delegated_dispatch_rechecks_live_authority_inside_the_destination_transaction() {
+    let (mut service, bound) = delegated_service();
+    let changes: [(fn(&mut ServiceObservation), &str); 7] = [
+        (
+            |snapshot| {
+                snapshot
+                    .delegation
+                    .as_mut()
+                    .unwrap()
+                    .dispatch
+                    .evidence
+                    .delegation
+                    .as_mut()
+                    .unwrap()
+                    .current_user_approval = false;
+            },
+            "not independently authorized",
+        ),
+        (
+            |snapshot| snapshot.delegation = None,
+            "current delegation authority is missing",
+        ),
+        (
+            |snapshot| snapshot.delegation.as_mut().unwrap().child.held = false,
+            "not held",
+        ),
+        (
+            |snapshot| snapshot.delegation.as_mut().unwrap().parent.principal = "different".into(),
+            "parent or assignment changed",
+        ),
+        (
+            |snapshot| snapshot.delegation.as_mut().unwrap().child.task.role = "manager".into(),
+            "differs from the held child",
+        ),
+        (
+            |snapshot| {
+                snapshot
+                    .delegation
+                    .as_mut()
+                    .unwrap()
+                    .child
+                    .run
+                    .settings
+                    .llm_provider = Some("another-provider".into());
+            },
+            "differ from the confirmed route",
+        ),
+        (
+            |snapshot| {
+                snapshot.policy =
+                    policy(DELEGATED_SERVICE, &["agents: {worker: {deny: [deploy]}}"]);
+            },
+            "policy, parent or assignment changed",
+        ),
+    ];
+    for (inspect, reason) in changes {
+        service.inspect_commit = inspect;
+        delegation_unavailable(&mut service, &bound, reason);
+    }
+    service.inspect_commit = |snapshot| snapshot.request_version = "different-payload".into();
+    assert_eq!(
+        dispatch_delegated(&mut service, "actual-request", &bound),
+        Err(DispatchError::Changed)
+    );
+    assert_eq!(service.entered_commit, changes.len() + 1);
+    assert!(service.applied.is_empty());
+    assert_eq!(service.ci_used, 0);
+}
+
+#[test]
+fn delegated_dispatch_enforces_inherited_denials_and_shared_retry_reservations() {
+    let (mut service, bound) = delegated_service();
+    service.operations[0]
+        .evidence
+        .observed_effects
+        .insert(Effect::Deletes);
+    assert!(matches!(
+        dispatch_delegated(&mut service, "actual-request", &bound),
+        Err(DispatchError::Denied { operation: 0, reason }) if reason.contains("explicitly denied")
+    ));
+    assert_eq!(service.entered_commit, 0);
+    assert!(service.applied.is_empty());
+    assert_eq!(service.ci_used, 0);
+    service.operations[0].evidence.observed_effects.clear();
+
+    service.ci_used_at_reservation = Some(1);
+    assert_eq!(
+        dispatch_delegated(&mut service, "actual-request", &bound),
+        Err(DispatchError::Unavailable(
+            "CI retry budget exhausted".into()
+        ))
+    );
+    assert!(service.applied.is_empty());
+
+    service.ci_used = 0;
+    assert_eq!(
+        dispatch_delegated(&mut service, "actual-request", &bound),
+        Ok(2)
+    );
+    assert_eq!(service.ci_used, 1);
+    assert!(matches!(
+        dispatch_delegated(&mut service, "actual-request", &bound),
+        Err(DispatchError::Denied { operation: 1, reason }) if reason.contains("shared operation limit")
+    ));
+    assert_eq!(
+        service.applied,
+        service
+            .operations
+            .iter()
+            .map(|operation| operation.binding.clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(service.entered_commit, 2);
 }
 
 #[test]
@@ -400,6 +664,14 @@ fn dispatch_rejects_request_and_assignment_drift_even_before_effects_that_are_st
         );
         assert!(service.applied.is_empty());
     }
+    service.inspect_commit = |snapshot| {
+        snapshot.policy = policy(RELEASE, &["agents: {publisher: {deny: [delete]}}"]);
+    };
+    assert_eq!(
+        dispatch(&mut service, "actual-request"),
+        Err(DispatchError::Changed)
+    );
+    assert!(service.applied.is_empty());
 }
 
 #[test]

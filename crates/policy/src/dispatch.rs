@@ -4,7 +4,10 @@
 //! invocation. Tool arguments, policy files and remote callers cannot supply
 //! an adapter or its observations directly.
 
-use crate::{Decision, Effect, Identity, LayeredPolicy, Operation, OperationBinding, TaskBinding};
+use crate::{
+    BoundDelegation, Decision, Effect, HeldChild, Identity, LayeredPolicy, Operation,
+    OperationBinding, TaskBinding,
+};
 use std::fmt;
 
 /// A complete, authoritative view of one invocation. Each downstream
@@ -18,6 +21,18 @@ pub struct ServiceObservation {
     pub policy: LayeredPolicy,
     pub task: TaskBinding,
     pub operations: Vec<Operation>,
+    /// Required for a delegated session. The adapter may omit this only for
+    /// an authenticated root task or when the delegation could not be read.
+    pub delegation: Option<CurrentDelegation>,
+}
+
+/// Current authority for the delegation that launched the requesting session.
+#[derive(Clone)]
+pub struct CurrentDelegation {
+    pub parent: TaskBinding,
+    /// The original assignment dispatch with current approval from its authority.
+    pub dispatch: Operation,
+    pub child: HeldChild,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -30,7 +45,7 @@ pub enum DispatchError {
         operation: usize,
         reason: String,
     },
-    /// The invocation or its authenticated assignment changed before commit.
+    /// The invocation, authenticated assignment, or enrolled policy changed.
     Changed,
     /// The destination may have performed an effect. Reconcile before repeating it.
     OutcomeUnknown,
@@ -44,7 +59,7 @@ impl fmt::Display for DispatchError {
                 write!(formatter, "service operation {operation} denied: {reason}")
             }
             Self::Changed => {
-                formatter.write_str("service request or assignment changed before commit")
+                formatter.write_str("service request, assignment or policy changed before commit")
             }
             Self::OutcomeUnknown => {
                 formatter.write_str("service outcome unknown; reconcile before repeating")
@@ -74,8 +89,7 @@ impl RetryLimit {
     }
 }
 
-/// The checked limits for the current commit. Only `dispatch` constructs
-/// this value and passes it directly to the consuming service transaction.
+/// The checked limits passed directly to the consuming service transaction.
 pub struct CommitChecks<'a> {
     retry_limits: &'a [RetryLimit],
 }
@@ -90,6 +104,9 @@ impl CommitChecks<'_> {
 ///
 /// Both observations must come from authenticated sources, including current
 /// enrolled policy, assignment, service identity, CI verdicts and approvals.
+/// Authenticate the task's ancestry from the assignment authority. For a
+/// delegated session, refresh the parent, approval and held child (including
+/// the actual run and inherited assignment) from their authorities.
 /// Inspect the actual request and every affected target. Return Unavailable
 /// for incomplete coverage, including wrappers whose downstream operations
 /// are opaque or operations requiring workspace or child-session enforcement.
@@ -117,9 +134,10 @@ pub trait ServiceAdapter {
 
 /// The destination's transaction or equivalent conditional-write boundary.
 /// Implementations must hold the observed request, assignment, policy, and
-/// evidence stable through execution, or have the authority reject a stale
-/// observation before the first submitted effect. A second unguarded read
-/// followed by an unconditional write cannot implement this contract.
+/// evidence, including delegation and its approval, stable through execution,
+/// or have the authority reject a stale observation before the first submitted
+/// effect. A second unguarded read followed by an unconditional write cannot
+/// implement this contract.
 pub trait ServiceCommit {
     type Receipt;
 
@@ -142,13 +160,33 @@ pub trait ServiceCommit {
     fn execute(self, checks: CommitChecks<'_>) -> Result<Self::Receipt, DispatchError>;
 }
 
-/// Enforce policy and apply the inspected invocation through its trusted
-/// service. The caller receives a destination receipt or a failure.
+/// Enforce policy for an authenticated root task and apply the inspected
+/// invocation through its trusted service.
 pub fn dispatch<A: ServiceAdapter>(
     adapter: &mut A,
     request: &A::Request,
 ) -> Result<A::Receipt, DispatchError> {
+    dispatch_checked(adapter, request, None)
+}
+
+/// Enforce policy for the delegated session using its host-retained binding.
+/// Keep the session held on denial and treat the result as final for the
+/// pending request.
+pub fn dispatch_delegated<A: ServiceAdapter>(
+    adapter: &mut A,
+    request: &A::Request,
+    binding: &BoundDelegation,
+) -> Result<A::Receipt, DispatchError> {
+    dispatch_checked(adapter, request, Some(binding))
+}
+
+fn dispatch_checked<A: ServiceAdapter>(
+    adapter: &mut A,
+    request: &A::Request,
+    binding: Option<&BoundDelegation>,
+) -> Result<A::Receipt, DispatchError> {
     let initial = adapter.observe(request)?;
+    check_delegation(&initial, binding)?;
     authorize_batch(&initial)?;
 
     let commit = adapter.prepare_commit(request)?;
@@ -156,10 +194,50 @@ pub fn dispatch<A: ServiceAdapter>(
     if !same_request(&initial, current) {
         return Err(DispatchError::Changed);
     }
+    check_delegation(current, binding)?;
     let retry_limits = authorize_batch(current)?;
+    // resume_delegation already compares both policies to the bound digest.
+    if binding.is_none()
+        && initial
+            .policy
+            .digest()
+            .map_err(DispatchError::Unavailable)?
+            != current
+                .policy
+                .digest()
+                .map_err(DispatchError::Unavailable)?
+    {
+        return Err(DispatchError::Changed);
+    }
     commit.execute(CommitChecks {
         retry_limits: &retry_limits,
     })
+}
+
+fn check_delegation(
+    observation: &ServiceObservation,
+    binding: Option<&BoundDelegation>,
+) -> Result<(), DispatchError> {
+    let Some(binding) = binding else {
+        if observation.delegation.is_some() || !observation.task.ancestors.is_empty() {
+            return Err(DispatchError::Unavailable(
+                "delegated service invocation requires a bound delegation".into(),
+            ));
+        }
+        return Ok(());
+    };
+    let current = observation.delegation.as_ref().ok_or_else(|| {
+        DispatchError::Unavailable("current delegation authority is missing".into())
+    })?;
+    if observation.task != current.child.task {
+        return Err(DispatchError::Unavailable(
+            "service task differs from the held child assignment".into(),
+        ));
+    }
+    observation
+        .policy
+        .resume_delegation(binding, &current.parent, &current.dispatch, &current.child)
+        .map_err(DispatchError::Unavailable)
 }
 
 fn same_request(initial: &ServiceObservation, current: &ServiceObservation) -> bool {
