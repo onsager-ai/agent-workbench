@@ -140,6 +140,89 @@ fn event() -> Value {
     json!({"session_id": "native"})
 }
 
+fn pinned_worker(harness: &str, driver: &str) -> (Fixture, policy::RunChoice) {
+    let fixture = Fixture::new();
+    fixture.thread("parent", "manager-instance", "manager-model", Value::Null);
+    fixture.thread("worker", "worker-instance", "worker-model", json!("parent"));
+    let db = fixture.database();
+    let session = json!({
+        "id": "provider-thread", "providerInstanceId": "worker-instance",
+        "nativeThreadRef": {"nativeId": "native", "driver": driver, "strength": "strong"},
+    });
+    db.query(
+        "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('worker', ?1, NULL, ?2)",
+        &[Some(driver), Some(&session.to_string())],
+        0,
+    )
+    .unwrap();
+    let run = json!({
+        "providerThreadId": "provider-thread", "providerInstanceId": "worker-instance",
+        "modelSelection": {"instanceId": "worker-instance", "model": "worker-model"},
+    });
+    db.query(
+        "INSERT INTO orchestration_v2_projection_runs VALUES ('run', 'worker', 'running', ?1)",
+        &[Some(&run.to_string())],
+        0,
+    )
+    .unwrap();
+    let choice = serde_json::from_value(json!({
+        "harness": harness, "instance": "worker-instance", "via": "t3", "model": "worker-model",
+    }))
+    .unwrap();
+    (fixture, choice)
+}
+
+#[test]
+fn run_pin_uses_native_session_and_rejects_conflicting_identity() {
+    for (harness, driver) in [("claude", "claudeAgent"), ("codex", "codex")] {
+        let (mut fixture, choice) = pinned_worker(harness, driver);
+        let verify = |fixture: &Fixture, event: Value, run| {
+            super::verify_t3_run_at(event.as_object().unwrap(), &fixture.paths, run, &choice)
+        };
+        assert_eq!(verify(&fixture, event(), "run"), Some(()));
+        assert_eq!(verify(&fixture, event(), "old-run"), None);
+        assert_eq!(
+            verify(
+                &fixture,
+                json!({"agent_id": "nested", "session_id": "native"}),
+                "run"
+            ),
+            None
+        );
+        fixture.paths.ambient = Some("worker".into());
+        assert_eq!(
+            verify(&fixture, json!({"role": "writer", "run_id": "run"}), "run"),
+            None
+        );
+        fixture.paths.ambient = Some("parent".into());
+        assert_eq!(verify(&fixture, event(), "run"), None);
+    }
+}
+
+#[test]
+fn run_pin_rejects_incomplete_or_ambiguous_projection() {
+    for sql in [
+        "UPDATE orchestration_v2_projection_runs SET status = 'completed'",
+        "INSERT INTO orchestration_v2_projection_runs VALUES ('other', 'worker', 'running', '{}')",
+        "UPDATE orchestration_v2_projection_runs SET payload_json = json_set(payload_json, '$.modelSelection.model', 'other')",
+        "UPDATE orchestration_v2_projection_runs SET payload_json = json_set(payload_json, '$.providerInstanceId', 'other')",
+        "UPDATE orchestration_v2_projection_runs SET payload_json = json_set(payload_json, '$.providerThreadId', 'other')",
+        "UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.projectId', 'other') WHERE thread_id = 'parent'",
+        "UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.lineage.relationshipToParent', 'fork') WHERE thread_id = 'worker'",
+        "DELETE FROM orchestration_v2_projection_threads WHERE thread_id = 'parent'",
+        "INSERT INTO orchestration_v2_projection_provider_threads SELECT 'parent', driver, NULL, payload_json FROM orchestration_v2_projection_provider_threads",
+        "INSERT INTO orchestration_v2_projection_provider_threads SELECT thread_id, driver, 'native-subagent', payload_json FROM orchestration_v2_projection_provider_threads",
+    ] {
+        let (fixture, choice) = pinned_worker("codex", "codex");
+        fixture.database().query(sql, &[], 0).unwrap();
+        assert_eq!(
+            super::verify_t3_run_at(event().as_object().unwrap(), &fixture.paths, "run", &choice),
+            None,
+            "{sql}"
+        );
+    }
+}
+
 fn outcome(findings: &[Finding], rule: &str, kind: &str) -> bool {
     findings
         .iter()

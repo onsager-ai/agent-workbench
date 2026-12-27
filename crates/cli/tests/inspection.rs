@@ -43,7 +43,7 @@ fn schema_command_prints_the_bundled_schema_without_accessing_home() {
     let help = awb(&home, &["policy", "--help"]);
     assert!(help.status.success());
     let help = String::from_utf8(help.stdout).unwrap();
-    for command in ["schema", "check", "preview", "managed"] {
+    for command in ["schema", "check", "guard", "preview", "managed"] {
         assert!(help.contains(&format!("awb policy {command}")));
     }
 }
@@ -60,6 +60,7 @@ fn check_uses_advisory_home_and_leaves_state_untouched() {
 
     let draft_summary = json_output(awb(&home, &["policy", "check"]));
     assert_eq!(draft_summary["status"], "draft-only");
+    assert!(draft_summary["runs"]["reviewer"].is_null());
     assert_eq!(draft_summary["file"], draft.to_str().unwrap());
     assert_eq!(
         draft_summary["roles"],
@@ -95,6 +96,38 @@ fn check_uses_advisory_home_and_leaves_state_untouched() {
     assert_eq!(fs::read_to_string(draft).unwrap(), DELEGATION);
     assert_eq!(fs::read_to_string(legacy_state).unwrap(), "untouched");
     assert_eq!(fs::read_dir(home).unwrap().count(), 2);
+}
+
+#[test]
+fn check_shows_whole_run_choices_without_echoing_provider_options() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(
+        temp.path().join("agents.yml"),
+        r#"
+defaults:
+  run: { harness: claude, model: general, options: { profile: private-value } }
+agents:
+  manager: {}
+  author: {}
+  reviewer:
+    access: read-only
+    run: { via: t3, instance: review, harness: codex, model: reviewer }
+"#,
+    )
+    .unwrap();
+    let result = json_output(awb(temp.path(), &["policy", "check"]));
+    assert!(!result.to_string().contains("private-value"));
+    let runs = &result["runs"];
+    assert_eq!(runs.get("manager"), Some(&Value::Null));
+    assert_eq!(runs["author"]["via"], "native");
+    assert_eq!(runs["author"]["optionNames"], json!(["profile"]));
+    assert_eq!(
+        runs["reviewer"],
+        json!({
+            "via": "t3", "instance": "review", "harness": "codex",
+            "llmProvider": null, "model": "reviewer", "optionNames": []
+        })
+    );
 }
 
 #[test]

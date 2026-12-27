@@ -11,3 +11,6 @@ serde_yaml.workspace = true
 sha2.workspace = true
 schema = { path = "../schema" }
 resources = { path = "../resources" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

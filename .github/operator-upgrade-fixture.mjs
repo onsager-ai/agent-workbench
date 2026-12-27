@@ -10,6 +10,11 @@ import { sha256 } from "../skills/workbench-setup/scripts/launchers.mjs";
 import { shellQuote } from "../skills/workbench-setup/scripts/workbench.mjs";
 
 const tty = fileURLToPath(new URL("./operator-upgrade-tty.py", import.meta.url));
+const aliases = ["awb", "agent-workbench"];
+const matcher = "^exec_command$";
+const source = "onsager-ai/agent-workbench";
+const modulePath = "lib/node_modules/@onsager/awb";
+const nativeModulePath = "lib/node_modules/@onsager/awb-linux-x64";
 const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 const digest = (file) => sha256(fs.readFileSync(file));
 const snapshot = (files) => files.map((file) => {
@@ -22,14 +27,44 @@ const tree = (root) => fs.readdirSync(root, { recursive: true, withFileTypes: tr
   return [path.relative(root, file), entry.isDirectory() ? [] : contents(snapshot([file]))];
 }).sort(([a], [b]) => a.localeCompare(b));
 
+const ciEnv = (home, env, ...bins) => ({
+  HOME: home, USERPROFILE: home, PATH: [...bins, path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter),
+  NODE_OPTIONS: "--no-experimental-fetch", npm_config_offline: "true", npm_config_cache: env.npm_config_cache,
+});
+const registeredCodexHook = (file) => readJson(file).hooks.PreToolUse.find((group) => group.matcher === matcher).hooks[0].command;
+const probeCodexHook = (run, registered, execution, command) => run("/bin/sh", ["-c", registered], { ...execution, timeout: 30_000,
+  input: JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "exec_command", tool_input: { command },
+    cwd: execution.cwd, session_id: "operator-upgrade-fixture", turn_id: "fixture-turn" }) });
+const installArchive = (run, options, file, destination) =>
+  run("npm", ["install", "-g", "--prefix", destination, "--ignore-scripts", "--no-audit", "--no-fund", file], options);
+const installBootstrap = (run, options, archive, prefix, version, publicCommit) => {
+  installArchive(run, options, archive, prefix);
+  const root = path.join(prefix, nativeModulePath);
+  const manifest = readJson(path.join(root, "package.json"));
+  assert.equal(manifest.name, "@onsager/awb-linux-x64");
+  assert.equal(manifest.version, version);
+  assert.deepEqual(manifest.awbRelease, { source, publicCommit });
+  return root;
+};
+const revision = (run, env, directory) => run("git", ["-C", directory, "rev-parse", "HEAD"], { env }).trim();
+const terminal = (entry, options, args, extraEnv = {}) => {
+  const result = spawnSync("python3", [tty, entry, ...args],
+    { ...options, env: { ...options.env, ...extraEnv }, encoding: "utf8", maxBuffer: 3 * 1024 * 1024 });
+  if (result.error) throw result.error;
+  return { ...result, output: `${result.stdout}\n${result.stderr}` };
+};
+const failed = (result, reason) => {
+  if (result.error) throw result.error;
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, reason, result.output);
+};
+
 export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchive, baselineSkills, baselineArchive) {
   const home = path.join(tmp, "home");
   const prefix = path.join(home, ".npm-global");
   const npmBin = path.join(prefix, "bin");
   const managedBin = path.join(home, ".local/bin");
-  const modulePath = "lib/node_modules/@onsager/awb";
   const npmRoot = path.join(prefix, modulePath);
-  const nativeModulePath = "lib/node_modules/@onsager/awb-linux-x64";
   const nativeRoot = path.join(prefix, nativeModulePath);
   const skills = path.join(home, ".agents/skills");
   const lock = path.join(home, ".agents/.skill-lock.json");
@@ -59,8 +94,6 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
   const foreign = path.join(skills, "foreign-skill/SKILL.md");
   const unmanagedAgent = path.join(home, ".claude/agents/manual.md");
   const gemini = path.join(home, ".gemini/AGENTS.md");
-  const aliases = ["awb", "agent-workbench"];
-  const source = "onsager-ai/agent-workbench";
   const personalSource = pathToFileURL(path.join(tmp, "unavailable personal checkout")).href;
   const personal = "example-workbench";
   const personalOld = "b".repeat(40);
@@ -69,24 +102,17 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
   const prior = path.resolve(baselineSkills);
   const npmArchive = path.resolve(nativeArchive);
   const previousArchive = path.resolve(baselineArchive);
-  const revision = (directory) => run("git", ["-C", directory, "rev-parse", "HEAD"], { env }).trim();
-  const publicOld = revision(prior);
-  const publicNew = revision(current);
+  const publicOld = revision(run, env, prior);
+  const publicNew = revision(run, env, current);
   assert.equal(publicOld, "4bd27872d558920a1c79d35927c89e52b8a2a091");
   assert.equal(digest(previousArchive), "2895e78f6b0dbf2fe2be6c410901569c990e335cd36538975a3885bdfa9614ea");
   assert.equal(publicNew, env.AWB_EXPECTED_HEAD, "checkout must match the native artifact build revision");
   const version = readJson("package.json").version;
-  const ciEnv = (...bins) => ({
-    HOME: home, USERPROFILE: home, PATH: [...bins, path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter),
-    NODE_OPTIONS: "--no-experimental-fetch", npm_config_offline: "true", npm_config_cache: env.npm_config_cache,
-  });
-  const options = { cwd: home, env: ciEnv(npmBin, managedBin) };
+  const fixtureEnv = (...bins) => ciEnv(home, env, ...bins);
+  const options = { cwd: home, env: fixtureEnv(npmBin, managedBin) };
   const pathOrders = [[npmBin, managedBin], [managedBin, npmBin]];
-  const matcher = "^exec_command$";
-  const registeredHook = () => readJson(codexHooks).hooks.PreToolUse.find((group) => group.matcher === matcher).hooks[0].command;
-  const probeHook = (registered, execution, command) => run("/bin/sh", ["-c", registered], { ...execution, timeout: 30_000,
-    input: JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "exec_command", tool_input: { command },
-      cwd: home, session_id: "operator-upgrade-fixture", turn_id: "fixture-turn" }) });
+  const registeredHook = () => registeredCodexHook(codexHooks);
+  const probeHook = (registered, execution, command) => probeCodexHook(run, registered, execution, command);
   for (const directory of [".codex", ".claude/agents", ".agents/skills", ".config/agent-workbench", ".gemini", ".awb"]) {
     fs.mkdirSync(path.join(home, directory), { recursive: true });
   }
@@ -96,9 +122,7 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
   fs.writeFileSync(path.join(personalRoot, "AGENTS.md"), "Prior personal instructions.\n");
   fs.writeFileSync(path.join(personalRoot, "config.yml"),
     "version: 3\ndefaults:\n  timeout_s: 731\npolicy:\n  context:\n    worker_window: 250000\n");
-  const installArchive = (file, destination) =>
-    run("npm", ["install", "-g", "--prefix", destination, "--ignore-scripts", "--no-audit", "--no-fund", file], options);
-  installArchive(previousArchive, prefix);
+  installArchive(run, options, previousArchive, prefix);
   assert.equal(readJson(path.join(npmRoot, "package.json")).version, "0.3.5");
   assert.doesNotMatch(fs.readFileSync(path.join(npmRoot, "bin/awb.mjs"), "utf8"), /operator-upgrade/);
   fs.cpSync(path.join(prior, "skills"), skills, { recursive: true });
@@ -176,7 +200,7 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
     [key, [hash, key === needsTrust.key ? "untrusted" : "trusted"]]));
   const priorBehavior = () => {
     const launchers = pathOrders.flatMap((bins) => {
-      const execution = { ...options, env: ciEnv(...bins) };
+      const execution = { ...options, env: fixtureEnv(...bins) };
       return aliases.map((name) => {
         const cliVersion = run(name, ["--version"], execution).trim();
         const report = JSON.parse(run(name, ["status", "--json"], execution));
@@ -207,33 +231,17 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
     assert.match(denied.permissionDecisionReason, /cannot change installed credentials, grants, or trusted harness configuration/);
     return { launchers, registered, allowed, denied };
   };
-  const bootstrap = path.join(tmp, "bootstrap");
-  installArchive(npmArchive, bootstrap);
-  const bootstrapRoot = path.join(bootstrap, nativeModulePath);
+  const bootstrapRoot = installBootstrap(run, options, npmArchive, path.join(tmp, "bootstrap"), version, publicNew);
   const entry = path.join(bootstrapRoot, "bin/awb");
   const nativeBinary = path.join(nativeRoot, "bin/awb");
-  const manifest = readJson(path.join(bootstrapRoot, "package.json"));
-  assert.equal(manifest.name, "@onsager/awb-linux-x64");
-  assert.equal(manifest.version, version);
-  assert.deepEqual(manifest.awbRelease, { source, publicCommit: publicNew });
   const upgrade = ["upgrade", "--npm-prefix", prefix, "--package", npmArchive, "--sha256", digest(npmArchive),
     "--public", publicNew, "--previous-public", publicOld, "--personal", personalOld, "--previous-personal", personalOld,
     "--previous-package", previousArchive];
   const recover = ["upgrade", "--recover"];
   const withOption = (flag, value) => upgrade.map((arg, index) => upgrade[index - 1] === flag ? value : arg);
-  const terminal = (args, extraEnv = {}) => {
-    const result = spawnSync("python3", [tty, entry, ...args],
-      { ...options, env: { ...options.env, ...extraEnv }, encoding: "utf8", maxBuffer: 3 * 1024 * 1024 });
-    if (result.error) throw result.error;
-    return { ...result, output: `${result.stdout}\n${result.stderr}` };
-  };
-  const failed = (result, reason) => {
-    if (result.error) throw result.error;
-    assert.equal(result.status, 1, result.output);
-    assert.match(result.output, reason, result.output);
-  };
+  const review = (args, extraEnv) => terminal(entry, options, args, extraEnv);
   const rejectPlan = (args, reason, extraEnv) => {
-    const result = terminal(args, extraEnv);
+    const result = review(args, extraEnv);
     failed(result, reason);
     assert.doesNotMatch(result.output, /Type (apply|rollback) /);
     assert.ok(!fs.existsSync(pending) && !fs.existsSync(last));
@@ -282,27 +290,11 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
   const githubLock = JSON.parse(fixtureLock);
   githubLock.skills[personal] = githubPersonal;
   fs.writeFileSync(lock, JSON.stringify(githubLock));
-  failed(terminal(upgrade, { AWB_FIXTURE_DECLINE: "1" }), /operator upgrade declined/);
+  failed(review(upgrade, { AWB_FIXTURE_DECLINE: "1" }), /operator upgrade declined/);
   fs.writeFileSync(lock, fixtureLock);
 
-  const v04Archive = path.join(tmp, "awb-0.4.0.tgz");
-  run("curl", ["--fail", "--silent", "--show-error", "--location", "--max-filesize", "5000000",
-    "--output", v04Archive, "https://registry.npmjs.org/@onsager/awb/-/awb-0.4.0.tgz"], { env });
-  assert.equal(createHash("sha512").update(fs.readFileSync(v04Archive)).digest("base64"),
-    "FgOw8rWafP99XojMmKhCXo4CpyjFOCnEUYpgsi7AUm7ZOkgOldpzfXioM1pXfkCsUeouhmuTPt6cQqjaLjm4Qw==");
-  const v04Prefix = path.join(home, "npm-v04");
-  installArchive(v04Archive, v04Prefix);
-  const v04Package = path.join(v04Prefix, modulePath);
-  assert.equal(readJson(path.join(v04Package, "package.json")).version, "0.4.0");
-  const v04Args = withOption("--npm-prefix", v04Prefix);
-  const v04Env = { PATH: ciEnv(path.join(v04Prefix, "bin"), managedBin).PATH, AWB_FIXTURE_DECLINE: "1" };
-  failed(terminal(v04Args, v04Env), /previous archive does not exactly match/);
-  v04Args[v04Args.indexOf("--previous-package") + 1] = v04Archive;
-  failed(terminal(v04Args, v04Env), /operator upgrade declined/);
-  fs.rmSync(v04Prefix, { recursive: true });
-
   const beforeDecline = snapshot(watched);
-  const declined = terminal(upgrade, { AWB_FIXTURE_DECLINE: "1" });
+  const declined = review(upgrade, { AWB_FIXTURE_DECLINE: "1" });
   failed(declined, /operator upgrade declined/);
   const reviewedTrust = declined.output.split(/\r?\n/).filter((line) => line.startsWith("Approve Codex registration "));
   assert.equal(reviewedTrust.length, initialState.codex_trust.length);
@@ -312,7 +304,7 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
 
   for (const file of [codex, override, config, lock, path.join(personalRoot, "SKILL.md")]) {
     const before = fs.readFileSync(file);
-    failed(terminal(upgrade, { AWB_FIXTURE_EDIT_AT_REVIEW: file }), /upgrade review invalidated by a change/);
+    failed(review(upgrade, { AWB_FIXTURE_EDIT_AT_REVIEW: file }), /upgrade review invalidated by a change/);
     assert.deepEqual(fs.readFileSync(file), Buffer.concat([before, Buffer.from("\n# Changed during review\n")]));
     assert.ok(!fs.existsSync(pending) && !fs.existsSync(last));
     fs.writeFileSync(file, before);
@@ -332,7 +324,7 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
     if (claimInode !== undefined) assert.equal(fs.statSync(inFlightClaim, { bigint: true }).ino, claimInode);
   };
   const interruptAfter = (args, file) => {
-    const result = terminal(args, { AWB_FIXTURE_INTERRUPT_AFTER_WRITE: file });
+    const result = review(args, { AWB_FIXTURE_INTERRUPT_AFTER_WRITE: file });
     assert.equal(result.status, 137, result.output);
   };
   const deny = (registered, execution, command, reason) => {
@@ -361,7 +353,7 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
     return work;
   };
   const recoverAndVerify = () => {
-    const result = terminal(recover);
+    const result = review(recover);
     assert.equal(result.status, 0, result.output);
     assert.match(result.output, /Restored the previous installation/);
     assertRestored();
@@ -404,19 +396,19 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
   const nativeManifest = path.join(nativeRoot, "package.json");
   const packageAfter = fs.readFileSync(nativeManifest);
   fs.appendFileSync(nativeManifest, "\n");
-  failed(terminal(upgrade), /foreign edit retained/);
+  failed(review(upgrade), /foreign edit retained/);
   assert.ok(fs.existsSync(pending) && fs.existsSync(work));
   assert.deepEqual(fs.readFileSync(nativeManifest), Buffer.concat([packageAfter, Buffer.from("\n")]));
   assert.deepEqual(snapshot([workers, state, config]), restored);
   fs.writeFileSync(nativeManifest, packageAfter);
 
-  const restarted = terminal(upgrade, { AWB_FIXTURE_DECLINE: "1" });
+  const restarted = review(upgrade, { AWB_FIXTURE_DECLINE: "1" });
   failed(restarted, /operator upgrade declined/);
   assert.match(restarted.output, /Restored the previous installation/);
   assertRestored();
   assertAuditRetained(interruptedAudit);
 
-  const applied = terminal(upgrade);
+  const applied = review(upgrade);
   assert.equal(applied.status, 0, applied.output);
   assert.match(applied.output, /Upgraded AWB/);
   assert.deepEqual(snapshot(retained), unchanged);
@@ -460,7 +452,7 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
 
   const registered = registeredHook();
   for (const bins of pathOrders) {
-    const execution = { ...options, env: ciEnv(...bins) };
+    const execution = { ...options, env: fixtureEnv(...bins) };
     for (const name of aliases) {
       assert.equal(run(name, ["--version"], execution).trim(), version);
       const report = JSON.parse(run(name, ["status", "--json"], execution));
@@ -487,7 +479,7 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
     }
   }
   const appliedFiles = snapshot([...watched, ...retained, last]);
-  const noOp = terminal(upgrade);
+  const noOp = review(upgrade);
   assert.equal(noOp.status, 0, noOp.output);
   assert.match(noOp.output, /no-op: pinned upgrade already applied/);
   assert.doesNotMatch(noOp.output, /Approve Codex registration|Type apply /);
@@ -495,10 +487,10 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
   assert.equal(fs.existsSync(pending), false);
 
   const reverse = ["upgrade", "--rollback"];
-  const declineRollback = terminal(reverse, { AWB_FIXTURE_DECLINE: "1" });
+  const declineRollback = review(reverse, { AWB_FIXTURE_DECLINE: "1" });
   failed(declineRollback, /operator upgrade declined/);
   assert.deepEqual(snapshot([...watched, ...retained, last]), appliedFiles);
-  const reversed = terminal(reverse);
+  const reversed = review(reverse);
   assert.equal(reversed.status, 0, reversed.output);
   assert.match(reversed.output, /Rolled back the last completed native AWB upgrade/);
   assertRestored();
@@ -506,9 +498,9 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
   // staging prefix must not become its new, unreachable command directory.
   const empty = path.join(home, "unused npm prefix");
   fs.mkdirSync(empty);
-  const managedEnv = ciEnv(managedBin);
+  const managedEnv = fixtureEnv(managedBin);
   const localUpgrade = withOption("--npm-prefix", empty).slice(0, -2);
-  const local = terminal(localUpgrade, managedEnv);
+  const local = review(localUpgrade, managedEnv);
   assert.equal(local.status, 0, local.output);
   assert.deepEqual(fs.readdirSync(empty), []);
   for (const name of aliases) {
@@ -518,8 +510,233 @@ export function operatorUpgradeFixture(tmp, env, publicSkills, run, nativeArchiv
     assert.equal(report.runtime.path, path.join(managedBin, "awb"));
     assert.equal(report.setup_state, "applied", report.setup_error);
   }
-  const undoLocal = terminal(reverse, managedEnv);
+  const undoLocal = review(reverse, managedEnv);
   assert.equal(undoLocal.status, 0, undoLocal.output);
   assertRestored();
-  console.log("Verified the published 0.4.0 archive and the Rust cutover from 0.3.5 with a retained local skill, interrupted recovery, and reviewed rollback.");
+  console.log("Verified the Rust cutover from published v0.3.5 with a retained local skill, interrupted recovery, and reviewed rollback.");
+}
+
+export function managedPairUpgradeFixture(tmp, env, publicSkills, run, nativeArchive, baselineSkills, baselineArchive) {
+  const home = path.join(tmp, "home");
+  const managedBin = path.join(home, ".local/bin");
+  const prefix = path.join(home, "empty npm prefix");
+  const skills = path.join(home, ".agents/skills");
+  const lock = path.join(home, ".agents/.skill-lock.json");
+  const config = path.join(home, ".awb/config.yml");
+  const codex = path.join(home, ".codex/config.toml");
+  const codexHooks = path.join(home, ".codex/hooks.json");
+  const stateRoot = path.join(home, ".local/state/agent-workbench");
+  const legacyState = path.join(stateRoot, "state.json");
+  const archivedState = path.join(stateRoot, "state.pre-native.json");
+  const nativeState = path.join(stateRoot, "rust-install.json");
+  const workers = path.join(stateRoot, "workers.json");
+  const pending = path.join(stateRoot, "upgrade/native-pending.json");
+  const last = path.join(stateRoot, "upgrade/native-last.json");
+  const nativeBinary = path.join(managedBin, "awb");
+  const options = { cwd: home, env: ciEnv(home, env, managedBin) };
+  const prior = path.resolve(baselineSkills);
+  const previousArchive = path.resolve(baselineArchive);
+  const npmArchive = path.resolve(nativeArchive);
+  const publicOld = revision(run, env, prior);
+  const publicNew = revision(run, env, ".");
+  const priorVersion = "0.4.0";
+  const version = readJson("package.json").version;
+  assert.equal(publicOld, "8fad6ff9c336149e8411c53a2031b74fde98df6e");
+  assert.equal(publicNew, env.AWB_EXPECTED_HEAD, "checkout must match the native artifact build revision");
+  assert.equal(createHash("sha512").update(fs.readFileSync(previousArchive)).digest("base64"),
+    "FgOw8rWafP99XojMmKhCXo4CpyjFOCnEUYpgsi7AUm7ZOkgOldpzfXioM1pXfkCsUeouhmuTPt6cQqjaLjm4Qw==");
+
+  fs.mkdirSync(home, { mode: 0o700 });
+  fs.mkdirSync(prefix, { mode: 0o700 });
+  fs.cpSync(path.join(prior, "skills"), skills, { recursive: true });
+  const personal = "example-workbench";
+  const personalRoot = path.join(skills, personal);
+  const personalPin = "b".repeat(40);
+  const personalSource = pathToFileURL(path.join(tmp, "unavailable personal checkout")).href;
+  const personalEntry = { source: personalSource, sourceUrl: personalSource, sourceType: "git",
+    skillPath: `skills/${personal}/SKILL.md`, ref: personalPin, commit: personalPin };
+  fs.mkdirSync(personalRoot);
+  fs.writeFileSync(path.join(personalRoot, "SKILL.md"), `---\nname: ${personal}\ndescription: Personal fixture\n---\n`);
+  fs.writeFileSync(path.join(personalRoot, "AGENTS.md"), "Prior personal instructions.\n");
+  fs.writeFileSync(path.join(personalRoot, "config.yml"), "version: 3\ndefaults:\n  timeout_s: 731\n");
+  fs.mkdirSync(path.dirname(config));
+  fs.writeFileSync(config, `version: 3\npersonal_skill: ${personal}\n`, { mode: 0o600 });
+  fs.writeFileSync(lock, JSON.stringify({ version: 3, skills: Object.fromEntries([
+    ...publicSkills.map((name) => [name, { source, sourceType: "github", ref: publicOld, commit: publicOld,
+      skillPath: `skills/${name}/SKILL.md` }]),
+    [personal, personalEntry],
+  ]) }));
+
+  // Invoke the released npm entry by absolute path so its bin directory stays outside PATH.
+  const legacyBootstrap = path.join(home, "legacy-bootstrap");
+  installArchive(run, options, previousArchive, legacyBootstrap);
+  const legacyPackage = path.join(legacyBootstrap, modulePath);
+  const legacyManifest = readJson(path.join(legacyPackage, "package.json"));
+  assert.equal(legacyManifest.name, "@onsager/awb");
+  assert.equal(legacyManifest.version, priorVersion);
+  run(process.execPath, [path.join(legacyPackage, "bin/awb.mjs"), "install", "--antigravity"], options);
+
+  const workspaces = ["first", "second's workspace"].map((name) => {
+    const root = path.join(home, "projects", name);
+    const hooks = path.join(root, ".agents/hooks.json");
+    const settings = path.join(root, ".agents/settings.json");
+    const owner = path.join(stateRoot, "antigravity-workspaces", `${sha256(Buffer.from(root))}.json`);
+    const foreign = { enabled: true, PreToolUse: [{ matcher: "^fixture$", hooks: [{ type: "command", command: "/bin/true" }] }] };
+    fs.mkdirSync(path.dirname(hooks), { recursive: true });
+    fs.writeFileSync(hooks, JSON.stringify({ foreign }));
+    fs.writeFileSync(settings, JSON.stringify({ fixture: name }));
+    run("awb", ["install", "--antigravity", "--workspace", root], options);
+    const group = readJson(hooks)["agent-workbench"];
+    assert.deepEqual(readJson(owner), { schema: 1, workspace: root, group });
+    assert.match(group.PreToolUse[0].hooks[0].command, /policy-hook --host antigravity/);
+    return { root, hooks, settings, owner, foreign };
+  });
+  run("awb", ["trust"], options);
+  const initial = readJson(legacyState);
+  assert.equal(initial.release, priorVersion);
+  assert.ok(initial.codex_trust.length > 0);
+  const legacyRuntime = path.join(skills, "workbench-setup/scripts/workbench.mjs");
+  const assertAlias = (name, release, runtime, kind) => {
+    assert.equal(run(name, ["--version"], options).trim(), release, name);
+    const report = JSON.parse(run(name, ["status", "--json"], options));
+    assert.equal(report.installed_release, release, name);
+    assert.equal(report.runtime.version, release, name);
+    assert.equal(report.runtime.path, runtime, name);
+    const launcher = report.runtime.launchers[name];
+    assert.equal(launcher.managed_state, "managed", name);
+    assert.deepEqual(launcher.path_candidates, [{ path: path.join(managedBin, name), kind, shadowed: false }], name);
+    return report;
+  };
+  const assertLegacy = () => {
+    for (const name of aliases) {
+      const report = assertAlias(name, priorVersion, legacyRuntime, "managed");
+      assert.equal(report.setup_state, "current", report.setup_error);
+      assert.equal(report.codex_hooks[matcher], "applied");
+      assert.deepEqual(Object.values(report.codex_trust), initial.codex_trust.map(() => "trusted"));
+      assert.equal(report.personal.commit, personalPin);
+      assert.equal(report.personal.local_match, true);
+    }
+  };
+  assertLegacy();
+
+  const bootstrapRoot = installBootstrap(run, options, npmArchive, path.join(tmp, "native-bootstrap"), version, publicNew);
+  const entry = path.join(bootstrapRoot, "bin/awb");
+  const targetHash = digest(npmArchive);
+  const upgrade = ["upgrade", "--npm-prefix", prefix, "--package", npmArchive, "--sha256", targetHash,
+    "--public", publicNew, "--previous-public", publicOld, "--personal", personalPin, "--previous-personal", personalPin];
+  const review = (args, extraEnv) => terminal(entry, options, args, extraEnv);
+  const succeed = (result, message) => {
+    assert.equal(result.status, 0, result.output);
+    assert.match(result.output, message, result.output);
+  };
+  const assertPrefix = () => {
+    assert.equal(fs.statSync(prefix).mode & 0o777, 0o700);
+    assert.deepEqual(fs.readdirSync(prefix), []);
+  };
+  const watched = [legacyState, archivedState, nativeState, workers, codex, codexHooks, config, lock,
+    path.join(home, ".agents/AGENTS.md"), path.join(home, ".claude/settings.json"), path.join(home, ".gemini/AGENTS.md"),
+    ...aliases.map((name) => path.join(managedBin, name)), ...workspaces.flatMap(({ hooks, owner }) => [hooks, owner])];
+  const retained = [...workspaces.map(({ settings }) => settings),
+    ...["SKILL.md", "AGENTS.md", "config.yml"].map((name) => path.join(personalRoot, name))];
+  const original = contents(snapshot(watched));
+  const retainedFiles = snapshot(retained);
+  const originalSkills = tree(skills);
+  const assertRestored = () => {
+    assert.equal(fs.existsSync(pending), false);
+    assert.deepEqual(contents(snapshot(watched)), original);
+    assert.deepEqual(tree(skills), originalSkills);
+    assert.deepEqual(snapshot(retained), retainedFiles);
+    assertPrefix();
+    assertLegacy();
+  };
+  const nativeHook = (harness) => [nativeBinary, "hook", harness, "--home", home].map(shellQuote).join(" ");
+  const assertWorkspaceHook = ({ hooks, foreign }) => {
+    const data = readJson(hooks);
+    assert.deepEqual(data.foreign, foreign, hooks);
+    const registered = data["agent-workbench"].PreToolUse.find(({ matcher }) =>
+      new RegExp(matcher).test("run_command")).hooks[0].command;
+    assert.equal(registered, nativeHook("antigravity"), hooks);
+    return registered;
+  };
+  const denyCodex = (command, reason) => {
+    const registered = registeredCodexHook(codexHooks);
+    assert.equal(registered, nativeHook("codex"));
+    const decision = JSON.parse(probeCodexHook(run, registered, options, command)).hookSpecificOutput;
+    assert.equal(decision.permissionDecision, "deny", command);
+    assert.match(decision.permissionDecisionReason, reason, command);
+  };
+
+  const first = workspaces[0];
+  const interrupted = review(upgrade, { AWB_FIXTURE_INTERRUPT_AFTER_WRITE: first.hooks });
+  assert.equal(interrupted.status, 137, interrupted.output);
+  assertWorkspaceHook(first);
+  assert.equal(fs.existsSync(first.owner), true, "legacy workspace ownership has not yet been retired");
+  const binding = readJson(pending).binding;
+  assert.equal(binding.prior, priorVersion);
+  assert.equal(binding.version, version);
+  assert.equal(binding.artifact, targetHash);
+  assert.equal(binding.previous_artifact, null);
+  assert.deepEqual(binding.antigravity, { roots: workspaces.map(({ root }) => root), legacy: true });
+  assert.equal(fs.existsSync(last), false);
+  assertPrefix();
+  denyCodex("git status --short", /recover the interrupted installation/);
+  const blocked = spawnSync(entry, ["install"], { ...options, encoding: "utf8" });
+  failed({ ...blocked, output: blocked.stderr }, /operator upgrade recovery is pending/);
+  succeed(review(["upgrade", "--recover"]), /Restored the previous installation/);
+  assertRestored();
+  assert.equal(fs.existsSync(last), false);
+  console.log(`Verified pending denial and recovery after publishing an Antigravity hook during the v${priorVersion} upgrade.`);
+
+  succeed(review(upgrade), /Upgraded AWB/);
+  assert.equal(fs.existsSync(pending), false);
+  assert.equal(fs.existsSync(legacyState), false);
+  assert.deepEqual(readJson(archivedState), initial);
+  assert.equal(digest(nativeBinary), digest(entry));
+  const ownership = readJson(nativeState);
+  assert.equal(ownership.executable, nativeBinary);
+  assert.equal(ownership.executable_hash, digest(entry));
+  assert.ok(ownership.trust.length > 0);
+  const appliedWorkspaces = Object.fromEntries(workspaces.map(({ root }) => [root, "applied"]));
+  for (const name of aliases) {
+    const report = assertAlias(name, version, nativeBinary, "matching");
+    assert.equal(report.setup_state, "applied", report.setup_error);
+    assert.equal(report.installer, "rust");
+    assert.equal(report.runtime.package_version, null);
+    assert.equal(report.pending_recovery, false);
+    assert.deepEqual(report.registered_harnesses, ["antigravity", "claude", "codex"]);
+    assert.deepEqual(Object.values(report.codex_trust), ownership.trust.map(() => "trusted"));
+    assert.deepEqual(report.antigravity_workspaces, appliedWorkspaces);
+  }
+  for (const workspace of workspaces) {
+    const registered = assertWorkspaceHook(workspace);
+    assert.equal(fs.existsSync(workspace.owner), false, workspace.owner);
+    const response = run("/bin/sh", ["-c", registered], {
+      ...options, cwd: workspace.root, timeout: 30_000,
+      input: JSON.stringify({ conversationId: "operator-fixture",
+        toolCall: { name: "run_command", args: { CommandLine: "awb upgrade --recover" } } }),
+    });
+    assert.equal(JSON.parse(response).decision, "deny", workspace.root);
+  }
+  assert.equal(probeCodexHook(run, registeredCodexHook(codexHooks), options, "git status --short").trim(), "");
+  denyCodex("awb upgrade --recover", /Only an operator may change AWB policy/);
+  assert.deepEqual(snapshot(retained), retainedFiles);
+  const appliedLock = readJson(lock).skills;
+  for (const name of publicSkills) assert.equal(appliedLock[name].commit, publicNew);
+  assert.deepEqual(appliedLock[personal], personalEntry);
+  assert.equal(readJson(workers).base.defaults.timeout_s, 731);
+  assertPrefix();
+  console.log(`Verified both managed aliases, hook trust, both Antigravity workspaces and the retained personal skill after v${priorVersion} -> v${version}.`);
+
+  succeed(review(["upgrade", "--rollback"]), /Rolled back the last completed native AWB upgrade/);
+  assertRestored();
+  console.log(`Verified rollback to v${priorVersion}, including both original commands, workspace ownership and the empty 0700 prefix.`);
+
+  // Separately check the populated npm prefix. The bundled native files in
+  // 0.4.0 must match the original archive before a plan can reach review.
+  const installed = [...upgrade];
+  installed[installed.indexOf("--npm-prefix") + 1] = legacyBootstrap;
+  const npmEnv = { PATH: ciEnv(home, env, path.join(legacyBootstrap, "bin"), managedBin).PATH, AWB_FIXTURE_DECLINE: "1" };
+  failed(review([...installed, "--previous-package", npmArchive], npmEnv), /previous archive does not exactly match/);
+  failed(review([...installed, "--previous-package", previousArchive], npmEnv), /operator upgrade declined/);
+  assertRestored();
 }

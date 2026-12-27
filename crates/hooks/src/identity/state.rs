@@ -251,6 +251,7 @@ pub(super) fn thread(db: &Database, id: &str) -> Slot<Thread> {
     const SQL: &str = "SELECT json_object(
             'lineage', json_extract(payload_json, '$.lineage'),
             'projectId', json_extract(payload_json, '$.projectId'),
+            'deletedAt', json_extract(payload_json, '$.deletedAt'),
             'providerInstanceId', json_extract(payload_json, '$.providerInstanceId'),
             'modelSelection', json_object('model', json_extract(payload_json, '$.modelSelection.model')))
         FROM orchestration_v2_projection_threads WHERE thread_id = ?1 LIMIT 2";
@@ -285,6 +286,77 @@ pub(super) fn active_run(db: &Database, id: &str) -> Option<String> {
         )
         .ok()?;
     (runs.len() == 1).then(|| runs.remove(0))
+}
+
+pub(super) fn bound_worker_run(
+    db: &Database,
+    driver: &str,
+    native: &str,
+    run: &str,
+    instance: &str,
+    model: &str,
+    ambient: Option<&str>,
+) -> Option<()> {
+    let caller = native_thread(db, native, driver);
+    let caller = caller.get().filter(|caller| caller.child())?;
+    let parent_id = caller.parent().filter(|id| *id != caller.id)?;
+    let project = caller.project()?;
+    let parent = thread(db, parent_id);
+    if caller.provider() != Some(instance)
+        || caller.model() != Some(model)
+        || !caller.projection["deletedAt"].is_null()
+        || !parent.get().is_some_and(|parent| {
+            parent.project() == Some(project) && parent.projection["deletedAt"].is_null()
+        })
+        || ambient.is_some_and(|id| id != caller.id)
+        || active_run(db, &caller.id).as_deref() != Some(run)
+    {
+        return None;
+    }
+
+    // Keep owned provider rows in the count. A shared or reused native ID
+    // cannot identify the caller, even if only one matching row is unowned.
+    const SESSION: &str = "SELECT json_object(
+            'id', json_extract(payload_json, '$.id'),
+            'thread', thread_id,
+            'owner', owner_node_id,
+            'driver', json_extract(payload_json, '$.nativeThreadRef.driver'),
+            'strength', json_extract(payload_json, '$.nativeThreadRef.strength'),
+            'instance', json_extract(payload_json, '$.providerInstanceId'))
+        FROM orchestration_v2_projection_provider_threads
+        WHERE driver = ?1 AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ?2
+        LIMIT 2";
+    let sessions = db.json(SESSION, &[Some(driver), Some(native)], 2).ok()?;
+    let [session] = sessions.as_slice() else {
+        return None;
+    };
+    let provider_thread = exact_field(session, "id")?;
+    if session["thread"] != caller.id
+        || !session["owner"].is_null()
+        || session["driver"] != driver
+        || session["strength"] != "strong"
+        || session["instance"] != instance
+    {
+        return None;
+    }
+
+    // A native session can survive across runs. Check the active run's own
+    // provider thread and execution settings against the mapped session.
+    const RUN: &str = "SELECT json_object(
+            'providerThreadId', json_extract(payload_json, '$.providerThreadId'),
+            'providerInstanceId', json_extract(payload_json, '$.providerInstanceId'),
+            'modelInstanceId', json_extract(payload_json, '$.modelSelection.instanceId'),
+            'model', json_extract(payload_json, '$.modelSelection.model'))
+        FROM orchestration_v2_projection_runs WHERE run_id = ?1 AND thread_id = ?2 LIMIT 2";
+    let runs = db.json(RUN, &[Some(run), Some(&caller.id)], 2).ok()?;
+    let [running] = runs.as_slice() else {
+        return None;
+    };
+    (running["providerThreadId"] == provider_thread
+        && running["providerInstanceId"] == instance
+        && running["modelInstanceId"] == instance
+        && running["model"] == model)
+        .then_some(())
 }
 
 pub(super) fn enrolled(

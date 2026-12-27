@@ -496,6 +496,7 @@ fn descendants_inherit_denials_and_read_only_even_from_restrictions() {
         &write,
         "native read-only",
     );
+    worker.native_read_only = false;
     let empty = "agents: {migration: {can: []}}";
     denied(
         &policy(DELEGATION, &[empty]),
