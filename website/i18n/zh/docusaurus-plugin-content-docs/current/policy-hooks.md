@@ -24,7 +24,7 @@ description: 查看受保护的操作、策略提醒、默认做法和各客户�
 
 ## 用 YAML 限制单个工作区 {#declarative-guard}
 
-`guard` 是 0.5.0 之后新增的命令。它会检查**每次工具调用**，只放行能识别的结构化文件操作。Shell 命令、任务委派和 MCP 工具都会被拒绝。只给专门处理文件的会话或工作区启用这条钩子。
+`guard` 需要 AWB 0.6.0 或更高版本。它会检查**每次工具调用**，只放行能识别的结构化文件操作。Shell 命令、任务委派和 MCP 工具都会被拒绝。只给专门处理文件的会话或工作区启用这条钩子。
 
 假设有个角色负责维护公开文档。把下面的策略保存在仓库外的 `~/agents.yml`，然后在已有 `docs/` 目录的仓库根目录执行命令。
 
@@ -59,6 +59,24 @@ awb policy guard claude writer "$PWD" ~/agents.yml
 | `antigravity` | 新建、写入、替换和删除文件。身份未经确认的 Worker 仍然只读。 |
 
 钩子可以拒绝请求。只有可信宿主能核验任务分配，并在写入期间持续隔离目标。Linux 执行器支持在已有目录中执行 Claude 的 `Write` 和 `Edit`、Codex 的新增文件和能唯一精确匹配的更新，以及 Antigravity 的 `write_to_file`。写入前会先检查整批操作。遇到 I/O 错误时，可能已有部分内容写入。配置钩子不会自动接入宿主执行器。Windows 和 Copilot 暂不支持这项过滤功能。
+
+### 只允许指定的 T3 Worker 运行通过检查 {#t3-run-guard}
+
+假设写文档的 Worker 和只读的审阅者用的是同一个模型。要拦住其他运行发起的调用，可以在上例的 `agents.writer` 下加上这一行。请按 T3 的实际配置填写提供方实例和模型。如果用 Codex，把 `harness` 和命令里的 `claude` 都改成 `codex`。
+
+```yaml
+run: { via: t3, instance: claude, harness: claude, model: claude-sonnet-4-6 }
+```
+
+从宿主的委派记录中找到这个 Worker 本次运行的 ID，赋给 `RUN_ID`。不要从提示词或补丁中提取 ID。
+
+```sh
+awb policy guard --t3-run "${RUN_ID:?请设置 T3 Worker 的运行 ID}" claude writer "$PWD" ~/agents.yml
+```
+
+命令只输出 JSON，不会启动 Worker 或注册钩子。注册后，钩子会在每次调用前核对 T3 的本地记录。原生会话必须唯一对应到指定的、仍在运行的 Worker。父子线程必须属于同一个项目，提供方实例和模型也要与角色配置一致。查不到记录或无法唯一匹配时，钩子会拦截调用。
+
+收到审阅意见或从中断中恢复后，先检查已有改动，避免重复写入。如果 T3 启动了新一轮运行，请重新核对任务分配，用新的运行 ID 生成并替换原来的钩子条目。审阅者仍然只读。运行 ID 匹配不会授予写权限。宿主仍需落实隔离和模型配置，并确保授权在整个写入过程中持续有效。
 
 ## 已登记任务的准入规则 {#job-admission}
 

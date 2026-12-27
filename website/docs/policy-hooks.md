@@ -26,7 +26,7 @@ An eligible Worker can request a fresh incognito tab for a public URL. Later pre
 
 ## Restrict one workspace with YAML {#declarative-guard}
 
-The new `guard` command requires a build newer than 0.5.0. Use it for a session dedicated to structured file operations. It matches **every tool** and blocks unsupported calls, including shell commands, delegation and MCP tools. Keep it local to that session or checkout.
+The `guard` command requires AWB 0.6.0 or later. Use it for a session dedicated to structured file operations. It matches **every tool** and blocks unsupported calls, including shell commands, delegation and MCP tools. Keep it local to that session or checkout.
 
 Suppose a writer maintains public documentation. Save this policy outside the checkout as `~/agents.yml`. Run the commands from the checkout root with an existing `docs/` directory.
 
@@ -61,6 +61,24 @@ The writer can update `docs/start.md`. A batch that also changes `docs/private/n
 | `antigravity` | File creation, writes, replacements and deletes. An unidentified Worker remains read-only. |
 
 The filter can refuse a request. Only the trusted host can verify an assignment and keep the target isolated through a write. The Linux executor supports Claude `Write` and `Edit`, Codex adds and exact unambiguous updates, and Antigravity `write_to_file` in existing directories. It checks the whole batch before writing. An I/O failure can leave partial changes. Host integration is separate from registering a hook. Windows and Copilot lack this filter.
+
+### Limit the guard to one T3 Worker run {#t3-run-guard}
+
+Suppose a writer and a read-only reviewer use the same model. To reject calls from another run, add this line under `agents.writer` in the example above. Use the actual provider instance and model from T3. For Codex, set `harness: codex` and use `codex` in the command.
+
+```yaml
+run: { via: t3, instance: claude, harness: claude, model: claude-sonnet-4-6 }
+```
+
+Set `RUN_ID` to the existing Worker's run ID from the host's delegation record. Never take it from a prompt or a patch.
+
+```sh
+awb policy guard --t3-run "${RUN_ID:?Set the T3 Worker run ID}" claude writer "$PWD" ~/agents.yml
+```
+
+The command prints JSON. It neither starts a Worker nor registers a hook. Once registered, the hook checks T3's local records on each call. The native session must map uniquely to the pinned active Worker run. The parent and child must belong to the same project, and the provider instance and model must match the role. A missing or ambiguous match blocks the call.
+
+After review feedback or an interruption, check the current diff before retrying an edit. If T3 started a new run, verify its assignment and replace the old hook entry with one pinned to the new ID. Keep the reviewer read-only. A matching run grants no write access. The host must still enforce isolation, model settings and current approval through each write.
 
 ## Registered job admission {#job-admission}
 

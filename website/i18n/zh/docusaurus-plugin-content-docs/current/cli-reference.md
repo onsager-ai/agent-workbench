@@ -24,7 +24,7 @@ description: 查询 awb 命令、状态字段和退出码。
 | `awb rules test` | 试运行仓库策略规则。 |
 | `awb policy schema` | 输出智能体策略的 JSON Schema。 |
 | `awb policy check [FILE [RESTRICTION...]]` | 检查草稿，列出角色、运行配置、目标和策略摘要。默认读取 `$AWB_HOME/agents.yml` 或 `~/.awb/agents.yml`。 |
-| [`awb policy guard HARNESS ROLE WORKSPACE FILE [RESTRICTION...]`](./policy-hooks.md#declarative-guard) | 生成限制工作区文件操作的 Unix 钩子配置。需使用新版本。 |
+| [`awb policy guard [--t3-run RUN_ID] HARNESS ROLE WORKSPACE FILE [RESTRICTION...]`](./policy-hooks.md#declarative-guard) | 生成限制 Unix 工作区文件操作的钩子配置。使用 Claude 或 Codex 时，可限定为[某一次 T3 Worker 运行](./policy-hooks.md#t3-run-guard)。 |
 | [`awb decide`](./decide-config.md) | 从标准输入读取一个 JSON 对象或数组，输出 JSON 格式的决策建议。 |
 | `awb escalate` | 团队功能，用于上报待决事项或阻塞。 |
 | `awb share` | 团队功能，通过已配置的私有存储传输文件。 |
