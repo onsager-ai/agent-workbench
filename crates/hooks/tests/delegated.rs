@@ -563,6 +563,12 @@ fn native_session_requires_the_original_workspace_root() {
         .unwrap();
     let moved = base.join("moved");
     fs::rename(&workspace, &moved).unwrap();
+    // Resolving to the original inode through a new link is still unsafe.
+    std::os::unix::fs::symlink(&moved, &workspace).unwrap();
+    assert!(session
+        .resume(&mut Transaction(host.lock().unwrap()))
+        .is_err());
+    fs::remove_file(&workspace).unwrap();
     fs::rename(&other, &workspace).unwrap();
     let mut transaction = Transaction(host.lock().unwrap());
     transaction.0.current.event["tool_input"]["new_string"] = json!("unexpected");

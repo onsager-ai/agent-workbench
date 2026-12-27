@@ -568,7 +568,7 @@ export function managedPairUpgradeFixture(tmp, env, publicSkills, run, nativeArc
   ]) }));
 
   // Invoke the released npm entry by absolute path so its bin directory stays outside PATH.
-  const legacyBootstrap = path.join(tmp, "legacy-bootstrap");
+  const legacyBootstrap = path.join(home, "legacy-bootstrap");
   installArchive(run, options, previousArchive, legacyBootstrap);
   const legacyPackage = path.join(legacyBootstrap, modulePath);
   const legacyManifest = readJson(path.join(legacyPackage, "package.json"));
@@ -653,7 +653,10 @@ export function managedPairUpgradeFixture(tmp, env, publicSkills, run, nativeArc
   const assertWorkspaceHook = ({ hooks, foreign }) => {
     const data = readJson(hooks);
     assert.deepEqual(data.foreign, foreign, hooks);
-    assert.equal(data["agent-workbench"].PreToolUse[0].hooks[0].command, nativeHook("antigravity"), hooks);
+    const registered = data["agent-workbench"].PreToolUse.find(({ matcher }) =>
+      new RegExp(matcher).test("run_command")).hooks[0].command;
+    assert.equal(registered, nativeHook("antigravity"), hooks);
+    return registered;
   };
   const denyCodex = (command, reason) => {
     const registered = registeredCodexHook(codexHooks);
@@ -705,8 +708,14 @@ export function managedPairUpgradeFixture(tmp, env, publicSkills, run, nativeArc
     assert.deepEqual(report.antigravity_workspaces, appliedWorkspaces);
   }
   for (const workspace of workspaces) {
-    assertWorkspaceHook(workspace);
+    const registered = assertWorkspaceHook(workspace);
     assert.equal(fs.existsSync(workspace.owner), false, workspace.owner);
+    const response = run("/bin/sh", ["-c", registered], {
+      ...options, cwd: workspace.root, timeout: 30_000,
+      input: JSON.stringify({ conversationId: "operator-fixture",
+        toolCall: { name: "run_command", args: { CommandLine: "awb upgrade --recover" } } }),
+    });
+    assert.equal(JSON.parse(response).decision, "deny", workspace.root);
   }
   assert.equal(probeCodexHook(run, registeredCodexHook(codexHooks), options, "git status --short").trim(), "");
   denyCodex("awb upgrade --recover", /Only an operator may change AWB policy/);
@@ -721,4 +730,13 @@ export function managedPairUpgradeFixture(tmp, env, publicSkills, run, nativeArc
   succeed(review(["upgrade", "--rollback"]), /Rolled back the last completed native AWB upgrade/);
   assertRestored();
   console.log(`Verified rollback to v${priorVersion}, including both original commands, workspace ownership and the empty 0700 prefix.`);
+
+  // Separately check the populated npm prefix. The bundled native files in
+  // 0.4.0 must match the original archive before a plan can reach review.
+  const installed = [...upgrade];
+  installed[installed.indexOf("--npm-prefix") + 1] = legacyBootstrap;
+  const npmEnv = { PATH: ciEnv(home, env, path.join(legacyBootstrap, "bin"), managedBin).PATH, AWB_FIXTURE_DECLINE: "1" };
+  failed(review([...installed, "--previous-package", npmArchive], npmEnv), /previous archive does not exactly match/);
+  failed(review([...installed, "--previous-package", previousArchive], npmEnv), /operator upgrade declined/);
+  assertRestored();
 }
