@@ -68,6 +68,12 @@ pub struct NativeSession {
 }
 
 impl NativeSession {
+    /// Borrow the same session binding for a delegated service call.
+    /// The service must still refresh authority inside its transaction.
+    pub fn binding(&self) -> &BoundDelegation {
+        &self.binding
+    }
+
     /// Bind the actual held launch using fresh authenticated state. Supply
     /// the original directory descriptor from the host's isolated launch.
     /// A matching descriptor alone does not establish isolation.
@@ -131,20 +137,10 @@ impl NativeSession {
 
     #[cfg(target_os = "linux")]
     fn verify_root(&self) -> Result<(), WorkspaceDenial> {
-        use std::{fs, os::unix::fs::MetadataExt};
-
         let workspace = &self.binding.task().workspace;
         resources::workspace::Workspace::open(workspace, workspace)
             .map_err(WorkspaceDenial::InvalidPath)?;
-        let original = self
-            .root
-            .metadata()
-            .map_err(|_| WorkspaceDenial::MissingContainment)?;
-        let named = fs::metadata(workspace).map_err(|_| WorkspaceDenial::MissingContainment)?;
-        if !original.is_dir() || (original.dev(), original.ino()) != (named.dev(), named.ino()) {
-            return Err(WorkspaceDenial::MissingContainment);
-        }
-        Ok(())
+        contained::verify_root(&self.root, workspace)
     }
 
     #[cfg(not(target_os = "linux"))]

@@ -78,7 +78,9 @@ awb policy guard --t3-run "${RUN_ID:?Set the T3 Worker run ID}" claude writer "$
 
 The command prints JSON. It neither starts a Worker nor registers a hook. Once registered, the hook checks T3's local records on each call. The native session must map uniquely to the pinned active Worker run. The parent and child must belong to the same project, and the provider instance and model must match the role. A missing or ambiguous match blocks the call.
 
-After review feedback or an interruption, check the current diff before retrying an edit. If T3 started a new run, verify its assignment and replace the old hook entry with one pinned to the new ID. Keep the reviewer read-only. A matching run grants no write access. The host must still enforce isolation, model settings and current approval through each write.
+After review feedback or an interruption, check the current diff before retrying an edit. If T3 started a new run, verify its assignment and replace the old hook entry with one pinned to the new ID. Keep the reviewer read-only.
+
+A matching run grants no write access. The hook cannot verify the underlying LLM provider (`run.llm_provider`) or `run.options`. The host must verify these settings and maintain isolation and current approval through each write.
 
 ## Registered job admission {#job-admission}
 

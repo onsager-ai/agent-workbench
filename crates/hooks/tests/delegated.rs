@@ -425,6 +425,10 @@ fn native_session_edits_and_resumes_after_review() {
         &mut Transaction(host.lock().unwrap()),
     )
     .unwrap();
+    assert_eq!(
+        session.binding().task(),
+        &host.lock().unwrap().current.child.task
+    );
 
     session
         .execute(&mut Transaction(host.lock().unwrap()))

@@ -6,6 +6,9 @@ use std::{fs::File, io};
 #[cfg(target_os = "linux")]
 mod patch;
 
+#[cfg(target_os = "linux")]
+pub(crate) use linux::verify_root;
+
 /// Trusted host of one pending native invocation. Implement this at the
 /// dispatcher boundary, with the native permission checks and hook guards
 /// still in force.
@@ -440,7 +443,7 @@ mod linux {
         Ok(current.replace(old, new).into_bytes())
     }
 
-    fn verify_root(root: &File, path: &Path) -> Result<(), WorkspaceDenial> {
+    pub(crate) fn verify_root(root: &File, path: &Path) -> Result<(), WorkspaceDenial> {
         let named =
             open_at(libc::AT_FDCWD, path, DIRECTORY, 0, NO_SYMLINKS).map_err(path_denial)?;
         if identity(root)? != identity(&named)? {
