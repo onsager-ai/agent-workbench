@@ -22,7 +22,7 @@ const USAGE: &str = "awb policy preview RULES.yml CONTEXT.json | approve REV DIG
     awb policy managed TARGET SCOPE ROLE STATE_DIR  (read authenticated publication and facts JSON from stdin)\n\
     awb policy schema  (print the agent policy JSON Schema)\n\
     awb policy check [FILE [RESTRICTION...]]  (compile a draft without applying it)\n\
-    awb policy guard HARNESS ROLE WORKSPACE FILE [RESTRICTION...]  (print a pinned PreToolUse filter, no grants)\n\
+    awb policy guard [--t3-run RUN_ID] HARNESS ROLE WORKSPACE FILE [RESTRICTION...]  (print a pinned PreToolUse filter, no grants)\n\
       FILE defaults to $AWB_HOME/agents.yml or ~/.awb/agents.yml.";
 
 fn awb_home(explicit: Option<PathBuf>) -> Option<PathBuf> {
@@ -283,10 +283,28 @@ pub fn run(args: &[String]) -> i32 {
             run_managed(target, scope, role, Path::new(dir), io::stdin().lock())
         }
         ["schema"] => schema::agent_schema().map_err(Into::into),
-        ["guard", harness, role, workspace, file, restrictions @ ..] => {
-            inspection::guard(harness, role, workspace, file, restrictions, selected_home)
-                .map_err(Into::into)
+        ["guard", "--t3-run", run, harness, role, workspace, file, restrictions @ ..] => {
+            inspection::guard(
+                harness,
+                role,
+                workspace,
+                file,
+                restrictions,
+                selected_home,
+                Some(run),
+            )
+            .map_err(Into::into)
         }
+        ["guard", harness, role, workspace, file, restrictions @ ..] => inspection::guard(
+            harness,
+            role,
+            workspace,
+            file,
+            restrictions,
+            selected_home,
+            None,
+        )
+        .map_err(Into::into),
         ["check"] => match awb_home(home) {
             Some(root) => inspection::check(&root.join("agents.yml"), &[]).map_err(Into::into),
             None => Err("an absolute AWB home is required to find agents.yml".into()),

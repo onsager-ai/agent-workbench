@@ -15,9 +15,13 @@ pub(super) fn guard(
     file: &str,
     restrictions: &[&str],
     selected_home: Option<&str>,
+    t3_run: Option<&str>,
 ) -> Result<Value, String> {
     if !cfg!(unix) || !matches!(harness, "claude" | "codex" | "antigravity") {
         return Err("workspace guards require Claude, Codex or Antigravity on Unix".into());
+    }
+    if t3_run.is_some_and(|run| !hooks::valid_t3_run_pin(harness, run)) {
+        return Err("guard --t3-run requires a run ID and the Claude or Codex harness".into());
     }
     let canonical = |path: &str| -> Result<String, String> {
         std::fs::canonicalize(path)
@@ -44,7 +48,15 @@ pub(super) fn guard(
     if role.starts_with('-') || !base.agents.contains_key(role) {
         return Err("expected an existing role without a leading dash".into());
     }
-    let digest = LayeredPolicy::new(base, restrictions)?.digest()?;
+    let policy = LayeredPolicy::new(base, restrictions)?;
+    if t3_run.is_some()
+        && !policy
+            .configured_run(role)
+            .is_some_and(|choice| hooks::uses_t3_run(harness, choice))
+    {
+        return Err("guard --t3-run requires a role configured for that harness via T3".into());
+    }
+    let digest = policy.digest()?;
     let exe = std::env::current_exe().map_err(|err| err.to_string())?;
     let exe = exe.to_str().ok_or("guard executable path must be UTF-8")?;
     let mut args = vec![exe, "hook", harness];
@@ -53,6 +65,9 @@ pub(super) fn guard(
             return Err("guard --home requires an absolute path".into());
         }
         args.extend(["--home", home]);
+    }
+    if let Some(run) = t3_run {
+        args.extend(["--t3-run", run]);
     }
     args.extend(["--guard", &digest, role, &root, &file]);
     let command = args

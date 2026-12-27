@@ -10,6 +10,7 @@ mod runtime_paths;
 mod shell;
 pub mod workspace;
 
+pub use guard::{uses_t3_run, valid_t3_run_pin};
 pub use identity::decision_credentials;
 pub use resources::workspace::WORKSPACE_CONFIG;
 pub use workspace::execute_workspace;
@@ -185,7 +186,9 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
                     .filter(|_| decision.block.is_none())
                 {
                     let checked = match (&request, &updated) {
-                        (Some(request), None) => guard.check(harness, request, workspace),
+                        (Some(request), None) => {
+                            guard.check(harness, request, workspace, &event, &home, &state)
+                        }
                         _ => Err("Could not verify the declarative guard tool request.".into()),
                     };
                     if let Err(reason) = checked {

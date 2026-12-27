@@ -17,10 +17,24 @@ const INVALID_CWD: &str =
     "Could not verify the tool working directory against the configured workspace.";
 const POLICY_DRIFT: &str = "The declarative guard policy revision differs from the configured pin.";
 const UNKNOWN_ROLE: &str = "The declarative guard role does not match the configured policy.";
+const INVALID_RUN: &str = "Could not verify the configured live T3 Worker run.";
+
+/// Validate a run pin before emitting or accepting a hook registration.
+pub fn valid_t3_run_pin(harness: &str, run: &str) -> bool {
+    matches!(harness, "claude" | "codex")
+        && !run.is_empty()
+        && !run.starts_with('-')
+        && !run.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
+pub fn uses_t3_run(harness: &str, choice: &policy::RunChoice) -> bool {
+    choice.harness == harness && choice.via.as_deref() == Some("t3") && choice.instance.is_some()
+}
 
 pub(crate) struct Guard<'a> {
     pub(crate) home: Option<&'a Path>,
     pub(crate) digest: &'a str,
+    t3_run: Option<&'a str>,
     role: &'a str,
     workspace: &'a Path,
     base: &'a Path,
@@ -28,14 +42,18 @@ pub(crate) struct Guard<'a> {
 }
 
 impl<'a> Guard<'a> {
-    /// The guard is opt-in. Detect an attempted `--guard=...` too so that an
+    /// Detect malformed opt-in flags too so that an
     /// invalid registration cannot fall through to the ordinary hook.
     pub(crate) fn parse(
         harness: Harness,
         args: &'a [String],
     ) -> Option<Result<Self, &'static str>> {
         args.iter()
-            .any(|arg| arg == "--guard" || arg.starts_with("--guard="))
+            .any(|arg| {
+                matches!(arg.as_str(), "--guard" | "--t3-run")
+                    || arg.starts_with("--guard=")
+                    || arg.starts_with("--t3-run=")
+            })
             .then(|| Self::parse_enrolled(harness, args))
     }
 
@@ -52,6 +70,15 @@ impl<'a> Guard<'a> {
                 (Some(Path::new(home)), tail)
             }
             _ => (None, args),
+        };
+        let (t3_run, tail) = match tail {
+            [flag, run, rest @ ..] if flag == "--t3-run" => {
+                if !valid_t3_run_pin(harness.name(), run) {
+                    return Err(INVALID_CONFIG);
+                }
+                (Some(run.as_str()), rest)
+            }
+            _ => (None, tail),
         };
         let [flag, digest, role, workspace, base, restrictions @ ..] = tail else {
             return Err(INVALID_CONFIG);
@@ -70,6 +97,7 @@ impl<'a> Guard<'a> {
         Ok(Self {
             home,
             digest,
+            t3_run,
             role,
             workspace: Path::new(workspace),
             base: Path::new(base),
@@ -122,6 +150,9 @@ impl<'a> Guard<'a> {
         harness: Harness,
         request: &Request,
         workspace: &Workspace<'_>,
+        event: &Map<String, Value>,
+        home: &Path,
+        state: &Path,
     ) -> Result<(), String> {
         let mut paths = BTreeSet::new();
         for path in std::iter::once(self.base).chain(self.restrictions.iter().map(Path::new)) {
@@ -139,6 +170,15 @@ impl<'a> Guard<'a> {
         }
         if !known_role {
             return Err(UNKNOWN_ROLE.into());
+        }
+        if let Some(run) = self.t3_run {
+            let choice = policy
+                .configured_run(self.role)
+                .filter(|choice| uses_t3_run(harness.name(), choice))
+                .ok_or(INVALID_RUN)?;
+            if !crate::identity::verify_t3_run(event, home, state, run, choice) {
+                return Err(INVALID_RUN.into());
+            }
         }
         let operations = workspace::preflight(harness, request, workspace)
             .map_err(|reason| format!("Workspace guard refused this request. {reason}"))?;
@@ -193,6 +233,7 @@ agents:
         let guard = Guard {
             home: None,
             digest: &digest,
+            t3_run: None,
             role: "writer",
             workspace: &root,
             base: &base,
@@ -207,6 +248,9 @@ agents:
                 harness,
                 &harness.request(event).unwrap().unwrap(),
                 &workspace,
+                event,
+                &root,
+                &root,
             )
         };
         assert_eq!(check("docs/page.md"), Ok(()));
@@ -232,7 +276,18 @@ agents:
         assert_eq!(parse(Harness::Copilot, &args), Some(false));
         assert_eq!(parse(Harness::Claude, &["--print-config"]), None);
         assert_eq!(parse(Harness::Claude, &["--guard=broken"]), Some(false));
-        for flag in ["--home", "--guard", "--print-config", "--workers"] {
+        assert_eq!(parse(Harness::Codex, &["--t3-run", "run"]), Some(false));
+        assert_eq!(parse(Harness::Codex, &["--t3-run=run"]), Some(false));
+        let pinned = [["--home", "/home", "--t3-run", "run"].as_slice(), &args].concat();
+        assert_eq!(parse(Harness::Codex, &pinned), Some(true));
+        assert_eq!(parse(Harness::Antigravity, &pinned), Some(false));
+        for flag in [
+            "--home",
+            "--guard",
+            "--print-config",
+            "--workers",
+            "--t3-run",
+        ] {
             let mut invalid = args.to_vec();
             invalid.push(flag);
             assert_eq!(parse(Harness::Claude, &invalid), Some(false));

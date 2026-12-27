@@ -74,6 +74,108 @@ fn explicit_home_follows_the_registration_and_global_hook_flag() {
     assert!(!root.join(".local/state/agent-workbench").exists());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn run_pin_survives_registration_and_is_rechecked_by_the_hook() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("operator's home");
+    let t3 = home.join(".t3/userdata");
+    fs::create_dir_all(&t3).unwrap();
+    let policy = root.join("rules.yml");
+    fs::write(
+        &policy,
+        r#"
+resources:
+  pages: { type: filesystem.file, root: $task.workspace, path: 'docs/**' }
+agents:
+  writer:
+    run: { via: t3, instance: custom-claude, harness: claude, model: worker-model }
+    can: [{ action: read, resource: pages }]
+"#,
+    )
+    .unwrap();
+    fs::create_dir(root.join("docs")).unwrap();
+    fs::write(root.join("docs/page.md"), "content").unwrap();
+    let pin = "run:thread:worker%3Achild:ordinal:1";
+    let generate = |pin: &str, harness: &str| {
+        Command::new(env!("CARGO_BIN_EXE_awb"))
+            .args(["policy", "--home"])
+            .arg(&home)
+            .args(["guard", "--t3-run", pin, harness, "writer"])
+            .args([&root, &policy])
+            .output()
+            .unwrap()
+    };
+    assert!(!generate(pin, "codex").status.success());
+    assert!(!generate(pin, "antigravity").status.success());
+    assert!(!generate("", "claude").status.success());
+    let generated = generate(pin, "claude");
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let config: Value = serde_json::from_slice(&generated.stdout).unwrap();
+    let command = config["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(command.contains(&format!("'--t3-run' '{pin}' '--guard'")));
+    let event = json!({
+        "hook_event_name": "PreToolUse", "tool_name": "Read", "session_id": "native",
+        "tool_input": {"file_path": "docs/page.md"},
+    });
+    let check = |event: Value| run_hook(command, &root, event)["hookSpecificOutput"].clone();
+    assert_eq!(check(event.clone())["permissionDecision"], "deny");
+
+    let db = rusqlite::Connection::open(t3.join("statev2.sqlite")).unwrap();
+    db.execute_batch(
+        r#"
+        CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT);
+        CREATE TABLE orchestration_v2_projection_provider_threads
+            (thread_id TEXT, driver TEXT, owner_node_id TEXT, payload_json TEXT);
+        CREATE TABLE orchestration_v2_projection_runs
+            (run_id TEXT PRIMARY KEY, thread_id TEXT, status TEXT, payload_json TEXT);
+        INSERT INTO orchestration_v2_projection_threads VALUES
+            ('parent', '{"projectId":"project"}'),
+            ('worker', '{"projectId":"project","providerInstanceId":"custom-claude",
+                "modelSelection":{"model":"worker-model"},
+                "lineage":{"relationshipToParent":"subagent","parentThreadId":"parent"}}');
+        INSERT INTO orchestration_v2_projection_provider_threads VALUES
+            ('worker','claudeAgent',NULL,'{"id":"provider-thread","providerInstanceId":"custom-claude",
+                "nativeThreadRef":{"nativeId":"native","driver":"claudeAgent","strength":"strong"}}');
+        "#,
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_runs VALUES (?1, 'worker', 'running', ?2)",
+        rusqlite::params![
+            pin,
+            json!({
+                "providerThreadId": "provider-thread", "providerInstanceId": "custom-claude",
+                "modelSelection": {"instanceId": "custom-claude", "model": "worker-model"},
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+    assert_ne!(check(event.clone())["permissionDecision"], "deny");
+    let mut outside = event.clone();
+    outside["tool_input"]["file_path"] = json!("rules.yml");
+    assert_eq!(check(outside)["permissionDecision"], "deny");
+    db.execute(
+        "UPDATE orchestration_v2_projection_runs SET status = 'completed'",
+        [],
+    )
+    .unwrap();
+    let reply = check(event);
+    assert_eq!(reply["permissionDecision"], "deny");
+    assert!(reply["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .contains("live T3 Worker run"));
+}
+
 #[test]
 fn generated_registration_pins_real_hook_scope_role_and_layers() {
     let temp = tempfile::tempdir().unwrap();

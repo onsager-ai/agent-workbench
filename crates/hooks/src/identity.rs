@@ -458,12 +458,8 @@ impl<'a> Context<'a> {
         workers: Option<&std::path::Path>,
         cwd: Option<&std::path::Path>,
     ) -> Self {
-        let session = event
-            .get("session_id")
-            .and_then(Value::as_str)
-            .filter(|id| session_id(id));
-        let native_worker = event.get("agent_id").is_some_and(|v| !v.is_null())
-            || event.get("agent_type").is_some_and(|v| !v.is_null());
+        let session = native_session(event);
+        let native_worker = native_subagent(event);
         let db = paths.database();
         let caller = match (&db, harness) {
             (Slot::Resolved(db), "antigravity") => {
@@ -689,6 +685,57 @@ fn session_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn native_session(event: &Map<String, Value>) -> Option<&str> {
+    event
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|id| session_id(id))
+}
+
+fn native_subagent(event: &Map<String, Value>) -> bool {
+    ["agent_id", "agent_type"]
+        .iter()
+        .any(|key| event.get(*key).is_some_and(|value| !value.is_null()))
+}
+
+pub(crate) fn verify_t3_run(
+    event: &Map<String, Value>,
+    home: &std::path::Path,
+    state: &std::path::Path,
+    run: &str,
+    choice: &policy::RunChoice,
+) -> bool {
+    let paths = Paths::local(home, state);
+    verify_t3_run_at(event, &paths, run, choice).is_some()
+}
+
+fn verify_t3_run_at(
+    event: &Map<String, Value>,
+    paths: &Paths,
+    run: &str,
+    choice: &policy::RunChoice,
+) -> Option<()> {
+    let driver = match choice.harness.as_str() {
+        "codex" => "codex",
+        "claude" => "claudeAgent",
+        _ => return None,
+    };
+    // Harness-native nested agents may borrow the outer session ID.
+    if native_subagent(event) {
+        return None;
+    }
+    let session = native_session(event)?;
+    state::bound_worker_run(
+        paths.database().get()?,
+        driver,
+        session,
+        run,
+        choice.instance.as_deref()?,
+        &choice.model,
+        paths.ambient.as_deref(),
+    )
 }
 
 fn sha256(text: &str) -> String {
