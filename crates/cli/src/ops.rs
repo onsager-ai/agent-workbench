@@ -1,5 +1,6 @@
 //! Native host operations.
 
+use policy::compat::valid_one_shot_id as valid_job_id;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
@@ -102,14 +103,6 @@ fn run_once_command(args: &[String], home: &Path) -> i32 {
     }
     eprintln!("{RUN_ONCE_HELP}");
     64
-}
-
-fn valid_job_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 64
-        && s.as_bytes()[0].is_ascii_lowercase()
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 #[cfg(target_os = "linux")]

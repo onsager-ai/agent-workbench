@@ -5,15 +5,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
-import { shellSplit } from "../skills/workbench-setup/scripts/cli.mjs";
+import { referenceModule, referenceRoot, retiredIds } from "./js-reference.mjs";
 
 const windows = process.platform === "win32";
+const reference = referenceRoot();
+const { shellSplit } = await referenceModule("skills/workbench-setup/scripts/cli.mjs");
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "awb-operator-policy-")));
 const home = path.join(root, "isolated home");
 const workspace = path.join(root, "workspace");
 const skills = path.join(home, ".agents/skills");
 const state = path.join(home, ".local/state/agent-workbench");
-const cli = path.resolve("bin/awb.mjs");
+const cli = path.join(reference, "bin/awb.mjs");
 const native = process.env.AWB_NATIVE_CLI && path.resolve(process.env.AWB_NATIVE_CLI);
 const scripts = path.join(skills, "workbench-setup/scripts");
 const hookScripts = path.join(skills, "orchestrate-harnesses/scripts");
@@ -61,7 +63,7 @@ function auditBytes(kind) {
 before(() => {
   fs.mkdirSync(workspace);
   fs.mkdirSync(path.dirname(codexHooks), { recursive: true });
-  if (!native) fs.cpSync("skills", skills, { recursive: true });
+  if (!native) fs.cpSync(path.join(reference, "skills"), skills, { recursive: true });
   successful(run("git", ["init", "--quiet", "-b", "task-branch"]));
   successful(awb("install", "--antigravity", "--workspace", workspace, ...(native ? ["--copilot"] : [])));
   // Install already applies trust. An explicit trust command is idempotent.
@@ -386,12 +388,15 @@ test("permission decisions, file digests, and audit receipts", async (t) => {
   const beforeFiles = digests();
   const beforeAudit = [auditBytes("invocations"), auditBytes("denials")];
   const list = JSON.parse(successful(awb("rules", "list", "--json")));
-  // Keep the v0.4 rule inventory as the reference for both implementations.
-  const hook = fs.readFileSync(native ? "skills/orchestrate-harnesses/scripts/policy-hook.mjs"
+  // Check every ID against the pinned hook, accounting for the native workspace guard.
+  const hook = fs.readFileSync(native ? path.join(reference, "skills/orchestrate-harnesses/scripts/policy-hook.mjs")
     : path.join(hookScripts, "policy-hook.mjs"), "utf8");
   const ruleTable = /const RULE = \{([\s\S]*?)\n\};/.exec(hook)[1];
   const hookIds = Array.from(ruleTable.matchAll(/:\s*"([^"]+)"/g), ([, id]) => id).sort();
-  assert.deepEqual(list.map(({ id }) => id).sort(), hookIds, "inventory lists the hook's declared rule IDs");
+  const expectedIds = native
+    ? [...hookIds.filter((id) => !retiredIds.has(id)), "declarative-guard"].sort()
+    : hookIds;
+  assert.deepEqual(list.map(({ id }) => id).sort(), expectedIds, "inventory lists the hook's declared rule IDs");
   const installedCli = (...args) => native
     ? run(path.join(home, ".local", "bin", windows ? "awb.exe" : "awb"), args)
     : run(process.execPath, [path.join(scripts, "workbench.mjs"), ...args]);

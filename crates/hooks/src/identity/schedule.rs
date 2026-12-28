@@ -1,27 +1,20 @@
 use super::state::Thread;
-use super::{block, field, flag, has, parse_timestamp, sha256, Context, Finding, Findings};
+use super::{field, flag, has, parse_timestamp, sha256, Context, Observation, Observations};
+use policy::builtins::{
+    self,
+    scheduling::{self, ActiveRuns, Cadence, Scope, Task},
+    Check, ScheduleAuthority, Scheduler,
+};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 
-const SCOPE: Finding = (
-    "schedule-scope",
-    "block",
-    Cow::Borrowed("Use a task bound to your current T3 environment, project, and thread."),
+const SCOPE: Observation = (
+    builtins::SCHEDULE_SCOPE.0,
+    Cow::Borrowed(builtins::SCHEDULE_SCOPE.1),
 );
-const LOOP: Finding = (
-    "schedule-loop",
-    "block",
-    Cow::Borrowed("Use a separate Manager turn to schedule or run work."),
-);
-const DUPLICATE: Finding = (
-    "schedule-duplicate",
-    "block",
-    Cow::Borrowed("An equivalent schedule already exists. Update the existing task by ID."),
-);
-const OVERLAP: Finding = (
-    "schedule-overlap",
-    "block",
-    Cow::Borrowed("This task already has an unfinished run."),
+const DUPLICATE: Observation = (
+    builtins::SCHEDULE_DUPLICATE.0,
+    Cow::Borrowed(builtins::SCHEDULE_DUPLICATE.1),
 );
 
 fn pause_only(input: &Value) -> bool {
@@ -41,36 +34,39 @@ pub(super) fn schedule(
     ctx: &Context<'_>,
     tool: &str,
     input: &Value,
-    findings: &mut Findings,
+    findings: &mut Observations,
 ) -> Option<String> {
-    if ctx.read_only() {
-        findings.push(super::READ_ONLY);
-        return None;
-    }
-    if tool == "delete_scheduled_task" || (tool == "schedule_task" && pause_only(input)) {
-        return None;
-    }
     let caller = ctx.caller.get();
-    let manager = ctx.manager
-        && (ctx.harness != "claude"
-            || caller.is_some_and(|row| ctx.registered_claude_manager(row)));
-    let remote = matches!(tool, "schedule_task" | "run_scheduled_task_now");
-    if !manager || (remote && !caller.is_some_and(Thread::top)) {
-        let advisory = if ctx.native_worker || caller.is_some_and(Thread::child) {
-            "worker-persistent-automation"
-        } else {
-            "unknown-automation"
-        };
-        findings.push((
-            advisory,
-            "advisory",
-            "Persistent automation requires an enrolled Manager.".into(),
-        ));
-        block(findings, "worker-automation", "Only registered Managers can create, change, enable, or trigger persistent automation.");
-        return None;
+    let scheduler = Scheduler {
+        read_only: ctx.read_only(),
+        manager: ctx.manager,
+        claude: ctx.harness == "claude",
+        registered_claude: ctx.harness == "claude"
+            && ctx.manager
+            && caller.is_some_and(|row| ctx.registered_claude_manager(row)),
+        top: caller.is_some_and(Thread::top),
+        worker: ctx.native_worker || caller.is_some_and(Thread::child),
+    };
+    match builtins::schedule_authority(scheduler, tool, pause_only(input)) {
+        ScheduleAuthority::ReadOnly => {
+            findings.push(super::READ_ONLY);
+            return None;
+        }
+        ScheduleAuthority::Maintenance => return None,
+        ScheduleAuthority::Unenrolled(check) => {
+            super::signal(findings, check, builtins::SCHEDULE_ENROLLMENT_REASON);
+            super::signal(
+                findings,
+                Check::WorkerAutomation,
+                builtins::WORKER_AUTOMATION_REASON,
+            );
+            return None;
+        }
+        ScheduleAuthority::CheckState => {}
     }
+    let remote = builtins::remote_schedule(tool);
     if !remote {
-        findings.push(("schedule-authority", "advisory", "".into()));
+        findings.push((Check::ScheduleAuthority, "".into()));
     }
     let result = match caller {
         Some(caller) if remote => check(
@@ -82,21 +78,19 @@ pub(super) fn schedule(
         ),
         Some(caller) => active(ctx, &caller.id, None)
             .map_err(|()| SCOPE)
-            .and_then(|run| {
-                if run["scheduledRun"] == 1 {
-                    Err(LOOP)
-                } else {
-                    Ok(None)
-                }
-            }),
+            .and_then(
+                |runs| match scheduling::state_rule(&runs, None, false, false, false) {
+                    Some((check, reason)) => Err((check, Cow::Borrowed(reason))),
+                    None => Ok(None),
+                },
+            ),
         None => Ok(None),
     };
     match result {
         Ok(key) => {
             if tool == "schedule" {
                 findings.push((
-                    "schedule",
-                    "advisory",
+                    Check::Schedule,
                     "Use T3 schedule_task for a reliable wakeup.".into(),
                 ));
             }
@@ -109,7 +103,7 @@ pub(super) fn schedule(
     }
 }
 
-fn active(ctx: &Context<'_>, thread: &str, task: Option<&str>) -> Result<Value, ()> {
+fn active(ctx: &Context<'_>, thread: &str, task: Option<&str>) -> Result<ActiveRuns, ()> {
     // Compare IDs in SQLite and return only the aggregate signals. The hook
     // never reads scheduled prompts or message content into memory.
     let mut rows = ctx.db.get().ok_or(())?.json(
@@ -130,7 +124,39 @@ fn active(ctx: &Context<'_>, thread: &str, task: Option<&str>) -> Result<Value, 
          FROM scheduled_messages WHERE json_type(payload_json, '$.scheduledTaskId') = 'text'",
         &[Some(thread), task], 1,
     )?;
-    rows.pop().ok_or(())
+    let row = rows.pop().ok_or(())?;
+    Ok(ActiveRuns {
+        scheduled_turn: sql_bool(&row["scheduledRun"]).ok_or(())?,
+        same_task: sql_bool(&row["overlappingRun"]).ok_or(())?,
+    })
+}
+
+fn sql_bool(value: &Value) -> Option<bool> {
+    match value.as_i64()? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+fn requested_id(value: &Value) -> Result<Option<&str>, Observation> {
+    if value.is_null() {
+        Ok(None)
+    } else {
+        value.as_str().map(Some).ok_or(SCOPE)
+    }
+}
+
+fn task_state(row: &Value) -> Result<Task, Observation> {
+    Ok(Task {
+        enabled: sql_bool(&row["enabled"]).ok_or(SCOPE)?,
+        fresh: sql_bool(&row["fresh"]).ok_or(SCOPE)?,
+        cadence: cadence(&row["schedule"]),
+        webhook: row["schedule"]["type"] == "webhook",
+        prompt_changed: sql_bool(&row["promptChanged"]).ok_or(SCOPE)?,
+        pending_outcome: sql_bool(&row["pending"]).ok_or(SCOPE)?,
+        running: requested_id(&row["status"])? == Some("running"),
+    })
 }
 
 fn check(
@@ -138,25 +164,23 @@ fn check(
     caller: &Thread,
     input: &Value,
     run_now: bool,
-    findings: &mut Findings,
-) -> Result<Option<String>, Finding> {
+    findings: &mut Observations,
+) -> Result<Option<String>, Observation> {
     let project = caller.project().ok_or(SCOPE)?;
     let thread = caller.id.as_str();
-    if ctx
-        .paths
-        .ambient
-        .as_deref()
-        .is_some_and(|ambient| ambient != thread)
-        || (!input["environmentId"].is_null()
-            && !ctx
-                .environment
-                .as_deref()
-                .is_some_and(|environment| input["environmentId"].as_str() == Some(environment)))
-        || (!input["projectId"].is_null() && input["projectId"].as_str() != Some(project))
-        || input["bindToCurrentThread"] == false
-    {
-        return Err(SCOPE);
-    }
+    let scope = Scope {
+        environment: ctx.environment.as_deref(),
+        project,
+        thread,
+    };
+    scope
+        .verify(
+            ctx.paths.ambient.as_deref(),
+            requested_id(&input["environmentId"])?,
+            requested_id(&input["projectId"])?,
+            input["bindToCurrentThread"] != false,
+        )
+        .map_err(|(check, reason)| (check, Cow::Borrowed(reason)))?;
     let id_key = if run_now { "taskId" } else { "scheduledTaskId" };
     let id = field(input, id_key);
     if (run_now || has(input, id_key)) && id.is_none() {
@@ -180,7 +204,7 @@ fn check(
                     thread,
                     project,
                     prompt?,
-                    requested_cadence.as_ref()?,
+                    cadence_key(requested_cadence.as_ref()?),
                     flag(input, "freshSession"),
                     input["enabled"] != false
                 ]))
@@ -190,28 +214,30 @@ fn check(
     });
     let db = ctx.db.get().ok_or(SCOPE)?;
     let state = active(ctx, thread, id).map_err(|_| SCOPE)?;
+    let own = |row: &Value| scope.owns(row["project"].as_str(), row["thread"].as_str());
     let task = if let Some(id) = id {
-        db.json(
-            "SELECT json_object('project', project_id, 'thread', thread_id,
+        let row = db
+            .json(
+                "SELECT json_object('project', project_id, 'thread', thread_id,
                'schedule', json(CASE json_extract(schedule_json, '$.type') WHEN 'webhook'
                   THEN '{\"type\":\"webhook\"}' ELSE schedule_json END),
                'enabled', enabled, 'fresh', thread_mode = 'fresh_session',
                'status', last_run_status, 'pending', pending_outcome_message_id IS NOT NULL,
                'promptChanged', prompt IS NOT COALESCE(?2, prompt))
              FROM scheduled_tasks WHERE task_id = ?1",
-            &[Some(id), prompt],
-            1,
-        )
-        .map_err(|_| SCOPE)?
-        .pop()
-        .ok_or(SCOPE)?
+                &[Some(id), prompt],
+                1,
+            )
+            .map_err(|_| SCOPE)?
+            .pop()
+            .ok_or(SCOPE)?;
+        if !own(&row) {
+            return Err(SCOPE);
+        }
+        Some(task_state(&row)?)
     } else {
-        Value::Null
+        None
     };
-    let own = |task: &Value| task["project"] == project && task["thread"] == thread;
-    if id.is_some() && !own(&task) {
-        return Err(SCOPE);
-    }
     let replay = if let Some(key) = &create_key {
         let suffix = format!(":schedule-task:{key}");
         let replays = db
@@ -230,39 +256,23 @@ fn check(
     } else {
         false
     };
-    findings.push(("schedule-authority", "advisory", "".into()));
-    let previous = &task["schedule"];
-    if previous["type"] == "webhook" || requested["type"] == "webhook" {
-        return Err((
-            "schedule-scope",
-            "block",
-            "Manager schedules must be time-based.".into(),
-        ));
+    findings.push((Check::ScheduleAuthority, "".into()));
+    if let Some((check, reason)) = scheduling::state_rule(
+        &state,
+        task.as_ref(),
+        requested["type"] == "webhook",
+        run_now,
+        replay,
+    ) {
+        return Err((check, Cow::Borrowed(reason)));
     }
-    if state["scheduledRun"] == 1 {
-        return Err(LOOP);
-    }
-    if run_now
-        && (state["overlappingRun"] == 1 || task["pending"] == 1 || task["status"] == "running")
-    {
-        return Err(OVERLAP);
-    }
-    if replay {
-        return Err(DUPLICATE);
-    }
-    let enabled = input["enabled"]
-        .as_bool()
-        .unwrap_or(task.is_null() || task["enabled"] == 1);
-    let fresh = input["freshSession"]
-        .as_bool()
-        .unwrap_or(task["fresh"] == 1);
-    let previous_cadence = cadence(previous);
-    let effective_cadence = requested_cadence.or_else(|| previous_cadence.clone());
-    let changed = task["enabled"] != 1
-        || task["promptChanged"] == 1
-        || (task["fresh"] == 1) != fresh
-        || previous_cadence != effective_cadence;
-    if !run_now && enabled && changed && effective_cadence.is_some() {
+    if let Some(query) = scheduling::duplicate_query(
+        task.as_ref(),
+        requested_cadence.as_ref(),
+        input["enabled"].as_bool(),
+        input["freshSession"].as_bool(),
+        run_now,
+    ) {
         let matching = db
             .json(
                 "SELECT json_object('id', task_id, 'enabled', enabled,
@@ -278,19 +288,19 @@ fn check(
                     Some(thread),
                     id,
                     prompt,
-                    if task["enabled"] == 0 {
+                    if query.include_earlier_paused {
                         Some("paused")
                     } else {
                         None
                     },
-                    Some(if fresh { "1" } else { "0" }),
+                    Some(if query.fresh { "1" } else { "0" }),
                 ],
                 1024,
             )
             .map_err(|_| SCOPE)?;
         if matching
             .iter()
-            .any(|task| cadence(&task["schedule"]) == effective_cadence)
+            .any(|task| cadence(&task["schedule"]).as_ref() == Some(query.cadence))
         {
             return Err(DUPLICATE);
         }
@@ -308,19 +318,18 @@ fn check(
             || (has(input, "freshSession")
                 && input["freshSession"].as_bool() != Some(flag(preference, "fresh_session")))
         {
-            findings.push(("schedule", "advisory", "".into()));
+            findings.push((Check::Schedule, "".into()));
         }
     }
     Ok(create_key)
 }
 
-fn cadence(value: &Value) -> Option<Value> {
+fn cadence(value: &Value) -> Option<Cadence> {
     match value["type"].as_str()? {
-        "interval" => Some(json!(["interval", value["everyMs"].as_i64()?.max(60_000)])),
-        "once" => Some(json!([
-            "once",
-            (parse_timestamp(value["runAt"].as_str()?)?.unix_timestamp_nanos() / 1_000_000) as i64
-        ])),
+        "interval" => Some(Cadence::interval(value["everyMs"].as_i64()?)),
+        "once" => Some(Cadence::Once(
+            (parse_timestamp(value["runAt"].as_str()?)?.unix_timestamp_nanos() / 1_000_000) as i64,
+        )),
         "fixed_time" => {
             let (hour, minute) = field(value, "timeOfDay")?.split_once(':')?;
             if !(1..=2).contains(&hour.len())
@@ -332,24 +341,28 @@ fn cadence(value: &Value) -> Option<Value> {
             {
                 return None;
             }
-            let hour = hour.parse::<u8>().ok().filter(|value| *value < 24)?;
-            let minute = minute.parse::<u8>().ok().filter(|value| *value < 60)?;
-            let mut days = Vec::new();
-            if !value["weekdays"].is_null() {
-                days = value["weekdays"]
+            let days = if value["weekdays"].is_null() {
+                Vec::new()
+            } else {
+                value["weekdays"]
                     .as_array()?
                     .iter()
                     .map(Value::as_u64)
-                    .collect::<Option<_>>()?;
-                days.sort_unstable();
-                days.dedup();
-                if days.len() == 7 {
-                    days.clear();
-                }
-            }
-            Some(json!(["fixed_time", hour, minute, days]))
+                    .collect::<Option<_>>()?
+            };
+            Cadence::fixed_time(hour.parse().ok()?, minute.parse().ok()?, days)
         }
         _ => None,
+    }
+}
+
+fn cadence_key(cadence: &Cadence) -> Value {
+    match cadence {
+        Cadence::Interval(milliseconds) => json!(["interval", milliseconds]),
+        Cadence::Once(milliseconds) => json!(["once", milliseconds]),
+        Cadence::FixedTime { hour, minute, days } => {
+            json!(["fixed_time", hour, minute, days])
+        }
     }
 }
 

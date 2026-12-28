@@ -24,13 +24,15 @@ agents:
   manager:
     can:
     - {action: delegate, resource: '$task.assignment', role: worker}
+    - {action: retry, resource: '$task.build', limit: 1}
+    - {action: deploy, resource: staging, when: [change-window]}
     deny:
     - {effect: deletes}
   worker:
     run: {harness: codex, model: test-worker}
-    can:
-    - {action: read, resource: staging}
-    - {action: retry, resource: '$task.build'}
+    defaults:
+    - {resource: ci.job, action: retry, effect: allow}
+    - {resource: release.environment, action: deploy, effect: allow}
 "#;
 
 fn policy(base: &str, restrictions: &[&str]) -> LayeredPolicy {
@@ -203,7 +205,7 @@ struct TestService {
     applied: Vec<OperationBinding>,
     ci_used: u32,
     ci_used_at_reservation: Option<u32>,
-    loses_receipt: bool,
+    loses_receipt_after: Option<usize>,
     unresolved: bool,
 }
 
@@ -224,7 +226,7 @@ impl TestService {
             applied: vec![],
             ci_used: 0,
             ci_used_at_reservation: None,
-            loses_receipt: false,
+            loses_receipt_after: None,
             unresolved: false,
         }
     }
@@ -306,10 +308,15 @@ impl ServiceCommit for TestCommit<'_> {
         }
         self.service.ci_used = used;
         let count = self.observation.operations.len();
-        self.service
-            .applied
-            .extend(self.observation.operations.into_iter().map(|op| op.binding));
-        if self.service.loses_receipt {
+        let completed = self.service.loses_receipt_after.unwrap_or(count);
+        self.service.applied.extend(
+            self.observation
+                .operations
+                .into_iter()
+                .take(completed)
+                .map(|op| op.binding),
+        );
+        if self.service.loses_receipt_after.is_some() {
             self.service.unresolved = true;
             return Err(DispatchError::OutcomeUnknown);
         }
@@ -334,12 +341,12 @@ fn denied(service: &mut TestService, operation: usize, reason: &str) {
     assert!(service.applied.is_empty());
 }
 
-fn delegated_service() -> (TestService, BoundDelegation) {
-    let policy = policy(DELEGATED_SERVICE, &[]);
+fn delegated_service(restrictions: &[&str]) -> (TestService, BoundDelegation) {
+    let policy = policy(DELEGATED_SERVICE, restrictions);
     let mut parent = task("manager");
     let retry = retry(&mut parent);
-    let read = operation(
-        "read",
+    let mut deploy = operation(
+        "deploy",
         "release.environment",
         parent.connections["project-deploy"].clone(),
         "env-42",
@@ -349,17 +356,16 @@ fn delegated_service() -> (TestService, BoundDelegation) {
         action: "delegate".into(),
         target: Scope::Exact(assignment.clone()),
     });
-    let mut service = TestService::new(
-        policy,
-        TaskBinding {
-            session_id: "worker-session".into(),
-            principal: "worker-principal".into(),
-            role: "worker".into(),
-            ceiling: vec![],
-            ..parent.clone()
-        },
-        vec![read, retry],
-    );
+    let worker = TaskBinding {
+        session_id: "worker-session".into(),
+        principal: "worker-principal".into(),
+        role: "worker".into(),
+        ceiling: vec![],
+        ..parent.clone()
+    };
+    reviewed(&worker, &mut deploy);
+    attest(&mut deploy, &["change-window"]);
+    let mut service = TestService::new(policy, worker, vec![deploy, retry]);
     let mut dispatch = operation("delegate", "agent.assignment", github(), &parent.task_id);
     dispatch.binding.target = assignment;
     dispatch.child = Some(DelegationRequest {
@@ -426,7 +432,7 @@ fn delegation_unavailable(service: &mut TestService, bound: &BoundDelegation, re
 
 #[test]
 fn delegated_dispatch_requires_current_authority_and_the_retained_binding() {
-    let (mut service, bound) = delegated_service();
+    let (mut service, bound) = delegated_service(&[]);
     service.task.ancestors.clear();
     assert!(matches!(
         dispatch(&mut service, "actual-request"),
@@ -461,7 +467,7 @@ fn delegated_dispatch_requires_current_authority_and_the_retained_binding() {
 
 #[test]
 fn delegated_dispatch_rechecks_live_authority_inside_the_destination_transaction() {
-    let (mut service, bound) = delegated_service();
+    let (mut service, bound) = delegated_service(&[]);
     let changes: [(fn(&mut ServiceObservation), &str); 7] = [
         (
             |snapshot| {
@@ -531,7 +537,7 @@ fn delegated_dispatch_rechecks_live_authority_inside_the_destination_transaction
 
 #[test]
 fn delegated_dispatch_enforces_inherited_denials_and_shared_retry_reservations() {
-    let (mut service, bound) = delegated_service();
+    let (mut service, bound) = delegated_service(&[]);
     service.operations[0]
         .evidence
         .observed_effects
@@ -544,6 +550,16 @@ fn delegated_dispatch_enforces_inherited_denials_and_shared_retry_reservations()
     assert!(service.applied.is_empty());
     assert_eq!(service.ci_used, 0);
     service.operations[0].evidence.observed_effects.clear();
+
+    service.inspect_commit = |snapshot| snapshot.operations[0].evidence.facts = None;
+    assert!(matches!(
+        dispatch_delegated(&mut service, "actual-request", &bound),
+        Err(DispatchError::Denied { operation: 0, reason }) if reason.contains("change-window")
+    ));
+    assert_eq!(service.entered_commit, 1);
+    assert!(service.applied.is_empty());
+    assert_eq!(service.ci_used, 0);
+    service.inspect_commit = |_| {};
 
     service.ci_used_at_reservation = Some(1);
     assert_eq!(
@@ -572,7 +588,24 @@ fn delegated_dispatch_enforces_inherited_denials_and_shared_retry_reservations()
             .map(|operation| operation.binding.clone())
             .collect::<Vec<_>>()
     );
-    assert_eq!(service.entered_commit, 2);
+    assert_eq!(service.entered_commit, 3);
+}
+
+#[test]
+fn delegated_retry_default_keeps_the_tightest_ancestor_limit() {
+    let (mut service, bound) = delegated_service(&["agents:
+  manager:
+    can:
+    - {action: delegate, resource: '$task.assignment', role: worker}
+    - {action: retry, resource: '$task.build', limit: 0}
+"]);
+    assert!(matches!(
+        dispatch_delegated(&mut service, "actual-request", &bound),
+        Err(DispatchError::Denied { operation: 1, reason }) if reason.contains("shared operation limit")
+    ));
+    assert_eq!(service.entered_commit, 0);
+    assert_eq!(service.ci_used, 0);
+    assert!(service.applied.is_empty());
 }
 
 #[test]
@@ -736,7 +769,7 @@ fn dispatch_leaves_unknown_outcome_with_ci_and_does_not_repeat_it() {
     let mut manager = task("manager");
     let retry = retry(&mut manager);
     let mut service = TestService::new(policy(ZONES, &[]), manager, vec![retry.clone()]);
-    service.loses_receipt = true;
+    service.loses_receipt_after = Some(1);
 
     for _ in 0..2 {
         assert_eq!(
@@ -754,6 +787,38 @@ fn dispatch_leaves_unknown_outcome_with_ci_and_does_not_repeat_it() {
         Err(DispatchError::Denied { .. })
     ));
     assert_eq!(service.applied.len(), 1);
+}
+
+#[test]
+fn delegated_dispatch_waits_for_destination_reconciliation_after_a_partial_batch() {
+    let (mut service, bound) = delegated_service(&[]);
+    service.operations.swap(0, 1);
+    let retry = service.operations[0].binding.clone();
+    let remaining = service.operations[1].binding.clone();
+    service.loses_receipt_after = Some(1);
+
+    for _ in 0..2 {
+        assert_eq!(
+            dispatch_delegated(&mut service, "actual-request", &bound),
+            Err(DispatchError::OutcomeUnknown)
+        );
+    }
+    assert_eq!(service.entered_commit, 1);
+    assert_eq!(service.applied, vec![retry.clone()]);
+    assert_eq!(service.ci_used, 1);
+
+    // The destination reconciled the consumed retry and confirmed the deploy
+    // was never applied. Only the outstanding operation needs a new request.
+    service.unresolved = false;
+    service.loses_receipt_after = None;
+    service.operations.remove(0);
+    assert_eq!(
+        dispatch_delegated(&mut service, "remaining-request", &bound),
+        Ok(1)
+    );
+    assert_eq!(service.applied, vec![retry, remaining]);
+    assert_eq!(service.ci_used, 1);
+    assert_eq!(service.entered_commit, 2);
 }
 
 #[test]

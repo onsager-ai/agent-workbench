@@ -1,23 +1,21 @@
+use policy::builtins::Check;
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use super::{expand_home, home, operator::option, parse::Redirect, Finding, Word};
+use super::{expand_home, home, operator::option, parse::Redirect, Observation, Word};
 
-const CONFIG: Finding = (
-    "protected-config-write",
-    "block",
+const CONFIG: Observation = (
+    Check::ProtectedConfigWrite,
     "Agent tools cannot change installed credentials, grants, or trusted harness configuration.",
 );
-const JOBS: Finding = (
-    "one-shot-state",
-    "block",
+const JOBS: Observation = (
+    Check::OneShotState,
     "Agent tools cannot change the installed one-shot job policy, registry, or claims.",
 );
-const EXCEPTIONS: Finding = (
-    "exception-state",
-    "block",
+const EXCEPTIONS: Observation = (
+    Check::ExceptionState,
     "Agent tools cannot change the AWB exception configuration or claims.",
 );
 
@@ -387,7 +385,7 @@ impl Protected {
         args: &[Word],
         redirects: &[Redirect],
         cwd: &Path,
-        findings: &mut Vec<Finding>,
+        findings: &mut Vec<Observation>,
     ) {
         let writes = |matcher: &Group| {
             redirects.iter().any(|redirect| {

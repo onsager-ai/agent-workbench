@@ -544,6 +544,7 @@ dependencies = [
  "base64 0.22.1",
  "flate2",
  "libc",
+ "policy",
  "semver",
  "serde",
  "serde_json",

@@ -1,4 +1,4 @@
-use super::{inspect, inspect_at, state::Paths, Finding};
+use super::{inspect, inspect_at, state::Paths, Observation};
 use serde_json::{json, Map, Value};
 use std::{fs, path::Path};
 use tempfile::TempDir;
@@ -113,7 +113,7 @@ impl Fixture {
             .unwrap();
     }
 
-    fn call(&self, harness: &str, event: Value, tool: &str, input: Value) -> Vec<Finding> {
+    fn call(&self, harness: &str, event: Value, tool: &str, input: Value) -> Vec<Observation> {
         inspect_at(
             harness,
             event.as_object().unwrap(),
@@ -223,19 +223,19 @@ fn run_pin_rejects_incomplete_or_ambiguous_projection() {
     }
 }
 
-fn outcome(findings: &[Finding], rule: &str, kind: &str) -> bool {
+fn outcome(findings: &[Observation], rule: &str, kind: &str) -> bool {
     findings
         .iter()
-        .any(|finding| finding.0 == rule && finding.1 == kind)
+        .any(|finding| finding.0.rule().id == rule && finding.0.audit_outcome() == kind)
 }
 
-fn blocked(findings: &[Finding], rule: &str) {
+fn blocked(findings: &[Observation], rule: &str) {
     assert!(outcome(findings, rule, "block"), "{findings:?}");
 }
 
-fn allowed(findings: &[Finding]) {
+fn allowed(findings: &[Observation]) {
     assert!(
-        !findings.iter().any(|finding| finding.1 == "block"),
+        !findings.iter().any(|finding| finding.0.denies()),
         "{findings:?}"
     );
 }
@@ -246,7 +246,7 @@ fn codex_shell(
     event: Value,
     sources: &[&str],
     default_shell: bool,
-) -> (super::Findings, super::Effects) {
+) -> (super::Observations, super::Effects) {
     let cwd = &fixture.paths.home;
     let ctx = super::Context::new(
         harness,

@@ -4,7 +4,9 @@ use hooks::{
     contained::{self, ContainedHost, ContainedIoError},
     workspace::{WorkspaceDenial, WorkspaceHarness, WorkspaceInvocation},
 };
-use policy::{Access, LayeredPolicy, PolicyLayer, Scope, TaskBinding};
+use policy::{
+    Access, Identity, LayeredPolicy, OperationBinding, PolicyLayer, Resource, Scope, TaskBinding,
+};
 use resources::workspace::PathError;
 use serde_json::{json, Value};
 use std::{
@@ -146,6 +148,46 @@ fn batch(requests: &[Value]) -> Value {
         .map(|event| json!({"name":event["tool_name"], "input":event["tool_input"]}))
         .collect();
     request("batch", json!({"calls":calls}))
+}
+
+#[test]
+fn assigned_default_can_write_only_through_containment() {
+    let mut host = Host::new(write("docs/old.md", "replaced\n"));
+    let binding = OperationBinding {
+        action: "write".into(),
+        target: Resource {
+            type_name: "filesystem.file".into(),
+            identity: Identity::Workspace {
+                root: host.root.clone(),
+                path: host.root.join("docs/old.md"),
+            },
+        },
+        digest: None,
+        source: None,
+    };
+    host.policy = LayeredPolicy::new(
+        PolicyLayer::from_yaml(
+            "agents: {writer: {defaults: [{resource: filesystem.file, action: write, effect: allow}]}}",
+        )
+        .unwrap(),
+        vec![],
+    )
+    .unwrap();
+    host.assignment.as_mut().unwrap().ceiling = vec![Access {
+        action: binding.action.clone(),
+        target: Scope::Exact(binding.target.clone()),
+    }];
+
+    assert!(host.policy.restrict_workspace("writer", &binding).is_err());
+    assert_eq!(host.read("docs/old.md"), "original text\n");
+    host.execute().unwrap().unwrap();
+    assert_eq!(host.read("docs/old.md"), "replaced\n");
+    host.event = write("docs/new.md", "outside assignment");
+    assert!(matches!(
+        host.execute(),
+        Err(WorkspaceDenial::Policy(reason)) if reason.contains("outside the authenticated assignment")
+    ));
+    assert!(!host.root.join("docs/new.md").exists());
 }
 
 #[test]

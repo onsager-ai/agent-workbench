@@ -31,8 +31,7 @@ agents:
     - {action: write, resource: private-docs}
   writer:
     run: {harness: claude, model: test-writer}
-    can:
-    - {action: write, resource: docs}
+    defaults: [{resource: filesystem.file, action: write, effect: allow}]
   reviewer:
     access: read-only
     run: {harness: claude, model: test-reviewer}

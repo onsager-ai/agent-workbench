@@ -80,6 +80,33 @@ awb policy guard --t3-run "${RUN_ID:?请设置 T3 Worker 的运行 ID}" claude w
 
 运行 ID 匹配不会授予写权限。钩子无法核实底层模型服务商（`run.llm_provider`）和运行参数（`run.options`）。宿主需要核实这两项配置，并确保隔离和授权在整个写入过程中持续有效。
 
+## 为角色设置默认权限 {#role-defaults}
+
+写文档的 Worker 经常要读源码来核对示例。假设宿主已经把任务范围限定在一个项目里，希望它能读项目中的源码，只能修改文档，而且不能读写私人笔记，可以这样写基础策略。
+
+```yaml
+resources:
+  pages: { type: filesystem.file, root: $task.workspace, path: 'docs/**' }
+  private: { type: filesystem.file, root: $task.workspace, path: 'docs/private/**' }
+agents:
+  writer:
+    defaults:
+      - { resource: filesystem.file, action: read, effect: allow }
+    can:
+      - { resource: pages, action: write }
+    deny:
+      - { resource: private, action: read }
+      - { resource: private, action: write }
+```
+
+宿主核实任务授权覆盖这些操作后，Worker 可以读 `src/api.rs`、改 `docs/api.md`，但不能改 `src/api.rs`，也不能读 `docs/private/notes.md`。
+
+`defaults` 里的 `resource` 填具体的资源类型，`can` 和 `deny` 里则填 `pages` 这样的资源名。只有当角色的 `can` 中没有针对该资源类型和操作的授权时，基础策略才会采用默认值。比如，在上例的 `can` 里加上对 `pages` 的 `read` 授权后，作者就只能读取这些文档，不能再读源代码。没写的资源类型和操作组合默认拒绝。匹配到显式授权后，仍须满足其中的全部条件。显式拒绝始终优先，包括从上级继承的拒绝规则。
+
+限制层可以把某类操作设为 `deny`，即使有匹配的授权也会拦截。限制层不能添加默认允许规则。委派任务始终需要显式授权。宿主还要执行任务范围和客户端原生权限的限制。
+
+**只用 `awb policy guard` 时要注意**，工作区钩子无法核实任务授权，读取文件也需要在 `can` 中明确列出。按上面的配置，钩子会拒绝读取源码。
+
 ## 已登记任务的准入规则 {#job-admission}
 
 如果当前主机在 `policy.one_shot_jobs` 中有已登记的任务，钩子可以拦截它识别到的直接 `systemd-run` 调用。符合条件的 T3 Worker 可以单独在前台调用 `agent-workbench ops run-once <job-id>`，运行登记给当前主机和父线程、且仍在有效期内的任务。运行器执行登记的命令，应用 CPU 配额和超时限制，并在配置了温度门槛的主机上检查温度。
@@ -105,6 +132,14 @@ awb policy guard --t3-run "${RUN_ID:?请设置 T3 Worker 的运行 ID}" claude w
 | `provenance` | 每个关联字段的来源、版本和核验状态。T3 标识来自环境提示时，仅供参考。接收端核验注册来源后可填写 `origin_id`。 |
 
 记录只包含元数据。旧记录可能缺少新增字段。`awb status` 读取 `denials` 中的每日文件，每个文件最多读取 9 MiB，统计拦截规则和旧格式的拒绝记录。
+
+用 `awb rules list` 可以查看当前安装版本的内置检查。同一条规则可能适用于多种操作。比如，想知道为什么 Worker 能跟踪 PR，却不能创建周期任务，可以运行以下命令。
+
+```sh
+awb rules show worker-automation --json
+```
+
+逐项查看 `checks`。跟踪 PR 只会触发提醒，创建周期任务则会被拦截。这里列出的是每种操作的预期处理方式。要排查某次调用，用 `invocation_id` 找到对应的规则记录，再查看客户端返回的结果，确认操作是否实际执行。
 
 启用直接投递的备用路径后，钩子在通过队列检查并成功改写页脚后记录 `decision: "exception-used"`。如果审计写入失败，钩子会以 `chief-routing-failover` 拦截发送。仓库配置诊断沿用 `decision: "repository-warning"`，包含警告代码，以及能确定时的文件名。
 

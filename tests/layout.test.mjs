@@ -69,14 +69,19 @@ describe("public layout", () => {
     assert.deepEqual(actual, expected.sort());
   });
 
-  test("installed scripts retain executable Git modes", { skip: !fs.existsSync(path.join(ROOT, ".git")) }, () => {
-    for (const script of [
-      "skills/orchestrate-harnesses/scripts/policy-hook",
-      "skills/orchestrate-harnesses/scripts/policy-hook.mjs",
-      "skills/workbench-setup/scripts/workbench.mjs",
+  test("npm selector retains its executable Git mode", { skip: !fs.existsSync(path.join(ROOT, ".git")) }, () => {
+    const entry = execFileSync("git", ["ls-files", "--stage", "--", "bin/native.mjs"], { cwd: ROOT, encoding: "utf8" });
+    assert.match(entry, /^100755 [a-f0-9]+ 0\t/);
+  });
+
+  test("source tree has no legacy runtime entry points", () => {
+    for (const relativePath of [
+      "bin/awb.mjs",
+      "bin/prune.mjs",
+      "skills/orchestrate-harnesses/scripts",
+      "skills/workbench-setup/scripts",
     ]) {
-      const entry = execFileSync("git", ["ls-files", "--stage", "--", script], { cwd: ROOT, encoding: "utf8" });
-      assert.match(entry, /^100755 [a-f0-9]+ 0\t/, script);
+      assert.ok(!fs.existsSync(path.join(ROOT, relativePath)), relativePath);
     }
   });
 
@@ -112,13 +117,7 @@ describe("public layout", () => {
       "skills/orchestrate-harnesses/references/worker.md",
       "skills/orchestrate-harnesses/references/manager-sync.md",
       "skills/orchestrate-harnesses/references/magpie.md",
-      "skills/orchestrate-harnesses/scripts/policy-hook",
-      "skills/orchestrate-harnesses/scripts/policy-hook.mjs",
       "skills/workbench-setup/assets/AGENTS.md",
-      "skills/workbench-setup/scripts/workbench.mjs",
-      "skills/workbench-setup/scripts/ops.mjs",
-      "skills/workbench-setup/scripts/thermal",
-      "skills/workbench-setup/scripts/workbench.py",
       "skills/workbench-setup/vendor/yaml/index.js",
       "skills/workbench-setup/vendor/yaml/LICENSE",
       "skills/workbench-setup/vendor/smol-toml/index.js",
@@ -130,10 +129,8 @@ describe("public layout", () => {
     }
   });
 
-  test("executable entry points keep their mode", { skip: process.platform === "win32" }, () => {
-    for (const relativePath of ["skills/orchestrate-harnesses/scripts/policy-hook", "skills/workbench-setup/scripts/thermal"]) {
-      fs.accessSync(path.join(ROOT, relativePath), fs.constants.X_OK);
-    }
+  test("npm selector is executable", { skip: process.platform === "win32" }, () => {
+    fs.accessSync(path.join(ROOT, "bin/native.mjs"), fs.constants.X_OK);
   });
 
   test("shared template keeps workflow without personal preferences", () => {

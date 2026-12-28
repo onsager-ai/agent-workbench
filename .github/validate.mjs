@@ -4,11 +4,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { NATIVE_SKILLS, npmInvocation } from "../skills/workbench-setup/scripts/cli.mjs";
-import { nativeHookSmoke, nativeRuntimeUpgrade } from "./native-smoke.mjs";
-import { launcherName, prependPath, runLauncher } from "../tests/fixtures/executables.mjs";
+import { referenceRoot, retiredIds } from "./js-reference.mjs";
+import { launcherName, npmInvocation, prependPath, runLauncher } from "../tests/fixtures/executables.mjs";
 
 const skills = ["host-ops", "manage-lane", "orchestrate-harnesses", "prompt-for-decisions", "workbench-setup"];
+const NATIVE_SKILLS = "skills@1.10.1";
 
 function run(command, args, options) {
   const result = spawnSync(command, args, { encoding: "utf8", ...options });
@@ -166,7 +166,22 @@ function installedCli(tmp, tarball, env) {
   assert.deepEqual(manifest.bin, { awb: "bin/native.mjs", "agent-workbench": "bin/native.mjs" });
   assert.equal(manifest.scripts, undefined);
   const list = (cli) => JSON.parse(run(process.execPath, [cli, "--home", home, "rules", "list", "--json"], options));
-  assert.deepEqual(list(entry), list(path.resolve("bin/awb.mjs")), "native rule inventory differs from the reference");
+  const historical = list(path.join(referenceRoot(), "bin/awb.mjs"));
+  const retained = historical.filter(({ id }) => !retiredIds.has(id));
+  const inventory = list(entry);
+  assert.ok(inventory.every(({ origin }) => origin === "policy::builtins"));
+  const guard = inventory.find(({ id }) => id === "declarative-guard");
+  assert.equal(guard.checks.length, 1);
+  assert.equal(guard.checks[0].effectiveMode, "deny");
+  const nativeRules = inventory.filter((rule) => rule !== guard);
+  const inbox = nativeRules.find(({ id }) => id === "chief-inbox");
+  assert.equal(inbox.checks.length, 2);
+  assert.equal(inbox.checks[1].scope, "Inbox queue mode");
+  assert.equal(inbox.checks[1].effectiveMode, "deny");
+  // Preserve the order, descriptions, modes and evidence fields of every retained check.
+  assert.deepEqual(nativeRules.map((rule) => ({
+    ...rule, origin: "policy-hook.mjs", checks: rule === inbox ? rule.checks.slice(0, 1) : rule.checks,
+  })), retained, "native rule inventory differs from the reference");
   assert.match(run(process.execPath, [entry, "--home", home, "help", "share"], options), /Usage: awb share put/);
   for (const alias of ["awb", "agent-workbench"]) {
     const aliasPath = path.join(project, "node_modules", ".bin", launcherName(alias));
@@ -236,7 +251,8 @@ function installedCli(tmp, tarball, env) {
   return { entry, home, project };
 }
 
-function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
+function referenceHookSmoke(home, env) {
+  const project = home;
   for (const key of ["AGENT_WORKBENCH_STATE_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "T3CODE_HOME", "T3CODE_THREAD_ID"]) {
     delete env[key];
   }
@@ -247,7 +263,7 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
   const override = path.join(home, ".config", "agent-workbench", "workers.yml");
   fs.mkdirSync(path.dirname(override), { recursive: true });
   fs.writeFileSync(override, JSON.stringify({ policy: { chief_pm: chief, inbox_intake: { coordinator } } }));
-  const awb = (...args) => run(process.execPath, [path.resolve(entry), ...args], { cwd: project, env });
+  const awb = (...args) => run(process.execPath, [path.resolve("bin/awb.mjs"), ...args], { cwd: project, env });
   awb("install");
   run("git", ["init", "--quiet"], { cwd: project, env });
   assert.match(awb("rules", "test", "--action", "worker.dispatch", "--fixture", "demo", "--repo", project), /Decision: ask/);
@@ -353,7 +369,7 @@ function hookSmoke(home, env, entry = "bin/awb.mjs", project = home) {
   }
 }
 
-async function hookUpgrade(tmp, env, release64, release65) {
+async function referenceHookUpgrade(tmp, env, release64, release65) {
   const combined = "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$";
   const direct = "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$";
   const observation = "mcp__t3_code__t3_thread_(list|read)";
@@ -589,20 +605,35 @@ fs.writeFileSync(lock, JSON.stringify(native));
   }
 }
 
+function testNames(directory) {
+  return fs.readdirSync(directory, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".test.mjs"))
+    .map((entry) => entry.name).sort();
+}
+
 const check = process.argv[2];
 if (check === "tests") {
-  const tests = fs.readdirSync("tests", { withFileTypes: true })
-    .filter((entry) => entry.isFile() && entry.name.endsWith(".test.mjs"))
-    .map((entry) => path.join("tests", entry.name)).sort();
+  const tests = testNames("tests").map((name) => path.join("tests", name));
   assert.ok(tests.length, "No tests found");
   run(process.execPath, ["--test", ...tests], { stdio: "inherit" });
+} else if (check === "reference-tests") {
+  const reference = referenceRoot();
+  const tests = testNames("tests/reference").map((name) => path.join("tests", name));
+  assert.ok(tests.length, "No historical JavaScript tests found");
+  // Relative imports in these suites expect the historical directory structure.
+  fs.cpSync("tests/reference", path.join(reference, "tests"), { recursive: true });
+  run(process.execPath, ["--test", "tests/layout.test.mjs", ...tests], { cwd: reference, stdio: "inherit" });
 } else {
   const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "awb-ci-")));
   try {
     const env = { ...process.env, npm_config_cache: path.join(tmp, "npm-cache") };
-    if (check === "hook-upgrade") {
-      await hookUpgrade(tmp, env, ...process.argv.slice(3));
+    if (check === "reference-hook-upgrade") {
+      const releases = process.argv.slice(3).map((release) => path.resolve(release));
+      // Relative skill paths and Git tree IDs must come from the same pinned checkout.
+      process.chdir(referenceRoot());
+      await referenceHookUpgrade(tmp, env, ...releases);
     } else if (check === "runtime-upgrade") {
+      const { nativeRuntimeUpgrade } = await import("./native-smoke.mjs");
       nativeRuntimeUpgrade(tmp, env, ...process.argv.slice(3), { run, npm, skills });
     } else if (check === "operator-upgrade") {
       const { operatorUpgradeFixture } = await import("./operator-upgrade-fixture.mjs");
@@ -629,6 +660,7 @@ if (check === "tests") {
       }
       fs.renameSync(path.join(directory, tarball.filename), destination);
     } else if (check === "packed-cli" || check === "packed-smoke") {
+      const { nativeHookSmoke } = await import("./native-smoke.mjs");
       const { entry, home, project } = installedCli(tmp, process.argv[3], env);
       env.HOME = home;
       env.USERPROFILE = home;
@@ -638,13 +670,14 @@ if (check === "tests") {
       }
       nativeHookSmoke(home, env, entry, project, { run, npm, skills });
     } else {
-      const home = path.join(tmp, check === "hook-smoke" ? "hook smoke's % home" : "home");
+      const home = path.join(tmp, check === "reference-hook-smoke" ? "hook smoke's % home" : "home");
       fs.mkdirSync(home);
       env.HOME = home;
       env.USERPROFILE = home;
       const args = ["--yes", NATIVE_SKILLS, "add", process.env.GITHUB_WORKSPACE];
-      if (check === "hook-smoke") {
-        hookSmoke(home, env);
+      if (check === "reference-hook-smoke") {
+        process.chdir(referenceRoot());
+        referenceHookSmoke(home, env);
       } else if (check === "discovery") {
         discoverSkills(env);
       } else if (check === "copy") {

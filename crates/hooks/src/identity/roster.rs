@@ -1,6 +1,6 @@
 //! Roster comparisons are observational during the shadow rollout.
 
-use super::{field, nonblank, parse_timestamp, rows, Context, Findings};
+use super::{field, nonblank, parse_timestamp, rows, Context, Observations};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
@@ -176,7 +176,7 @@ pub(super) fn owner<'a>(ctx: &Context<'_>, snapshot: &'a Value) -> Option<&'a Va
         .flatten()
 }
 
-pub(super) fn observe(ctx: &Context<'_>, _findings: &mut Findings) {
+pub(super) fn observe(ctx: &Context<'_>, _findings: &mut Observations) {
     let shadow = &ctx.roster;
     if matches!(shadow, Shadow::Inactive) {
         return;

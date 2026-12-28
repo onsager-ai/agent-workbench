@@ -133,12 +133,29 @@
         },
         "access": {"description": "Require native read-only enforcement for the entire role.", "const": "read-only"},
         "can": {
-          "description": "The base role grants exactly these operations within the assignment and host ceiling. A restrictive layer can only intersect.",
+          "description": "Explicit grants within the assignment and host ceiling. A restrictive layer can only intersect.",
           "type": "array",
           "items": {"$ref": "#/$defs/rule"}
         },
+        "defaults": {
+          "description": "Fallback by exact catalog resource type and action in the trusted base. An allow requires an authenticated assignment and all existing checks. Restrictive layers may specify only deny, which blocks the category.",
+          "type": "array",
+          "items": {"$ref": "#/$defs/actionDefault"},
+          "uniqueItems": true
+        },
         "deny": {"type": "array", "items": {"$ref": "#/$defs/deny"}, "minItems": 0, "uniqueItems": true},
         "run": {"$ref": "#/$defs/run"}
+      }
+    },
+    "actionDefault": {
+      "$comment": "Composition validates the resource/action pair against the catalog and rejects repeated pairs, even when their effects differ.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resource", "action", "effect"],
+      "properties": {
+        "resource": {"$ref": "#/$defs/text"},
+        "action": {"allOf": [{"$ref": "#/$defs/action"}, {"not": {"const": "delegate"}}]},
+        "effect": {"enum": ["allow", "deny"]}
       }
     },
     "run": {

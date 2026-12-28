@@ -260,16 +260,6 @@ fn mode(args: &[String], explicit_home: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
-fn valid_address(environment: &str, thread: &str) -> bool {
-    let token = |value: &str| {
-        !value.is_empty()
-            && !value
-                .chars()
-                .any(|c| c.is_whitespace() || c <= '\u{1f}' || c == '\u{7f}')
-    };
-    token(environment) && token(thread) && !thread.starts_with('-')
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

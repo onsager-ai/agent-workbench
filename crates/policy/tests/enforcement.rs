@@ -760,3 +760,239 @@ fn installer_upgrade_fails_when_a_catalog_fact_or_deployment_authority_is_missin
         .contains(&Effect::Deploys));
     denied(&restricted, &manager, &upgrade, "explicitly denied");
 }
+
+const DEPLOY_DEFAULT: &str = "
+agents:
+  manager:
+    defaults: [{resource: release.environment, action: deploy, effect: allow}]
+";
+
+#[test]
+fn category_default_requires_an_exact_assignment_and_catalog_evidence() {
+    let policy = policy(DEPLOY_DEFAULT, &[]);
+    let mut manager = task("manager");
+    let environment = object(
+        "release.environment",
+        manager.connections["project-deploy"].clone(),
+        "env-42",
+    );
+    let deploy = reviewed_operation(&manager, "deploy", environment);
+
+    denied(
+        &policy,
+        &manager,
+        &deploy,
+        "outside the authenticated assignment",
+    );
+    approve_operation(&mut manager, &deploy);
+    allowed(&policy, &manager, &deploy);
+
+    let mut missing_ci = deploy.clone();
+    missing_ci.evidence.ci = None;
+    attest(&mut missing_ci, &[("ci-passed", true)]);
+    denied(&policy, &manager, &missing_ci, "ci-passed");
+
+    let mut unknown = deploy.clone();
+    unknown
+        .evidence
+        .observed_effects
+        .insert(Effect::Other("unclassified".into()));
+    denied(&policy, &manager, &unknown, "unknown effect");
+
+    let read = operation("read", deploy.binding.target.clone());
+    approve_operation(&mut manager, &read);
+    denied(&policy, &manager, &read, "no effective grant");
+}
+
+#[test]
+fn overlays_can_restrict_defaults_and_add_conditions() {
+    let base = format!(
+        "{DEPLOY_DEFAULT}
+connections:
+  project-deploy:
+    expect: {{host: deploy.example, scope: project-21}}
+resources:
+  environment:
+    type: release.environment
+    connection: project-deploy
+    id: env-42
+"
+    );
+    let overlay = "
+agents:
+  manager:
+    can: [{resource: environment, action: deploy, when: [change-window]}]
+";
+    let narrowed = policy(&base, &[overlay]);
+    let mut manager = task("manager");
+    let environment = object(
+        "release.environment",
+        manager.connections["project-deploy"].clone(),
+        "env-42",
+    );
+    let mut deploy = reviewed_operation(&manager, "deploy", environment);
+    approve_operation(&mut manager, &deploy);
+    denied(&narrowed, &manager, &deploy, "change-window");
+    attest(&mut deploy, &[("change-window", true)]);
+    allowed(&narrowed, &manager, &deploy);
+
+    let blocked = policy(
+        &base,
+        &[
+            overlay,
+            "
+agents:
+  manager:
+    defaults: [{resource: release.environment, action: deploy, effect: deny}]
+",
+        ],
+    );
+    denied(&blocked, &manager, &deploy, "category is denied");
+
+    let base = PolicyLayer::from_yaml(&base).unwrap();
+    let widening = PolicyLayer::from_yaml(DEPLOY_DEFAULT).unwrap();
+    assert!(LayeredPolicy::new(base, vec![widening]).is_err());
+}
+
+#[test]
+fn category_default_cannot_bypass_an_explicit_grants_target() {
+    let base = "
+resources:
+  source: {type: filesystem.file, root: '$task.workspace', path: 'src/**'}
+agents:
+  editor:
+    defaults: [{resource: filesystem.file, action: write, effect: allow}]
+    can: [{resource: source, action: write}]
+";
+    let policy = policy(base, &[]);
+    let mut editor = task("editor");
+    let source = file_operation("/work/demo/src/lib.rs");
+    let outside = file_operation("/work/demo/outside.rs");
+    approve_operation(&mut editor, &source);
+    approve_operation(&mut editor, &outside);
+    allowed(&policy, &editor, &source);
+    denied(&policy, &editor, &outside, "no effective grant");
+}
+
+#[test]
+fn workspace_preflight_cannot_use_an_authenticated_assignment_default() {
+    let base = "
+agents:
+  editor:
+    defaults: [{resource: filesystem.file, action: write, effect: allow}]
+";
+    let policy = policy(base, &[]);
+    let mut editor = task("editor");
+    let write = file_operation("/work/demo/src/lib.rs");
+    approve_operation(&mut editor, &write);
+    allowed(&policy, &editor, &write);
+    assert!(policy.restrict_workspace("editor", &write.binding).is_err());
+}
+
+#[test]
+fn defaults_reject_incompatible_catalog_categories() {
+    let base = PolicyLayer::from_yaml(
+        "
+agents:
+  editor:
+    defaults: [{resource: filesystem.file, action: deploy, effect: allow}]
+",
+    )
+    .unwrap();
+    assert!(LayeredPolicy::new(base, vec![]).is_err());
+}
+
+#[test]
+fn a_default_allow_keeps_inherited_effect_denials() {
+    let base = "
+agents:
+  manager:
+    deny: [{effect: deletes}]
+  editor:
+    defaults: [{resource: filesystem.file, action: write, effect: allow}]
+";
+    let policy = policy(base, &[]);
+    let mut editor = task("editor");
+    editor.ancestors.push("manager".into());
+    let mut write = file_operation("/work/demo/src/lib.rs");
+    approve_operation(&mut editor, &write);
+    allowed(&policy, &editor, &write);
+    write.evidence.observed_effects.insert(Effect::Deletes);
+    denied(&policy, &editor, &write, "explicitly denied");
+}
+
+#[test]
+fn a_writer_default_keeps_inherited_category_denials_and_read_only() {
+    let base = "
+agents:
+  manager: {}
+  editor:
+    defaults: [{resource: filesystem.file, action: write, effect: allow}]
+";
+    let mut editor = task("editor");
+    editor.ancestors.push("manager".into());
+    let write = file_operation("/work/demo/src/lib.rs");
+    approve_operation(&mut editor, &write);
+    let category_denied = policy(
+        base,
+        &["agents: {manager: {defaults: [{resource: filesystem.file, action: write, effect: deny}]}}"],
+    );
+    denied(&category_denied, &editor, &write, "category is denied");
+
+    let read_only = policy(base, &["agents: {manager: {access: read-only}}"]);
+    denied(&read_only, &editor, &write, "native read-only");
+    editor.native_read_only = true;
+    denied(&read_only, &editor, &write, "native read-only");
+}
+
+#[test]
+fn explicit_can_remains_effective_under_a_base_deny_default() {
+    let base = "
+resources:
+  source: {type: filesystem.file, root: '$task.workspace', path: 'src/**'}
+agents:
+  editor:
+    defaults: [{resource: filesystem.file, action: write, effect: deny}]
+    can: [{resource: source, action: write}]
+";
+    let policy = policy(base, &[]);
+    let mut editor = task("editor");
+    let source = file_operation("/work/demo/src/lib.rs");
+    let outside = file_operation("/work/demo/outside.rs");
+    approve_operation(&mut editor, &source);
+    approve_operation(&mut editor, &outside);
+    allowed(&policy, &editor, &source);
+    denied(&policy, &editor, &outside, "no effective grant");
+}
+
+#[test]
+fn a_default_allow_for_artifacts_requires_task_bound_bytes() {
+    let base = "
+agents:
+  publisher:
+    defaults: [{resource: package.version, action: publish, effect: allow}]
+";
+    let policy = policy(base, &[]);
+    let mut publisher = task("publisher");
+    let package = object(
+        "package.version",
+        publisher.connections["demo-registry"].clone(),
+        "@sample/awb@0.3.9",
+    );
+    let publish = reviewed_operation(&publisher, "publish", package.clone());
+    approve_operation(&mut publisher, &publish);
+    denied(&policy, &publisher, &publish, "no effective grant");
+
+    publisher
+        .selectors
+        .insert("published-artifact".into(), bound(package, None, Some(SHA)));
+    allowed(&policy, &publisher, &publish);
+    let mut different_bytes = publish;
+    different_bytes.binding.digest = Some(OTHER_SHA.into());
+    denied(
+        &policy,
+        &publisher,
+        &different_bytes,
+        "authenticated task binding",
+    );
+}

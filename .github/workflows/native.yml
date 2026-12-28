@@ -43,8 +43,11 @@ jobs:
         run: cargo test --quiet --locked --release --target ${{ matrix.target }} --workspace --all-targets --no-fail-fast
       # Run the independent checks even if a test failed. A failed check
       # still fails the job and prevents publishing the build artifacts.
-      - name: Check the installed Rust hooks against the operator fixtures
+      - uses: ./.github/actions/js-reference
+        id: reference
         if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.node.outcome == 'success' }}
+      - name: Check the installed Rust hooks against the operator fixtures
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' }}
         env:
           AWB_NATIVE_CLI: target/${{ matrix.target }}/release/awb${{ runner.os == 'Windows' && '.exe' || '' }}
         run: node --test .github/operator-command.test.mjs

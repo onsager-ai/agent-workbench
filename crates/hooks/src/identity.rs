@@ -1,6 +1,8 @@
 //! Native identity-sensitive AWB policy. Identity comes from harness-owned
 //! fields, local enrollment, and the T3 projection, never from dispatch text.
 
+use policy::builtins::{self, Check};
+
 pub(crate) mod codex;
 mod dispatch;
 mod message;
@@ -15,6 +17,37 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use state::{Paths, Profiles, Slot, Thread};
 use std::borrow::Cow;
+
+/// The local thread fields consumed by one-shot job admission.
+pub struct LocalOneShotWorker {
+    pub relationship: String,
+    pub parent: String,
+    pub provider: Option<String>,
+    pub model: String,
+}
+
+/// Check an ambient thread ID against the local T3 projection. This lookup
+/// supplies local evidence only. Caller authentication requires separate proof.
+pub fn local_one_shot_worker(t3_home: &std::path::Path, id: &str) -> Option<LocalOneShotWorker> {
+    let id = nonblank(id)?;
+    let database = state::database(&t3_home.join("userdata"));
+    let thread = state::thread(database.get()?, id);
+    let row = thread.get()?;
+    if !row.projection["deletedAt"].is_null() {
+        return None;
+    }
+    let provider = match &row.projection["providerInstanceId"] {
+        Value::Null => None,
+        Value::String(provider) => Some(provider.clone()),
+        _ => return None,
+    };
+    Some(LocalOneShotWorker {
+        relationship: exact_field(&row.projection["lineage"], "relationshipToParent")?.to_owned(),
+        parent: row.parent().filter(|parent| *parent != id)?.to_owned(),
+        provider,
+        model: row.model()?.to_owned(),
+    })
+}
 
 /// Credential paths for shell, edit and transfer guards. Read only the configured
 /// path from trusted settings. The guard never needs the credential itself.
@@ -44,11 +77,10 @@ pub fn decision_credentials(home: &std::path::Path) -> Vec<std::path::PathBuf> {
     paths
 }
 
-pub(crate) type Finding = (&'static str, &'static str, Cow<'static, str>);
-type Findings = Vec<Finding>;
-const READ_ONLY: Finding = (
-    "read-only-worker",
-    "block",
+pub(crate) type Observation = (Check, Cow<'static, str>);
+type Observations = Vec<Observation>;
+const READ_ONLY: Observation = (
+    Check::ReadOnlyWorker,
     Cow::Borrowed("Read-only Workers cannot change files or state."),
 );
 
@@ -59,7 +91,7 @@ pub(crate) fn inspect(
     input: &Value,
     home: &std::path::Path,
     state: &std::path::Path,
-) -> Findings {
+) -> Observations {
     if harness == "copilot" {
         return Vec::new();
     }
@@ -75,7 +107,7 @@ pub(crate) struct Location<'a> {
 }
 
 pub(crate) struct Inspection {
-    pub findings: Findings,
+    pub findings: Observations,
     pub updated_input: Option<Value>,
     pub read_only: bool,
     pub manager: bool,
@@ -168,7 +200,7 @@ fn inspect_at(
     tool: &str,
     input: &Value,
     paths: &Paths,
-) -> Findings {
+) -> Observations {
     evaluate(
         &Context::new(harness, event, paths, None, None),
         tool,
@@ -184,7 +216,7 @@ fn evaluate(
     input: &Value,
     output: Option<&mut Effects>,
     (commands, default_shell, cwd): (&[&codex::Command], bool, &std::path::Path),
-) -> Findings {
+) -> Observations {
     let (harness, event) = (ctx.harness, ctx.event);
     let mut effects = Effects::default();
     let mut findings = Vec::new();
@@ -224,33 +256,53 @@ fn evaluate(
         &mut findings,
         &mut effects,
     );
+    if let Some((check, reason)) = builtins::native_authority_rule(route, || ctx.native_authority())
+    {
+        signal(&mut findings, check, reason);
+    }
     match route {
         "t3_thread_list" | "t3_thread_read" => observe_thread(ctx, route, input, &mut findings),
-        "request_secret" if !ctx.native_authority() =>
-            block(&mut findings, "worker-secret", "Only Managers can request secrets. Report which secret is needed to your Manager."),
-        "t3_environment_link" | "t3_environment_unlink" if !ctx.native_authority() =>
-            block(&mut findings, "worker-environment-link", "Workers cannot link or unlink environments."),
-        "delegate_task" => dispatch::t3_delegate(ctx, input, &mut findings, &mut effects.approvals_used),
-        "t3_thread_launch" | "create_threads" | "t3_thread_configure" =>
-            dispatch::thread_model(ctx, route, input, &mut findings, &mut effects.approvals_used),
-        "spawn_agent" | "Agent" | "Task" => dispatch::native_dispatch(ctx, route, input, &mut findings, &mut effects.approvals_used),
-        "invoke_subagent" | "define_subagent" | "swarm" | "run_workflow" if harness == "antigravity" => {
-            advice(&mut findings, "native-subagent", "Dispatch Antigravity Workers with T3 delegate_task.");
+        "delegate_task" => {
+            dispatch::t3_delegate(ctx, input, &mut findings, &mut effects.approvals_used)
+        }
+        "t3_thread_launch" | "create_threads" | "t3_thread_configure" => dispatch::thread_model(
+            ctx,
+            route,
+            input,
+            &mut findings,
+            &mut effects.approvals_used,
+        ),
+        "spawn_agent" | "Agent" | "Task" => dispatch::native_dispatch(
+            ctx,
+            route,
+            input,
+            &mut findings,
+            &mut effects.approvals_used,
+        ),
+        "invoke_subagent" | "define_subagent" | "swarm" | "run_workflow"
+            if harness == "antigravity" =>
+        {
+            signal(
+                &mut findings,
+                Check::NativeSubagent,
+                "Dispatch Antigravity Workers with T3 delegate_task.",
+            );
             if ctx.read_only() {
                 findings.push(READ_ONLY);
             } else {
-                block(&mut findings, "worker-config", "Could not verify the model or permissions of a native Antigravity child.");
+                signal(
+                    &mut findings,
+                    Check::WorkerConfig,
+                    "Could not verify the model or permissions of a native Antigravity child.",
+                );
             }
         }
-        "ask_question" if harness == "antigravity" => match schedule::active_background(ctx) {
-            Some(false) => {},
-            Some(true) => block(&mut findings, "antigravity-ask-question",
-                "End your turn and ask after active delegated work or the watched pull request finishes."),
-            None => {
-                findings.push(("policy-error", "error", "The background work state could not be read.".into()));
-                block(&mut findings, "antigravity-ask-question", "Could not verify whether background work can interrupt this question.");
+        "ask_question" if harness == "antigravity" => {
+            let active = schedule::active_background(ctx);
+            for &(check, reason) in builtins::background_question_rules(active) {
+                signal(&mut findings, check, reason);
             }
-        },
+        }
         "schedule_task" | "run_scheduled_task_now" | "delete_scheduled_task" => {
             if let Some(key) = schedule::schedule(ctx, route, input, &mut findings) {
                 if output.is_some() && input.is_object() {
@@ -260,19 +312,27 @@ fn evaluate(
                 }
             }
         }
-        "CronCreate" | "ScheduleWakeup" => { schedule::schedule(ctx, route, input, &mut findings); }
-        "schedule" if harness == "antigravity" => { schedule::schedule(ctx, route, input, &mut findings); }
-        "Skill" if input["skill"] == "loop" => { schedule::schedule(ctx, route, input, &mut findings); }
-        "t3_thread_send" => message::check(ctx, input, output.is_some(), &mut findings, &mut effects),
+        "CronCreate" | "ScheduleWakeup" => {
+            schedule::schedule(ctx, route, input, &mut findings);
+        }
+        "schedule" if harness == "antigravity" => {
+            schedule::schedule(ctx, route, input, &mut findings);
+        }
+        "Skill" if input["skill"] == "loop" => {
+            schedule::schedule(ctx, route, input, &mut findings);
+        }
+        "t3_thread_send" => {
+            message::check(ctx, input, output.is_some(), &mut findings, &mut effects)
+        }
         "watch_pull_request" => watch(ctx, input, &mut findings),
-        _ => {},
+        _ => {}
     }
 
     let edit = is_edit(harness, route, input);
     if edit && ctx.read_only() {
         findings.push(READ_ONLY);
     }
-    if !findings.iter().any(|(_, outcome, _)| *outcome == "block") {
+    if !findings.iter().any(|(check, _)| check.denies()) {
         let preview = route
             .strip_prefix("t3_preview_")
             .or_else(|| route.strip_prefix("preview_"));
@@ -288,7 +348,7 @@ fn evaluate(
     }
     if let Some(output) = output {
         output.codex_shell_read = effects.codex_shell_read;
-        if !findings.iter().any(|finding| finding.1 == "block") {
+        if !findings.iter().any(|(check, _)| check.denies()) {
             *output = effects;
         }
     }
@@ -336,53 +396,14 @@ fn is_edit(harness: &str, tool: &str, input: &Value) -> bool {
     )
 }
 
-fn observe_thread(ctx: &Context<'_>, tool: &str, input: &Value, findings: &mut Findings) {
-    let limits = &ctx.policy()["thread_limits"];
-    let bound = |name: &str, default: u64| {
-        limits[name]
-            .as_u64()
-            .filter(|limit| *limit > 0)
-            .map_or(default, |limit| limit.min(default))
-    };
-    let list = tool == "t3_thread_list";
-    let cap = if list {
-        bound("list_limit", 25)
-    } else {
-        bound("read_limit", 20)
-    };
-    let invalid = !input["limit"]
-        .as_u64()
-        .is_some_and(|limit| (1..=cap).contains(&limit));
-    let statuses = rows(&input["statuses"])
-        .filter_map(Value::as_str)
-        .any(|status| nonblank(status).is_some());
-    let reason = if invalid {
-        Some("Set a positive limit within the configured thread observation bound.")
-    } else if list && input["settled"] != false && !statuses {
-        Some("Set settled to false or include a nonempty statuses filter.")
-    } else if list
-        && flag(input, "allProjects")
-        && !statuses
-        && field(input, "titleContains").is_none()
+fn observe_thread(ctx: &Context<'_>, tool: &str, input: &Value, findings: &mut Observations) {
+    if let Some(reason) = builtins::thread_observation(&ctx.policy()["thread_limits"], tool, input)
     {
-        Some("Filter all-project searches by title or status.")
-    } else if list && flag(input, "includeSubagents") && field(input, "projectId").is_none() {
-        Some("Set a project ID when including subagents.")
-    } else if !list
-        && input["runLimit"]
-            .as_f64()
-            .is_some_and(|limit| limit > bound("run_limit", 3) as f64)
-    {
-        Some("Reduce runLimit to the configured thread observation bound.")
-    } else {
-        None
-    };
-    if let Some(reason) = reason {
-        advice(findings, "thread-observation", reason);
+        signal(findings, Check::ThreadObservation, reason);
     }
 }
 
-fn watch(ctx: &Context<'_>, input: &Value, findings: &mut Findings) {
+fn watch(ctx: &Context<'_>, input: &Value, findings: &mut Observations) {
     let target = field(input, "threadId").is_some()
         || (field(input, "repository").is_some()
             && input["number"].as_u64().is_some_and(|number| number > 0))
@@ -396,14 +417,14 @@ fn watch(ctx: &Context<'_>, input: &Value, findings: &mut Findings) {
                 && field(input, "host").is_none_or(|input_host| input_host == host)
         });
     if !target {
-        advice(findings, "pr-watch-target", "");
+        signal(findings, Check::PrWatchTarget, "");
     }
     if !ctx.manager {
-        advice(findings, "worker-automation", "");
+        signal(findings, Check::WorkerAutomationAdvisory, "");
     }
 }
 
-fn dispatch_post(ctx: &Context<'_>, tool: &str, findings: &mut Findings) {
+fn dispatch_post(ctx: &Context<'_>, tool: &str, findings: &mut Observations) {
     if ctx.harness != "claude" || !matches!(tool, "Agent" | "Task") {
         return;
     }
@@ -431,7 +452,7 @@ fn dispatch_post(ctx: &Context<'_>, tool: &str, findings: &mut Findings) {
         .zip(field(response, "resolvedModel"))
         .is_some_and(|(expected, actual)| expected != actual)
     {
-        advice(findings, "inherited-model", "");
+        signal(findings, Check::InheritedModel, "");
     }
 }
 
@@ -742,12 +763,8 @@ fn sha256(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
-fn advice(findings: &mut Findings, rule: &'static str, reason: impl Into<Cow<'static, str>>) {
-    findings.push((rule, "advisory", reason.into()));
-}
-
-fn block(findings: &mut Findings, rule: &'static str, reason: &'static str) {
-    findings.push((rule, "block", reason.into()));
+fn signal(findings: &mut Observations, check: Check, reason: impl Into<Cow<'static, str>>) {
+    findings.push((check, reason.into()));
 }
 
 fn safe_identifier(value: &str) -> Option<&str> {

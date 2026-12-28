@@ -51,7 +51,7 @@ impl Fixture {
     fn shell_blocks(&self, command: &str) -> bool {
         shell::inspect_with_dialect(command, self.cwd(), Some(&self.workers), "posix")
             .iter()
-            .any(|finding| finding.0 == "protected-config-write" && finding.1 == "block")
+            .any(|finding| finding.0.rule().id == "protected-config-write" && finding.0.denies())
     }
 
     fn direct_blocks(&self, path: &str, patch: bool) -> bool {

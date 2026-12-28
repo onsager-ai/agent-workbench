@@ -1,3 +1,4 @@
+use policy::builtins::{sensitive_jq, Check};
 pub(crate) mod admission;
 mod git;
 mod mutation;
@@ -14,33 +15,32 @@ use parse::{Dialect, Statement, Word};
 
 pub(crate) use mutation::{mutates, mutates_with_shell};
 
-type Finding = (&'static str, &'static str, &'static str);
+type Observation = (Check, &'static str);
 
-const OPERATOR: Finding = (
-    "operator-command",
-    "block",
+const OPERATOR: Observation = (
+    Check::OperatorCommand,
     "Only an operator may change AWB policy, trust, identity mode, or the installed runtime.",
 );
 const OPERATOR_PARSE: &str = "Could not verify the AWB command. Use literal AWB arguments and separate npm exec arguments with --.";
-const POLLING: Finding = (
-    "github-polling",
-    "advisory",
+const POLLING: Observation = (
+    Check::GithubPolling,
     "This command waits on GitHub and may consume API quota. Use the PR watcher when available.",
 );
-const POLICY_ERROR: Finding = (
-    "policy-error",
-    "error",
+pub(crate) const POLICY_ERROR: Observation = (
+    Check::PolicyError,
     "Could not evaluate part of the AWB policy.",
 );
-const OSTROM: Finding = ("ostrom-connect", "block", "Direct `ostrom connect` (pairing or daemon) is disabled in the shell hook. Use the approved connection workflow.");
-const GH_JQ: Finding = (
-    "github-jq-secret",
-    "block",
+const OSTROM: Observation = (
+    Check::OstromConnect,
+    "Direct `ostrom connect` (pairing or daemon) is disabled in the shell hook. Use the approved connection workflow.",
+);
+const GH_JQ: Observation = (
+    Check::GithubJqSecret,
     "GitHub API filters cannot read the shell environment or local jq inputs.",
 );
 
 #[cfg(test)]
-pub(crate) fn inspect(command: &str, cwd: &Path) -> Vec<Finding> {
+pub(crate) fn inspect(command: &str, cwd: &Path) -> Vec<Observation> {
     inspect_with_dialect(command, cwd, None, "posix")
 }
 
@@ -49,7 +49,7 @@ pub(crate) fn inspect_with_context(
     cwd: &Path,
     workers: Option<&Path>,
     powershell: bool,
-) -> Vec<Finding> {
+) -> Vec<Observation> {
     inspect_with_dialect(
         command,
         cwd,
@@ -63,7 +63,7 @@ pub(crate) fn inspect_with_dialect(
     cwd: &Path,
     workers: Option<&Path>,
     dialect: &str,
-) -> Vec<Finding> {
+) -> Vec<Observation> {
     inspect_with_admission(command, cwd, workers, dialect).0
 }
 
@@ -72,7 +72,7 @@ pub(crate) fn inspect_with_admission(
     cwd: &Path,
     workers: Option<&Path>,
     dialect: &str,
-) -> (Vec<Finding>, admission::Commands) {
+) -> (Vec<Observation>, admission::Commands) {
     let absolute = if cwd.is_absolute() {
         cwd.to_path_buf()
     } else {
@@ -82,15 +82,8 @@ pub(crate) fn inspect_with_admission(
     let dialect = Dialect::from_name(dialect);
     scan.script(command, dialect, Location::new(Some(absolute.clone())), 0);
     // Path guards run first, with advisories and errors retained independently.
-    scan.findings.sort_by_key(|(rule, _, _)| match *rule {
-        "exception-state" => 0,
-        "one-shot-state" => 1,
-        "protected-config-write" => 2,
-        "ostrom-connect" => 3,
-        "protected-branch-push" | "protected-branch-reset" | "force-push" => 4,
-        "github-jq-secret" => 5,
-        _ => 6,
-    });
+    scan.findings
+        .sort_by_key(|(check, _)| check.shell_priority());
     let mut unique = Vec::new();
     for finding in scan.findings {
         if !unique.contains(&finding) {
@@ -100,7 +93,7 @@ pub(crate) fn inspect_with_admission(
     (unique, scan.admission)
 }
 
-fn inspect_nested_git_alias(body: &str, cwd: Option<&Path>) -> Vec<Finding> {
+fn inspect_nested_git_alias(body: &str, cwd: Option<&Path>) -> Vec<Observation> {
     let fallback = std::env::current_dir().unwrap_or_default();
     let mut scan = Scan::new(cwd.unwrap_or(&fallback), None, false);
     scan.script(
@@ -580,62 +573,7 @@ fn ostrom_connect(args: &[Word]) -> bool {
     arg(args, index) == "connect"
 }
 
-fn sensitive_jq(filter: &str) -> bool {
-    let mut chars = filter.char_indices().peekable();
-    let mut previous = '\0';
-    while let Some((offset, character)) = chars.next() {
-        if character == '"' {
-            while let Some((_, part)) = chars.next() {
-                if part == '\\' {
-                    chars.next();
-                } else if part == '"' {
-                    break;
-                }
-            }
-        } else if character == '$' {
-            let rest = filter[offset + 1..].trim_start();
-            if ["ENV", "__loc__", "__prog_args"].iter().any(|name| {
-                rest.strip_prefix(*name).is_some_and(|suffix| {
-                    !suffix.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-                })
-            }) {
-                return true;
-            }
-        } else if (character.is_ascii_alphabetic() || character == '_')
-            && !(previous.is_ascii_alphanumeric() || matches!(previous, '_' | '.' | '$'))
-        {
-            let word = filter[offset..]
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .next()
-                .unwrap_or_default();
-            let field = filter[..offset].trim_end().ends_with('{')
-                && filter[offset + word.len()..].trim_start().starts_with('}');
-            if !field
-                && matches!(
-                    word,
-                    "env"
-                        | "input"
-                        | "inputs"
-                        | "debug"
-                        | "stderr"
-                        | "input_filename"
-                        | "input_line_number"
-                        | "halt_error"
-                        | "halt"
-                        | "import"
-                        | "include"
-                        | "get_search_list"
-                )
-            {
-                return true;
-            }
-        }
-        previous = character;
-    }
-    false
-}
-
-fn github(name: &str, args: &[Word], findings: &mut Vec<Finding>) -> u8 {
+fn github(name: &str, args: &[Word], findings: &mut Vec<Observation>) -> u8 {
     if name == "sleep" {
         return 1;
     }
@@ -776,7 +714,7 @@ struct Scan<'a> {
     base: &'a Path,
     workers: Option<&'a Path>,
     paths: OnceCell<paths::Protected>,
-    findings: Vec<Finding>,
+    findings: Vec<Observation>,
     git: git::State,
     admission: admission::Commands,
 }
@@ -804,10 +742,7 @@ impl<'a> Scan<'a> {
             self.admission.incomplete(source);
             self.findings.push(POLICY_ERROR);
             if operator::mentions(source) {
-                self.findings
-                    .push(("operator-command-error", "error", OPERATOR_PARSE));
-                self.findings
-                    .push(("operator-command", "block", OPERATOR_PARSE));
+                self.findings.push((Check::OperatorParse, OPERATOR_PARSE));
             }
             return 0;
         }
@@ -826,7 +761,7 @@ impl<'a> Scan<'a> {
                     || !first.redirects.is_empty()
                     || !github_read_api(&first.words[2..]))
             {
-                self.findings.push(("github-api-shape", "advisory", ""));
+                self.findings.push((Check::GithubApiShape, ""));
             }
         }
         for (index, statement) in parsed.statements.iter().enumerate() {
@@ -872,10 +807,7 @@ impl<'a> Scan<'a> {
             if let Some(kind) = operator_kind(&statement.words, dialect, &location) {
                 saw_operator = true;
                 if uncertain_operator || kind == Kind::Invalid {
-                    self.findings
-                        .push(("operator-command-error", "error", OPERATOR_PARSE));
-                    self.findings
-                        .push(("operator-command", "block", OPERATOR_PARSE));
+                    self.findings.push((Check::OperatorParse, OPERATOR_PARSE));
                 } else if kind == Kind::Mutation {
                     self.findings.push(OPERATOR);
                 }
@@ -998,10 +930,7 @@ impl<'a> Scan<'a> {
         if parsed.incomplete {
             self.admission.incomplete(source);
             if !saw_operator && operator::mentions(source) && parsed.statements.is_empty() {
-                self.findings
-                    .push(("operator-command-error", "error", OPERATOR_PARSE));
-                self.findings
-                    .push(("operator-command", "block", OPERATOR_PARSE));
+                self.findings.push((Check::OperatorParse, OPERATOR_PARSE));
             }
             self.findings.push(POLICY_ERROR);
         }

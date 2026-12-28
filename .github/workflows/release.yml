@@ -35,8 +35,11 @@ jobs:
             echo "::error::release tag $TAG does not match package.json version $version"
             exit 1
           fi
-      - name: Run tests
+      - name: Run current source tests
         run: node .github/validate.mjs tests
+      - uses: ./.github/actions/js-reference
+      - name: Run historical JavaScript regression tests
+        run: node .github/validate.mjs reference-tests
       - uses: actions/download-artifact@v4
         with:
           pattern: awb-native-*
@@ -70,6 +73,7 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22.20'
+      - uses: ./.github/actions/js-reference
       - name: Download packed npm tarball
         uses: actions/download-artifact@v4
         with:

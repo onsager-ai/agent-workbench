@@ -25,7 +25,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.20'
-      - name: Verify operator policy through the four installed hook entry points
+      - uses: ./.github/actions/js-reference
+      - name: Verify reference operator policy through the four hook entry points
         run: node --test .github/operator-command.test.mjs
   operator-upgrade:
     needs: package
@@ -37,6 +38,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.20'
+      - uses: ./.github/actions/js-reference
       - uses: actions/download-artifact@v4
         with:
           name: awb-platform-npm-linux-x64
@@ -76,6 +78,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.20'
+      - uses: ./.github/actions/js-reference
       - uses: actions/download-artifact@v4
         with:
           pattern: awb-native-*
@@ -116,8 +119,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.20'
-      - name: Run retained tests
+      - name: Run current source tests
         run: node .github/validate.mjs tests
+      - uses: ./.github/actions/js-reference
+      - name: Run historical JavaScript regression tests
+        run: node .github/validate.mjs reference-tests
       - uses: actions/download-artifact@v4
         with:
           name: awb-npm-tarball
@@ -132,7 +138,7 @@ jobs:
         run: node .github/validate.mjs copy
       - name: Verify reference Claude Code and Codex hooks
         if: ${{ !cancelled() && (github.event_name != 'pull_request' || matrix.os != 'ubuntu-latest') }}
-        run: node .github/validate.mjs hook-smoke
+        run: node .github/validate.mjs reference-hook-smoke
       - name: Download and verify Duhem v0.9.7
         if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-latest'
         run: |
@@ -156,8 +162,8 @@ jobs:
           ref: c3e4ea5c4adab7636163e7240739867124c953d7 # v0.2.65
           path: .ci-awb-v0.2.65
           persist-credentials: false
-      - name: Verify Codex hook trust across released installer upgrades
-        run: node .github/validate.mjs hook-upgrade .ci-awb-v0.2.64 .ci-awb-v0.2.65
+      - name: Verify reference Codex hook trust across released installer upgrades
+        run: node .github/validate.mjs reference-hook-upgrade .ci-awb-v0.2.64 .ci-awb-v0.2.65
       - uses: actions/checkout@v4
         if: matrix.os == 'ubuntu-latest'
         with:
@@ -179,7 +185,8 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         with:
           node-version: '24'
-      - name: Verify share transfers on Node 24
+      - name: Verify reference share transfers on Node 24
         if: matrix.os == 'ubuntu-latest'
+        working-directory: ${{ env.AWB_JS_REFERENCE }}
         run: node --test tests/share.test.mjs
 

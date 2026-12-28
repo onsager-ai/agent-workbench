@@ -1,6 +1,13 @@
 use super::{
-    advice, approval_reference, block, exact_field, field, has, nonblank, record_approval, Context,
-    Findings, READ_ONLY,
+    approval_reference, exact_field, field, has, nonblank, record_approval, signal, Context,
+    Observations, READ_ONLY,
+};
+use policy::{
+    builtins::{
+        exact_manager_model, expanded_runtime, inherits_model, matches_normalized_tier,
+        normalized_model, requires_l3_approval, Check,
+    },
+    compat::{match_worker_tier, ModelConsumer, TierMatch},
 };
 use serde_json::Value;
 use std::{env, path::Path};
@@ -8,128 +15,21 @@ use std::{env, path::Path};
 const CONFIG: &str = "The installed Worker configuration is missing or invalid.";
 const L3: &str =
     "This model needs the user's approval. Add a valid L3 approval reference to the brief.";
-const EXPANDED: [&str; 3] = ["full-access", "auto-accept-edits", "auto"];
 pub(super) const EFFORTS: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
-
-fn expanded(mode: &Value) -> bool {
-    mode.as_str().is_some_and(|mode| EXPANDED.contains(&mode))
-}
-
-fn normalized(model: &str) -> &str {
-    let model = model.strip_suffix("[1m]").unwrap_or(model);
-    let model = model.rsplit('/').next().unwrap_or(model);
-    model.strip_prefix("auto-").unwrap_or(model)
-}
-
-fn provider_model(model: &str) -> &str {
-    model
-        .rsplit_once('[')
-        .filter(|(_, marker)| marker.ends_with(']'))
-        .map_or(model, |(model, _)| model)
-}
-
-#[derive(Default)]
-pub(super) struct Match<'a> {
-    pub tier: Option<(&'a str, &'a Value)>,
-    mismatch: bool,
-}
 
 pub(super) fn match_tier<'a>(
     config: &'a Value,
     model: Option<&str>,
     provider: Option<&str>,
     driver: Option<&str>,
-) -> Match<'a> {
-    let Some(tiers) = config["tiers"].as_object() else {
-        return Match::default();
-    };
-    let matches_provider = |key| {
-        tiers
-            .values()
-            .any(|tier| exact_field(tier, "provider") == Some(key))
-    };
-    if provider.is_some_and(matches_provider) {
-        let tier = tiers
-            .iter()
-            .find(|(_, tier)| {
-                exact_field(tier, "provider") == provider
-                    && model.is_some()
-                    && exact_field(tier, "model") == model
-            })
-            .map(|(name, tier)| (name.as_str(), tier));
-        return Match {
-            mismatch: tier.is_none(),
-            tier,
-        };
-    }
-    if driver.is_some_and(matches_provider)
-        || (provider.is_none()
-            && model.is_some()
-            && tiers.values().any(|tier| {
-                exact_field(tier, "provider").is_some() && exact_field(tier, "model") == model
-            }))
-    {
-        return Match {
-            tier: None,
-            mismatch: true,
-        };
-    }
-    let tier = model.map(provider_model).and_then(|full| {
-        let short = full.rsplit('/').next().unwrap_or(full);
-        tiers
-            .iter()
-            .find(|(name, tier)| {
-                exact_field(tier, "provider").is_none()
-                    && (name.as_str() == full
-                        || [exact_field(tier, "model"), field(tier, "claude_route")]
-                            .into_iter()
-                            .flatten()
-                            .any(|value| value == full || value == short))
-            })
-            .map(|(name, tier)| (name.as_str(), tier))
-    });
-    Match {
-        tier,
-        mismatch: false,
-    }
-}
-
-fn gated(config: &Value, model: Option<&str>, names: &[Option<&str>]) -> bool {
-    let model = model.map(normalized);
-    if model.is_some_and(|name| {
-        let lower = name.to_ascii_lowercase();
-        let family = lower.strip_prefix("claude-").unwrap_or(&lower);
-        family == "opus" || family.starts_with("opus-")
-    }) {
-        return true;
-    }
-    super::rows(&config["ladder"]).any(|row| {
-        (row["level"] == "L3" || row["approval"] == "required")
-            && super::rows(&row["tiers"]).any(|name| {
-                let Some(name) = name.as_str() else {
-                    return false;
-                };
-                let tier = &config["tiers"][name];
-                names.contains(&Some(name)) || normalized_tier(name, tier, model)
-            })
-    })
-}
-
-fn normalized_tier(name: &str, tier: &Value, model: Option<&str>) -> bool {
-    [
-        Some(name),
-        exact_field(tier, "model"),
-        field(tier, "claude_route"),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|candidate| Some(normalized(candidate)) == model)
+) -> TierMatch<'a> {
+    match_worker_tier(config, model, provider, driver, ModelConsumer::HookDispatch)
 }
 
 fn approve_l3(
     required: bool,
     brief: Option<&str>,
-    findings: &mut Findings,
+    findings: &mut Observations,
     approvals: &mut Vec<Value>,
 ) -> bool {
     if !required {
@@ -139,31 +39,12 @@ fn approve_l3(
         record_approval(approvals, "l3-approval", Some(reference));
         true
     } else {
-        block(findings, "l3-approval", L3);
+        signal(findings, Check::L3Approval, L3);
         false
     }
 }
 
-pub(super) fn exact_manager_model(
-    policy: &Value,
-    thread: &str,
-    model: &str,
-    provider: Option<&str>,
-) -> bool {
-    super::rows(&policy["manager_model_pairs"])
-        .any(|pair| pair["thread"] == thread && pair["model"] == model)
-        || (super::contains(&policy["manager_threads"], thread)
-            && super::rows(&policy["manager_models"])
-                .filter_map(Value::as_str)
-                .any(|value| {
-                    value == model
-                        || (provider == Some("codex")
-                            && value.strip_prefix("codex/").unwrap_or(value)
-                                == model.strip_prefix("codex/").unwrap_or(model))
-                }))
-}
-
-fn config_ok(ctx: &Context<'_>, protected: bool, findings: &mut Findings) -> bool {
+fn config_ok(ctx: &Context<'_>, protected: bool, findings: &mut Observations) -> bool {
     policy_available(
         ctx.profiles.is_some(),
         ctx.profiles_error,
@@ -176,21 +57,20 @@ fn policy_available(
     present: bool,
     invalid: bool,
     protected: bool,
-    findings: &mut Findings,
+    findings: &mut Observations,
 ) -> bool {
     if invalid {
         findings.push((
-            "policy-error",
-            "error",
+            Check::PolicyError,
             "The installed Worker policy could not be evaluated.".into(),
         ));
     }
     if invalid || (!present && protected) {
-        block(findings, "worker-config", CONFIG);
+        signal(findings, Check::WorkerConfig, CONFIG);
         false
     } else {
         if !present {
-            advice(findings, "worker-config-unavailable", CONFIG);
+            signal(findings, Check::WorkerConfigUnavailable, CONFIG);
         }
         true
     }
@@ -257,30 +137,21 @@ fn native_definition(ctx: &Context<'_>, name: &str, expected: &str) -> bool {
     false
 }
 
-fn effort(tier: &Value, requested: Option<&str>, findings: &mut Findings) {
+fn effort(tier: &Value, requested: Option<&str>, findings: &mut Observations) {
     if tier["harness"] == "codex" {
         if let Some(preferred) = field(tier, "effort").filter(|effort| EFFORTS.contains(effort)) {
             if requested.is_some_and(|requested| requested != preferred) {
-                advice(findings, "worker-effort", "");
+                signal(findings, Check::WorkerEffort, "");
             }
         }
     }
-}
-
-fn inherited(model: Option<&str>) -> bool {
-    model.is_none_or(|model| {
-        matches!(
-            model.trim_end_matches("[1m]").to_ascii_lowercase().as_str(),
-            "default" | "inherit" | "auto"
-        )
-    })
 }
 
 pub(super) fn codex_shell(
     ctx: &Context<'_>,
     call: &super::codex::Invocation,
     cwd: &Path,
-    findings: &mut Findings,
+    findings: &mut Observations,
     approvals: &mut Vec<Value>,
 ) {
     let profile = ctx
@@ -301,18 +172,19 @@ pub(super) fn codex_shell(
         .model
         .as_deref()
         .filter(|model| nonblank(model).is_some());
-    let model = if inherited(model) {
-        advice(findings, "inherited-model", "");
+    let model = if inherits_model(model) {
+        signal(findings, Check::InheritedModel, "");
         ctx.event.get("model").and_then(Value::as_str)
     } else {
         model
     };
     let selected = config["tiers"].as_object().and_then(|tiers| {
         tiers.iter().find(|(name, tier)| {
-            tier["provider"].is_null() && normalized_tier(name, tier, model.map(normalized))
+            tier["provider"].is_null()
+                && matches_normalized_tier(name, tier, model.map(normalized_model))
         })
     });
-    if gated(config, model, &[selected.map(|(name, _)| name.as_str())]) {
+    if requires_l3_approval(config, model, &[selected.map(|(name, _)| name.as_str())]) {
         let brief = call.brief.as_deref().unwrap_or_default();
         // v0.4 recognizes the approval marker separately from audit normalization.
         if brief.lines().any(|line| {
@@ -325,7 +197,7 @@ pub(super) fn codex_shell(
                 approval_reference(Some(brief), "L3 approval: "),
             );
         } else {
-            block(findings, "l3-approval", L3);
+            signal(findings, Check::L3Approval, L3);
             return;
         }
     }
@@ -335,23 +207,23 @@ pub(super) fn codex_shell(
     }
     if let Some((_, tier)) = selected {
         if tier["access"] == "read-only" && !read_only {
-            block(
+            signal(
                 findings,
-                "reviewer-isolation",
+                Check::ReviewerIsolation,
                 "Read-only Workers require the read-only sandbox.",
             );
             return;
         }
         effort(tier, call.effort.as_deref(), findings);
     } else if !config.is_null() {
-        advice(findings, "delegation-tier", "");
+        signal(findings, Check::DelegationTier, "");
     }
 }
 
 pub(super) fn t3_delegate(
     ctx: &Context<'_>,
     input: &Value,
-    findings: &mut Findings,
+    findings: &mut Observations,
     approvals: &mut Vec<Value>,
 ) {
     if ctx.read_only() {
@@ -383,47 +255,47 @@ pub(super) fn t3_delegate(
         .tier
         .map_or((None, &Value::Null), |(name, tier)| (Some(name), tier));
     let readonly = tier["access"] == "read-only";
-    let protected = readonly || expanded(&input["runtimeMode"]);
+    let protected = readonly || expanded_runtime(&input["runtimeMode"]);
     if !config_ok(ctx, protected, findings) {
         return;
     }
     if explicit_model.is_none() {
-        advice(
+        signal(
             findings,
-            "delegation-model",
+            Check::DelegationModel,
             "Set target.model to the configured Worker model.",
         );
         // The native evaluator cannot fill the dispatch target. Never accept an
         // inherited, unobservable model in place of the reviewed tier.
-        block(
+        signal(
             findings,
-            "worker-config",
+            Check::WorkerConfig,
             "Select the Worker model explicitly.",
         );
         return;
     }
-    if inherited(model) {
-        advice(findings, "inherited-model", "");
-        block(
+    if inherits_model(model) {
+        signal(findings, Check::InheritedModel, "");
+        signal(
             findings,
-            "worker-config",
+            Check::WorkerConfig,
             "Select the Worker model explicitly.",
         );
         return;
     }
     if matched.mismatch || (ctx.profiles.is_some() && name.is_none()) {
-        advice(findings, "delegation-tier", "");
+        signal(findings, Check::DelegationTier, "");
         if protected {
-            block(
+            signal(
                 findings,
-                "worker-config",
+                Check::WorkerConfig,
                 "Could not verify the Worker tier for this dispatch.",
             );
             return;
         }
     }
     if !approve_l3(
-        gated(config, model, &[name]),
+        requires_l3_approval(config, model, &[name]),
         input["task"].as_str(),
         findings,
         approvals,
@@ -433,18 +305,18 @@ pub(super) fn t3_delegate(
     let isolation = field(input, "isolation").unwrap_or("shared");
     if readonly
         && (isolation != "shared"
-            || expanded(&input["runtimeMode"])
+            || expanded_runtime(&input["runtimeMode"])
             || (has(tier, "isolation") && !super::contains(&tier["isolation"], isolation)))
     {
-        block(
+        signal(
             findings,
-            "reviewer-isolation",
+            Check::ReviewerIsolation,
             "Read-only Worker dispatch requires shared isolation and a restricted runtime.",
         );
         return;
     }
     if has(tier, "isolation") && !super::contains(&tier["isolation"], isolation) {
-        advice(findings, "delegation-isolation", "");
+        signal(findings, Check::DelegationIsolation, "");
     }
     let options = &target["options"];
     let effort_option = field(options, "reasoningEffort").or_else(|| {
@@ -459,7 +331,7 @@ pub(super) fn native_dispatch(
     ctx: &Context<'_>,
     tool: &str,
     input: &Value,
-    findings: &mut Findings,
+    findings: &mut Observations,
     approvals: &mut Vec<Value>,
 ) {
     if ctx.read_only() {
@@ -487,9 +359,9 @@ pub(super) fn native_dispatch(
     };
     let installed =
         expected.filter(|expected| name.is_some_and(|name| native_definition(ctx, name, expected)));
-    let effective = if inherited(explicit) {
+    let effective = if inherits_model(explicit) {
         if installed.is_none() {
-            advice(findings, "inherited-model", "");
+            signal(findings, Check::InheritedModel, "");
         }
         installed.or_else(|| {
             ctx.event
@@ -499,9 +371,9 @@ pub(super) fn native_dispatch(
         })
     } else {
         if name.is_some() && !spawn {
-            advice(
+            signal(
                 findings,
-                "model-override",
+                Check::ModelOverride,
                 "An explicit model overrides the named Worker model.",
             );
         }
@@ -522,7 +394,7 @@ pub(super) fn native_dispatch(
     }
     let brief = input[if spawn { "message" } else { "prompt" }].as_str();
     if !approve_l3(
-        gated(config, effective, &[name, Some(selected)]),
+        requires_l3_approval(config, effective, &[name, Some(selected)]),
         brief,
         findings,
         approvals,
@@ -532,19 +404,20 @@ pub(super) fn native_dispatch(
     if tier["access"] == "read-only" {
         if spawn
             || installed.is_none()
-            || explicit.is_some_and(|model| !inherited(Some(model)) && Some(model) != installed)
+            || explicit
+                .is_some_and(|model| !inherits_model(Some(model)) && Some(model) != installed)
         {
-            block(
+            signal(
                 findings,
-                "worker-config",
+                Check::WorkerConfig,
                 "Could not verify the installed native reviewer definition.",
             );
             return;
         }
         if field(input, "isolation").is_some_and(|mode| mode != "shared") {
-            block(
+            signal(
                 findings,
-                "reviewer-isolation",
+                Check::ReviewerIsolation,
                 "Read-only Workers require shared isolation.",
             );
             return;
@@ -552,13 +425,13 @@ pub(super) fn native_dispatch(
     }
     if let Some(mode) = field(input, "isolation") {
         if has(tier, "isolation") && !super::contains(&tier["isolation"], mode) {
-            advice(findings, "delegation-isolation", "");
+            signal(findings, Check::DelegationIsolation, "");
         }
     }
     if ctx.profiles.is_some()
         && (selected.is_empty() || (!spawn && name.is_some() && installed.is_none()))
     {
-        advice(findings, "delegation-tier", "");
+        signal(findings, Check::DelegationTier, "");
     }
     if spawn {
         effort(tier, field(input, "reasoning_effort"), findings);
@@ -569,7 +442,7 @@ pub(super) fn thread_model(
     ctx: &Context<'_>,
     tool: &str,
     input: &Value,
-    findings: &mut Findings,
+    findings: &mut Observations,
     approvals: &mut Vec<Value>,
 ) {
     if ctx.read_only() {
@@ -580,14 +453,14 @@ pub(super) fn thread_model(
     if configure && !has(input, "modelSelection") {
         return;
     }
-    advice(findings, "thread-launch-authority", "");
+    signal(findings, Check::ThreadLaunchAuthority, "");
     if tool == "create_threads" {
         let threads = &input["threads"];
         if !threads
             .as_array()
             .is_some_and(|threads| !threads.is_empty())
         {
-            advice(findings, "thread-launch", "");
+            signal(findings, Check::ThreadLaunch, "");
         }
         for entry in super::rows(threads) {
             let target = &entry["target"];
@@ -623,7 +496,7 @@ fn launch_model(
     brief: Option<&str>,
     mode: &Value,
     configure: bool,
-    findings: &mut Findings,
+    findings: &mut Observations,
     approvals: &mut Vec<Value>,
 ) {
     let model = exact_field(selection, "model");
@@ -632,9 +505,9 @@ fn launch_model(
             || field(input, "projectId").is_none()
             || model.is_none())
     {
-        advice(findings, "thread-launch", "");
+        signal(findings, Check::ThreadLaunch, "");
     }
-    if !config_ok(ctx, expanded(mode), findings) {
+    if !config_ok(ctx, expanded_runtime(mode), findings) {
         return;
     }
     let ambient;
@@ -656,9 +529,9 @@ fn launch_model(
             .then(|| caller.and_then(super::state::Thread::model))
             .flatten()
     }) else {
-        block(
+        signal(
             findings,
-            "worker-config",
+            Check::WorkerConfig,
             "Could not verify the effective T3 model. Select the model explicitly.",
         );
         return;
@@ -675,7 +548,7 @@ fn launch_model(
         .flatten();
     let reserved = super::rows(&policy["manager_models"])
         .filter_map(Value::as_str)
-        .any(|entry| normalized(entry) == normalized(model));
+        .any(|entry| normalized_model(entry) == normalized_model(model));
     let provider = exact_field(selection, "provider");
     let exact_exception = ctx.native_authority()
         && target_thread.is_some_and(|thread| {
@@ -683,16 +556,16 @@ fn launch_model(
                 .is_none_or(|environment| Some(environment) == ctx.environment.as_deref())
                 && exact_manager_model(policy, thread, model, provider)
         });
-    if inherited(Some(model)) {
-        block(
+    if inherits_model(Some(model)) {
+        signal(
             findings,
-            "worker-config",
+            Check::WorkerConfig,
             "Select the T3 thread model explicitly.",
         );
         return;
     }
     approve_l3(
-        !exact_exception && (reserved || gated(ctx.config(), Some(model), &[])),
+        !exact_exception && (reserved || requires_l3_approval(ctx.config(), Some(model), &[])),
         brief,
         findings,
         approvals,

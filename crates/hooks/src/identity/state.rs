@@ -44,27 +44,31 @@ impl Paths {
     }
 
     pub(super) fn database(&self) -> Slot<Database> {
-        let path = self.t3.join("statev2.sqlite");
-        match checked_file(&path) {
+        database(&self.t3)
+    }
+}
+
+pub(super) fn database(t3_userdata: &Path) -> Slot<Database> {
+    let path = t3_userdata.join("statev2.sqlite");
+    match checked_file(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Slot::Absent,
+        Err(_) => return Slot::Invalid,
+    }
+    for suffix in [
+        "statev2.sqlite-wal",
+        "statev2.sqlite-shm",
+        "statev2.sqlite-journal",
+    ] {
+        match checked_file(&t3_userdata.join(suffix)) {
             Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Slot::Absent,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(_) => return Slot::Invalid,
         }
-        for suffix in [
-            "statev2.sqlite-wal",
-            "statev2.sqlite-shm",
-            "statev2.sqlite-journal",
-        ] {
-            match checked_file(&self.t3.join(suffix)) {
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => return Slot::Invalid,
-            }
-        }
-        match Database::open(&path) {
-            Ok(db) => Slot::Resolved(db),
-            Err(()) => Slot::Invalid,
-        }
+    }
+    match Database::open(&path) {
+        Ok(db) => Slot::Resolved(db),
+        Err(()) => Slot::Invalid,
     }
 }
 

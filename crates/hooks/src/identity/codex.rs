@@ -1,6 +1,8 @@
 //! Codex launch policy using invocations identified by the shell traversal.
 
-use super::{advice, block, dispatch, Context, Effects, Findings};
+use policy::builtins::Check;
+
+use super::{dispatch, signal, Context, Effects, Observations};
 use crate::shell::parse::{Dialect, Parsed, Statement, Word};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -175,7 +177,7 @@ pub(super) fn check(
     commands: &[&Command],
     default_shell: bool,
     cwd: &Path,
-    findings: &mut Findings,
+    findings: &mut Observations,
     effects: &mut Effects,
 ) {
     let single = match commands {
@@ -192,9 +194,9 @@ pub(super) fn check(
         .flat_map(|command| &command.calls)
         .any(|call| !call.info && (ctx.harness == "antigravity" || (call.dispatch && !review)));
     if launches && ctx.read_only() {
-        block(
+        signal(
             findings,
-            "read-only-worker",
+            Check::ReadOnlyWorker,
             if ctx.harness == "antigravity" && review {
                 READ_ONLY_AGY
             } else {
@@ -211,11 +213,11 @@ pub(super) fn check(
             .filter(|call| call.dispatch && !call.info)
         {
             if call.unsafe_sandbox {
-                block(findings, "worker-sandbox", SANDBOX);
+                signal(findings, Check::WorkerSandbox, SANDBOX);
                 continue;
             }
             if call.uncertain {
-                advice(findings, "inherited-model", EXPLICIT_MODEL);
+                signal(findings, Check::InheritedModel, EXPLICIT_MODEL);
             }
             let base = call.cwd.as_deref().unwrap_or(cwd);
             let directory = call.cli_cwd.as_deref().filter(|value| {

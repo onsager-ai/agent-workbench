@@ -5,9 +5,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { readConfig } from "../skills/workbench-setup/scripts/config-source.mjs";
-import { sha256 } from "../skills/workbench-setup/scripts/launchers.mjs";
-import { shellQuote } from "../skills/workbench-setup/scripts/workbench.mjs";
+import { referenceModule } from "./js-reference.mjs";
+
+const { readConfig } = await referenceModule("skills/workbench-setup/scripts/config-source.mjs");
+const { sha256 } = await referenceModule("skills/workbench-setup/scripts/launchers.mjs");
+const { shellQuote } = await referenceModule("skills/workbench-setup/scripts/workbench.mjs");
 
 const tty = fileURLToPath(new URL("./operator-upgrade-tty.py", import.meta.url));
 const aliases = ["awb", "agent-workbench"];

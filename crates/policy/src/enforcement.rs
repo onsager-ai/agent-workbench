@@ -1,4 +1,5 @@
 //! Enforcement over authenticated assignments and point-of-use adapter observations.
+use crate::engine::{resolve, unmet_condition, Effect as Disposition, Finding};
 use resources::{
     matches_target, matches_workspace_target, validate_layer_declarations, Catalog, Definition,
 };
@@ -6,7 +7,7 @@ pub use resources::{
     Access, Branch, Effect, Identity, Resource, Scope, TaskBinding, TaskTarget, TrustedConnection,
     WorkspaceProof,
 };
-use schema::{Deny, Grant, TASK_BUILD, TASK_PULL_REQUEST};
+use schema::{DefaultEffect, Deny, Grant, TASK_BUILD, TASK_PULL_REQUEST};
 pub use schema::{PolicyLayer, Target};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -245,10 +246,17 @@ pub struct LayeredPolicy {
     restrictions: Vec<PolicyLayer>,
 }
 
+struct AccessEvaluation<'a> {
+    grant: Finding,
+    facts: BTreeSet<&'a str>,
+    limit: Option<u32>,
+}
+
 impl LayeredPolicy {
     /// Compile the enrolled, approved base and its enrolled restrictions.
     pub fn new(base: PolicyLayer, restrictions: Vec<PolicyLayer>) -> Result<Self, String> {
         validate_layer_declarations(&base, &base)?;
+        validate_defaults(&base)?;
         for layer in &restrictions {
             if !layer.extends.is_empty()
                 || !layer.resources.is_empty()
@@ -260,11 +268,16 @@ impl LayeredPolicy {
                         || !agent.rules.is_empty()
                         || agent.run.is_some()
                         || agent.owns.is_some()
+                        || agent
+                            .defaults
+                            .iter()
+                            .any(|rule| rule.effect == DefaultEffect::Allow)
                 })
             {
                 return Err("restrictive layers may only narrow trusted roles".into());
             }
             validate_layer_declarations(layer, &base)?;
+            validate_defaults(layer)?;
         }
         Ok(Self { base, restrictions })
     }
@@ -312,17 +325,29 @@ impl LayeredPolicy {
         }
         let definition = Catalog::bundled()?.definition(type_name)?;
         let effects = minimum_effects(definition, action).collect::<BTreeSet<_>>();
-        let (facts, limit) = self.effective_grants(role, None, binding, definition, None)?;
         if self.read_only(role, &[]) && (!read_action(action) || !effects.is_empty()) {
             return Err("role requires read-only workspace operations".into());
         }
-        self.check_denials(role, &[], None, binding, &effects)?;
+        let AccessEvaluation {
+            grant,
+            facts,
+            limit,
+        } = self.evaluate_access(role, None, binding, definition, None, &effects)?;
+        let mut findings = vec![grant];
         if !facts.is_empty() || limit.is_some() {
-            return Err(
-                "required evidence or limits are unavailable in workspace restrictions".into(),
-            );
+            findings.push(Finding {
+                source: "workspace.evidence".into(),
+                effect: Disposition::Ask,
+                reason: "required evidence or limits are unavailable in workspace restrictions"
+                    .into(),
+            });
         }
-        Ok(())
+        let decision = resolve(Disposition::Deny, &findings);
+        if decision.effect == Disposition::Allow {
+            Ok(())
+        } else {
+            Err(decision.reason)
+        }
     }
 
     fn check(&self, task: &TaskBinding, operation: &Operation) -> Result<Permit, String> {
@@ -374,6 +399,12 @@ impl LayeredPolicy {
 
         let mut effects = operation.evidence.observed_effects.clone();
         effects.extend(minimum_effects(definition, action));
+        if effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Other(_)))
+        {
+            return Err("operation has an unknown effect".into());
+        }
         if read_only && !effects.is_empty() {
             return Err("observed effects exceed read-only authority".into());
         }
@@ -384,30 +415,43 @@ impl LayeredPolicy {
         if (action == "delegate") != child_role.is_some() {
             return Err("delegate requires a child request".into());
         }
-        let (facts, limit) =
-            self.effective_grants(&task.role, Some(task), binding, definition, child_role)?;
-        self.check_denials(&task.role, &task.ancestors, Some(task), binding, &effects)?;
+        let AccessEvaluation {
+            grant,
+            facts,
+            limit,
+        } = self.evaluate_access(
+            &task.role,
+            Some(task),
+            binding,
+            definition,
+            child_role,
+            &effects,
+        )?;
 
         let child = if let Some(request) = &operation.child {
             Some(self.authorize_child(task, request, operation.evidence.delegation.as_ref())?)
         } else {
             None
         };
-        for fact in facts {
-            let holds = match fact {
-                "reviewed" => valid_review(task, binding, &operation.evidence),
-                "ci-passed" => valid_ci(binding, &operation.evidence),
-                "approved-draft" => valid_draft(task, binding, &operation.evidence),
-                "role-authorized" => child.is_some(),
-                name => operation.evidence.facts.as_ref().is_some_and(|facts| {
-                    &facts.binding == binding && facts.values.get(name) == Some(&true)
-                }),
-            };
-            if !holds {
-                return Err(format!(
-                    "required operation evidence is missing or stale: {fact}"
-                ));
-            }
+        let missing = unmet_condition(facts, |fact| match fact {
+            "reviewed" => Some(valid_review(task, binding, &operation.evidence)),
+            "ci-passed" => Some(valid_ci(binding, &operation.evidence)),
+            "approved-draft" => Some(valid_draft(task, binding, &operation.evidence)),
+            "role-authorized" => Some(child.is_some()),
+            name => operation
+                .evidence
+                .facts
+                .as_ref()
+                .filter(|facts| &facts.binding == binding)
+                .and_then(|facts| facts.values.get(name).copied()),
+        });
+        let mut findings = vec![grant];
+        if let Some((fact, _)) = missing {
+            findings.push(Finding {
+                source: format!("evidence.{fact}"),
+                effect: Disposition::Ask,
+                reason: format!("required operation evidence is missing or stale: {fact}"),
+            });
         }
         if let Some(limit) = limit {
             if action != "retry"
@@ -417,8 +461,16 @@ impl LayeredPolicy {
                 || binding.digest.is_none()
                 || !valid_source(binding)
             {
-                return Err("shared operation limit is reached or cannot be enforced".into());
+                findings.push(Finding {
+                    source: "evidence.retry".into(),
+                    effect: Disposition::Deny,
+                    reason: "shared operation limit is reached or cannot be enforced".into(),
+                });
             }
+        }
+        let decision = resolve(Disposition::Deny, &findings);
+        if decision.effect != Disposition::Allow {
+            return Err(decision.reason);
         }
         Ok(Permit {
             session_id: task.session_id.clone(),
@@ -462,14 +514,15 @@ impl LayeredPolicy {
         }
     }
 
-    fn effective_grants<'a>(
+    fn evaluate_access<'a>(
         &'a self,
         role: &str,
         task: Option<&TaskBinding>,
         binding: &OperationBinding,
         definition: &'a Definition,
         child_role: Option<&str>,
-    ) -> Result<(BTreeSet<&'a str>, Option<u32>), String> {
+        effects: &BTreeSet<Effect>,
+    ) -> Result<AccessEvaluation<'a>, String> {
         let action = &binding.action;
         let mut facts = definition
             .requires
@@ -480,30 +533,77 @@ impl LayeredPolicy {
             .collect::<BTreeSet<_>>();
         let mut limit = definition.limit.get(action).copied();
 
-        let base_grants = self
-            .base
-            .agents
-            .get(role)
-            .and_then(|agent| agent.can.as_deref())
-            .unwrap_or_default();
-        let restriction_lists = self.restrictions.iter().filter_map(|layer| {
-            layer
-                .agents
-                .get(role)
-                .and_then(|agent| agent.can.as_deref())
-        });
-        for grants in std::iter::once(base_grants).chain(restriction_lists) {
+        let mut findings = Vec::new();
+        for (index, layer) in self.layers().enumerate() {
+            let Some(agent) = layer.agents.get(role) else {
+                continue;
+            };
+            if index != 0 && agent.can.is_none() {
+                continue;
+            }
             let mut matched = false;
-            for grant in grants {
+            for grant in agent.can.iter().flatten() {
                 if self.grant_matches(task, grant, binding, child_role)? {
                     matched = true;
                     facts.extend(grant.when.iter().map(String::as_str));
                     limit = limit.into_iter().chain(grant.limit).min();
                 }
             }
-            if !matched {
-                return Err("no effective grant for the observed target".into());
-            }
+            let fallback = !matched
+                && index == 0
+                && task.is_some_and(|task| {
+                    child_role.is_none()
+                        && agent.defaults.iter().any(|rule| {
+                            rule.effect == DefaultEffect::Allow
+                                && rule.resource == binding.target.type_name
+                                && rule.action == *action
+                        })
+                        // A default cannot bypass selectors, conditions or
+                        // digest pins on explicit grants for this category.
+                        && !agent.can.iter().flatten().any(|grant| {
+                            grant.action == *action
+                                && grant.resource.iter().any(|target| match target {
+                                    Target::Named(name) => {
+                                        self.base.resources[name].type_name == binding.target.type_name
+                                    }
+                                    Target::Task(name) => definition.task.as_ref() == Some(name),
+                                })
+                        })
+                        // The operation ceiling carries resource identity,
+                        // but it does not carry the approved artifact bytes.
+                        && (definition.selector != resources::Selector::Artifact
+                            || task.selectors.values().any(|bound| {
+                                bound.resource == binding.target && bound.digest.is_some()
+                            }))
+                });
+            let (field, effect, reason) = match (matched, fallback) {
+                (true, _) => (
+                    "can",
+                    Disposition::Allow,
+                    "grant matches the observed target",
+                ),
+                (_, true) => (
+                    "defaults",
+                    Disposition::Allow,
+                    "category default applies to the authenticated assignment",
+                ),
+                _ => (
+                    "can",
+                    Disposition::Deny,
+                    "no effective grant for the observed target",
+                ),
+            };
+            findings.push(Finding {
+                source: format!("layer[{index}].agents.{role}.{field}"),
+                effect,
+                reason: reason.into(),
+            });
+        }
+        let ancestors = task.map_or(&[][..], |task| task.ancestors.as_slice());
+        findings.extend(self.denial_finding(role, ancestors, task, binding, effects)?);
+        let decision = resolve(Disposition::Deny, &findings);
+        if decision.effect != Disposition::Allow {
+            return Err(decision.reason);
         }
         // Ancestor grants do not authorize the child, but conditions and
         // shared limits on an overlapping grant still apply.
@@ -523,7 +623,11 @@ impl LayeredPolicy {
                 }
             }
         }
-        Ok((facts, limit))
+        Ok(AccessEvaluation {
+            grant: decision,
+            facts,
+            limit,
+        })
     }
 
     fn grant_matches(
@@ -552,11 +656,37 @@ impl LayeredPolicy {
         binding: &OperationBinding,
         effects: &BTreeSet<Effect>,
     ) -> Result<(), String> {
-        for layer in self.layers() {
-            for agent in std::iter::once(role)
-                .chain(ancestors.iter().map(String::as_str))
-                .filter_map(|role| layer.agents.get(role))
-            {
+        let finding = self.denial_finding(role, ancestors, task, binding, effects)?;
+        let findings = finding.as_slice();
+        let decision = resolve(Disposition::Allow, findings);
+        if decision.effect == Disposition::Allow {
+            Ok(())
+        } else {
+            Err(decision.reason)
+        }
+    }
+
+    fn denial_finding(
+        &self,
+        role: &str,
+        ancestors: &[String],
+        task: Option<&TaskBinding>,
+        binding: &OperationBinding,
+        effects: &BTreeSet<Effect>,
+    ) -> Result<Option<Finding>, String> {
+        for (index, layer) in self.layers().enumerate() {
+            for role in std::iter::once(role).chain(ancestors.iter().map(String::as_str)) {
+                let Some(agent) = layer.agents.get(role) else {
+                    continue;
+                };
+                if index != 0 && category_denied(agent, &binding.target.type_name, &binding.action)
+                {
+                    return Ok(Some(Finding {
+                        source: format!("layer[{index}].agents.{role}.defaults"),
+                        effect: Disposition::Deny,
+                        reason: "operation category is denied by a restrictive layer".into(),
+                    }));
+                }
                 for denial in &agent.deny {
                     let denied = match denial {
                         Deny::Action(action) => action == &binding.action,
@@ -567,12 +697,16 @@ impl LayeredPolicy {
                         Deny::Effect(denial) => effects.contains(&Effect::parse(&denial.effect)),
                     };
                     if denied {
-                        return Err("operation is explicitly denied".into());
+                        return Ok(Some(Finding {
+                            source: format!("layer[{index}].agents.{role}.deny"),
+                            effect: Disposition::Deny,
+                            reason: "operation is explicitly denied".into(),
+                        }));
                     }
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn authorize_child(
@@ -655,11 +789,14 @@ impl LayeredPolicy {
                 }
                 Scope::Workspace { .. } => {
                     // The pattern is a ceiling, with each scoped denial checked at use.
-                    for layer in self.layers() {
+                    for (index, layer) in self.layers().enumerate() {
                         for agent in std::iter::once(&request.role)
                             .chain(&ancestors)
                             .filter_map(|role| layer.agents.get(role))
                         {
+                            if index != 0 && category_denied(agent, type_name, &access.action) {
+                                return Err("child ceiling includes a forbidden operation".into());
+                            }
                             for denial in &agent.deny {
                                 let denied = match denial {
                                     Deny::Action(action) => action == &access.action,
@@ -692,6 +829,30 @@ impl LayeredPolicy {
             read_only,
         })
     }
+}
+
+fn validate_defaults(layer: &PolicyLayer) -> Result<(), String> {
+    let catalog = Catalog::bundled()?;
+    for (role, agent) in &layer.agents {
+        for rule in &agent.defaults {
+            if !catalog
+                .definition(&rule.resource)?
+                .actions
+                .contains(&rule.action)
+            {
+                return Err(format!(
+                    "agents.{role}.defaults: incompatible resource and action"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn category_denied(agent: &schema::Agent, type_name: &str, action: &str) -> bool {
+    agent.defaults.iter().any(|rule| {
+        rule.effect == DefaultEffect::Deny && rule.resource == type_name && rule.action == action
+    })
 }
 
 fn ceiling_within(requested: &[Access], allowed: &[Access]) -> bool {

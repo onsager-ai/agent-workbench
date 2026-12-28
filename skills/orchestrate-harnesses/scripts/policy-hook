@@ -1,3 +1,0 @@
-#!/usr/bin/env node
-// Entry point kept at this path so existing hook entries stay valid; the logic is in policy-hook.mjs.
-import("./policy-hook.mjs");

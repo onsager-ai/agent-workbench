@@ -212,6 +212,14 @@ AWB checks the stored binding before editing, re-enabling, or manually running a
 
 The hook writes metadata-only `awb-hook/v1` JSON Lines under `<state root>/agent-workbench`. Rule rows go to `denials/<YYYY-MM-DD>.jsonl` and invocation rows go to `invocations/<YYYY-MM-DD>.jsonl`. The state root comes from `AGENT_WORKBENCH_STATE_HOME`, then `XDG_STATE_HOME`, then `~/.local/state`. Each execution shares an `invocation_id` across its invocation row and fired rule rows. Native IDs, verified lineage, and the compiled policy digest are available where the hook has evidence. Status counts hard rule blocks and legacy denials. When the hook uses an approval to allow an action or suppress an advisory, it writes `decision: "approval-used"` with a normalized `decision_ref` or `null` if the reference is unavailable. [Policy event schema](../website/docs/policy-hooks.md#event-records)
 
+### How the hook checks local T3 records
+
+The Rust hook uses `rusqlite` to open `${T3CODE_HOME:-~/.t3}/userdata/statev2.sqlite` read-only. It checks the database and any journal side files, refuses to follow a symlink on open, and uses a read transaction with a 100 ms lock wait. That wait limits lock contention. It says nothing about the age of the data.
+
+Each lookup sees the local records available to that transaction. A later invocation opens a new snapshot. The hook has no independent freshness timestamp or guarantee that T3 has recorded a recent cancellation or reassignment. A unique mapping confirms consistency within those records. Neither a thread ID, a local database row nor an operator-synced roster authenticates the caller.
+
+With `awb policy guard --t3-run`, a missing, ambiguous or mismatched session or run blocks the call. The pinned run must be the only running one for the mapped Worker, with the expected parent project, provider instance and model. A matching snapshot cannot grant permissions. The host executing an operation must verify that the assignment is still valid and keep the target isolated through the operation.
+
 ### Enrol a native Codex Manager
 
 Set `reasoningEffort: medium` in the T3 thread's Codex model options when setting up a Manager, unless the user picks a different effort. Enrolment grants the Manager role and leaves the thread's model options as configured.
@@ -228,7 +236,11 @@ An enrolled native Codex Manager resets the work count and browser grants with e
    {"threads": ["<T3 thread ID>"], "sessions": ["<native Codex session ID>"]}
    ```
 
-Both keys are optional. A single invalid `threads` entry disables the entire `threads` list, just as an invalid `sessions` entry disables the entire `sessions` list. `sessions` uses the native Codex rollout ID (the hook's `session_id`), not the T3 thread ID. The hook looks up an enrolled native ID in `${T3CODE_HOME:-~/.t3}/userdata/statev2.sqlite` using read-only SQLite. If the ID maps to a T3 thread, it can use either enrollment form only when that unique row has a `lineage` object with `relationshipToParent` explicitly set to JSON `null`. Missing lineage and every non-null relationship (including subagents and forks), as well as ambiguous or unresolved provider mappings, use Worker rules. Legacy `sessions` enrollment applies when there are no provider matches; if the database is missing or unreadable, only `sessions` enrollment is available. Spawned Codex agents with native worker markers are excluded from both lists.
+Both keys are optional. An invalid entry disables its entire list. Use the native Codex rollout ID (the hook's `session_id`) in `sessions`. Native subagent markers always select Worker rules.
+
+- If the native session maps uniquely to a T3 thread, either list can enrol it. The thread must have a `lineage` object with `relationshipToParent` explicitly set to JSON `null`.
+- If the lookup finds no provider match, only a listed native session can qualify. That fallback also applies when the database is absent and `T3CODE_THREAD_ID` is unset or blank.
+- An unreadable database, a failed query, an ambiguous mapping, missing lineage, or a non-null relationship selects Worker rules. A missing database with a T3 thread ID present also selects Worker rules.
 
 **Upgrade note:** Existing `sessions` entries still work. For T3 Managers, add the stable T3 thread IDs under `threads`, then remove their old native IDs once thread enrolment is confirmed. This avoids re-enrolment after a native session restart. When a denial can identify an unenrolled top-level T3 thread, it tells you which ID to add.
 
@@ -249,9 +261,9 @@ Keep the native permission and trust configuration active. The hook sees registe
 
 3. Install or upgrade and select the workspace hook as described above.
 
-The hook reads the trimmed `T3CODE_THREAD_ID` and checks its lineage in `${T3CODE_HOME:-~/.t3}/userdata/statev2.sqlite` using read-only Node SQLite. Only a listed thread whose row has a `lineage` object with `relationshipToParent` explicitly set to JSON `null` is a Manager. Missing lineage, a missing relationship field, and non-null relationships (including subagents) all mean Worker.
+The hook trims `T3CODE_THREAD_ID` and checks the [local T3 records](#how-the-hook-checks-local-t3-records). Only a listed thread with `lineage.relationshipToParent` explicitly set to JSON `null` can qualify as a Manager. A native subagent marker or a conflicting built-in provider selects Worker rules.
 
-**Troubleshooting:** A missing or invalid enrolment file, absent thread ID or row, database error, or unavailable SQLite support gives the session Worker rules. The same applies when the database cannot be opened or queried read-only, for example if a database in WAL mode needs its `-shm` file and the hook process cannot access it. Node's built-in SQLite is available without a feature flag in Node 22.13+; Workbench's hook launcher requires Node 22.20+. Remove the ID to return the thread to Worker policy on the next hook call.
+If the enrolment file, thread ID, row or lineage is missing or invalid, the hook applies Worker rules. Read errors have the same result. For example, SQLite may need access to the `-shm` file when the database uses write-ahead logging. Removing the thread ID from the enrolment file restores Worker policy on the next hook call.
 
 Antigravity uses the native active run and current user input to track Manager turns, retaining a digest of the input. The ninth counted call warns. Tool scope and actual host limits still apply.
 
@@ -407,7 +419,9 @@ For a managed installation, follow the [upgrade and recovery guide](https://awb.
 
 Use `awb ops thermal now`, `awb ops thermal gate -- <command>` and `awb ops thermal status` on supported Linux machines. See the [thermal rules](../skills/host-ops/references/thermal.md) for thresholds and exit codes.
 
-After setup, run `awb ops thermal install` only on machines where you want the background logger. It uses the installed Workbench skill and enables `host-ops-thermal.service` when a supported sensor and user systemd are available. Run `awb ops thermal uninstall` to remove the service. Existing logs and the admission lock stay in `${XDG_STATE_HOME:-$HOME/.local/state}/thermal-guard` across the upgrade.
+If the logger still points to `workbench-setup/scripts/thermal`, use `awb ops thermal uninstall` to remove the exact legacy unit, even if that script is gone. A modified unit or a symlink is left alone.
+
+After setup, run `awb ops thermal install` only on machines where you want the background logger. It registers the native executable and enables `host-ops-thermal.service` when a supported sensor and user systemd are available. Run `awb ops thermal uninstall` to remove the service. Existing logs and the admission lock stay in `${XDG_STATE_HOME:-$HOME/.local/state}/thermal-guard` across the upgrade.
 
 ### Registered foreground jobs
 

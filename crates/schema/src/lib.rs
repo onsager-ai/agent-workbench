@@ -83,6 +83,18 @@ impl PolicyLayer {
                 }
                 run.validate(&format!("agents.{name}.run"))?;
             }
+            let mut categories = BTreeSet::new();
+            for default in &agent.defaults {
+                if default.resource.trim().is_empty()
+                    || default.action.trim().is_empty()
+                    || default.action == "delegate"
+                    || !categories.insert((&default.resource, &default.action))
+                {
+                    return Err(format!(
+                        "agents.{name}.defaults: invalid or repeated category"
+                    ));
+                }
+            }
             for grant in agent.can.iter().flatten() {
                 grant.validate(name)?;
             }
@@ -221,6 +233,8 @@ pub struct Agent {
         skip_serializing_if = "Option::is_none"
     )]
     pub can: Option<Vec<Grant>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub defaults: Vec<ActionDefault>,
     #[serde(default)]
     pub deny: Vec<Deny>,
     #[serde(default, deserialize_with = "unique_map")]
@@ -231,6 +245,22 @@ pub struct Agent {
         skip_serializing_if = "Option::is_none"
     )]
     pub run: Option<RunChoice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionDefault {
+    /// Exact catalog resource type.
+    pub resource: String,
+    pub action: String,
+    pub effect: DefaultEffect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DefaultEffect {
+    Allow,
+    Deny,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

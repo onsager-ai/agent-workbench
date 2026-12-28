@@ -192,15 +192,27 @@ fn assert_denied(decision: Decision, expected: &str) {
 #[test]
 fn binds_a_separately_authorized_writer_to_the_exact_run() {
     let policy = policy(&[]);
-    let parent = manager();
+    let mut parent = manager();
     let write = file_operation("write", "src/storage.rs");
     assert_denied(policy.authorize(&parent, &write), "no effective grant");
+    parent.ceiling.retain(|access| access.action == "delegate");
     let dispatch = dispatch(
         &parent,
         "writer",
         vec![exact("write", write.binding.target.clone())],
     );
     let run = route("writer");
+    let mut other_parent = parent.clone();
+    other_parent.task_id = "other-task".into();
+    let mut wrong_assignment = dispatch.clone();
+    wrong_assignment.binding.target = other_parent.assignment();
+    let mut wider_parent = parent.clone();
+    wider_parent
+        .ceiling
+        .push(exact("delegate", other_parent.assignment()));
+    assert!(policy
+        .prepare_delegation(&wider_parent, &wrong_assignment, &run)
+        .is_err());
     let prepared = policy.prepare_delegation(&parent, &dispatch, &run).unwrap();
     assert_eq!(prepared.run(), &run.settings);
     let worker = held(&prepared, &parent, run);
@@ -211,6 +223,10 @@ fn binds_a_separately_authorized_writer_to_the_exact_run() {
         policy.authorize(bound.task(), &write),
         Decision::Allow(_)
     ));
+    assert_denied(
+        policy.authorize(bound.task(), &file_operation("write", "src/other.rs")),
+        "outside the authenticated assignment",
+    );
     policy
         .resume_delegation(&bound, &parent, &dispatch, &worker)
         .unwrap();
@@ -225,6 +241,27 @@ fn binds_a_separately_authorized_writer_to_the_exact_run() {
     assert!(policy
         .resume_delegation(&bound, &parent, &dispatch, &reassigned)
         .is_err());
+}
+
+#[test]
+fn independent_assignment_does_not_supply_the_writers_own_grant() {
+    let mut ungranted = PolicyLayer::from_yaml(BASE).unwrap();
+    ungranted.agents.get_mut("writer").unwrap().can = None;
+    let policy = LayeredPolicy::new(ungranted, vec![]).unwrap();
+    let parent = manager();
+    let write = file_operation("write", "src/storage.rs");
+    let request = dispatch(
+        &parent,
+        "writer",
+        vec![exact("write", write.binding.target.clone())],
+    );
+    let run = route("writer");
+    let prepared = policy.prepare_delegation(&parent, &request, &run).unwrap();
+    let worker = held(&prepared, &parent, run);
+    let bound = policy
+        .bind_delegation(prepared, &parent, &request, worker)
+        .unwrap();
+    assert_denied(policy.authorize(bound.task(), &write), "no effective grant");
 }
 
 #[test]
@@ -345,6 +382,29 @@ fn withholds_launch_and_resume_when_the_policy_changes() {
     assert!(denied
         .resume_delegation(&bound, &parent, &request, &worker)
         .is_err());
+    let category_denied = policy(&[
+        "agents: {manager: {defaults: [{resource: filesystem.file, action: write, effect: deny}]}}",
+    ]);
+    assert!(category_denied
+        .prepare_delegation(&parent, &request, &run)
+        .unwrap_err()
+        .contains("category is denied"));
+    let pattern_request = dispatch(
+        &parent,
+        "writer",
+        vec![Access {
+            action: "write".into(),
+            target: Scope::Workspace {
+                type_name: "filesystem.file".into(),
+                root: workspace(),
+                pattern: "src/**".into(),
+            },
+        }],
+    );
+    assert!(category_denied
+        .prepare_delegation(&parent, &pattern_request, &run)
+        .unwrap_err()
+        .contains("forbidden operation"));
     let changed = policy(&["agents: {manager: {deny: [merge]}}"]);
     assert!(changed.prepare_delegation(&parent, &request, &run).is_ok());
     assert!(changed
@@ -376,7 +436,7 @@ fn preserves_scoped_denials_and_limits_scope_across_a_second_handoff() {
     let handoff = dispatch(
         &parent,
         "writer",
-        vec![scope.clone(), exact("delegate", parent.assignment())],
+        vec![scope, exact("delegate", parent.assignment())],
     );
     let run = route("writer");
     let prepared = policy.prepare_delegation(&parent, &handoff, &run).unwrap();
@@ -385,6 +445,10 @@ fn preserves_scoped_denials_and_limits_scope_across_a_second_handoff() {
         .bind_delegation(prepared, &parent, &handoff, worker)
         .unwrap();
     let writer = bound.task();
+    assert_denied(
+        policy.authorize(writer, &file_operation("write", "src/private/data.rs")),
+        "explicitly denied",
+    );
 
     let outside = dispatch(
         writer,
@@ -396,7 +460,25 @@ fn preserves_scoped_denials_and_limits_scope_across_a_second_handoff() {
         .prepare_delegation(writer, &outside, &run)
         .unwrap_err()
         .contains("ceiling exceeds"));
-    let handoff = dispatch(writer, "specialist", vec![scope]);
+    let forbidden = dispatch(
+        writer,
+        "specialist",
+        vec![
+            exact("write", file("src/storage.rs")),
+            exact("write", file("src/private/data.rs")),
+        ],
+    );
+    assert!(policy
+        .prepare_delegation(writer, &forbidden, &run)
+        .unwrap_err()
+        .contains("explicitly denied"));
+
+    let assigned = file_operation("write", "src/storage.rs");
+    let handoff = dispatch(
+        writer,
+        "specialist",
+        vec![exact("write", assigned.binding.target.clone())],
+    );
     let prepared = policy.prepare_delegation(writer, &handoff, &run).unwrap();
     let specialist = held(&prepared, writer, run);
     let bound = policy
@@ -405,12 +487,10 @@ fn preserves_scoped_denials_and_limits_scope_across_a_second_handoff() {
     policy
         .resume_delegation(&bound, writer, &handoff, &specialist)
         .unwrap();
-    let private = file_operation("write", "src/private/data.rs");
     assert_denied(
-        policy.authorize(bound.task(), &private),
-        "explicitly denied",
+        policy.authorize(bound.task(), &file_operation("write", "src/other.rs")),
+        "outside the authenticated assignment",
     );
-    let assigned = file_operation("write", "src/storage.rs");
     assert!(matches!(
         policy.authorize(bound.task(), &assigned),
         Decision::Allow(_)
