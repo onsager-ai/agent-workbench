@@ -383,9 +383,9 @@ fn only_a_standalone_literal_codex_review_can_use_the_read_exception() {
     assert!(!effects.codex_shell_read);
     let (findings, effects) = run("antigravity", &review, true);
     blocked(&findings, "read-only-worker");
-    assert!(findings.iter().any(|finding| finding
-        .2
-        .contains("cannot verify that this Codex launch disables MCP")));
+    assert!(findings
+        .iter()
+        .any(|(_, reason)| reason.contains("cannot verify that this Codex launch disables MCP")));
     blocked(
         &run("antigravity", "codex review --uncommitted", true).0,
         "read-only-worker",
