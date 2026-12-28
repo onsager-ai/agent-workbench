@@ -110,6 +110,7 @@ In the user file, `version` is `3` when supplied. Each entry of `profiles` can s
 | --- | --- |
 | `policy.max_auto_rework` | `2`. Nonnegative integer limit on automatic rework attempts before the Manager takes over. |
 | `policy.thread_limits` | `{list_limit: 25, read_limit: 20, run_limit: 3}`. Positive integer ceilings for T3 thread observation. Overrides may lower each cap. |
+| `policy.stop_classifier` | AWB still validates this setting in older configurations. The native Stop hook ignores it and never sends replies to the configured classifier. |
 | `policy.context.max_tokens` | `300000`. Default compaction target for Claude Code and Codex. |
 | `policy.context.gateway_window` | `null`. Optional assumed context size for Claude Code gateway models. Set it to the advertised window. |
 | `policy.context.codex_window` | `null`. Optional Codex `model_context_window` setting. |
