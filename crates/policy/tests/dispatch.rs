@@ -592,9 +592,16 @@ fn delegated_dispatch_rechecks_live_authority_inside_the_destination_transaction
     }
     assert!(matches!(
         service.audit.get_mut().as_slice(),
-        [.., Audit::Finding(AuthorizationPhase::Commit, AuthorizationCheck::Delegation,
-            Disposition::Allow, source), Audit::PolicyChanged(AuthorizationPhase::Commit)]
-            if source == "layer[0].agents.manager.can"
+        [
+            ..,
+            Audit::Finding(
+                AuthorizationPhase::Initial,
+                AuthorizationCheck::Operation(1),
+                Disposition::Allow,
+                _
+            ),
+            Audit::PolicyChanged(AuthorizationPhase::Commit)
+        ]
     ));
     service.inspect_commit = |snapshot| snapshot.request_version = "different-payload".into();
     assert_eq!(
@@ -604,6 +611,74 @@ fn delegated_dispatch_rechecks_live_authority_inside_the_destination_transaction
     assert_eq!(service.entered_commit, changes.len() + 1);
     assert!(service.applied.is_empty());
     assert_eq!(service.ci_used, 0);
+}
+
+#[test]
+fn delegated_run_drift_never_reports_a_grant_for_the_failed_check() {
+    use AuthorizationPhase::{Commit, Initial};
+    let mismatch = "confirmed worker run differs from the configured execution settings";
+    let (mut service, bound) = delegated_service(&[]);
+    service
+        .delegation
+        .as_mut()
+        .unwrap()
+        .child
+        .run
+        .settings
+        .model = "other-model".into();
+    delegation_unavailable(&mut service, &bound, mismatch);
+    assert_eq!(service.entered_commit, 0);
+    assert_eq!(service.audit.into_inner(), [Audit::Changed(Initial)]);
+
+    let cases: [(fn(&mut ServiceObservation), &str, Audit); 3] = [
+        (
+            |snapshot| {
+                snapshot
+                    .delegation
+                    .as_mut()
+                    .unwrap()
+                    .child
+                    .run
+                    .settings
+                    .model = "other-model".into()
+            },
+            mismatch,
+            Audit::Changed(Commit),
+        ),
+        (
+            |snapshot| {
+                let mut base = PolicyLayer::from_yaml(DELEGATED_SERVICE).unwrap();
+                let worker = base.agents.get_mut("worker").unwrap();
+                worker.run.as_mut().unwrap().model = "other-model".into();
+                snapshot.policy = LayeredPolicy::new(base, vec![]).unwrap();
+            },
+            mismatch,
+            Audit::PolicyChanged(Commit),
+        ),
+        (
+            |snapshot| {
+                let mut base = PolicyLayer::from_yaml(DELEGATED_SERVICE).unwrap();
+                base.agents.get_mut("worker").unwrap().run = None;
+                snapshot.policy = LayeredPolicy::new(base, vec![]).unwrap();
+            },
+            "worker has no configured execution settings",
+            Audit::PolicyChanged(Commit),
+        ),
+    ];
+    for (change, reason, expected) in cases {
+        let (mut service, bound) = delegated_service(&[]);
+        service.inspect_commit = change;
+        delegation_unavailable(&mut service, &bound, reason);
+        assert_eq!(service.entered_commit, 1);
+        let events = service.audit.into_inner();
+        assert!(matches!(
+            events.as_slice(),
+            [Audit::Finding(Initial, AuthorizationCheck::Delegation, Disposition::Allow, source),
+             Audit::Finding(Initial, AuthorizationCheck::Operation(0), Disposition::Allow, _),
+             Audit::Finding(Initial, AuthorizationCheck::Operation(1), Disposition::Allow, _),
+             refusal] if source == "layer[0].agents.manager.can" && refusal == &expected
+        ));
+    }
 }
 
 #[test]
