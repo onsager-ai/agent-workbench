@@ -17,6 +17,40 @@ pub struct Finding {
     pub reason: String,
 }
 
+/// When a point-of-use check ran. An Allow at either phase records the
+/// policy decision for that check, rather than the outcome of an effect.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum AuthorizationPhase {
+    Initial,
+    Commit,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum AuthorizationCheck {
+    /// A check on the whole invocation before resolving individual targets.
+    Invocation,
+    Delegation,
+    /// Zero-based index in the resolved operation list, including any
+    /// implicit operations such as creation of missing workspace parents.
+    Operation(usize),
+}
+
+/// Request-local diagnostics for the trusted host. These events carry no
+/// operation bindings or request contents. Only checks that ran emit
+/// findings. A later check can still withhold the entire batch.
+#[derive(Debug, Clone, Copy)]
+pub enum AuthorizationAudit<'a> {
+    Finding {
+        phase: AuthorizationPhase,
+        check: AuthorizationCheck,
+        finding: &'a Finding,
+    },
+    /// The request or assignment binding changed and execution was withheld.
+    Changed { phase: AuthorizationPhase },
+    /// The enrolled policy no longer matches the approved revision.
+    PolicyChanged { phase: AuthorizationPhase },
+}
+
 pub(crate) enum Unmet {
     False,
     Unknown,

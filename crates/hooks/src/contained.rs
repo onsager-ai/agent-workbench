@@ -1,6 +1,7 @@
 //! File effects for an isolated native workspace dispatcher.
 
 use crate::workspace::{WorkspaceDenial, WorkspaceInvocation};
+use policy::engine::AuthorizationAudit;
 use std::{fs::File, io};
 
 #[cfg(target_os = "linux")]
@@ -18,6 +19,10 @@ pub trait ContainedHost {
     /// directory from the complete pending native request. The caller's
     /// event fields cannot supply the assignment, policy or directory.
     fn authenticated_invocation(&self) -> Option<WorkspaceInvocation<'_>>;
+
+    /// Receive policy diagnostics before effects, without changing the
+    /// transaction or its authority.
+    fn audit_authorization(&self, _event: AuthorizationAudit<'_>) {}
 
     /// Return a host-owned directory descriptor for the assigned checkout
     /// only when the host has established isolation. Hold exclusive control
@@ -118,6 +123,10 @@ mod linux {
             self.host.authenticated_invocation()
         }
 
+        fn audit_authorization(&self, event: AuthorizationAudit<'_>) {
+            self.host.audit_authorization(event);
+        }
+
         fn execute_contained(
             &self,
             approved: AuthorizedWorkspaceInvocation<'_>,
@@ -163,15 +172,7 @@ mod linux {
                 .host
                 .authenticated_invocation()
                 .ok_or(WorkspaceDenial::MissingAssignment)?;
-            if current.task != invocation.task || current.policy != invocation.policy {
-                return Err(WorkspaceDenial::MissingAssignment);
-            }
-            if current.harness != invocation.harness
-                || current.cwd.as_os_str() != invocation.cwd.as_os_str()
-                || current.event != invocation.event
-            {
-                return Err(WorkspaceDenial::MissingContainment);
-            }
+            approved.recheck(&current, |event| self.audit_authorization(event))?;
             let current_root = self
                 .host
                 .isolated_root()

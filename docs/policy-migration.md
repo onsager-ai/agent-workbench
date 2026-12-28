@@ -204,8 +204,22 @@ The source names the deciding role and field, including inherited denials,
 or the catalog or preflight check. A bound false condition returns `Deny`
 even if another fact is missing. Missing or stale evidence alone returns
 `Ask` on the refusal path. Advice stays unknown for incomplete observations.
-The original calls still return only a permit or refusal
-and workspace success or failure. No prompt or new audit field is implied.
+The original return types are unchanged. Trusted hosts can implement
+`audit_authorization` to receive the [decision](../crates/policy/src/engine.rs)
+before any effects. [Service adapters](../crates/policy/src/dispatch.rs)
+receive initial checks and their commit handles receive rechecks. The
+[Linux executor](../crates/hooks/src/contained.rs) forwards both phases to
+the host. Custom workspace executors call
+[`AuthorizedWorkspaceInvocation::recheck`](../crates/hooks/src/workspace.rs)
+with a fresh invocation while holding containment.
+
+Each finding identifies the phase and the delegation, whole invocation or
+zero-based operation being checked. A changed policy can itself stop execution
+before another rule runs. In that case the host receives `PolicyChanged`.
+`Changed` reports a request or assignment mismatch. An earlier grant does
+not imply the batch completed. The callbacks default to doing nothing and
+write no logs. Native guard failures and execution outcomes still use the
+host's result.
 
 - [Authorization tests](../crates/policy/tests/enforcement.rs) cover layer order
   and ancestor denials with identical reasons
@@ -220,6 +234,10 @@ and workspace success or failure. No prompt or new audit field is implied.
   deploy from a changed policy digest at admission and commit, with no effects
   or CI retries consumed (`delegated_dispatch_requires_current_authority_and_the_retained_binding`
   and `delegated_dispatch_rechecks_live_authority_inside_the_destination_transaction`).
+  [Workspace tests](../crates/hooks/tests/contained.rs) check both phases and
+  zero writes after policy drift in `workspace_audits_commit_and_withholds_the_batch_on_policy_drift`.
+  [Native session tests](../crates/hooks/tests/delegated.rs) check delegated
+  grants and revoked approval in `native_session_edits_and_resumes_after_review`.
 
 ### Removed or inactive behavior
 

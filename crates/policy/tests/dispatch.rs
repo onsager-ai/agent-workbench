@@ -2,13 +2,16 @@ use policy::dispatch::{
     dispatch, dispatch_delegated, CommitChecks, CurrentDelegation, DispatchError, ServiceAdapter,
     ServiceCommit, ServiceObservation,
 };
+use policy::engine::{
+    AuthorizationAudit, AuthorizationCheck, AuthorizationPhase, Effect as Disposition,
+};
 use policy::{
     Access, Actor, BoundDelegation, CiProof, ConfirmedRun, DelegationApproval, DelegationRequest,
     Effect, Evidence, FactEvidence, HeldChild, Identity, LayeredPolicy, Operation,
     OperationBinding, PolicyLayer, Resource, RetryState, ReviewProof, Scope, Source, TaskBinding,
     TaskTarget, TrustedConnection,
 };
-use std::path::PathBuf;
+use std::{cell::RefCell, path::PathBuf};
 
 const RELEASE: &str = include_str!("fixtures/release.yml");
 const ZONES: &str = include_str!("fixtures/control-zones.yml");
@@ -207,6 +210,28 @@ struct TestService {
     ci_used_at_reservation: Option<u32>,
     loses_receipt_after: Option<usize>,
     unresolved: bool,
+    audit: RefCell<Vec<Audit>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Audit {
+    Finding(AuthorizationPhase, AuthorizationCheck, Disposition, String),
+    Changed(AuthorizationPhase),
+    PolicyChanged(AuthorizationPhase),
+}
+
+impl From<AuthorizationAudit<'_>> for Audit {
+    fn from(event: AuthorizationAudit<'_>) -> Self {
+        match event {
+            AuthorizationAudit::Finding {
+                phase,
+                check,
+                finding,
+            } => Self::Finding(phase, check, finding.effect, finding.source.clone()),
+            AuthorizationAudit::Changed { phase } => Self::Changed(phase),
+            AuthorizationAudit::PolicyChanged { phase } => Self::PolicyChanged(phase),
+        }
+    }
 }
 
 impl TestService {
@@ -228,6 +253,7 @@ impl TestService {
             ci_used_at_reservation: None,
             loses_receipt_after: None,
             unresolved: false,
+            audit: RefCell::default(),
         }
     }
 
@@ -265,6 +291,10 @@ impl ServiceAdapter for TestService {
         self.snapshot(request)
     }
 
+    fn audit_authorization(&self, event: AuthorizationAudit<'_>) {
+        self.audit.borrow_mut().push(event.into());
+    }
+
     fn prepare_commit<'a>(&'a mut self, request: &'a str) -> Result<TestCommit<'a>, DispatchError> {
         self.entered_commit += 1;
         let mut observation = self.snapshot(request)?;
@@ -281,6 +311,10 @@ impl ServiceCommit for TestCommit<'_> {
 
     fn observation(&self) -> &ServiceObservation {
         &self.observation
+    }
+
+    fn audit_authorization(&self, event: AuthorizationAudit<'_>) {
+        self.service.audit_authorization(event);
     }
 
     fn execute(self, checks: CommitChecks<'_>) -> Result<usize, DispatchError> {
@@ -553,8 +587,15 @@ fn delegated_dispatch_rechecks_live_authority_inside_the_destination_transaction
     ];
     for (inspect, reason) in changes {
         service.inspect_commit = inspect;
+        service.audit.get_mut().clear();
         delegation_unavailable(&mut service, &bound, reason);
     }
+    assert!(matches!(
+        service.audit.get_mut().as_slice(),
+        [.., Audit::Finding(AuthorizationPhase::Commit, AuthorizationCheck::Delegation,
+            Disposition::Allow, source), Audit::PolicyChanged(AuthorizationPhase::Commit)]
+            if source == "layer[0].agents.manager.can"
+    ));
     service.inspect_commit = |snapshot| snapshot.request_version = "different-payload".into();
     assert_eq!(
         dispatch_delegated(&mut service, "actual-request", &bound),
@@ -640,6 +681,7 @@ fn delegated_retry_default_keeps_the_tightest_ancestor_limit() {
 
 #[test]
 fn dispatch_publishes_the_bound_release_and_returns_the_service_receipt() {
+    use AuthorizationPhase::{Commit, Initial};
     let publisher = task("publisher");
     let publish = publish(&publisher);
     let mut service = TestService::new(policy(RELEASE, &[]), publisher, vec![publish.clone()]);
@@ -647,6 +689,15 @@ fn dispatch_publishes_the_bound_release_and_returns_the_service_receipt() {
     assert_eq!(dispatch(&mut service, "actual-request"), Ok(1));
     assert_eq!(service.entered_commit, 1);
     assert_eq!(service.applied, vec![publish.binding]);
+    assert_eq!(
+        service.audit.into_inner(),
+        [Initial, Commit].map(|phase| Audit::Finding(
+            phase,
+            AuthorizationCheck::Operation(0),
+            Disposition::Allow,
+            "layer[0].agents.publisher.can".into(),
+        ))
+    );
 }
 
 #[test]
@@ -674,6 +725,15 @@ fn dispatch_rechecks_release_evidence_and_current_policy_at_commit() {
             .current_independent_approval = false;
     };
     denied(&mut service, 0, "reviewed");
+    assert_eq!(
+        service.audit.get_mut().pop(),
+        Some(Audit::Finding(
+            AuthorizationPhase::Commit,
+            AuthorizationCheck::Operation(0),
+            Disposition::Ask,
+            "catalog.requires".into(),
+        ))
+    );
 
     service.inspect_commit = |snapshot| {
         snapshot.operations[0]
@@ -690,6 +750,15 @@ fn dispatch_rechecks_release_evidence_and_current_policy_at_commit() {
         snapshot.policy = policy(RELEASE, &["agents: {publisher: {deny: [publish]}}"]);
     };
     denied(&mut service, 0, "explicitly denied");
+    assert_eq!(
+        service.audit.get_mut().last(),
+        Some(&Audit::Finding(
+            AuthorizationPhase::Commit,
+            AuthorizationCheck::Operation(0),
+            Disposition::Deny,
+            "layer[1].agents.publisher.deny".into(),
+        ))
+    );
     assert_eq!(service.entered_commit, 3);
 }
 
@@ -721,11 +790,17 @@ fn dispatch_rejects_request_and_assignment_drift_even_before_effects_that_are_st
     ];
     for mutate in mutations {
         service.inspect_commit = mutate;
+        service.audit.get_mut().clear();
         assert_eq!(
             dispatch(&mut service, "actual-request"),
             Err(DispatchError::Changed)
         );
         assert!(service.applied.is_empty());
+        assert_eq!(service.audit.get_mut().len(), 2);
+        assert_eq!(
+            service.audit.get_mut()[1],
+            Audit::Changed(AuthorizationPhase::Commit)
+        );
     }
     service.inspect_commit = |snapshot| {
         snapshot.policy = policy(RELEASE, &["agents: {publisher: {deny: [delete]}}"]);
@@ -735,6 +810,10 @@ fn dispatch_rejects_request_and_assignment_drift_even_before_effects_that_are_st
         Err(DispatchError::Changed)
     );
     assert!(service.applied.is_empty());
+    assert_eq!(
+        service.audit.get_mut().last(),
+        Some(&Audit::PolicyChanged(AuthorizationPhase::Commit))
+    );
 }
 
 #[test]
@@ -781,6 +860,11 @@ fn dispatch_withholds_an_entire_batch_when_ci_cannot_reserve_every_retry() {
     );
 
     denied(&mut service, 2, "duplicate retry");
+    assert!(matches!(
+        service.audit.get_mut().as_slice(),
+        [_, _, Audit::Finding(AuthorizationPhase::Initial, AuthorizationCheck::Operation(2), Disposition::Deny, source)]
+            if source == "dispatch.duplicate_retry"
+    ));
     assert_eq!(service.entered_commit, 0);
     assert_eq!(service.ci_used, 0);
 
@@ -873,6 +957,13 @@ fn dispatch_applies_denials_to_observed_effects_on_a_later_batch_member() {
 
     denied(&mut service, 1, "explicitly denied");
     assert_eq!(service.entered_commit, 0);
+    assert!(matches!(
+        service.audit.get_mut().as_slice(),
+        [
+            Audit::Finding(AuthorizationPhase::Initial, AuthorizationCheck::Operation(0), Disposition::Allow, _),
+            Audit::Finding(AuthorizationPhase::Initial, AuthorizationCheck::Operation(1), Disposition::Deny, source),
+        ] if source == "layer[1].agents.manager.deny"
+    ));
 
     service.policy = policy(ZONES, &[]);
     assert_eq!(dispatch(&mut service, "actual-request"), Ok(2));

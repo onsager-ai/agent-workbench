@@ -2,7 +2,10 @@
 mod edits;
 
 use crate::protocol::{Children, Harness, Request};
-use policy::{Decision, Evidence, LayeredPolicy, Operation, OperationBinding};
+use policy::{
+    engine::{AuthorizationAudit, AuthorizationCheck, AuthorizationPhase, Effect, Finding},
+    Evidence, LayeredPolicy, Operation, OperationBinding,
+};
 use resources::{
     workspace::{PathError, Workspace},
     Identity, Resource, TaskBinding, WorkspaceProof,
@@ -55,6 +58,33 @@ impl AuthorizedWorkspaceInvocation<'_> {
     pub fn operations(&self) -> &[OperationBinding] {
         &self.operations
     }
+
+    /// Recheck policy on the exact approved operations at the point of
+    /// commit. The executor must also revalidate native permissions and
+    /// containment and hold the refreshed state stable through the effect.
+    pub fn recheck(
+        &self,
+        current: &WorkspaceInvocation<'_>,
+        mut audit: impl FnMut(AuthorizationAudit<'_>),
+    ) -> Result<(), WorkspaceDenial> {
+        let phase = AuthorizationPhase::Commit;
+        if current.policy != self.invocation.policy {
+            audit(AuthorizationAudit::PolicyChanged { phase });
+            return Err(WorkspaceDenial::MissingAssignment);
+        }
+        if current.task != self.invocation.task {
+            audit(AuthorizationAudit::Changed { phase });
+            return Err(WorkspaceDenial::MissingAssignment);
+        }
+        if current.harness != self.invocation.harness
+            || current.cwd.as_os_str() != self.invocation.cwd.as_os_str()
+            || current.event != self.invocation.event
+        {
+            audit(AuthorizationAudit::Changed { phase });
+            return Err(WorkspaceDenial::MissingContainment);
+        }
+        authorize_operations(current, &self.operations, phase, audit)
+    }
 }
 
 /// Implement inside the trusted native dispatcher for a single pending
@@ -72,6 +102,10 @@ pub trait WorkspaceExecutor {
     /// a session, role or assignment. This method must not perform any effect.
     fn authenticated_invocation(&self) -> Option<WorkspaceInvocation<'_>>;
 
+    /// Receive policy diagnostics before effects. The callback must not
+    /// change the pending request, assignment or permissions.
+    fn audit_authorization(&self, _event: AuthorizationAudit<'_>) {}
+
     /// Commit the pending request itself. Before the first effect, verify that
     /// the assignment, enrolled policy and native permissions are still
     /// current and bind the session, checkout, cwd and all checked targets
@@ -80,7 +114,8 @@ pub trait WorkspaceExecutor {
     /// writes. If the executor cannot enforce these constraints, return a
     /// denial before doing any work. An allow reply for later execution is
     /// insufficient. Native operation results, including execution failures,
-    /// belong in `Output`.
+    /// belong in `Output`. Use [AuthorizedWorkspaceInvocation::recheck]
+    /// with the fresh invocation to report commit-time policy diagnostics.
     fn execute_contained(
         &self,
         approved: AuthorizedWorkspaceInvocation<'_>,
@@ -140,22 +175,25 @@ pub fn execute_workspace<E: WorkspaceExecutor>(executor: &E) -> Result<E::Output
         .authenticated_invocation()
         .filter(|invocation| invocation.task.valid())
         .ok_or(WorkspaceDenial::MissingAssignment)?;
-    let operations = authorize(&invocation)?;
+    let audit = |event: AuthorizationAudit<'_>| executor.audit_authorization(event);
+    let operations = invocation_operations(&invocation, audit)?;
+    authorize_operations(&invocation, &operations, AuthorizationPhase::Initial, audit)?;
     executor.execute_contained(AuthorizedWorkspaceInvocation {
         invocation,
         operations,
     })
 }
 
-fn authorize(
+fn invocation_operations(
     invocation: &WorkspaceInvocation<'_>,
+    audit: impl FnOnce(AuthorizationAudit<'_>),
 ) -> Result<Vec<OperationBinding>, WorkspaceDenial> {
     let WorkspaceInvocation {
         harness,
         event,
         cwd,
         task,
-        policy,
+        ..
     } = *invocation;
     let native = match harness {
         WorkspaceHarness::Claude => Harness::Claude,
@@ -172,14 +210,29 @@ fn authorize(
         .ok_or(WorkspaceDenial::MalformedRequest)?;
     let targets = request_targets(native, &request, false)?;
     if task.native_read_only {
-        return Err(WorkspaceDenial::Policy(
-            "Native session is read-only.".into(),
-        ));
+        let finding = Finding {
+            source: "assignment.native_read_only".into(),
+            effect: Effect::Deny,
+            reason: "Native session is read-only.".into(),
+        };
+        audit(AuthorizationAudit::Finding {
+            phase: AuthorizationPhase::Initial,
+            check: AuthorizationCheck::Invocation,
+            finding: &finding,
+        });
+        return Err(WorkspaceDenial::Policy(finding.reason));
     }
     let workspace = Workspace::open(&task.workspace, cwd).map_err(WorkspaceDenial::InvalidPath)?;
-    let operations = resolve_operations(&workspace, targets)?;
+    resolve_operations(&workspace, targets)
+}
 
-    for binding in &operations {
+fn authorize_operations(
+    invocation: &WorkspaceInvocation<'_>,
+    operations: &[OperationBinding],
+    phase: AuthorizationPhase,
+    mut audit: impl FnMut(AuthorizationAudit<'_>),
+) -> Result<(), WorkspaceDenial> {
+    for (index, binding) in operations.iter().enumerate() {
         let Identity::Workspace { path, .. } = &binding.target.identity else {
             unreachable!("workspace resolution only returns workspace resources");
         };
@@ -194,11 +247,22 @@ fn authorize(
             child: None,
             evidence: Evidence::default(),
         };
-        if let Decision::Deny(reason) = policy.authorize(task, &operation) {
-            return Err(WorkspaceDenial::Policy(reason));
+        let decision = invocation
+            .policy
+            .authorize_with_finding(invocation.task, &operation);
+        let finding = match &decision {
+            Ok((_, finding)) | Err(finding) => finding,
+        };
+        audit(AuthorizationAudit::Finding {
+            phase,
+            check: AuthorizationCheck::Operation(index),
+            finding,
+        });
+        if let Err(finding) = decision {
+            return Err(WorkspaceDenial::Policy(finding.reason));
         }
     }
-    Ok(operations)
+    Ok(())
 }
 
 /// Preflight only. These bindings describe resolved paths, without assignment
