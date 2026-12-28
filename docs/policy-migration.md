@@ -262,6 +262,8 @@ and workspace success or failure. No prompt or new audit field is implied.
 ### Inventory and older installations
 
 The Linux job runner now uses the same read-only database checks as the hook.
+Its query returns only the parent relationship, parent ID, provider instance,
+model and a deletion flag. It omits the project ID and other lineage fields.
 It refuses an ambiguous, deleted, malformed or self-parented thread and an
 unsafe database or journal path. An ambient thread ID remains local evidence.
 Existing registration and execution checks still apply.

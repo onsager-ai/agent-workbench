@@ -29,23 +29,36 @@ pub struct LocalOneShotWorker {
 /// Check an ambient thread ID against the local T3 projection. This lookup
 /// supplies local evidence only. Caller authentication requires separate proof.
 pub fn local_one_shot_worker(t3_home: &std::path::Path, id: &str) -> Option<LocalOneShotWorker> {
+    // Project only admission fields. Keep deleted rows in the uniqueness
+    // check so a live and a deleted row cannot resolve to one identity.
+    const SQL: &str = "SELECT json_object(
+            'relationship', json_extract(payload_json, '$.lineage.relationshipToParent'),
+            'parent', json_extract(payload_json, '$.lineage.parentThreadId'),
+            'provider', json_extract(payload_json, '$.providerInstanceId'),
+            'model', json_extract(payload_json, '$.modelSelection.model'),
+            'deleted', json_extract(payload_json, '$.deletedAt') IS NOT NULL)
+        FROM orchestration_v2_projection_threads WHERE thread_id = ?1 LIMIT 2";
     let id = nonblank(id)?;
     let database = state::database(&t3_home.join("userdata"));
-    let thread = state::thread(database.get()?, id);
-    let row = thread.get()?;
-    if !row.projection["deletedAt"].is_null() {
+    let rows = database.get()?.json(SQL, &[Some(id)], 2).ok()?;
+    let [row] = rows.as_slice() else {
+        return None;
+    };
+    if row["deleted"] != 0 {
         return None;
     }
-    let provider = match &row.projection["providerInstanceId"] {
+    let provider = match &row["provider"] {
         Value::Null => None,
         Value::String(provider) => Some(provider.clone()),
         _ => return None,
     };
     Some(LocalOneShotWorker {
-        relationship: exact_field(&row.projection["lineage"], "relationshipToParent")?.to_owned(),
-        parent: row.parent().filter(|parent| *parent != id)?.to_owned(),
+        relationship: exact_field(row, "relationship")?.to_owned(),
+        parent: exact_field(row, "parent")
+            .filter(|parent| *parent != id)?
+            .to_owned(),
         provider,
-        model: row.model()?.to_owned(),
+        model: exact_field(row, "model")?.to_owned(),
     })
 }
 

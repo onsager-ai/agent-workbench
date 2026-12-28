@@ -691,9 +691,26 @@ mod tests {
                 SELECT 'deleted', json_set(payload_json, '$.deletedAt', '2026-12-28T00:00:00Z')
                 FROM orchestration_v2_projection_threads WHERE thread_id = 'allowed';
              INSERT INTO orchestration_v2_projection_threads
+                SELECT 'mixed', payload_json FROM orchestration_v2_projection_threads
+                WHERE thread_id IN ('allowed', 'deleted');
+             INSERT INTO orchestration_v2_projection_threads
+                SELECT 'missing-parent', json_remove(payload_json, '$.lineage.parentThreadId')
+                FROM orchestration_v2_projection_threads WHERE thread_id = 'allowed';
+             INSERT INTO orchestration_v2_projection_threads
+                SELECT 'missing-relationship', json_remove(payload_json, '$.lineage.relationshipToParent')
+                FROM orchestration_v2_projection_threads WHERE thread_id = 'allowed';
+             INSERT INTO orchestration_v2_projection_threads
                 SELECT 'malformed-provider', json_set(payload_json, '$.providerInstanceId', 123)
                 FROM orchestration_v2_projection_threads WHERE thread_id = 'legacy';
              INSERT INTO orchestration_v2_projection_threads VALUES ('malformed-json', '{');",
+        )
+        .unwrap();
+        // Unrelated fields must not count against the 64 KiB result limit.
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_threads
+             SELECT 'extra', json_set(payload_json, '$.projectId', ?1, '$.lineage.extra', ?1)
+             FROM orchestration_v2_projection_threads WHERE thread_id = 'allowed'",
+            ["x".repeat(65_537)],
         )
         .unwrap();
         drop(db);
@@ -710,6 +727,10 @@ mod tests {
         let job = parse_job(&job_value(&cwd)).unwrap();
         for (id, allowed) in [
             ("allowed", true),
+            ("extra", true),
+            ("mixed", false),
+            ("missing-parent", false),
+            ("missing-relationship", false),
             ("manager", false),
             ("wrong-parent", false),
             ("standalone", false),
