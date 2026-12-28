@@ -1,3 +1,4 @@
+use policy::engine::Effect as Disposition;
 use policy::{
     Access, Actor, Branch, CiProof, Decision, DelegationApproval, DelegationRequest, DraftApproval,
     Effect, Evidence, FactEvidence, Identity, LayeredPolicy, Operation, OperationBinding, Permit,
@@ -785,12 +786,27 @@ fn category_default_requires_an_exact_assignment_and_catalog_evidence() {
         "outside the authenticated assignment",
     );
     approve_operation(&mut manager, &deploy);
-    allowed(&policy, &manager, &deploy);
+    let (permit, finding) = policy.authorize_with_finding(&manager, &deploy).unwrap();
+    assert_eq!(finding.effect, Disposition::Allow);
+    assert_eq!(finding.source, "layer[0].agents.manager.defaults");
+    assert_eq!(
+        policy.authorize(&manager, &deploy),
+        Decision::Allow(Box::new(permit))
+    );
 
     let mut missing_ci = deploy.clone();
     missing_ci.evidence.ci = None;
     attest(&mut missing_ci, &[("ci-passed", true)]);
-    denied(&policy, &manager, &missing_ci, "ci-passed");
+    let finding = policy
+        .authorize_with_finding(&manager, &missing_ci)
+        .unwrap_err();
+    assert_eq!(finding.effect, Disposition::Ask);
+    assert_eq!(finding.source, "catalog.requires");
+    assert!(finding.reason.contains("ci-passed"));
+    assert_eq!(
+        policy.authorize(&manager, &missing_ci),
+        Decision::Deny(finding.reason)
+    );
 
     let mut unknown = deploy.clone();
     unknown
@@ -807,7 +823,7 @@ fn category_default_requires_an_exact_assignment_and_catalog_evidence() {
 #[test]
 fn overlays_can_restrict_defaults_and_add_conditions() {
     let base = format!(
-        "{DEPLOY_DEFAULT}
+        "{DEPLOY_DEFAULT}  owner: {{}}
 connections:
   project-deploy:
     expect: {{host: deploy.example, scope: project-21}}
@@ -823,6 +839,11 @@ agents:
   manager:
     can: [{resource: environment, action: deploy, when: [change-window]}]
 ";
+    let ancestor = "
+agents:
+  owner:
+    can: [{resource: environment, action: deploy, when: [change-window]}]
+";
     let narrowed = policy(&base, &[overlay]);
     let mut manager = task("manager");
     let environment = object(
@@ -832,9 +853,36 @@ agents:
     );
     let mut deploy = reviewed_operation(&manager, "deploy", environment);
     approve_operation(&mut manager, &deploy);
-    denied(&narrowed, &manager, &deploy, "change-window");
+    let missing = narrowed
+        .authorize_with_finding(&manager, &deploy)
+        .unwrap_err();
+    assert_eq!(missing.effect, Disposition::Ask);
+    assert_eq!(missing.source, "layer[1].agents.manager.can");
+    assert_eq!(
+        narrowed.authorize(&manager, &deploy),
+        Decision::Deny(missing.reason.clone())
+    );
+
+    let inherited = policy(&base, &["agents: {owner: {}}", ancestor]);
+    manager.ancestors.push("owner".into());
+    let false_or_stale = |operation| {
+        let finding = inherited
+            .authorize_with_finding(&manager, operation)
+            .unwrap_err();
+        assert_eq!(finding.effect, Disposition::Ask);
+        assert_eq!(finding.source, "layer[2].agents.owner.can");
+        assert_eq!(finding.reason, missing.reason);
+    };
+    false_or_stale(&deploy);
+    attest(&mut deploy, &[("change-window", false)]);
+    false_or_stale(&deploy);
     attest(&mut deploy, &[("change-window", true)]);
     allowed(&narrowed, &manager, &deploy);
+    allowed(&inherited, &manager, &deploy);
+
+    let mut stale = deploy.clone();
+    stale.evidence.facts.as_mut().unwrap().binding.action = "read".into();
+    false_or_stale(&stale);
 
     let blocked = policy(
         &base,
@@ -938,6 +986,11 @@ agents:
         &["agents: {manager: {defaults: [{resource: filesystem.file, action: write, effect: deny}]}}"],
     );
     denied(&category_denied, &editor, &write, "category is denied");
+    let finding = category_denied
+        .authorize_with_finding(&editor, &write)
+        .unwrap_err();
+    assert_eq!(finding.source, "layer[1].agents.manager.defaults");
+    assert_eq!(finding.effect, Disposition::Deny);
 
     let read_only = policy(base, &["agents: {manager: {access: read-only}}"]);
     denied(&read_only, &editor, &write, "native read-only");
@@ -963,6 +1016,11 @@ agents:
     approve_operation(&mut editor, &outside);
     allowed(&policy, &editor, &source);
     denied(&policy, &editor, &outside, "no effective grant");
+    let finding = policy
+        .authorize_with_finding(&editor, &outside)
+        .unwrap_err();
+    assert_eq!(finding.source, "layer[0].agents.editor.defaults");
+    assert_eq!(finding.effect, Disposition::Deny);
 }
 
 #[test]
@@ -995,4 +1053,49 @@ agents:
         &different_bytes,
         "authenticated task binding",
     );
+}
+
+#[test]
+fn authorization_identifies_inherited_denials_and_redacts_unsupported_input() {
+    let base = "
+resources:
+  source: {type: filesystem.file, root: '$task.workspace', path: 'src/**'}
+agents:
+  editor:
+    can: [{action: write, resource: source}]
+  owner: {}
+";
+    let deny = "agents: {owner: {deny: [write]}}";
+    let no_rules = "agents: {owner: {}}";
+    let mut editor = task("editor");
+    editor.ancestors.push("owner".into());
+    let write = file_operation("/work/demo/src/lib.rs");
+    approve_operation(&mut editor, &write);
+
+    let unrestricted = policy(base, &[]);
+    let (_, grant) = unrestricted
+        .authorize_with_finding(&editor, &write)
+        .unwrap();
+    assert_eq!(grant.effect, Disposition::Allow);
+    assert_eq!(grant.source, "layer[0].agents.editor.can");
+
+    let first = policy(base, &[deny, deny]);
+    let second = policy(base, &[no_rules, deny]);
+    let a = first.authorize_with_finding(&editor, &write).unwrap_err();
+    let b = second.authorize_with_finding(&editor, &write).unwrap_err();
+    assert_eq!(a.effect, Disposition::Deny);
+    assert_eq!(b.effect, Disposition::Deny);
+    assert_eq!(a.reason, b.reason);
+    assert_eq!(a.source, "layer[1].agents.owner.deny");
+    assert_eq!(b.source, "layer[2].agents.owner.deny");
+    assert_eq!(first.authorize(&editor, &write), Decision::Deny(a.reason));
+
+    let mut unsupported = write;
+    unsupported.binding.target.type_name = "private-input-marker".into();
+    let finding = first
+        .authorize_with_finding(&editor, &unsupported)
+        .unwrap_err();
+    assert_eq!(finding.effect, Disposition::Deny);
+    assert_eq!(finding.source, "operation.binding");
+    assert_eq!(finding.reason, "unknown resource type");
 }

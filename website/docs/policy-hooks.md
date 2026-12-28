@@ -82,6 +82,12 @@ After review feedback or an interruption, check the current diff before retrying
 
 A matching run grants no write access. The hook cannot verify the underlying LLM provider (`run.llm_provider`) or `run.options`. The host must verify these settings and maintain isolation and current approval through each write.
 
+## Which settings affect a live call? {#live-settings}
+
+Setup compiles Worker settings into `workers.json`. The hook reads that bundle for checks such as Worker tiers and inbox routing. Setting `policy.manager_turn_cap_mode` to `block` in an older configuration still produces a warning when the count exceeds the limit. The Stop hook ignores `policy.stop_classifier`.
+
+The workspace guard uses a separately pinned `agents.yml`. Editing that file does not change an installed guard's pin. The schema accepts `rules.github-polling: off`, but the shell hook still warns about recognized GitHub waits. A result from `awb rules test` is a preview and cannot authorize a live call.
+
 ## Set a default for an assigned role {#role-defaults}
 
 A documentation writer needs to read source files to check examples. The host already limits the assignment to one project. To let the writer read files throughout that assignment, edit only documentation, and leave private notes alone, use this base policy.
@@ -152,7 +158,7 @@ Every hook execution writes one `invocation` row, including a clean pre-tool all
 | `decision_ref` | Normalized citation on an `approval-used` row. `null` means the reference is unavailable. |
 | `origin`, `scope` | Categorical policy layer and scope. Repository observations can use `origin: "repository"` or `"user"` and `scope: "repository"`. Failover uses `origin: "user"`, `scope: "host"`. |
 | `warning`, `file` | A repository configuration diagnostic code and `.awb.yml`, `config.yml`, or `null`. |
-| `event`, `count`, `limit`, `mode`, `approved`, `scope` | Manager cap advisories retain `event: "manager_turn_cap_exceeded"`, integer count and limit, `mode: "advisory"`, boolean approval, and `scope: "turn"`. |
+| `event`, `count`, `limit`, `mode`, `approved`, `scope` | Older logs may include these fields for Manager turn counts. The native hook identifies the advisory by `rule: "manager-work-limit"`. |
 
 #### Native mapping and provenance
 

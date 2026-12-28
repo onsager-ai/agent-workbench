@@ -393,13 +393,14 @@ pub(super) fn check(
         _ => {}
     }
     super::roster::observe_chief(ctx, target, environment, parsed, eta.is_some(), legacy);
-    if let Some((check, reason)) = messaging::failover_audit_rule(require_failover, rewrite, sender)
+    let can_stamp = rewrite && valid_send(input, enrolled);
+    if let Some((check, reason)) =
+        messaging::failover_audit_rule(require_failover, can_stamp, sender)
     {
         signal(findings, check, reason);
         return;
     }
-    if !rewrite || findings.iter().any(|(check, _)| check.denies()) || !valid_send(input, enrolled)
-    {
+    if !can_stamp || findings.iter().any(|(check, _)| check.denies()) {
         return;
     }
     let mut updated = input.clone();
@@ -432,6 +433,14 @@ pub(super) fn check(
                 );
             }
         }
+    }
+    if require_failover && effects.required_failover.is_none() {
+        signal(
+            findings,
+            Check::ChiefRoutingFailover,
+            crate::FAILOVER_RECEIPT_ERROR,
+        );
+        return;
     }
     effects.input = (&updated != input).then_some(updated);
 }

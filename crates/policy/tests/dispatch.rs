@@ -423,7 +423,7 @@ fn delegated_service(restrictions: &[&str]) -> (TestService, BoundDelegation) {
 fn delegation_unavailable(service: &mut TestService, bound: &BoundDelegation, reason: &str) {
     let result = dispatch_delegated(service, "actual-request", bound);
     assert!(
-        matches!(&result, Err(DispatchError::Unavailable(message)) if message.contains(reason)),
+        matches!(&result, Err(DispatchError::Unavailable(message)) if message == reason),
         "{result:?}"
     );
     assert!(service.applied.is_empty());
@@ -451,24 +451,48 @@ fn delegated_dispatch_requires_current_authority_and_the_retained_binding() {
     );
 
     service.delegation = Some(delegation);
+    // Change the digest without invalidating the delegated deploy/retry ceiling.
     let original = std::mem::replace(
         &mut service.policy,
-        policy(DELEGATED_SERVICE, &["agents: {worker: {deny: [deploy]}}"]),
+        policy(DELEGATED_SERVICE, &["agents: {worker: {deny: [read]}}"]),
     );
-    delegation_unavailable(&mut service, &bound, "policy, parent or assignment changed");
+    delegation_unavailable(
+        &mut service,
+        &bound,
+        "worker policy, parent or assignment changed after authorization",
+    );
+    service.policy = policy(DELEGATED_SERVICE, &["agents: {worker: {deny: [deploy]}}"]);
+    let current = service.delegation.as_ref().unwrap();
+    let mut dispatch = current.dispatch.clone();
+    dispatch.child.as_mut().unwrap().isolated_launch_supported = current.child.run.isolated_hold;
+    let denial = service
+        .policy
+        .authorize_with_finding(&current.parent, &dispatch)
+        .unwrap_err();
+    assert_eq!(denial.source, "layer[1].agents.worker.deny");
+    assert_eq!(denial.effect, policy::engine::Effect::Deny);
+    delegation_unavailable(&mut service, &bound, "operation is explicitly denied");
     service.policy = original;
 
     service.task.session_id = "sibling-session".into();
-    delegation_unavailable(&mut service, &bound, "differs from the held child");
+    delegation_unavailable(
+        &mut service,
+        &bound,
+        "service task differs from the held child assignment",
+    );
     service.delegation.as_mut().unwrap().child.task = service.task.clone();
-    delegation_unavailable(&mut service, &bound, "differs from its bound session");
+    delegation_unavailable(
+        &mut service,
+        &bound,
+        "resumed worker differs from its bound session or assignment",
+    );
     assert_eq!(service.entered_commit, 0);
 }
 
 #[test]
 fn delegated_dispatch_rechecks_live_authority_inside_the_destination_transaction() {
     let (mut service, bound) = delegated_service(&[]);
-    let changes: [(fn(&mut ServiceObservation), &str); 7] = [
+    let changes: [(fn(&mut ServiceObservation), &str); 8] = [
         (
             |snapshot| {
                 snapshot
@@ -482,7 +506,7 @@ fn delegated_dispatch_rechecks_live_authority_inside_the_destination_transaction
                     .unwrap()
                     .current_user_approval = false;
             },
-            "not independently authorized",
+            "child role, task, parent or scope is not independently authorized",
         ),
         (
             |snapshot| snapshot.delegation = None,
@@ -490,15 +514,15 @@ fn delegated_dispatch_rechecks_live_authority_inside_the_destination_transaction
         ),
         (
             |snapshot| snapshot.delegation.as_mut().unwrap().child.held = false,
-            "not held",
+            "worker session is not held for assignment verification",
         ),
         (
             |snapshot| snapshot.delegation.as_mut().unwrap().parent.principal = "different".into(),
-            "parent or assignment changed",
+            "worker policy, parent or assignment changed after authorization",
         ),
         (
             |snapshot| snapshot.delegation.as_mut().unwrap().child.task.role = "manager".into(),
-            "differs from the held child",
+            "service task differs from the held child assignment",
         ),
         (
             |snapshot| {
@@ -511,14 +535,20 @@ fn delegated_dispatch_rechecks_live_authority_inside_the_destination_transaction
                     .settings
                     .llm_provider = Some("another-provider".into());
             },
-            "differ from the confirmed route",
+            "actual worker run or capabilities differ from the confirmed route",
         ),
         (
             |snapshot| {
                 snapshot.policy =
                     policy(DELEGATED_SERVICE, &["agents: {worker: {deny: [deploy]}}"]);
             },
-            "policy, parent or assignment changed",
+            "operation is explicitly denied",
+        ),
+        (
+            |snapshot| {
+                snapshot.policy = policy(DELEGATED_SERVICE, &["agents: {worker: {deny: [read]}}"]);
+            },
+            "worker policy, parent or assignment changed after authorization",
         ),
     ];
     for (inspect, reason) in changes {

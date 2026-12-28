@@ -1,3 +1,4 @@
+use policy::engine::Effect as Disposition;
 use policy::{Identity, LayeredPolicy, OperationBinding, PolicyLayer, Resource};
 use std::path::PathBuf;
 
@@ -188,4 +189,44 @@ fn workspace_restrictions_reject_unavailable_conditions_and_limits() {
             format!("agents: {{editor: {{can: [{{action: write, resource: source, {clause}}}]}}}}");
         assert!(PolicyLayer::from_yaml(&yaml).unwrap_err().contains(reason));
     }
+}
+
+#[test]
+fn workspace_preflight_exposes_the_decisive_finding() {
+    let read = operation("file", "read", "src/main.rs");
+    let open = policy(&[]);
+    let grant = open
+        .restrict_workspace_with_finding("editor", &read)
+        .unwrap();
+    assert_eq!(grant.effect, Disposition::Allow);
+    assert_eq!(grant.source, "layer[0].agents.editor.can");
+    assert_eq!(open.restrict_workspace("editor", &read), Ok(()));
+
+    let empty = "agents: {editor: {can: []}}";
+    let no_rules = "agents: {editor: {}}";
+    let first = policy(&[empty, no_rules]);
+    let second = policy(&[no_rules, empty]);
+    let a = first
+        .restrict_workspace_with_finding("editor", &read)
+        .unwrap_err();
+    let b = second
+        .restrict_workspace_with_finding("editor", &read)
+        .unwrap_err();
+    assert_eq!(a.effect, Disposition::Deny);
+    assert_eq!(b.effect, Disposition::Deny);
+    assert_eq!(a.reason, b.reason);
+    assert_eq!(a.source, "layer[1].agents.editor.can");
+    assert_eq!(b.source, "layer[2].agents.editor.can");
+    assert_eq!(first.restrict_workspace("editor", &read), Err(a.reason));
+
+    let unsupported = operation("file", "private-input-marker", "src/main.rs");
+    let finding = open
+        .restrict_workspace_with_finding("editor", &unsupported)
+        .unwrap_err();
+    assert_eq!(finding.effect, Disposition::Deny);
+    assert_eq!(finding.source, "workspace.preflight");
+    assert_eq!(
+        finding.reason,
+        "unsupported workspace restriction operation"
+    );
 }

@@ -80,6 +80,12 @@ awb policy guard --t3-run "${RUN_ID:?请设置 T3 Worker 的运行 ID}" claude w
 
 运行 ID 匹配不会授予写权限。钩子无法核实底层模型服务商（`run.llm_provider`）和运行参数（`run.options`）。宿主需要核实这两项配置，并确保隔离和授权在整个写入过程中持续有效。
 
+## 哪些设置会影响实际调用？ {#live-settings}
+
+安装时，AWB 会把 Worker 配置编译到 `workers.json`。钩子从这里读取 Worker 档位、收件箱路由等设置。即使旧配置里把 `policy.manager_turn_cap_mode` 设为 `block`，Manager 每轮调用次数超限时也只会收到提醒。Stop 钩子会忽略 `policy.stop_classifier`。
+
+工作区钩子单独校验 `agents.yml` 的摘要。修改文件不会自动更新安装时固定的摘要。虽然配置格式允许把 `rules.github-polling` 设为 `off`，但 shell 钩子识别到等待 GitHub 检查的命令时仍会提醒。`awb rules test` 只预览结果，不能给实际调用授权。
+
 ## 为角色设置默认权限 {#role-defaults}
 
 写文档的 Worker 经常要读源码来核对示例。假设宿主已经把任务范围限定在一个项目里，希望它能读项目中的源码，只能修改文档，而且不能读写私人笔记，可以这样写基础策略。

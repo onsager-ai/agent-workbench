@@ -719,7 +719,7 @@ fn selected_home_and_rewrite() {
         assert!(output.get("updatedInput").is_none());
         assert_eq!(
             output["permissionDecisionReason"],
-            "Only Managers can request secrets. Report which secret is needed to your Manager."
+            "Only Managers can request secrets. Report which secret is needed to your Manager. This top-level Codex session is not enrolled as a Manager. To use Manager rules, ask the harness owner to enrol session worker-session."
         );
     }
 
