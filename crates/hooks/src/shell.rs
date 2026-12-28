@@ -44,6 +44,7 @@ pub(crate) fn inspect(command: &str, cwd: &Path) -> Vec<Observation> {
     inspect_with_dialect(command, cwd, None, "posix")
 }
 
+#[cfg(test)]
 pub(crate) fn inspect_with_context(
     command: &str,
     cwd: &Path,
@@ -58,6 +59,7 @@ pub(crate) fn inspect_with_context(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn inspect_with_dialect(
     command: &str,
     cwd: &Path,

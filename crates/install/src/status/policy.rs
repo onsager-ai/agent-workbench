@@ -2,7 +2,7 @@
 mod exceptions;
 
 use super::*;
-use policy::compat::configured_rule_ids as rule_ids;
+use ::policy::compat::configured_rule_ids as rule_ids;
 use std::ffi::OsStr;
 use time::OffsetDateTime;
 
