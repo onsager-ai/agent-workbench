@@ -3,8 +3,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 export function referenceRoot() {
-  const root = process.env.AWB_JS_REFERENCE;
-  assert.ok(root && path.isAbsolute(root), "AWB_JS_REFERENCE must point to the pinned CI checkout");
+  const root = process.env.DUHEM_AWB_JS_REFERENCE;
+  assert.ok(root && path.isAbsolute(root), "DUHEM_AWB_JS_REFERENCE must point to the pinned CI checkout");
   return root;
 }
 

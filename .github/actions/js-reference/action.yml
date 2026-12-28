@@ -13,4 +13,4 @@ runs:
         if [[ "$RUNNER_OS" == "Windows" ]]; then
           reference="$(cygpath -am "$reference")"
         fi
-        printf 'AWB_JS_REFERENCE=%s\n' "$reference" >> "$GITHUB_ENV"
+        printf 'DUHEM_AWB_JS_REFERENCE=%s\n' "$reference" >> "$GITHUB_ENV"

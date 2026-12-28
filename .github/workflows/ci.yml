@@ -187,6 +187,6 @@ jobs:
           node-version: '24'
       - name: Verify reference share transfers on Node 24
         if: matrix.os == 'ubuntu-latest'
-        working-directory: ${{ env.AWB_JS_REFERENCE }}
+        working-directory: ${{ env.DUHEM_AWB_JS_REFERENCE }}
         run: node --test tests/share.test.mjs
 
