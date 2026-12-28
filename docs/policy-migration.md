@@ -129,7 +129,7 @@ hook does not invoke that hook's Worker, shell or identity policy.
 | `awb share put\|get` | [Share CLI](../crates/cli/src/share.rs) retains Unix private config, R2 URL, transfer size and digest checks, credential and symlink checks, trusted download roots and no-overwrite publication. It uses a separate path list from the hook. | [Share unit tests](../crates/cli/src/share.rs), `config_and_upload_fixtures_enforce_private_ownership_and_credentials` and `atomic_save_refuses_overwrite_and_preserves_private_mode`. |
 | `awb lanes`, `awb prune` | [Repository CLI](../crates/cli/src/repository.rs) reads local Git and GitHub PR data. Prune still previews by default and checks merged state, cleanliness and protected worktrees or branches before apply. | [Repository CLI tests](../crates/cli/tests/repository.rs), `prune_preview_lists_merged_branch_without_removing_it` and `prune_refuses_to_act_when_gh_is_missing`. |
 | `awb rules`, `awb status`, `awb workers`, `awb policy check\|schema\|guard` | [Rules diagnostics](../crates/install/src/settings/rules.rs) now read the built-in catalog and the selected compiled inbox mode. Rule dry runs read layered config. [Installer status](../crates/install/src/status/policy.rs) retains dependency and exception diagnostics. [Policy inspection](../crates/cli/src/inspection.rs) validates declarative input or prints guard registration. None of these reads grants a permit. | [CLI settings](../crates/cli/tests/settings.rs), `inventory_reads_selected_compiled_policy_and_returns_real_metadata`. [installer status](../crates/install/src/status/policy/tests.rs), `status_uses_only_verified_installed_rules_and_reports_dependencies`. [CLI inspection](../crates/cli/tests/inspection.rs), `check_uses_advisory_home_and_leaves_state_untouched`. |
-| CI decision record | [Owner decisions workflow](../.github/workflows/owner-decisions.yml) now checks native policy-related source paths, `agents.yml`, schema/catalog and renamed-file paths. Its base-branch job reads PR metadata and runs no PR code. The matcher still does not explicitly cover generic `.awb/config.yml` or `.awb.yml`. | [Workflow tests](../tests/owner-decisions.test.mjs), “native policies, schemas and renamed policy files need a decision record” and “an npm version bump alone does not change policy”. |
+| CI decision record | [Owner decisions workflow](../.github/workflows/owner-decisions.yml) now checks native policy-related source paths, `agents.yml`, schema/catalog and renamed-file paths. Its base-branch job reads PR metadata and runs no PR code. It matches `.awb/config.yml` and `.awb.yml` on either side of a rename. | [Workflow tests](../tests/owner-decisions.test.mjs), “native policies, schemas and renamed policy files need a decision record” and “an npm version bump alone does not change policy”. |
 
 ### 3.6 Harness coverage and public instructions
 
@@ -201,8 +201,10 @@ The [authorization API](../crates/policy/src/enforcement.rs) exposes the decidin
 source through `authorize_with_finding` and `restrict_workspace_with_finding`.
 Layer zero is the base. Later indexes identify restrictions in load order.
 The source names the deciding role and field, including inherited denials,
-or the catalog or preflight check. An unmet condition returns an `Ask` finding
-on the refusal path. The original calls still return only a permit or refusal
+or the catalog or preflight check. A bound false condition returns `Deny`
+even if another fact is missing. Missing or stale evidence alone returns
+`Ask` on the refusal path. Advice stays unknown for incomplete observations.
+The original calls still return only a permit or refusal
 and workspace success or failure. No prompt or new audit field is implied.
 
 - [Authorization tests](../crates/policy/tests/enforcement.rs) cover layer order
@@ -240,8 +242,7 @@ and workspace success or failure. No prompt or new audit field is implied.
 - The operator parser still omits advisory journal mutation and `sync`.
   Antigravity's generic matcher, Copilot's shell subset and Windows share
   behavior remain as described in §3. Direct CLI checks apply at their own
-  entry points. CI now checks native source changes, with the config path gap
-  in §3.5.
+  entry points. See §3.5 for the paths covered by the decision record check.
 - `chief-inbox` still means advice on routine intake and a separate hard
   queue requirement. The Rust Chief intake still excludes direct `handover`
   admission. Escalation footer time still relies on send-time stamping for

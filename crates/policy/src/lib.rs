@@ -231,14 +231,20 @@ fn assess(rule: &Rule, snapshot: Option<&Observation>) -> Outcome {
         return Outcome::Unknown;
     };
 
-    match engine::unmet_condition(rule.when.iter().map(String::as_str), |fact| {
+    let mut outcome = if observation.held {
+        Outcome::Held
+    } else {
+        Outcome::Matched
+    };
+    for (_, unmet) in engine::unmet_conditions(rule.when.iter().map(String::as_str), |fact| {
         observation.facts.get(fact).copied()
     }) {
-        Some((_, None)) => Outcome::Unknown,
-        Some(_) => Outcome::Clear,
-        None if observation.held => Outcome::Held,
-        None => Outcome::Matched,
+        match unmet {
+            engine::Unmet::Unknown => return Outcome::Unknown,
+            engine::Unmet::False => outcome = Outcome::Clear,
+        }
     }
+    outcome
 }
 
 fn unique_map<'de, D, V>(deserializer: D) -> Result<BTreeMap<String, V>, D::Error>

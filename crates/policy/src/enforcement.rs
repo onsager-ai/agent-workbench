@@ -1,5 +1,5 @@
 //! Enforcement over authenticated assignments and point-of-use adapter observations.
-use crate::engine::{resolve, unmet_condition, Effect as Disposition, Finding};
+use crate::engine::{resolve, unmet_conditions, Effect as Disposition, Finding, Unmet};
 use resources::{
     matches_target, matches_workspace_target, validate_layer_declarations, Catalog, Definition,
 };
@@ -511,11 +511,13 @@ impl LayeredPolicy {
         } else {
             None
         };
-        let missing = unmet_condition(facts.keys().copied(), |fact| match fact {
-            "reviewed" => Some(valid_review(task, binding, &operation.evidence)),
-            "ci-passed" => Some(valid_ci(binding, &operation.evidence)),
-            "approved-draft" => Some(valid_draft(task, binding, &operation.evidence)),
-            "role-authorized" => Some(child.is_some()),
+        let unmet = unmet_conditions(facts.keys().copied(), |fact| match fact {
+            // A failed proof check can also mean absent or stale evidence.
+            // Only a bound Boolean fact can attest a negative here.
+            "reviewed" => valid_review(task, binding, &operation.evidence).then_some(true),
+            "ci-passed" => valid_ci(binding, &operation.evidence).then_some(true),
+            "approved-draft" => valid_draft(task, binding, &operation.evidence).then_some(true),
+            "role-authorized" => child.is_some().then_some(true),
             name => operation
                 .evidence
                 .facts
@@ -524,11 +526,18 @@ impl LayeredPolicy {
                 .and_then(|facts| facts.values.get(name).copied()),
         });
         let mut findings = vec![grant];
-        if let Some((fact, _)) = missing {
+        for (fact, state) in unmet {
+            let (effect, reason) = match state {
+                Unmet::False => (Disposition::Deny, "required operation condition is false"),
+                Unmet::Unknown => (
+                    Disposition::Ask,
+                    "required operation evidence is missing or stale",
+                ),
+            };
             findings.push(Finding {
                 source: facts[fact].clone(),
-                effect: Disposition::Ask,
-                reason: format!("required operation evidence is missing or stale: {fact}"),
+                effect,
+                reason: format!("{reason}: {fact}"),
             });
         }
         let limit = limit.map(|(limit, source)| {

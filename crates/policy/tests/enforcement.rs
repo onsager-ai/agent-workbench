@@ -752,6 +752,23 @@ fn installer_upgrade_fails_when_a_catalog_fact_or_deployment_authority_is_missin
     approve_operation(&mut manager, &upgrade);
     attest(&mut upgrade, &[("verified-patch", true)]);
     denied(&unrestricted, &manager, &upgrade, "recovery-ready");
+    // One attested failure and one missing fact, in both evaluation orders.
+    for failed in ["verified-patch", "recovery-ready"] {
+        attest(&mut upgrade, &[(failed, false)]);
+        let finding = unrestricted
+            .authorize_with_finding(&manager, &upgrade)
+            .unwrap_err();
+        assert_eq!(finding.source, "catalog.requires");
+        assert_eq!(finding.effect, Disposition::Deny);
+        assert_eq!(
+            finding.reason,
+            format!("required operation condition is false: {failed}")
+        );
+        assert_eq!(
+            unrestricted.authorize(&manager, &upgrade),
+            Decision::Deny(finding.reason)
+        );
+    }
     attest(
         &mut upgrade,
         &[("verified-patch", true), ("recovery-ready", true)],
@@ -865,24 +882,35 @@ agents:
 
     let inherited = policy(&base, &["agents: {owner: {}}", ancestor]);
     manager.ancestors.push("owner".into());
-    let false_or_stale = |operation| {
+    let refused = |operation: &Operation, effect, reason: &str| {
         let finding = inherited
             .authorize_with_finding(&manager, operation)
             .unwrap_err();
-        assert_eq!(finding.effect, Disposition::Ask);
+        assert_eq!(finding.effect, effect);
         assert_eq!(finding.source, "layer[2].agents.owner.can");
-        assert_eq!(finding.reason, missing.reason);
+        assert_eq!(finding.reason, reason);
+        assert_eq!(
+            inherited.authorize(&manager, operation),
+            Decision::Deny(finding.reason)
+        );
     };
-    false_or_stale(&deploy);
+    assert_eq!(
+        missing.reason,
+        "required operation evidence is missing or stale: change-window"
+    );
+    refused(&deploy, Disposition::Ask, &missing.reason);
     attest(&mut deploy, &[("change-window", false)]);
-    false_or_stale(&deploy);
+    let failed = "required operation condition is false: change-window";
+    refused(&deploy, Disposition::Deny, failed);
+    let mut mixed = deploy.clone();
+    mixed.evidence.ci = None;
+    refused(&mixed, Disposition::Deny, failed);
+    let mut stale = deploy.clone();
+    stale.evidence.facts.as_mut().unwrap().binding.action = "read".into();
+    refused(&stale, Disposition::Ask, &missing.reason);
     attest(&mut deploy, &[("change-window", true)]);
     allowed(&narrowed, &manager, &deploy);
     allowed(&inherited, &manager, &deploy);
-
-    let mut stale = deploy.clone();
-    stale.evidence.facts.as_mut().unwrap().binding.action = "read".into();
-    false_or_stale(&stale);
 
     let blocked = policy(
         &base,

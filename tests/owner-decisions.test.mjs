@@ -33,6 +33,20 @@ test("native policies, schemas and renamed policy files need a decision record",
   }
 });
 
+test("repository policy config requires a decision on either side of a rename", async () => {
+  for (const path of [".awb/config.yml", ".awb.yml"]) {
+    for (const file of [
+      { filename: path },
+      { filename: path, previous_filename: "settings.yml" },
+      { filename: "settings.yml", previous_filename: path },
+    ]) {
+      assert.match((await failuresFor("", [file])).join("\n"), /Owner decisions:/);
+      assert.deepEqual(await failuresFor("Owner decisions: none", [file]), []);
+    }
+  }
+  assert.deepEqual(await failuresFor("", [{ filename: "config.yml" }]), []);
+});
+
 test("an npm version bump alone does not change policy", async () => {
   assert.deepEqual(await failuresFor("", [{ filename: "package.json" }]), []);
 });

@@ -381,7 +381,7 @@ fn only_a_standalone_literal_codex_review_can_use_the_read_exception() {
     let (findings, effects) = run("codex", &review, false);
     blocked(&findings, "read-only-worker");
     assert!(!effects.codex_shell_read);
-    let (findings, effects) = run("antigravity", &review, true);
+    let (findings, _) = run("antigravity", &review, true);
     blocked(&findings, "read-only-worker");
     assert!(findings
         .iter()

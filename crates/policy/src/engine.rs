@@ -17,23 +17,24 @@ pub struct Finding {
     pub reason: String,
 }
 
-/// Return the first unsatisfied condition. Incomplete evidence takes
-/// precedence over a false value so advisory readers can distinguish them.
-pub(crate) fn unmet_condition<'a>(
+pub(crate) enum Unmet {
+    False,
+    Unknown,
+}
+
+/// Preserve every unmet condition. Advice requires a complete observation,
+/// while enforcement must honor a known denial even when another fact is absent.
+pub(crate) fn unmet_conditions<'a>(
     names: impl IntoIterator<Item = &'a str>,
     mut observed: impl FnMut(&str) -> Option<bool>,
-) -> Option<(&'a str, Option<bool>)> {
-    let mut first_false = None;
-    for name in names {
-        match observed(name) {
-            None => return Some((name, None)),
-            Some(false) => {
-                first_false.get_or_insert((name, Some(false)));
-            }
-            Some(true) => {}
-        }
-    }
-    first_false
+) -> impl Iterator<Item = (&'a str, Unmet)> {
+    names
+        .into_iter()
+        .filter_map(move |name| match observed(name) {
+            None => Some((name, Unmet::Unknown)),
+            Some(false) => Some((name, Unmet::False)),
+            Some(true) => None,
+        })
 }
 
 /// Resolve decisive findings in input order, keeping the first tie.

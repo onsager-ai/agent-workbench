@@ -24,7 +24,7 @@ jobs:
             const pull = { ...context.repo, pull_number: context.payload.pull_request.number };
             const { data: pr } = await github.rest.pulls.get(pull);
             const files = await github.paginate(github.rest.pulls.listFiles, { ...pull, per_page: 100 });
-            const policyPath = /^(?:skills|hooks|crates\/(?:policy|schema|resources|hooks|install|cli)\/src|\.githooks|\.github\/hooks)\/|(?:^|\/)(?:AGENTS\.md|hooks\.json|policy-hook(?:\.[^/]+)?|workers\.ya?ml|agents\.ya?ml|awb\.schema\.json|catalog\.json|team-policy\.md|manager-sync\.md)$/i;
+            const policyPath = /^(?:skills|hooks|crates\/(?:policy|schema|resources|hooks|install|cli)\/src|\.githooks|\.github\/hooks)\/|(?:^|\/)(?:\.awb\/config\.ya?ml|\.awb\.ya?ml|AGENTS\.md|hooks\.json|policy-hook(?:\.[^/]+)?|workers\.ya?ml|agents\.ya?ml|awb\.schema\.json|catalog\.json|team-policy\.md|manager-sync\.md)$/i;
             if (!files.some(({ filename, previous_filename }) =>
               policyPath.test(filename) || (previous_filename && policyPath.test(previous_filename)))) {
               if (files.length !== pr.changed_files) {
