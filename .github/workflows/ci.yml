@@ -140,7 +140,7 @@ jobs:
         if: ${{ !cancelled() && (github.event_name != 'pull_request' || matrix.os != 'ubuntu-latest') }}
         run: node .github/validate.mjs reference-hook-smoke
       - name: Download and verify Duhem v0.9.7
-        if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest'
         run: |
           archive="$RUNNER_TEMP/duhem-0.9.7-linux-x64.tar.gz"
           curl --fail --silent --show-error --location --output "$archive" \
@@ -148,7 +148,7 @@ jobs:
           printf '%s  %s\n' '17917df93f0a7eccdba393de32e9114a44a854851f7ae0c0b735c4d41b21095a' "$archive" | sha256sum --check
           tar -xzf "$archive" -C "$RUNNER_TEMP" ./duhem
       - name: Verify packed AWB with Duhem
-        if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest'
         run: '"$RUNNER_TEMP/duhem" run .github/packed-awb.yml'
       - uses: actions/checkout@v4
         with:
