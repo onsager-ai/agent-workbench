@@ -77,6 +77,7 @@ builtin_rules! {
     GithubJqSecret: ("github-jq-secret", "GitHub shell commands", Deny, Block, "Blocks GitHub API filters that can read environment or local file inputs.", true),
     GithubPolling: ("github-polling", "GitHub shell commands", Warn, AdvisoryDefault, "Flags GitHub waits and polling.", true),
     HostJobAdmission: ("host-job-admission", "Local host jobs", Deny, Block, "Requires registered one-shot execution for matching host jobs.", true),
+    InboxDelivery: ("inbox-delivery", "Inbox sends and queued-message delivery changes", Deny, Block, "Blocks inbox delivery when the destination address or delivery mode cannot be verified.", true),
     InheritedModel: ("inherited-model", "Worker dispatch", Warn, AdvisoryMonitored, "Flags Worker dispatches whose model cannot be confirmed.", true),
     L3Approval: ("l3-approval", "Worker dispatch and thread launch", Deny, Block, "Blocks model or tier selections that require an absent approval reference.", true),
     ManagerEdit: ("manager-edit", "Manager file edits", Warn, AdvisoryDefault, "Flags matching edits without current-turn approval.", true),

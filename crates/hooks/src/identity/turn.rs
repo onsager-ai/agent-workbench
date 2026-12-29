@@ -326,8 +326,8 @@ fn memory_edit(ctx: &Context<'_>, input: &Value) -> bool {
         let Some(cwd) = cwd else { return false };
         cwd.join(path)
     };
-    let path = super::state::canonical_prefix(&path);
-    let root = super::state::canonical_prefix(&ctx.paths.home.join(".claude/projects"));
+    let path = crate::canonical_prefix(&path);
+    let root = crate::canonical_prefix(&ctx.paths.home.join(".claude/projects"));
     path.strip_prefix(root).is_ok_and(|relative| {
         let parts: Vec<_> = relative.components().collect();
         parts.len() >= 3
@@ -448,7 +448,7 @@ fn startup_skill(ctx: &Context<'_>, tool: &str, input: &Value) -> bool {
             Path::new(cwd).join(target)
         }
     };
-    let target = super::state::canonical_prefix(&target);
+    let target = crate::canonical_prefix(&target);
     let config = |env_key, fallback| {
         std::env::var_os(env_key)
             .map(PathBuf::from)
@@ -463,7 +463,7 @@ fn startup_skill(ctx: &Context<'_>, tool: &str, input: &Value) -> bool {
     ]
     .into_iter()
     .any(|root| {
-        let root = super::state::canonical_prefix(&root);
+        let root = crate::canonical_prefix(&root);
         target != root && target.starts_with(root)
     })
 }

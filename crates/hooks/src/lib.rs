@@ -1691,13 +1691,35 @@ pub(crate) fn lexical(path: &Path) -> PathBuf {
     resolved
 }
 
+// Resolve the longest existing prefix without requiring the write target
+// or its immediate parent to exist.
+fn canonical_prefix(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(canonical) = fs::canonicalize(ancestor) {
+            if let Ok(rest) = path.strip_prefix(ancestor) {
+                return canonical.join(rest);
+            }
+        }
+    }
+    path.to_owned()
+}
+
 fn path_variants(path: &Path) -> impl Iterator<Item = PathBuf> {
     let initial = lexical(path);
     let resolution = resolve_links(path);
-    [Some(initial), resolution]
-        .into_iter()
-        .flatten()
-        .map(|path| runtime_paths::path_key(&path))
+    // On Windows a tool such as Git may report the long spelling of a
+    // checkout under an 8.3 path. Include that spelling for every adapter.
+    #[cfg(windows)]
+    let canonical = canonical_prefix(&initial);
+    [
+        Some(initial),
+        resolution,
+        #[cfg(windows)]
+        Some(canonical),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|path| runtime_paths::path_key(&path))
 }
 
 // Preserve the kernel's ordering of symlink resolution and "..", including

@@ -126,6 +126,8 @@ awb install
 
 这些设置适用于在 T3 中使用 AWB 策略钩子的团队。安装和信任要求见[钩子的适用范围](./policy-hooks.md#coverage)。
 
+添加 `policy.rule_mode` 或 `policy.agent_policy` 前，请先[核对安装版本](#typed-rule-rollout)。
+
 | 字段 | 作用 |
 | --- | --- |
 | `policy.manager_models` | 列出 Manager 经本次任务批准后可用于创建 T3 会话的完整模型 ID。默认为空列表。 |
@@ -137,6 +139,8 @@ awb install
 | `policy.agent_policy` | 在受信任的用户或团队基础 `config.yml` 中填写运维人员提供的 `agents.yml` 的绝对路径。文件必须是用户所有的普通文件，路径不得经过符号链接。在 Unix 上，所属组和其他用户都必须没有文件写权限。普通 shell 钩子只使用其中的 `rules.github-polling` 设置。默认值为 `warn`，设为 `off` 可关闭能识别的 GitHub 等待命令所触发的提醒。这项设置不授予工具、角色或工作区权限。 |
 
 ## 启用或回退类型化规则 {#typed-rule-rollout}
+
+AWB 0.6.0 不支持 `policy.rule_mode`、`policy.agent_policy` 或类型化规则的强制执行。先运行 `awb --version` 确认已安装的版本，再用 `awb rules show configured-rule` 查询这条规则。如果查不到，就先不加这两个配置项，用当前版本的 `awb rules test --help` 查看可用的试算选项。
 
 按当前版本的[安装和更新流程](./upgrade-rollback.md#upgrade)应用配置。安装时，AWB 会把有效的用户 `policy.rules` 保留在生成的 `workers.json` 中。已有规则默认仍处于预览模式，只有受信任的用户或团队基础配置明确指定 `enforce`，钩子才会强制执行。
 

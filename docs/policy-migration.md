@@ -215,6 +215,7 @@ and [batch regressions](../crates/hooks/tests/live_rules.rs).
 
 | Baseline item | Current path and scope | Verification |
 | --- | --- | --- |
+| `inbox-delivery` | The public [built-in rule](../crates/policy/src/builtins.rs) blocks covered inbox sends and queue delivery changes when the [message adapter](../crates/hooks/src/identity/message.rs) cannot verify the destination address or delivery mode. It applies in preview. Typed `inbox.send` restrictions use `configured-rule` in enforce mode. Both are preflight checks. T3 owns delivery. | [Identity tests](../crates/hooks/src/identity/tests.rs), `inbox_defaults_distinguish_null_from_malformed_or_ambiguous_routing` and `live_inbox_uses_exact_identity_and_evaluates_both_delivery_modes`. |
 | `wb-msg-footer`, queue rewrite, stamping, shadow signing, `worker-send-mode` | [Built-ins](../crates/policy/src/builtins.rs) choose queue handling. [Message adapter](../crates/hooks/src/identity/message.rs) still verifies sender and footer, allocates the sequence, applies the rewrite and calls [shadow signing](../crates/hooks/src/identity/signing.rs). Worker sends to recognized Managers must already queue. Stop warns about a misplaced footer. Claude PostToolUse can return the stamped ID. The optional shadow signature supplies no authority. | [Identity tests](../crates/hooks/src/identity/tests.rs), `pretool_rewrites_manager_inbox_and_preserves_worker_queue_denial` and `shadow_signing_uses_the_existing_verified_binding_and_v1_envelope`. |
 | `chief-inbox`, `chief-routing`, `chief-routing-failover` | [Messaging built-ins](../crates/policy/src/builtins/messaging.rs) evaluate admission, sender routing and failover facts. [Compatibility](../crates/policy/src/compat/configured.rs) evaluates the installed routine intake rule using `intakeEnabled` and `messageKind` only. The bundled `chief-inbox` decision remains advice. A different ID in enforce mode can block the same send. The separate queue check can deny. Direct Chief admission still omits `handover`. The [audit adapter](../crates/hooks/src/audit.rs) must record a verified failover receipt before allowing that send. | [Messaging tests](../crates/policy/src/builtins/messaging.rs), `chief_checks_reply_scope_and_status_intake` and `routine_inbox_advice_precedes_the_legacy_admission_warning`. [protocol tests](../crates/hooks/tests/protocol.rs), `worker_inbox_intake` and `required_failover_receipt`. [Identity tests](../crates/hooks/src/identity/tests.rs), `chief_failover_receipt_requires_a_verified_stamped_queued_send`. A required failover now blocks on an unsupported send or failed stamp, including a queue-only rewrite. Historical JS handover admission is outside this coverage. |
 | `awb escalate` and prompt triage | [Report CLI](../crates/cli/src/report.rs) formats escalation through [inbox compatibility](../crates/policy/src/compat/inbox.rs) and rejects `--send`. Its footer still uses second precision. The send hook stamps minute precision for validators. [Hook lib](../crates/hooks/src/lib.rs) retains opt-in top-level Claude prompt triage and audit. `awb triage report` reads private audit records. | [CLI report tests](../crates/cli/tests/report.rs), `escalation_requires_config_and_never_sends` and `triage_report_reads_only_private_synthetic_audit_files`. [protocol tests](../crates/hooks/tests/protocol.rs), `claude_prompt_triage`. |
@@ -391,6 +392,12 @@ host's result.
 
 ### Inventory and older installations
 
+The v0.6.0 package predates `policy.rule_mode`, `policy.agent_policy`, live
+typed enforcement, and the built-in `inbox-delivery` check. Use `awb --version`
+and `awb rules show configured-rule` to check the installed binary before
+following these steps. If the rule is missing, leave both keys out and consult
+the installed version's `awb rules test --help` for available dry runs.
+
 1. Inspect existing settings with `awb rules test --action schedule.write
    --facts '{"scheduleOperation":"delete"}' --repo . --show-origin`.
    The preview reads source files. It cannot confirm installed coverage.
@@ -411,9 +418,9 @@ also blocks unidentifiable requests. With a valid preview configuration or
 no installed bundle, the ordinary malformed-input path retains its prior error receipt. Guard
 and Copilot use their own refusal protocols. A missing registration, absent
 bundle or failed hook process requires native controls. The invocation
-record identifies the compiled bundle revision when available. A block
-uses `configured-rule`, and the hook response supplies a safe identifier or
-ordinal. Repository rule IDs and rationales stay out of the live reply.
+record identifies the compiled bundle revision when available. A typed rule
+block uses `configured-rule`, and the hook response supplies a safe identifier
+or ordinal. Repository rule IDs and rationales stay out of the live reply.
 The bundle digest excludes the mutable repository overlay. Reconstructing
 a decision requires the worktree policy at the time, plus the request facts.
 

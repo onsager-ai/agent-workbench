@@ -88,8 +88,11 @@ Setup compiles Worker settings into `workers.json`. The hook reads that bundle f
 
 The table describes checks before a tool runs. A hook block can stop a covered call. An allow or advisory leaves the call subject to native permissions. Check the tool or service result to verify delivery, scheduling, or a file change.
 
+AWB 0.6.0 predates live typed enforcement, the `inbox-delivery` check, and the agent policy import for polling advice. [Check your installed version and rule catalog](./workers-config.md#typed-rule-rollout) before using these features.
+
 | Capability | Configurable | Evaluable | Enforced | Auditable |
 | --- | --- | --- | --- | --- |
+| Built-in inbox delivery check | Fixed | Hook checks the destination address and delivery mode | Blocks covered sends and queue delivery changes if the address or mode cannot be verified, including in preview | Blocks use `inbox-delivery` |
 | Typed `inbox.send` rules | User rules and repository restrictions | `awb rules test` with typed facts | In `enforce` mode for covered T3 text and attachment sends, queue edits, and promotions to steer | Live blocks use `configured-rule` |
 | Typed `schedule.write` rules | User rules and repository restrictions | `awb rules test` with typed facts | In `enforce` mode for covered schedule writes | Live blocks use `configured-rule` |
 | Typed `agent.tool.invoke` rules | User rules and repository restrictions | `awb rules test` with typed facts | In `enforce` mode for supported tool invocations seen by Claude, Codex, and Antigravity hooks | Live blocks use `configured-rule` |
@@ -99,7 +102,7 @@ The table describes checks before a tool runs. A hook block can stop a covered c
 
 Typed rules can add restrictions to an ordinary hook call. The installed [rule mode](./workers-config.md#typed-rule-rollout) controls when they take effect. The workspace guard keeps its own pin until the registration is regenerated. It refuses unrecognized calls, shell commands, MCP calls, and dispatch in a session using that filter.
 
-After upgrading, built-in inbox routing and queue requirements also cover attachments, queue edits and promotions in preview mode. Attachment sends use automatic delivery, so a queue-only destination rejects them. An edit stays queued. Promoting a message requests immediate steering and provides no message text to inspect. Only text sends support a rewritten input. An interrupted installation blocks queue changes while allowing list and read requests.
+With these inbox checks installed, built-in routing and queue requirements also cover attachments, queue edits and promotions in preview mode. Attachment sends use automatic delivery, so a queue-only destination rejects them. An edit stays queued. Promoting a message requests immediate steering and provides no message text to inspect. Only text sends support a rewritten input. An interrupted installation blocks queue changes while allowing list and read requests.
 
 ## Set a default for an assigned role {#role-defaults}
 

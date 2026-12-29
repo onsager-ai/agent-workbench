@@ -270,7 +270,7 @@ pub(super) fn check(
     let Some(mode) = delivery.mode(input) else {
         signal(
             findings,
-            Check::ConfiguredRule,
+            Check::InboxDelivery,
             "Could not verify the inbox delivery mode.",
         );
         return;
@@ -284,7 +284,7 @@ pub(super) fn check(
             .as_str()
             .filter(|id| valid_fact_identifier(id))
         else {
-            signal(findings, Check::ConfiguredRule, address_error);
+            signal(findings, Check::InboxDelivery, address_error);
             return;
         };
         Some(environment)
@@ -309,7 +309,7 @@ pub(super) fn check(
     }
     .filter(|id| valid_fact_identifier(id));
     if target.is_none() || (!text_send && !environment.is_some_and(valid_fact_identifier)) {
-        signal(findings, Check::ConfiguredRule, address_error);
+        signal(findings, Check::InboxDelivery, address_error);
         return;
     }
     let ambient;

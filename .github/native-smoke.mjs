@@ -31,7 +31,8 @@ function aliasOutput(bin, name, args, options) {
   return result.stdout;
 }
 
-function expectNativeStatus(status, home, executable, version, installed = executable) {
+function expectNativeStatus(status, home, executable, version, installed = executable,
+  harnesses = ["claude", "codex"]) {
   assert.equal(status.installer, "rust");
   assert.equal(status.setup_state, "applied", status.setup_error);
   assert.equal(status.installed_release, version);
@@ -43,7 +44,7 @@ function expectNativeStatus(status, home, executable, version, installed = execu
   assert.equal(status.runtime.version, version);
   assert.equal(status.runtime.package_version, installed === executable ? version : null);
   assert.equal(status.pending_recovery, false);
-  assert.deepEqual(status.registered_harnesses, ["claude", "codex"]);
+  assert.deepEqual(status.registered_harnesses, harnesses);
 }
 
 function seedCodex(home) {
@@ -362,11 +363,24 @@ export function nativeNpmUpgrade(tmp, env, candidateArchive, publishedArchive, {
     "--offline", "--ignore-scripts", "--no-audit", "--no-fund", archive], options);
   const invoke = (alias, ...args) => aliasOutput(bin, alias, args, options).trim();
   const codex = seedCodex(home);
+  const workspace = path.join(home, "project");
+  const workspaceHooks = path.join(workspace, ".agents/hooks.json");
+  fs.mkdirSync(workspace);
+  const chief = { environment: "fixture-env", thread: "fixture-chief" };
+  const coordinator = { environment: chief.environment, thread: "fixture-coordinator" };
+  const config = path.join(home, ".awb/config.yml");
+  fs.mkdirSync(path.dirname(config));
+  writeJson(config, { version: 3, policy: { chief_pm: chief, inbox_intake: { coordinator } } });
+  // The hook reads the local environment ID from disk. No T3 service is needed.
+  const userdata = path.join(home, ".t3/userdata");
+  fs.mkdirSync(userdata, { recursive: true });
+  fs.writeFileSync(path.join(userdata, "environment-id"), chief.environment);
   const expectRelease = (release, executable, deliveryMatchers) => {
     for (const alias of aliases) {
       assert.equal(invoke(alias, "--version"), release);
       const status = JSON.parse(invoke(alias, "status", "--json"));
-      expectNativeStatus(status, home, executable, release);
+      expectNativeStatus(status, home, executable, release, executable, ["antigravity", "claude", "codex"]);
+      assert.deepEqual(status.antigravity_workspaces, { [workspace]: "applied" });
       expectCodexTrust(home, status, codex);
     }
     const { hooks } = readJson(codexFile(home));
@@ -375,20 +389,37 @@ export function nativeNpmUpgrade(tmp, env, candidateArchive, publishedArchive, {
   };
 
   installNpm(prefix, published);
-  assert.match(invoke("awb", "setup"), /setup verified/);
+  assert.match(invoke("awb", "setup", "--antigravity", "--workspace", workspace), /setup verified/);
+  assert.match(invoke("awb", "update"), /setup verified/);
   const oldEntry = path.join(prefix, "lib/node_modules/@onsager/awb/bin/native.mjs");
   const expectPrevious = () => expectRelease("0.6.0", bundledBinary(oldEntry), [
     "mcp__t3_code__t3_thread_send", "^mcp__t3_code_direct__t3_thread_send$",
   ]);
   expectPrevious();
-  const registered = [codexFile(home), configFile(home), path.join(home, ".claude/settings.json")];
-  const snapshot = () => registered.map((file) => fs.readFileSync(file));
+  const managed = [codexFile(home), configFile(home), path.join(home, ".claude/settings.json"), workspaceHooks,
+    path.join(stateDir(home), "rust-install.json"), path.join(stateDir(home), "workers.json"),
+    path.join(home, ".agents/.skill-lock.json")];
+  const snapshot = () => Object.fromEntries(managed.map((file) => [path.relative(home, file), fs.readFileSync(file)]));
   const original = snapshot();
 
   installNpm(bootstrap, candidate);
   const version = readJson("package.json").version;
+  const bootstrapBin = path.join(bootstrap, "bin");
+  const candidateOptions = { ...options, env: { ...options.env } };
+  prependPath(candidateOptions.env, bootstrapBin);
+  assert.equal(aliasOutput(bootstrapBin, "awb", ["--version"], candidateOptions).trim(), version);
+  // Put the candidate's aliases first so update reaches the installed-runtime check.
+  const refused = runLauncher(path.join(bootstrapBin, "awb"), ["update"], {
+    ...candidateOptions, encoding: "utf8", timeout: 30_000,
+  });
+  if (refused.error) throw refused.error;
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /installed runtime differs from this invocation .*use the pinned operator upgrade path/);
+  assert.deepEqual(snapshot(), original, "Refused update changed managed files");
+  expectPrevious();
+
   const tty = fileURLToPath(new URL("./operator-upgrade-tty.py", import.meta.url));
-  const upgrade = (...args) => run("python3", [tty, path.join(bootstrap, "bin/awb"), "upgrade", ...args], options);
+  const upgrade = (...args) => run("python3", [tty, path.join(bootstrapBin, "awb"), "upgrade", ...args], options);
   const checksum = createHash("sha256").update(fs.readFileSync(candidate)).digest("hex");
   const upgraded = upgrade("--npm-prefix", prefix,
     "--package", candidate, "--sha256", checksum, "--public", env.AWB_EXPECTED_HEAD,
@@ -399,9 +430,37 @@ export function nativeNpmUpgrade(tmp, env, candidateArchive, publishedArchive, {
     "^mcp__t3_code__t3_(thread_send(?:_attachments)?|queue)$",
     "^mcp__t3_code_direct__t3_(thread_send(?:_attachments)?|queue)$",
   ]);
+  const codexGroups = readJson(codexFile(home)).hooks.PreToolUse;
+  const agyGroups = readJson(workspaceHooks)["agent-workbench"].PreToolUse;
+  const hookOptions = { ...options, cwd: workspace };
+  for (const [tool, input, reason] of [
+    ["t3_thread_send_attachments", { attachments: [] },
+      "This destination requires queue mode. Attachment sends use auto mode."],
+    ["t3_queue", { action: "promote_to_steer", queuedRunId: "fixture-run", targetRunId: "fixture-active" },
+      "This destination requires queue mode. Keep the message queued."],
+  ]) {
+    const toolInput = { ...input, threadId: coordinator.thread };
+    const codexTool = `mcp__t3_code_direct__${tool}`;
+    const codexGroup = codexGroups.find(({ matcher }) => new RegExp(matcher).test(codexTool));
+    assert.ok(codexGroup, `Missing Codex registration for ${codexTool}`);
+    const codexReply = JSON.parse(invokeHook(run, "codex", codexGroup.hooks[0], hookOptions, {
+      hook_event_name: "PreToolUse", tool_name: codexTool, tool_input: toolInput,
+    })).hookSpecificOutput;
+    assert.equal(codexReply.permissionDecision, "deny", codexTool);
+    assert.equal(codexReply.permissionDecisionReason, reason, codexTool);
+
+    const agyTool = `mcp_t3-code_${tool}`;
+    const agyGroup = agyGroups.find(({ matcher }) => new RegExp(matcher).test(agyTool));
+    assert.ok(agyGroup, `Missing Antigravity registration for ${agyTool}`);
+    const agyReply = JSON.parse(invokeHook(run, "antigravity", agyGroup.hooks[0], hookOptions, {
+      toolCall: { name: agyTool, args: toolInput },
+    }));
+    assert.equal(agyReply.decision, "deny", agyTool);
+    assert.equal(agyReply.reason, reason, agyTool);
+  }
 
   assert.match(upgrade("--rollback"), /Rolled back the last completed native AWB upgrade/);
   expectPrevious();
-  assert.deepEqual(snapshot(), original, "Rollback changed the original hooks or trust");
-  console.log("Verified published v0.6.0 native npm upgrade and rollback of both commands, hooks and trust");
+  assert.deepEqual(snapshot(), original, "Rollback did not restore the original hooks, trust, and install state");
+  console.log("Verified native update refusal, operator upgrade, hook denials, and rollback to published v0.6.0");
 }

@@ -243,8 +243,8 @@ pub(crate) fn inspect_admitted_job(
     bundle: &Value,
 ) -> Observations {
     let mut findings = Vec::new();
-    let mode = bundle["base"]["policy"].get("rule_mode");
-    if mode.is_none_or(|mode| mode == "preview") {
+    let policy = &bundle["base"]["policy"];
+    if policy.is_object() && policy.get("rule_mode").is_none_or(|mode| mode == "preview") {
         return findings;
     }
     let profiles = Profiles::from_document(

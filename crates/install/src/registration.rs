@@ -103,6 +103,13 @@ pub(super) struct Trust {
     text: String,
 }
 
+#[cfg(target_os = "linux")]
+impl Trust {
+    pub(super) fn identity(&self) -> (&str, &str) {
+        (&self.key, &self.hash)
+    }
+}
+
 pub(super) fn shell_quote(text: &str) -> String {
     if !text.is_empty()
         && text
@@ -259,6 +266,28 @@ fn use_v060_matchers(hooks: &mut [Hook]) {
             hook.entry["matcher"] = json!(matcher);
         }
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn publish_v060_test_hooks(scope: &Scope, state: &mut State) -> Result<()> {
+    state.hooks = desired(scope, &state.executable)?;
+    use_v060_matchers(&mut state.hooks);
+    for (client, target) in [(Client::Claude, CLAUDE), (Client::Codex, CODEX)] {
+        let hooks = plan_client(
+            scope,
+            client,
+            &json!({}),
+            &[],
+            &state.hooks,
+            &state.executable,
+        )?;
+        publish(
+            &scope.path(target)?,
+            &Snapshot::file(&json_bytes(&hooks)?, 0o600),
+        )?;
+        state.created_registrations.insert(target.into());
+    }
+    Ok(())
 }
 
 fn desired_copilot(scope: &Scope, executable: &Path) -> Result<Value> {
@@ -925,7 +954,7 @@ fn removable(text: &str, record: &Trust) -> Result<Option<std::ops::Range<usize>
     Ok(Some(range))
 }
 
-fn legacy_trust(value: &Value) -> Result<Vec<Trust>> {
+pub(super) fn legacy_trust(value: &Value) -> Result<Vec<Trust>> {
     let Some(entries) = value.get("codex_trust") else {
         return Ok(Vec::new());
     };

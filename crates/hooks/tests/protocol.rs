@@ -306,7 +306,13 @@ fn registered_job_admission() {
     let selected = fixture.home.with_file_name("one-shot-home");
     let state = selected.join(".local/state/agent-workbench");
     fs::create_dir_all(&state).unwrap();
-    fs::write(state.join("workers.json"), b"{}").unwrap();
+    let mut compiled = json!({"select": [], "base": {
+        "tiers": {"worker": {"model": "worker-model"}},
+        "ladder": [{"level": "L1", "tiers": ["worker"]}],
+        "policy": {}
+    }});
+    let workers = state.join("workers.json");
+    fs::write(&workers, compiled.to_string()).unwrap();
     let run = |harness, event| {
         fixture.invoke_in_environment(
             harness,
@@ -373,16 +379,12 @@ fn registered_job_admission() {
     assert_eq!(rules[rules.len() - 1]["rule"], "one-shot-job");
     assert!(!state.join("one-shot-claims").exists());
 
-    let mut compiled = json!({"select": [], "base": {
-        "tiers": {"worker": {"model": "worker-model"}},
-        "ladder": [{"level": "L1", "tiers": ["worker"]}],
-        "policy": {"rule_mode": "enforce", "rules": [{
-            "id": "hold-shell", "action": "agent.tool.invoke",
-            "when": {"toolFamily": "shell", "senderRole": "worker"},
-            "decide": "deny", "reason": "Hold Worker shell jobs"
-        }]}
-    }});
-    fs::write(state.join("workers.json"), compiled.to_string()).unwrap();
+    compiled["base"]["policy"] = json!({"rule_mode": "enforce", "rules": [{
+        "id": "hold-shell", "action": "agent.tool.invoke",
+        "when": {"toolFamily": "shell", "senderRole": "worker"},
+        "decide": "deny", "reason": "Hold Worker shell jobs"
+    }]});
+    fs::write(&workers, compiled.to_string()).unwrap();
     for harness in ["codex", "antigravity"] {
         let blocked = denied(harness, run(harness, fixture.shell(harness, job)));
         assert!(blocked.to_string().contains("hold-shell"), "{blocked}");
@@ -392,8 +394,34 @@ fn registered_job_admission() {
         );
     }
     compiled["base"]["policy"]["rule_mode"] = json!("preview");
-    fs::write(state.join("workers.json"), compiled.to_string()).unwrap();
+    fs::write(&workers, compiled.to_string()).unwrap();
     assert!(reply(run("codex", fixture.shell("codex", job))).is_null());
+
+    // The stub accepts the job even if the hook's policy snapshot is invalid.
+    compiled["base"].as_object_mut().unwrap().remove("policy");
+    for policy in [
+        None,
+        Some(Value::Null),
+        Some(json!([])),
+        Some(json!({"rule_mode": null})),
+        Some(json!({"rule_mode": "enforce", "rules": false})),
+    ] {
+        if let Some(policy) = policy {
+            compiled["base"]["policy"] = policy;
+        }
+        fs::write(&workers, compiled.to_string()).unwrap();
+        let blocked = denied("codex", run("codex", fixture.shell("codex", job)));
+        assert!(
+            blocked
+                .to_string()
+                .contains("Could not verify enforced configured policy."),
+            "{compiled}: {blocked}"
+        );
+        assert_eq!(
+            receipts(&state, "denials").last().unwrap()["rule"],
+            "configured-rule"
+        );
+    }
     assert!(!state.join("one-shot-claims").exists());
 }
 

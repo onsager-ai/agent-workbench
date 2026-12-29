@@ -369,7 +369,13 @@ policy:
 "#,
     );
     let args = json!({"workdir": fixture.elsewhere, "Cwd": fixture.elsewhere});
-    for server in ["t3-code", "t3_code", "t3-code-direct", "t3_code_direct"] {
+    for server in [
+        "t3-code",
+        "t3_code",
+        "t3-code-direct",
+        "t3-code_direct",
+        "t3_code_direct",
+    ] {
         let direct = format!("mcp__{server}__t3_environment_links");
         let wrapper = format!("mcp__{server}__tool_call");
         let wrapped = json!({"name": "t3_environment_links", "arguments": args,

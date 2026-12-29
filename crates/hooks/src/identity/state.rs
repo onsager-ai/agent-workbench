@@ -1,5 +1,6 @@
 use super::sqlite::Database;
 use super::{exact_field, field, has, nonblank, session_id, sha256};
+use crate::canonical_prefix;
 use policy::builtins::{LiveRules, LIVE_POLICY_UNAVAILABLE};
 use serde_json::{Map, Value};
 use std::{
@@ -598,17 +599,6 @@ fn valid_profile(config: &Value) -> bool {
                             .all(|name| name.as_str().is_some_and(|name| tiers.contains_key(name)))
                 })
         })
-}
-
-pub(super) fn canonical_prefix(path: &Path) -> PathBuf {
-    for ancestor in path.ancestors() {
-        if let Ok(canonical) = fs::canonicalize(ancestor) {
-            if let Ok(rest) = path.strip_prefix(ancestor) {
-                return canonical.join(rest);
-            }
-        }
-    }
-    path.to_owned()
 }
 
 pub(super) fn turn_path(paths: &Paths, harness: &str, id: &str) -> PathBuf {

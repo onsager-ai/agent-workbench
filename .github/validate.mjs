@@ -182,7 +182,13 @@ function installedCli(tmp, tarball, env) {
     supportedMode: "deny", ...missingBundle,
     expectedEffect: "Blocks actions restricted by enforced configured policy.",
   }]);
-  const nativeRules = inventory.filter((rule) => rule !== guard && rule !== configured);
+  const inboxDelivery = inventory.find(({ id }) => id === "inbox-delivery");
+  assert.deepEqual(inboxDelivery.checks, [{
+    scope: "Inbox sends and queued-message delivery changes",
+    supportedMode: "deny", effectiveMode: "deny",
+    expectedEffect: "Blocks inbox delivery when the destination address or delivery mode cannot be verified.",
+  }]);
+  const nativeRules = inventory.filter((rule) => rule !== guard && rule !== configured && rule !== inboxDelivery);
   const inbox = nativeRules.find(({ id }) => id === "chief-inbox");
   assert.equal(inbox.checks.length, 2);
   assert.equal(inbox.checks[1].scope, "Inbox queue mode");

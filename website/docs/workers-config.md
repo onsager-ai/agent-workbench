@@ -126,6 +126,8 @@ If a manual edit to a managed native context setting exactly matches the new pol
 
 These settings are for teams using T3 with AWB's policy hooks. See [hook coverage](./policy-hooks.md#coverage) for installation and trust requirements.
 
+[Check your installed version](#typed-rule-rollout) before adding `policy.rule_mode` or `policy.agent_policy`.
+
 | Setting | What it controls |
 | --- | --- |
 | `policy.manager_models` | Exact T3 model IDs eligible for Manager thread creation with a task-specific approval citation. Defaults to an empty list. |
@@ -137,6 +139,8 @@ These settings are for teams using T3 with AWB's policy hooks. See [hook coverag
 | `policy.agent_policy` | Absolute path to an operator-supplied `agents.yml`, set in the trusted user or team base `config.yml`. AWB reads a user-owned regular file without symlinks and rejects group or other write access on Unix. Ordinary shell hooks use only `rules.github-polling` from this file. It defaults to `warn`. Set it to `off` to suppress the advisory on recognized waits. This setting grants no tool, role, or workspace access. |
 
 ## Enable or roll back typed rules {#typed-rule-rollout}
+
+AWB 0.6.0 lacks `policy.rule_mode`, `policy.agent_policy`, and live typed rules. Check your installed version with `awb --version` and look for `configured-rule` with `awb rules show configured-rule`. If that rule is missing, leave both keys out and use the installed version's `awb rules test --help` for the dry-run options it supports.
 
 Install or update with the release's [managed setup procedure](./upgrade-rollback.md#upgrade). Setup retains valid user `policy.rules` in the compiled `workers.json`. An existing rules list leaves live enforcement in preview unless a trusted user or team base config explicitly selects `enforce`.
 

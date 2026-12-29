@@ -163,13 +163,7 @@ pub(crate) fn normalize_tool(raw: &str) -> String {
         .strip_prefix("mcp__")
         .and_then(|tool| tool.split_once("__"))
     {
-        // Retain the mixed spelling accepted in qualified tool names.
-        let server = if server == "t3-code_direct" {
-            Some("t3_code_direct")
-        } else {
-            canonical_t3_server(server)
-        };
-        if let Some(server) = server {
+        if let Some(server) = canonical_t3_server(server) {
             return format!("mcp__{server}__{route}");
         }
     } else if let Some(route) = raw.strip_prefix("mcp_t3-code_") {
@@ -181,7 +175,7 @@ pub(crate) fn normalize_tool(raw: &str) -> String {
 fn canonical_t3_server(server: &str) -> Option<&'static str> {
     match server {
         "t3-code" | "t3_code" => Some("t3_code"),
-        "t3-code-direct" | "t3_code_direct" => Some("t3_code_direct"),
+        "t3-code-direct" | "t3-code_direct" | "t3_code_direct" => Some("t3_code_direct"),
         _ => None,
     }
 }

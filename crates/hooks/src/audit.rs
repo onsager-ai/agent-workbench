@@ -1,4 +1,4 @@
-use crate::protocol::Harness;
+use crate::protocol::{is_t3_server, Harness};
 use serde_json::{json, Map, Value};
 use std::{
     env, fs,
@@ -79,10 +79,7 @@ fn namespace(tool: Option<&str>, wrapper: bool) -> Option<&str> {
         .strip_prefix("mcp__")
         .and_then(|rest| rest.split_once("__"))
     {
-        return if matches!(
-            server,
-            "t3_code" | "t3-code" | "t3_code_direct" | "t3-code-direct" | "t3-code_direct"
-        ) {
+        return if is_t3_server(server) {
             Some("t3_code")
         } else {
             tool_name(Some(server))

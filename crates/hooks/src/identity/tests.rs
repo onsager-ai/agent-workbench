@@ -1183,8 +1183,7 @@ fn inbox_defaults_distinguish_null_from_malformed_or_ambiguous_routing() {
         blocked(&result.findings, "configured-rule");
         assert!(format!("{:?}", result.findings).contains("auto-here"));
     }
-    fixture.config(json!({"rule_mode": "preview"}));
-    for (tool, input) in [
+    let malformed = [
         (
             "t3_thread_send",
             json!({"threadId": "peer", "mode": false, "message": "Fixture."}),
@@ -1207,11 +1206,18 @@ fn inbox_defaults_distinguish_null_from_malformed_or_ambiguous_routing() {
             "t3_thread_send_attachments",
             json!({"threadId": 42, "attachments": []}),
         ),
-    ] {
-        blocked(
-            &fixture.live_pretool(event(), tool, input).findings,
-            "configured-rule",
-        );
+    ];
+    fs::remove_file(fixture.paths.state.join("workers.json")).unwrap();
+    for preview in [false, true] {
+        if preview {
+            fixture.config(json!({"rule_mode": "preview"}));
+        }
+        for (tool, input) in &malformed {
+            let result = fixture.live_pretool(event(), tool, input.clone());
+            blocked(&result.findings, "inbox-delivery");
+            assert!(!outcome(&result.findings, "configured-rule", "block"));
+            assert!(result.updated_input.is_none());
+        }
     }
     fixture.paths.ambient = Some("other-thread".into());
     let ambiguous = fixture.live_pretool(
@@ -1221,7 +1227,7 @@ fn inbox_defaults_distinguish_null_from_malformed_or_ambiguous_routing() {
             "attachments": []
         }),
     );
-    blocked(&ambiguous.findings, "configured-rule");
+    blocked(&ambiguous.findings, "inbox-delivery");
 }
 
 #[test]
