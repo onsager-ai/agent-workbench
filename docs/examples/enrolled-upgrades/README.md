@@ -22,18 +22,18 @@ Use systemd 253 or later with the two example system units in this directory. A 
 
 ## Enrollment example
 
-Replace the sample values with the observed host identity, absolute npm prefix, release account ID, previous package digest and installed personal commit. The machine field is the lowercase SHA-256 of the trimmed system machine ID. The name is the kernel hostname. Use JSON `null` for an absent personal skill or a setup with no prior npm archive.
+Replace `<absolute-home>` with the target account's canonical home directory and set `prefix` to its actual absolute npm prefix. Replace the remaining sample values with the observed host identity, release account ID, previous package digest and installed personal commit. The machine field is the lowercase SHA-256 of the trimmed system machine ID. The name is the kernel hostname. Use JSON `null` for an absent personal skill or a setup with no prior npm archive.
 
 ```json
 {
   "host": {
-    "home": "/home/example",
+    "home": "<absolute-home>",
     "uid": 1001,
     "machine": "<sha256 of the trimmed machine ID>",
     "name": "example-host"
   },
   "publisher_uid": 990,
-  "prefix": "/home/example/npm",
+  "prefix": "<absolute-home>/npm",
   "personal": "<40 lowercase hex characters>",
   "previous_public": "<40 lowercase hex characters>",
   "previous_package": "<64 lowercase hex characters>",
@@ -43,7 +43,7 @@ Replace the sample values with the observed host identity, absolute npm prefix, 
 
 Use `previous_public` for the verified prior public commit on first enrollment, especially if the skills lock lacks an immutable commit. The service uses the default AWB configuration only. A custom `AWB_HOME` requires a separate operator transition.
 
-Normally leave `legacy_trust` empty. Older AWB installations can own a hook while the operator independently recorded its trust in Codex. Only after reviewing the live registration, handler and existing trusted identity, list the exact full position key and its existing `sha256:…` value in this map. A sample key is `/home/example/.codex/hooks.json:pre_tool_use:5:0`. The full set must match the independently trusted, verified legacy AWB registrations that would be adopted. Missing, extra or changed identities fail closed. Foreign registrations, disabled hooks, ambiguous declarations and additional trust fields cannot be adopted. The installer uses the supplemental receipts only while planning and archives the original state for rollback. Retire this exception after the first successful migration.
+Normally leave `legacy_trust` empty. Older AWB installations can own a hook while the operator independently recorded its trust in Codex. Only after reviewing the live registration, handler and existing trusted identity, list the exact full position key and its existing `sha256:…` value in this map. A sample key is `<absolute-home>/.codex/hooks.json:pre_tool_use:5:0`. The full set must match the independently trusted, verified legacy AWB registrations that would be adopted. Missing, extra or changed identities fail closed. Foreign registrations, disabled hooks, ambiguous declarations and additional trust fields cannot be adopted. The installer uses the supplemental receipts only while planning and archives the original state for rollback. Retire this exception after the first successful migration.
 
 ## Verification and recovery
 
