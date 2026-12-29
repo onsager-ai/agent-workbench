@@ -47,6 +47,49 @@ fn legacy_fixture() -> Fixture {
     fixture
 }
 
+#[test]
+fn enrollment_requires_exact_legacy_trust_and_rollback_restores_original_ownership() {
+    let mut fixture = legacy_fixture();
+    let home = &fixture.home;
+    let _lock = journal::lock(home).unwrap();
+    let original = fs::read(home.join(crate::LEGACY)).unwrap();
+    let legacy: Value = serde_json::from_slice(&original).unwrap();
+    let entry = &legacy["codex_hooks"][0];
+    let payload = json!({
+        "event_name":"pre_tool_use", "matcher":entry["matcher"],
+        "hooks":[{"type":"command", "command":entry["hooks"][0]["command"],
+            "timeout":30, "async":false}]
+    });
+    let hash = format!("sha256:{}", digest(&serde_json::to_vec(&payload).unwrap()));
+    let key = format!("{}:pre_tool_use:0:0", home.join(crate::CODEX).display());
+    let text = format!("[hooks.state.{key:?}]\ntrusted_hash = {hash:?}\n");
+    fs::write(home.join(crate::CODEX_TOML), &text).unwrap();
+    assert!(fixture.try_plan().is_err());
+    fixture.request.legacy_trust.insert(key.clone(), "modified".into());
+    assert!(fixture.try_plan().is_err());
+    fixture.request.legacy_trust.insert(key, hash);
+    let plan = fixture.plan();
+    assert_eq!(fs::read(home.join(crate::LEGACY)).unwrap(), original);
+    let work = Work::new(home).unwrap();
+    let entries = journal::prepare(home, &work, &plan.binding, &plan.outputs).unwrap();
+    journal::activate(
+        home, &work, plan.binding.clone(), "a".repeat(64), entries,
+        || plan.verify_inputs(home), |_| plan.verify_installed(home),
+    ).unwrap();
+    assert_eq!(fs::read(home.join(crate::LEGACY_ARCHIVE)).unwrap(), original);
+    assert_ne!(fs::read_to_string(home.join(crate::CODEX_TOML)).unwrap(), text);
+    let rollback = Work::new(home).unwrap();
+    let (binding, entries) = journal::rollback_plan(home, &host(home), &rollback).unwrap();
+    let observations = plan::rollback_observations(home, &binding).unwrap();
+    journal::activate(
+        home, &rollback, binding, "b".repeat(64), entries,
+        || observations.verify(home),
+        |entries| observations.verify_retained(home, entries),
+    ).unwrap();
+    assert_eq!(fs::read(home.join(crate::LEGACY)).unwrap(), original);
+    assert_eq!(fs::read_to_string(home.join(crate::CODEX_TOML)).unwrap(), text);
+}
+
 struct Registration {
     root: PathBuf,
     hook: PathBuf,

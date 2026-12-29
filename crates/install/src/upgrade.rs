@@ -1,6 +1,8 @@
-//! Interactive, host-bound native operator upgrades.
+//! Host-bound native upgrades with interactive or independently enrolled approval.
 #[cfg(target_os = "linux")]
 mod artifact;
+#[cfg(target_os = "linux")]
+pub(crate) mod enrolled;
 #[cfg(target_os = "linux")]
 mod journal;
 #[cfg(target_os = "linux")]
@@ -11,6 +13,7 @@ const HELP: &str = "Usage: awb upgrade --npm-prefix PATH --package ARCHIVE --sha
                    [--previous-public COMMIT] [--personal COMMIT] [--previous-personal COMMIT] [--home HOME]
        awb upgrade --recover [--home HOME]
        awb upgrade --rollback [--home HOME]
+       awb upgrade --stage-stable | --apply-stable (enrolled system services only)
 
 Use a separate Linux operator terminal and a verified native bootstrap.
 Close active agent sessions before reviewing or recovering an upgrade.";
@@ -57,7 +60,7 @@ const PUBLIC_SKILLS: [&str; 5] = [
 
 #[cfg(target_os = "linux")]
 mod operator {
-    use super::{artifact, journal, plan};
+    use super::{artifact, enrolled, journal, plan};
     use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
@@ -146,7 +149,7 @@ mod operator {
     }
 
     impl Host {
-        fn current(home: PathBuf) -> Result<Self> {
+        pub(super) fn current(home: PathBuf) -> Result<Self> {
             journal::owned_home(&home)?;
             let path = Path::new("/etc/machine-id");
             let info = fs::symlink_metadata(path)?;
@@ -223,6 +226,7 @@ mod operator {
         pub previous_public: Option<String>,
         pub personal: Option<String>,
         pub previous_personal: Option<String>,
+        pub legacy_trust: BTreeMap<String, String>,
     }
 
     enum Operation {
@@ -319,12 +323,13 @@ mod operator {
                 previous_personal,
                 manifest: values.remove("--manifest").map(PathBuf::from),
                 previous_package: values.remove("--previous-package").map(PathBuf::from),
+                legacy_trust: BTreeMap::new(),
             }),
         ))
     }
 
-    fn operator_terminal() -> Result<File> {
-        let agent = [
+    pub(super) fn agent_session() -> bool {
+        [
             "CODEX_THREAD_ID",
             "CLAUDECODE",
             "T3CODE_THREAD_ID",
@@ -333,9 +338,12 @@ mod operator {
         ]
         .iter()
         .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
-            || env::var("COPILOT_CLI").is_ok_and(|value| value == "1");
+            || env::var("COPILOT_CLI").is_ok_and(|value| value == "1")
+    }
+
+    fn operator_terminal() -> Result<File> {
         let refusal = "run the upgrade in a separate interactive operator terminal; unattended upgrade requires an independently enrolled installer";
-        if agent
+        if agent_session()
             || !io::stdin().is_terminal()
             || !io::stdout().is_terminal()
             || unsafe { libc::getuid() != libc::geteuid() }
@@ -452,9 +460,33 @@ mod operator {
         Ok(())
     }
 
+    enum Authority {
+        Terminal(File),
+        Service(enrolled::Permit),
+    }
+
+    impl Authority {
+        fn verify(&self, binding: &Binding) -> Result<()> {
+            match self {
+                Self::Terminal(_) => Ok(()),
+                Self::Service(permit) => permit.verify(binding),
+            }
+        }
+    }
+
     pub(super) fn run(args: &[String]) -> Result<()> {
-        let (home, operation) = options(args)?;
-        let terminal = operator_terminal()?;
+        let (home, operation, authority) = if matches!(&args[1..], [flag] if flag == "--apply-stable") {
+            let permit = enrolled::Permit::load()?;
+            let request = permit.request()?;
+            (
+                Some(permit.home()),
+                Operation::Apply(request),
+                Authority::Service(permit),
+            )
+        } else {
+            let (home, operation) = options(args)?;
+            (home, operation, Authority::Terminal(operator_terminal()?))
+        };
         let explicit_home = home.is_some();
         let home = match home {
             Some(home) => home,
@@ -507,9 +539,11 @@ mod operator {
             }
             None
         };
-        if matches!(&operation, Operation::Rollback) && journal::present(home, journal::PENDING)? {
+        if (matches!(&operation, Operation::Rollback) || matches!(&authority, Authority::Service(_)))
+            && journal::present(home, journal::PENDING)?
+        {
             return Err(Error::message(
-                "an upgrade was interrupted; run awb upgrade --recover before considering rollback",
+                "an upgrade was interrupted; run awb upgrade --recover before continuing",
             ));
         }
         if journal::recover(home, &host)? {
@@ -537,20 +571,34 @@ mod operator {
                     &bootstrap,
                     search,
                 )?;
+                authority.verify(&plan.binding)?;
                 let entries = journal::prepare(home, &work, &plan.binding, &plan.outputs)?;
                 if entries.is_empty() {
                     plan.verify_inputs(home)?;
+                    if let Authority::Service(permit) = &authority {
+                        permit.complete()?;
+                    }
                     println!("no-op: pinned upgrade already applied");
                     return Ok(());
                 }
-                display(&plan.binding, &entries)?;
-                for (key, hash) in &plan.approvals {
-                    println!("Approve Codex registration {key:?} {hash}");
+                if let Authority::Terminal(_) = &authority {
+                    display(&plan.binding, &entries)?;
+                    for (key, hash) in &plan.approvals {
+                        println!("Approve Codex registration {key:?} {hash}");
+                    }
                 }
                 let approval = accept_review(&plan.binding, &entries, &plan.observations, |id| {
-                    approved(&terminal, "apply", id)
+                    match &authority {
+                        Authority::Terminal(terminal) => approved(terminal, "apply", id),
+                        Authority::Service(permit) => {
+                            permit.verify(&plan.binding)?;
+                            println!("Enrolled stable upgrade {id} to {} ({})", plan.binding.version, plan.binding.artifact);
+                            Ok(())
+                        }
+                    }
                 })?;
                 let verify = || {
+                    authority.verify(&plan.binding)?;
                     if Host::current(home.to_owned())? != host {
                         return Err(Error::message(
                             "upgrade review invalidated by a change to the host identity",
@@ -574,11 +622,14 @@ mod operator {
                 .map(|()| println!("Upgraded AWB to v{}.", plan.binding.version))
             }
             Operation::Rollback => {
+                let Authority::Terminal(terminal) = &authority else {
+                    return Err(Error::message("rollback requires an operator terminal"));
+                };
                 let (binding, entries) = journal::rollback_plan(home, &host, &work)?;
                 let observations = plan::rollback_observations(home, &binding)?;
                 display(&binding, &entries)?;
                 let approval = accept_review(&binding, &entries, &observations, |id| {
-                    approved(&terminal, "rollback", id)
+                    approved(terminal, "rollback", id)
                 })?;
                 journal::activate(
                     home,
@@ -602,7 +653,11 @@ mod operator {
         if result.is_err() && journal::present(home, journal::PENDING).unwrap_or(true) {
             return result.map_err(|error| Error::message(format!("{error}\nUpgrade incomplete. Run the verified bootstrap's awb upgrade --recover.")));
         }
-        result
+        result?;
+        if let Authority::Service(permit) = authority {
+            permit.complete()?;
+        }
+        Ok(())
     }
 }
 

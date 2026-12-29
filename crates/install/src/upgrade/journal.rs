@@ -1041,6 +1041,20 @@ pub(super) fn recover(home: &Path, host: &super::Host) -> Result<bool> {
     Ok(true)
 }
 
+pub(super) fn last_archive(host: &super::Host) -> Result<Option<String>> {
+    let Some(record) = read_journal(&host.home, LAST)? else {
+        return Ok(None);
+    };
+    if record.binding.host != *host {
+        return Err(Error::message("previous upgrade belongs to another host"));
+    }
+    Ok(if record.binding.can_rollback() {
+        Some(record.binding.artifact)
+    } else {
+        record.binding.previous_artifact
+    })
+}
+
 pub(super) fn rollback_plan(
     home: &Path,
     host: &super::Host,

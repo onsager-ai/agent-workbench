@@ -8,7 +8,6 @@ const CLAUDE_T3_SEND: &str = "^mcp__t3[-_]code(?:_direct)?__t3_thread_send$";
 const CODEX_DIRECT_DELEGATION: &str = "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$";
 const CODEX_DIRECT_OBSERVATION: &str = "^mcp__t3_code_direct__t3_thread_(list|read)$";
 const CODEX_COMBINED: &str = "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$";
-const LEGACY_POWERSHELL_ARGS: &str = " -NoLogo -NoProfile -NonInteractive -EncodedCommand ";
 const CODEX_MATCHERS: &[&str] = &[
     "Agent|spawn_agent",
     "Bash",
@@ -521,7 +520,9 @@ fn plan_client(
 }
 
 fn legacy_windows_handler(value: &str, adapter: &str, scope: &Scope) -> bool {
-    let Some((prefix, encoded)) = value.split_once(LEGACY_POWERSHELL_ARGS) else {
+    let Some((prefix, encoded)) =
+        value.split_once(" -NoLogo -NoProfile -NonInteractive -EncodedCommand ")
+    else {
         return false;
     };
     if !prefix
@@ -861,6 +862,7 @@ fn legacy_trust(value: &Value) -> Result<Vec<Trust>> {
 }
 
 /// Supplement the temporary ownership document for an authorized legacy upgrade.
+#[cfg(target_os = "linux")]
 pub(super) fn reconcile_legacy_trust(
     scope: &Scope,
     legacy: &mut Value,
@@ -878,20 +880,6 @@ pub(super) fn reconcile_legacy_trust(
             let handler = &entry["hooks"][0];
             if !valid_group || handler.as_object().map(Map::len) != Some(3) {
                 return Err("unsupported v0.4.0 Codex hook ownership format".into());
-            }
-            #[cfg(windows)]
-            if !handler["command"].as_str().is_some_and(|command| {
-                command
-                    .split_once(LEGACY_POWERSHELL_ARGS)
-                    .is_some_and(|(path, _)| {
-                        path.as_bytes().get(1..3) == Some(b":\\")
-                            && path.as_bytes()[0].is_ascii_alphabetic()
-                            && path.bytes().all(|byte| {
-                                byte.is_ascii_alphanumeric() || b":\\_.-".contains(&byte)
-                            })
-                    })
-            }) {
-                return Err("unsupported v0.4.0 Codex PowerShell command".into());
             }
         }
     }
@@ -1464,7 +1452,7 @@ mod tests {
         assert!(checked_json(br#"{"hooks":{"PreToolUse":[],"PreToolUse":[]}}"#, "hooks").is_err());
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     mod legacy_reconciliation {
         use super::*;
 

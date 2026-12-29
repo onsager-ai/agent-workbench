@@ -26,6 +26,38 @@ pub(crate) struct Release {
     pub(crate) npm_archive: PathBuf,
 }
 
+pub(crate) fn run(stage: bool) -> i32 {
+    let result = if stage {
+        stage_release()
+    } else {
+        install::queue_upgrade().map(|()| println!("Stable AWB upgrade queued for maintenance."))
+    };
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("awb: {error}");
+            1
+        }
+    }
+}
+
+fn stage_release() -> Result<(), String> {
+    let platform = match std::env::consts::ARCH {
+        "x86_64" => "linux-x64",
+        "aarch64" => "linux-arm64",
+        _ => return Err("no stable AWB package for this Linux architecture".into()),
+    };
+    let dir = tempfile::tempdir_in(install::release_directory()?).map_err(|e| e.to_string())?;
+    let release = fetch(dir.path(), platform)?;
+    install::publish_stable(
+        &release.platform_archive,
+        &release.npm_archive,
+        &release.version,
+        &release.commit,
+        &release.sha256,
+    )
+}
+
 /// The caller owns the fresh, private staging directory and its lifetime.
 pub(crate) fn fetch(dir: &Path, platform: &str) -> Result<Release, String> {
     if !matches!(platform, "linux-x64" | "linux-arm64") {

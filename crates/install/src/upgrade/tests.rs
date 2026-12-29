@@ -179,6 +179,33 @@ fn write_archive(path: &Path, files: &artifact::Tree) {
     fs::write(path, tar.into_inner().unwrap().finish().unwrap()).unwrap();
 }
 
+#[test]
+fn stable_selection_requires_matching_npm_binary_and_public_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let platform = root.join("linux.tgz");
+    let universal = root.join("npm.tgz");
+    let pin = "3".repeat(40);
+    let (bytes, executable) = archive("0.0.1", &pin);
+    fs::write(&platform, &bytes).unwrap();
+    let select = |commit: &str| {
+        super::enrolled::stage(root, &platform, &universal, "0.0.1", commit, &digest(&bytes))
+    };
+    let mut files = universal_files();
+    files.get_mut(Path::new(artifact::universal_executable().unwrap()))
+        .unwrap().bytes.push(1);
+    write_archive(&universal, &files);
+    assert!(select(&pin).is_err());
+    assert!(!root.join("stable").exists());
+    write_archive(&universal, &universal_files());
+    assert!(select(&"4".repeat(40)).is_err());
+    assert!(!root.join("stable").exists());
+    select(&pin).unwrap();
+    select(&pin).unwrap();
+    assert_eq!(fs::read(root.join("stable/awb")).unwrap(), executable);
+    assert_eq!(fs::read(root.join("stable/platform.tgz")).unwrap(), bytes);
+}
+
 const UNIVERSAL_ROOT: &str = "npm/lib/node_modules/@onsager/awb";
 
 struct Fixture {
@@ -297,6 +324,7 @@ impl Fixture {
             previous_public: Some("4".repeat(40)),
             personal: None,
             previous_personal: None,
+            legacy_trust: BTreeMap::new(),
         };
         Self {
             _temp: temp,

@@ -7,6 +7,8 @@ mod repository;
 mod roster;
 use install::settings;
 mod share;
+#[cfg(target_os = "linux")]
+mod stable;
 
 const VERSION: &str = env!("AWB_PACKAGE_VERSION");
 const USAGE: &str = "Usage: awb <command> [options]
@@ -16,6 +18,7 @@ Commands:
   install    Apply or refresh global setup
   update     Update installed skills and setup
   upgrade    Review and apply a pinned operator upgrade
+  request-upgrade  Queue the independently verified stable release on an enrolled Linux host
   status     Show setup status
   lanes      Show open PRs and local worktrees
   trust      Trust installed Codex policy hooks
@@ -48,6 +51,7 @@ fn help(args: &[&str]) -> i32 {
             return 0;
         }
         ["upgrade"] => return install::run(&["upgrade".into(), "--help".into()]),
+        ["request-upgrade"] => "Usage: awb request-upgrade\n\nQueue a stable upgrade for an enrolled Linux host's next maintenance window. Accepts no inputs.",
         ["status"] => "Usage: awb status [--json] [--verbose] [--home HOME]\n\nCheck setup status.",
         ["lanes"] => "Usage: awb lanes [--cwd CWD] [--json] [--home HOME]\n\nShow open PRs and local worktrees.",
         ["trust"] => "Usage: awb trust [--home HOME]\n\nTrust installed Codex policy hooks.",
@@ -114,6 +118,14 @@ fn takes_value(command: &str, option: &str) -> bool {
 }
 
 fn run(args: &[String]) -> i32 {
+    #[cfg(target_os = "linux")]
+    match args {
+        [command] if command == "request-upgrade" => return stable::run(false),
+        [command, flag] if command == "upgrade" && flag == "--stage-stable" => {
+            return stable::run(true);
+        }
+        _ => {}
+    }
     let mut words = args.iter().map(String::as_str);
     let mut command = None;
     let mut home = None;
@@ -189,6 +201,12 @@ fn run(args: &[String]) -> i32 {
     let Some(command) = command else {
         return help(&[]);
     };
+    if command == "request-upgrade" && !(tail.len() == 1 && help_flag) {
+        return usage_error("request-upgrade requires Linux and accepts no options");
+    }
+    if command == "upgrade" && tail.contains(&"--apply-stable") && args.len() != 2 {
+        return usage_error("--apply-stable accepts no additional arguments");
+    }
     if command == "help" || is_help(command) {
         return help(&tail);
     }
