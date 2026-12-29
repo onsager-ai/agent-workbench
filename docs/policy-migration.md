@@ -35,6 +35,9 @@ the effect can establish that the operation ran.
    caller's role or replace an existing predicate. The harness checkout
    selects the caller policy, including identity and observation limits.
    A supported tool working directory can add a second set of restrictions.
+   For a directory the tool may create, the nearest existing parent supplies
+   the worktree boundary. An unresolved parent traversal or dangling link
+   blocks the call when the loader cannot establish the boundary.
    Each repository tightens its own profile. Both sets of findings enter
    the same resolver, even when local rule IDs coincide. Read-only status
    from either profile still applies. This cannot identify arbitrary targets
@@ -269,6 +272,16 @@ the checks named above, such as L3 approval and supported Codex sandbox flags.
 question and routing guidance. There is no active prose-question Stop classifier.
 
 ## 4. Configuration and compatibility
+
+**When a home directory is also a worktree.** A personal config stays in
+its original layer. The live repository loader excludes that file and its
+hard links for the selected home, an absolute `AWB_HOME` override and the
+installation identified by `--workers` at the standard
+`.local/state/agent-workbench/workers.json` location. A custom bundle path
+does not identify another home. Selecting a bundle leaves identity and audit
+storage unchanged. A separate worktree file can still restrict a call.
+See [the alternate installation test](../crates/cli/tests/live_policy.rs)
+and [the repository loader tests](../crates/install/tests/settings.rs).
 
 | Baseline surface | Current reader and behavior | Verification |
 | --- | --- | --- |

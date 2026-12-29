@@ -411,17 +411,27 @@ impl Profiles {
         live_scope: bool,
     ) -> io::Result<Option<Self>> {
         let default = paths.state.join("workers.json");
-        let document: Value = match read(workers.unwrap_or(&default), WORKERS_LIMIT) {
+        let file = workers.unwrap_or(&default);
+        let document: Value = match read(file, WORKERS_LIMIT) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        Self::from_document(document, &paths.home, event, cwd, live_scope).map(Some)
+        Self::from_document(
+            document,
+            &paths.home,
+            crate::workers_home(file),
+            event,
+            cwd,
+            live_scope,
+        )
+        .map(Some)
     }
 
     pub(super) fn from_document(
         document: Value,
         home: &Path,
+        workers_home: Option<&Path>,
         event: &Map<String, Value>,
         cwd: Option<&Path>,
         live_scope: bool,
@@ -469,13 +479,15 @@ impl Profiles {
         {
             return Err(invalid());
         }
-        result.live_rules = result.compose_rules(home, directory.as_deref(), cwd.as_deref());
+        result.live_rules =
+            result.compose_rules(home, workers_home, directory.as_deref(), cwd.as_deref());
         Ok(result)
     }
 
     fn compose_rules(
         &mut self,
         home: &Path,
+        workers_home: Option<&Path>,
         directory: Option<&Path>,
         cwd: Option<&Path>,
     ) -> Result<Option<LiveRules>, &'static str> {
@@ -489,14 +501,19 @@ impl Profiles {
             return LiveRules::load(mode, self.policy().get("rules"));
         };
         let mut policy = self.caller()["policy"].clone();
-        install::settings::apply_repository_policy(&mut policy, checkout, home)
+        install::settings::apply_repository_policy(&mut policy, checkout, home, workers_home)
             .map_err(|_| LIVE_POLICY_UNAVAILABLE)?;
         let mut rules =
             LiveRules::load(mode, policy.get("rules"))?.ok_or(LIVE_POLICY_UNAVAILABLE)?;
         if let Some(target) = cwd.filter(|path| *path != checkout) {
             let mut target_policy = self.selected()["policy"].clone();
-            install::settings::apply_repository_policy(&mut target_policy, target, home)
-                .map_err(|_| LIVE_POLICY_UNAVAILABLE)?;
+            install::settings::apply_repository_policy(
+                &mut target_policy,
+                target,
+                home,
+                workers_home,
+            )
+            .map_err(|_| LIVE_POLICY_UNAVAILABLE)?;
             if target_policy.get("rules") != policy.get("rules") {
                 rules.restrict_with(
                     LiveRules::load(mode, target_policy.get("rules"))?

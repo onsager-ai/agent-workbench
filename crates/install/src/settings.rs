@@ -26,8 +26,9 @@ pub fn apply_repository_policy(
     policy: &mut serde_json::Value,
     cwd: &Path,
     home: &Path,
+    workers_home: Option<&Path>,
 ) -> Result<(), String> {
-    rules::apply_repository_policy(policy, cwd, home)
+    rules::apply_repository_policy(policy, cwd, home, workers_home)
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -96,14 +97,72 @@ fn workbench_state(home: &Path) -> PathBuf {
 fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        left.dev() == right.dev() && left.ino() == right.ino()
+        metadata_identity(left) == metadata_identity(right)
     }
     #[cfg(not(unix))]
     {
         left.len() == right.len()
             && left.created().ok() == right.created().ok()
             && left.modified().ok() == right.modified().ok()
+    }
+}
+
+type FileIdentity = (u64, u128);
+
+#[cfg(unix)]
+fn metadata_identity(metadata: &fs::Metadata) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino().into())
+}
+
+#[cfg(windows)]
+fn windows_file_identity(file: &fs::File) -> Option<FileIdentity> {
+    use std::{mem, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
+
+    let mut info = mem::MaybeUninit::<FILE_ID_INFO>::uninit();
+    // SAFETY: the file handle is live and the output buffer has the required size.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            info.as_mut_ptr().cast(),
+            mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: a successful FileIdInfo query initialized the output struct.
+    let info = unsafe { info.assume_init() };
+    Some((
+        info.VolumeSerialNumber,
+        u128::from_ne_bytes(info.FileId.Identifier),
+    ))
+}
+
+fn personal_file_identity(path: &Path) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        fs::metadata(path).ok().map(|meta| metadata_identity(&meta))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+        let file = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .open(path)
+            .ok()?;
+        windows_file_identity(&file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -162,7 +221,7 @@ fn read_bounded_from(
     file: &Path,
     limit: usize,
     require_owner: bool,
-    excluded: &[fs::Metadata],
+    excluded: &[FileIdentity],
     open: impl FnOnce(&Path) -> io::Result<fs::File>,
 ) -> Result<Option<String>, String> {
     let error = |message: &str| format!("{}: {message}", file.display());
@@ -172,7 +231,8 @@ fn read_bounded_from(
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(error("could not inspect file")),
     };
-    if excluded.iter().any(|other| same_file(&initial, other)) {
+    #[cfg(unix)]
+    if excluded.contains(&metadata_identity(&initial)) {
         return Ok(None);
     }
     let too_large = || {
@@ -182,7 +242,9 @@ fn read_bounded_from(
             "repository config exceeds 64 KiB"
         })
     };
-    if initial.len() > limit as u64 {
+    let oversized = initial.len() > limit as u64;
+    // On Windows, an open handle is needed to identify an excluded file.
+    if oversized && (!cfg!(windows) || excluded.is_empty()) {
         return Err(too_large());
     }
     let descriptor = open(file).map_err(|_| error("could not open file safely"))?;
@@ -191,6 +253,15 @@ fn read_bounded_from(
         .map_err(|_| error("could not inspect open file"))?;
     if !actual.is_file() || !same_file(&initial, &actual) {
         return Err(error("file changed while opening"));
+    }
+    #[cfg(windows)]
+    if !excluded.is_empty() {
+        if windows_file_identity(&descriptor).is_some_and(|id| excluded.contains(&id)) {
+            return Ok(None);
+        }
+        if oversized {
+            return Err(too_large());
+        }
     }
     let mut bytes = Vec::new();
     descriptor

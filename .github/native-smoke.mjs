@@ -433,6 +433,9 @@ export function nativeNpmUpgrade(tmp, env, candidateArchive, publishedArchive, {
   const codexGroups = readJson(codexFile(home)).hooks.PreToolUse;
   const agyGroups = readJson(workspaceHooks)["agent-workbench"].PreToolUse;
   const hookOptions = { ...options, cwd: workspace };
+  // invokeHook supplies a top-level Codex session with no Manager enrollment.
+  const codexHint = "This top-level Codex session is not enrolled as a Manager. " +
+    "To use Manager rules, ask the harness owner to enrol session native-smoke-worker.";
   for (const [tool, input, reason] of [
     ["t3_thread_send_attachments", { attachments: [] },
       "This destination requires queue mode. Attachment sends use auto mode."],
@@ -447,7 +450,7 @@ export function nativeNpmUpgrade(tmp, env, candidateArchive, publishedArchive, {
       hook_event_name: "PreToolUse", tool_name: codexTool, tool_input: toolInput,
     })).hookSpecificOutput;
     assert.equal(codexReply.permissionDecision, "deny", codexTool);
-    assert.equal(codexReply.permissionDecisionReason, reason, codexTool);
+    assert.equal(codexReply.permissionDecisionReason, `${reason} ${codexHint}`, codexTool);
 
     const agyTool = `mcp_t3-code_${tool}`;
     const agyGroup = agyGroups.find(({ matcher }) => new RegExp(matcher).test(agyTool));

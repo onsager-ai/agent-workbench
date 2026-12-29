@@ -1266,6 +1266,15 @@ const WRITE_PROTECTIONS: [(PathClass, Check, &str); 3] = [
 #[derive(Default)]
 struct ProtectedFiles([Vec<PathBuf>; 4]);
 
+fn workers_home(file: &Path) -> Option<&Path> {
+    if file.file_name()? != WORKERS_FILE {
+        return None;
+    }
+    file.parent()
+        .filter(|state| state.ends_with(resources::protected::AWB_STATE))
+        .and_then(|state| state.ancestors().nth(3))
+}
+
 impl ProtectedFiles {
     fn new(
         home: Option<&Path>,
@@ -1276,13 +1285,7 @@ impl ProtectedFiles {
     ) -> Self {
         use resources::protected::*;
 
-        let policy_home = workers
-            .filter(|file| file.file_name().is_some_and(|name| name == WORKERS_FILE))
-            .and_then(Path::parent)
-            .filter(|state| state.ends_with(AWB_STATE))
-            .and_then(|state| state.ancestors().nth(3))
-            .or(home)
-            .or(ambient);
+        let policy_home = workers.and_then(workers_home).or(home).or(ambient);
         let mut profiles: Vec<_> = policy_home.into_iter().collect();
         for profile in [home, ambient].into_iter().flatten() {
             if !profiles.contains(&profile) {
@@ -1711,11 +1714,18 @@ fn path_variants(path: &Path) -> impl Iterator<Item = PathBuf> {
     // checkout under an 8.3 path. Include that spelling for every adapter.
     #[cfg(windows)]
     let canonical = canonical_prefix(&initial);
+    #[cfg(windows)]
+    let canonical_resolution = resolution
+        .as_deref()
+        .filter(|resolved| *resolved != initial.as_path())
+        .map(canonical_prefix);
     [
         Some(initial),
         resolution,
         #[cfg(windows)]
         Some(canonical),
+        #[cfg(windows)]
+        canonical_resolution,
     ]
     .into_iter()
     .flatten()

@@ -250,6 +250,7 @@ pub(crate) fn inspect_admitted_job(
     let profiles = Profiles::from_document(
         bundle.clone(),
         location.home,
+        location.workers.and_then(crate::workers_home),
         event,
         Some(location.cwd),
         true,

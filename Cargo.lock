@@ -557,6 +557,7 @@ dependencies = [
  "toml_edit",
  "unsafe-libyaml",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

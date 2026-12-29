@@ -1,6 +1,7 @@
 use super::yaml::{self, Mark, Node, Syntax};
 use super::{
-    absolute, home, read_bounded_from, same_file, trusted_text, user_config_file, workbench_state,
+    absolute, home, personal_file_identity, read_bounded_from, same_file, trusted_text,
+    user_config_file, workbench_state, FileIdentity,
 };
 use policy::{
     builtins,
@@ -504,13 +505,13 @@ fn dry_run(args: &[String], explicit_home: Option<&Path>) -> Result<(), String> 
     };
 
     if let Some(root) = root {
-        let excluded = fs::metadata(user_file).into_iter().collect::<Vec<_>>();
+        let excluded = personal_file_identity(&user_file);
         let usage = if demo {
             RepositoryUse::Demo
         } else {
             RepositoryUse::Preview
         };
-        apply_repository(&root, &excluded, &policy, &mut rules, usage)?;
+        apply_repository(&root, excluded.as_slice(), &policy, &mut rules, usage)?;
     }
     if demo {
         if let Some(rule) = evaluate_demo_fixture(action, &rules) {
@@ -721,7 +722,7 @@ fn open_repository_file(file: &Path) -> io::Result<fs::File> {
 
 fn repository_source(
     file: &Path,
-    excluded: &[fs::Metadata],
+    excluded: &[FileIdentity],
     modern: bool,
 ) -> Result<Option<RepositoryLayer>, String> {
     let directory = file
@@ -876,7 +877,7 @@ enum RepositoryUse {
 
 fn apply_repository(
     root: &Path,
-    excluded: &[fs::Metadata],
+    excluded: &[FileIdentity],
     policy: &Json,
     rules: &mut Vec<Rule>,
     usage: RepositoryUse,
@@ -991,13 +992,34 @@ fn apply_repository(
 }
 
 fn repository_root(cwd: &Path) -> io::Result<Option<PathBuf>> {
-    let cwd = match fs::canonicalize(cwd) {
-        Ok(path) if path.is_dir() => path,
-        Ok(_) => return Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+    let mut candidate = cwd;
+    let existing = loop {
+        match fs::canonicalize(candidate) {
+            Ok(path) if path.is_dir() => break path,
+            Ok(_) if candidate == cwd => return Ok(None),
+            Ok(_) => return Err(io::Error::other("unsafe workdir boundary")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Only peel missing names. An unresolved `..` or a dangling
+                // link must not cause discovery in a different checkout.
+                let Some((parent, name)) = candidate.parent().zip(candidate.file_name()) else {
+                    return Err(error);
+                };
+                // Drop trailing separators and `.` so metadata sees the link itself.
+                match fs::symlink_metadata(parent.join(name)) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Ok(_) => return Err(io::Error::other("unsafe workdir boundary")),
+                    Err(error) => return Err(error),
+                }
+                candidate = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+            }
+            Err(error) => return Err(error),
+        }
     };
-    for directory in cwd.ancestors() {
+    for directory in existing.ancestors() {
         match fs::symlink_metadata(directory.join(".git")) {
             Ok(marker) if regular_entry(&marker) => return Ok(Some(directory.to_path_buf())),
             Ok(_) => return Err(io::Error::other("unsafe repository boundary")),
@@ -1012,18 +1034,20 @@ pub(super) fn apply_repository_policy(
     policy: &mut Json,
     cwd: &Path,
     home: &Path,
+    workers_home: Option<&Path>,
 ) -> Result<(), String> {
     let Some(root) =
         repository_root(cwd).map_err(|_| "could not locate repository policy safely")?
     else {
         return Ok(());
     };
-    // A repository may itself be the selected home or contain an AWB_HOME
-    // override. Comparing file identity also excludes hardlinked aliases.
+    // Exclude personal settings in either home and at the AWB_HOME override.
+    // Comparing file identity also excludes hardlinked aliases.
     let excluded: Vec<_> = [user_config_file(home, true), user_config_file(home, false)]
         .into_iter()
+        .chain(workers_home.map(|home| user_config_file(home, true)))
         .filter_map(Result::ok)
-        .filter_map(|file| fs::metadata(file).ok())
+        .filter_map(|file| personal_file_identity(&file))
         .collect();
     const INVALID_COMPILED: &str = "invalid compiled repository policy input";
     if !policy.is_object() {

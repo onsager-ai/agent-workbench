@@ -355,6 +355,116 @@ fn requested_workdir_can_add_restrictions_but_cannot_remove_checkout_restriction
 }
 
 #[test]
+fn prospective_file_workdir_applies_the_target_worktree_policy() {
+    let fixture = Fixture::new(Some("enforce"));
+    fs::create_dir(fixture.elsewhere.join(".git")).unwrap();
+    let missing = fixture.elsewhere.join("new");
+    let workdir = missing.join("nested");
+    let outside = fixture.elsewhere.with_file_name("unversioned");
+    let invoke = |workdir: &Path| {
+        fixture.antigravity_hook(
+            "write_file",
+            json!({"Path": "notes.txt", "Content": "Fixture text", "Cwd": workdir}),
+        )
+    };
+
+    assert_eq!(invoke(&workdir)["decision"], "allow");
+    write(
+        &fixture.elsewhere.join(".awb/config.yml"),
+        r#"version: 3
+policy:
+  rules:
+    - id: local-file-write
+      action: agent.tool.invoke
+      when: {harness: antigravity, toolFamily: file, tool: write_file}
+      decide: deny
+      reason: local fixture
+"#,
+    );
+    for dir in [&fixture.elsewhere, &workdir] {
+        let reply = invoke(dir);
+        assert_eq!(reply["decision"], "deny", "{reply}");
+        assert!(
+            reply["reason"]
+                .as_str()
+                .unwrap()
+                .contains("agent.tool.invoke"),
+            "{reply}"
+        );
+    }
+    assert_eq!(invoke(&fixture.checkout)["decision"], "allow");
+    assert_eq!(invoke(&outside)["decision"], "allow");
+    assert!(!missing.exists());
+    assert!(!outside.exists());
+}
+
+#[test]
+fn explicit_workers_home_is_excluded_from_live_repository_policy() {
+    let fixture = Fixture::new(Some("enforce"));
+    let workers_home = &fixture.elsewhere;
+    successful(
+        Command::new("git")
+            .env_clear()
+            .env("HOME", workers_home)
+            .current_dir(workers_home)
+            .args(["init", "--quiet"])
+            .output()
+            .unwrap(),
+    );
+    let workers = workers_home.join(".local/state/agent-workbench/workers.json");
+    write(&workers, fs::read(fixture.compiled()).unwrap());
+    let personal = workers_home.join(".awb/config.yml");
+    write(
+        &personal,
+        fs::read(fixture.home.join(".awb/config.yml")).unwrap(),
+    );
+    let repository = fixture.checkout.join(".awb/config.yml");
+    fs::create_dir_all(repository.parent().unwrap()).unwrap();
+    fs::hard_link(&personal, &repository).unwrap();
+
+    let hook = |cwd: &Path, tool: &str, input: Value| {
+        let mut command = fixture.awb();
+        command.args(["hook", "codex", "--workers"]).arg(&workers);
+        fixture.hook_event(
+            command,
+            json!({"hook_event_name": "PreToolUse", "cwd": cwd,
+                "tool_name": tool, "tool_input": input}),
+        )["hookSpecificOutput"]
+            .clone()
+    };
+    let personal_denial = hook(
+        workers_home,
+        SEND,
+        json!({"threadId": "fixture-personal", "environmentId": "fixture-environment",
+            "message": "Fixture message", "mode": "queue"}),
+    );
+    assert!(denied(&personal_denial).contains("fixture-personal-recipient"));
+
+    let shell = |cwd: &Path, workdir: &Path| {
+        hook(
+            cwd,
+            "exec_command",
+            json!({"cmd": "pwd", "workdir": workdir}),
+        )
+    };
+    let locations = [
+        (workers_home, &fixture.checkout),
+        (&fixture.checkout, workers_home),
+    ];
+    for (cwd, workdir) in locations {
+        allowed(&shell(cwd, workdir));
+    }
+
+    fs::remove_file(repository).unwrap();
+    fixture.repo_policy(
+        "version: 3\npolicy:\n  rules:\n    - id: local-shell\n      action: agent.tool.invoke\n      when: {tool: exec_command}\n      decide: deny\n      reason: local fixture\n",
+    );
+    for (cwd, workdir) in locations {
+        assert!(denied(&shell(cwd, workdir)).contains("agent.tool.invoke"));
+    }
+}
+
+#[test]
 fn t3_aliases_reach_the_same_live_policy_through_all_envelopes() {
     let fixture = Fixture::new(Some("enforce"));
     fixture.repo_policy(
