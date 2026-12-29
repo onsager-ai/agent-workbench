@@ -361,14 +361,31 @@ fn prospective_file_workdir_applies_the_target_worktree_policy() {
     let missing = fixture.elsewhere.join("new");
     let workdir = missing.join("nested");
     let outside = fixture.elsewhere.with_file_name("unversioned");
+    // An unbound Antigravity caller is read-only even before local rules apply.
+    let restricted = fixture.antigravity_hook(
+        "write_file",
+        json!({"Path": "notes.txt", "Content": "Fixture text", "Cwd": workdir}),
+    );
+    assert_eq!(restricted["decision"], "deny", "{restricted}");
+    assert_eq!(
+        restricted["reason"],
+        "Read-only Workers cannot change files or state."
+    );
+
+    // Use a native Claude Worker so that the repository rule decides this edit.
     let invoke = |workdir: &Path| {
-        fixture.antigravity_hook(
-            "write_file",
-            json!({"Path": "notes.txt", "Content": "Fixture text", "Cwd": workdir}),
-        )
+        let mut command = fixture.awb();
+        command.args(["hook", "claude"]);
+        fixture.hook_event(
+            command,
+            json!({"hook_event_name": "PreToolUse", "cwd": fixture.checkout,
+                "agent_id": "fixture-writer", "tool_name": "Write",
+                "tool_input": {"file_path": "notes.txt", "content": "Fixture text", "workdir": workdir}}),
+        )["hookSpecificOutput"]
+            .clone()
     };
 
-    assert_eq!(invoke(&workdir)["decision"], "allow");
+    allowed(&invoke(&workdir));
     write(
         &fixture.elsewhere.join(".awb/config.yml"),
         r#"version: 3
@@ -376,24 +393,16 @@ policy:
   rules:
     - id: local-file-write
       action: agent.tool.invoke
-      when: {harness: antigravity, toolFamily: file, tool: write_file}
+      when: {harness: claude, toolFamily: file, tool: Write}
       decide: deny
       reason: local fixture
 "#,
     );
     for dir in [&fixture.elsewhere, &workdir] {
-        let reply = invoke(dir);
-        assert_eq!(reply["decision"], "deny", "{reply}");
-        assert!(
-            reply["reason"]
-                .as_str()
-                .unwrap()
-                .contains("agent.tool.invoke"),
-            "{reply}"
-        );
+        assert!(denied(&invoke(dir)).contains("agent.tool.invoke"));
     }
-    assert_eq!(invoke(&fixture.checkout)["decision"], "allow");
-    assert_eq!(invoke(&outside)["decision"], "allow");
+    allowed(&invoke(&fixture.checkout));
+    allowed(&invoke(&outside));
     assert!(!missing.exists());
     assert!(!outside.exists());
 }
