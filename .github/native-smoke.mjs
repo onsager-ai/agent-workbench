@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { launcherName, prependPath, runLauncher } from "../tests/fixtures/executables.mjs";
 import { parse as parseToml } from "../skills/workbench-setup/vendor/smol-toml/index.js";
 import { referenceModule, referenceRoot } from "./js-reference.mjs";
@@ -337,4 +339,69 @@ export function nativeRuntimeUpgrade(tmp, env, tarball, oldSkills, oldNpm, { run
   assert.deepEqual(foreignFiles.map((file) => fs.readFileSync(file)), foreignBytes);
   assert.deepEqual(aliases.map((name) => fs.readlinkSync(path.join(otherBin, name))), foreignLinks);
   console.log("Verified Rust cutover from v0.3.1 skills and v0.3.2 npm launchers");
+}
+
+export function nativeNpmUpgrade(tmp, env, candidateArchive, publishedArchive, { run, npm }) {
+  const candidate = path.resolve(candidateArchive);
+  const published = path.resolve(publishedArchive);
+  // npm registry dist.integrity for the published universal package.
+  assert.equal(createHash("sha512").update(fs.readFileSync(published)).digest("base64"),
+    "TxnZ+CKLry4h5BANaAoqE/O2veNaribQbBhQ/CNHhjLLMD7x448y9ZKmzR6c+waD9f1x1zU/ruFFDg/D6AaNIw==",
+    "Published v0.6.0 npm archive integrity mismatch");
+
+  const home = path.join(tmp, "home");
+  const prefix = path.join(home, ".npm-global");
+  const bin = path.join(prefix, "bin");
+  const bootstrap = path.join(tmp, "bootstrap");
+  const options = { cwd: home, env: {
+    HOME: home, USERPROFILE: home,
+    PATH: [bin, path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter),
+    npm_config_cache: env.npm_config_cache,
+  } };
+  const installNpm = (destination, archive) => npm("npm", ["install", "--global", "--prefix", destination,
+    "--offline", "--ignore-scripts", "--no-audit", "--no-fund", archive], options);
+  const invoke = (alias, ...args) => aliasOutput(bin, alias, args, options).trim();
+  const codex = seedCodex(home);
+  const expectRelease = (release, executable, deliveryMatchers) => {
+    for (const alias of aliases) {
+      assert.equal(invoke(alias, "--version"), release);
+      const status = JSON.parse(invoke(alias, "status", "--json"));
+      expectNativeStatus(status, home, executable, release);
+      expectCodexTrust(home, status, codex);
+    }
+    const { hooks } = readJson(codexFile(home));
+    assert.deepEqual(hooks.PreToolUse.map(({ matcher }) => matcher).filter((matcher) => matcher?.includes("thread_send")),
+      deliveryMatchers);
+  };
+
+  installNpm(prefix, published);
+  assert.match(invoke("awb", "setup"), /setup verified/);
+  const oldEntry = path.join(prefix, "lib/node_modules/@onsager/awb/bin/native.mjs");
+  const expectPrevious = () => expectRelease("0.6.0", bundledBinary(oldEntry), [
+    "mcp__t3_code__t3_thread_send", "^mcp__t3_code_direct__t3_thread_send$",
+  ]);
+  expectPrevious();
+  const registered = [codexFile(home), configFile(home), path.join(home, ".claude/settings.json")];
+  const snapshot = () => registered.map((file) => fs.readFileSync(file));
+  const original = snapshot();
+
+  installNpm(bootstrap, candidate);
+  const version = readJson("package.json").version;
+  const tty = fileURLToPath(new URL("./operator-upgrade-tty.py", import.meta.url));
+  const upgrade = (...args) => run("python3", [tty, path.join(bootstrap, "bin/awb"), "upgrade", ...args], options);
+  const checksum = createHash("sha256").update(fs.readFileSync(candidate)).digest("hex");
+  const upgraded = upgrade("--npm-prefix", prefix,
+    "--package", candidate, "--sha256", checksum, "--public", env.AWB_EXPECTED_HEAD,
+    "--previous-package", published, "--previous-public", "306b831271d765d46ca8d5af8a915c8196c63ef3");
+  assert.ok(upgraded.includes(`Upgraded AWB to v${version}.`), upgraded);
+  const binary = path.join(prefix, "lib/node_modules/@onsager/awb-linux-x64/bin/awb");
+  expectRelease(version, binary, [
+    "^mcp__t3_code__t3_(thread_send(?:_attachments)?|queue)$",
+    "^mcp__t3_code_direct__t3_(thread_send(?:_attachments)?|queue)$",
+  ]);
+
+  assert.match(upgrade("--rollback"), /Rolled back the last completed native AWB upgrade/);
+  expectPrevious();
+  assert.deepEqual(snapshot(), original, "Rollback changed the original hooks or trust");
+  console.log("Verified published v0.6.0 native npm upgrade and rollback of both commands, hooks and trust");
 }

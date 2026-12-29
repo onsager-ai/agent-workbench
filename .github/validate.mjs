@@ -654,6 +654,9 @@ if (check === "tests") {
     } else if (check === "operator-upgrade-managed-pair") {
       const { managedPairUpgradeFixture } = await import("./operator-upgrade-fixture.mjs");
       managedPairUpgradeFixture(tmp, env, skills, run, ...process.argv.slice(3));
+    } else if (check === "native-npm-upgrade") {
+      const { nativeNpmUpgrade } = await import("./native-smoke.mjs");
+      nativeNpmUpgrade(tmp, env, ...process.argv.slice(3), { run, npm });
     } else if (check === "pack") {
       const destination = path.resolve(process.argv[3]);
       const directory = path.dirname(destination);

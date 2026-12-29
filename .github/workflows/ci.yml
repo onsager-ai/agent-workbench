@@ -70,6 +70,14 @@ jobs:
           curl --fail --silent --show-error --location --max-filesize 5000000 --output "$RUNNER_TEMP/awb-0.4.0.tgz" \
             https://registry.npmjs.org/@onsager/awb/-/awb-0.4.0.tgz
           node .github/validate.mjs operator-upgrade-managed-pair ci-operator/awb-native-package.tgz .ci-awb-v0.4.0 "$RUNNER_TEMP/awb-0.4.0.tgz"
+      - name: Verify native hook registration upgrade from published v0.6.0
+        env:
+          AWB_EXPECTED_HEAD: ${{ github.sha }}
+        run: |
+          curl --fail --silent --show-error --proto '=https' --connect-timeout 10 --max-time 60 \
+            --max-filesize 100663296 --output "$RUNNER_TEMP/awb-0.6.0.tgz" \
+            https://registry.npmjs.org/@onsager/awb/-/awb-0.6.0.tgz
+          node .github/validate.mjs native-npm-upgrade ci-operator/awb-native-package.tgz "$RUNNER_TEMP/awb-0.6.0.tgz"
   package:
     needs: native
     runs-on: ubuntu-latest
