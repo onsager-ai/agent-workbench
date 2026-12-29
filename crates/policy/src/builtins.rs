@@ -1,7 +1,9 @@
 //! Built-in hook rules. Adapters report observations and attach contextual evidence.
 
+use crate::compat::{compiled_rule, evaluate_configured, ConfiguredEffect, ConfiguredRule, Facts};
 use crate::engine::{Effect, Finding};
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 mod browser;
 mod dispatch;
@@ -121,8 +123,82 @@ builtin_rules! {
     WorkerSendMode: ("worker-send-mode", "Worker inbox sends", Deny, Block, "Requires queue mode for Worker sends to recognized Managers or configured intake.", true),
     ChiefInbox: ("chief-inbox", "Inbox queue mode", Deny, Block, "Use queue mode for the Chief or Coordinator inbox.", true),
     DeclarativeGuard: ("declarative-guard", "Workspace preflight", Deny, Block, "Blocks operations outside the pinned workspace policy or without required run evidence.", true),
+    ConfiguredRule: ("configured-rule", "Observed tool calls, inbox sends and schedule writes", Deny, Block, "Blocks actions restricted by enforced configured policy.", true),
     UnsupportedRewrite: ("hook-input-unsupported", "hook", Deny, Block, "This harness cannot apply the required policy input rewrite.", false),
     HookInput: ("hook-input", "identity", Rewrite, Rewrite, "Apply normalized dispatch, schedule or message input.", false),
+}
+
+pub struct LiveRules(Vec<ConfiguredRule<usize>>);
+
+pub const LIVE_POLICY_UNAVAILABLE: &str = "Could not verify enforced configured policy.";
+
+/// Only the compiled preference can suppress this advisory. Unrecognized
+/// values retain the default warning.
+pub fn github_polling_enabled(policy: &Value) -> bool {
+    policy["agent_policy"][Check::GithubPolling.rule().id] != "off"
+}
+
+impl LiveRules {
+    pub fn load(mode: Option<&Value>, rules: Option<&Value>) -> Result<Option<Self>, &'static str> {
+        match mode {
+            None => return Ok(None),
+            Some(mode) if mode == "preview" => return Ok(None),
+            Some(mode) if mode == "enforce" => {}
+            Some(_) => return Err(LIVE_POLICY_UNAVAILABLE),
+        }
+
+        let mut ids = BTreeSet::new();
+        let mut compiled = Vec::new();
+        for (index, row) in rules
+            .and_then(Value::as_array)
+            .ok_or(LIVE_POLICY_UNAVAILABLE)?
+            .iter()
+            .enumerate()
+        {
+            let (rule, _) = compiled_rule(row).ok_or(LIVE_POLICY_UNAVAILABLE)?;
+            if !ids.insert(row["id"].as_str().ok_or(LIVE_POLICY_UNAVAILABLE)?) {
+                return Err(LIVE_POLICY_UNAVAILABLE);
+            }
+            // The distributed intake rule remains advisory even in enforce mode.
+            if rule.action == "inbox.send" && rule.id == "chief-inbox" {
+                continue;
+            }
+            compiled.push(ConfiguredRule {
+                id: rule.id,
+                action: rule.action,
+                conditions: rule.conditions,
+                decision: rule.decision,
+                reason: rule.reason,
+                origin: index + 1,
+                shadowed: Vec::new(),
+            });
+        }
+        Ok(Some(Self(compiled)))
+    }
+
+    pub fn denial(&self, action: &str, facts: &Facts) -> Option<String> {
+        let result = evaluate_configured(action, facts, &self.0);
+        let (rule, detail) = if let Some(rule) = result.missing_rule {
+            (rule, "required facts could not be verified")
+        } else {
+            let detail = match result.decision {
+                ConfiguredEffect::Allow => return None,
+                ConfiguredEffect::Ask => "approval is required and this hook cannot request it",
+                ConfiguredEffect::Deny => "the action is denied",
+            };
+            (*result.matching.first()?, detail)
+        };
+        let id = if rule.id.len() <= 128
+            && rule.id.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+            })
+        {
+            rule.id.clone()
+        } else {
+            format!("at position {}", rule.origin)
+        };
+        Some(format!("Configured rule {id} blocks {action} because {detail}."))
+    }
 }
 
 pub fn inventory() -> Vec<&'static Rule> {
@@ -334,6 +410,15 @@ pub const SCHEDULE_DUPLICATE: (Check, &str) = (
     "An equivalent schedule already exists. Update the existing task by ID.",
 );
 
+/// Operations that publish or prepare a journal revision. Inspection never
+/// creates a lock or state directory.
+pub fn mutates_policy_journal(operation: &str) -> bool {
+    matches!(
+        operation,
+        "preview" | "approve" | "apply" | "rollback" | "managed"
+    )
+}
+
 pub fn protected_operation(route: &str) -> bool {
     route.starts_with("preview_")
         || route.starts_with("t3_preview_")
@@ -367,6 +452,7 @@ pub fn protected_operation(route: &str) -> bool {
                 | "t3_environment_link"
                 | "t3_environment_unlink"
                 | "t3_thread_send"
+                | "t3_thread_send_attachments"
                 | "t3_thread_launch"
                 | "t3_thread_configure"
                 | "watch_pull_request"

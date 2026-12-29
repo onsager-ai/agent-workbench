@@ -133,5 +133,15 @@ These settings are for teams using T3 with AWB's policy hooks. See [hook coverag
 | `policy.schedules` | Optional T3 schedule preferences by `name`, `thread`, and `schedule`. An optional `task_id` matches updates to an existing task. The hook records deviations from the preferred schedule or `fresh_session` value as guidance. |
 | `policy.browser.profiles` | Maps dedicated browser profile IDs to their permitted HTTPS URL prefixes in `urls`. No dedicated profiles are enabled by default. |
 | `policy.one_shot_jobs`, `policy.one_shot_thermal_hosts` | Register exact foreground jobs for eligible Workers and identify hosts that must pass a thermal check before running them. |
+| `policy.rule_mode` | `preview` or `enforce` in the trusted user or team base `config.yml`. When omitted, the hook behaves as in `preview`. |
+| `policy.agent_policy` | Absolute path to an operator-supplied `agents.yml`, set in the trusted user or team base `config.yml`. AWB reads a user-owned regular file without symlinks and rejects group or other write access on Unix. Ordinary shell hooks use only `rules.github-polling` from this file. It defaults to `warn`. Set it to `off` to suppress the advisory on recognized waits. This setting grants no tool, role, or workspace access. |
 
-The user file can declare typed `policy.rules` for validation and dry runs. See [repository policy](./repository-config.md) for precedence and runtime coverage.
+## Enable or roll back typed rules {#typed-rule-rollout}
+
+Install or update with the release's [managed setup procedure](./upgrade-rollback.md#upgrade). Setup retains valid user `policy.rules` in the compiled `workers.json`. An existing rules list leaves live enforcement in preview unless a trusted user or team base config explicitly selects `enforce`.
+
+1. Review the [rule sources and precedence](./repository-config.md#dry-run). Use `awb rules test --show-origin` with the action, worktree, and representative facts. Review the winning decision and predicted effect.
+2. To enable enforcement, set `policy.rule_mode: enforce` in the trusted user or team base config and run `awb install` to recompile. Confirm the generated bundle has `base.policy.rule_mode` set to `enforce`, then check [setup and hook trust](./troubleshooting.md#status). The hook uses the compiled mode.
+3. To roll back the mode, set `policy.rule_mode: preview` in the effective base config and run `awb install` again. The user file takes precedence over the team base. Confirm the compiled mode and hook trust after recompiling. Use the [upgrade rollback procedure](./upgrade-rollback.md#operator-upgrade) to reverse a release upgrade.
+
+Recompile after changing the operator's `agents.yml` advisory settings. A workspace guard has its own [review and regeneration steps](./policy-hooks.md#declarative-guard).

@@ -5,6 +5,7 @@ use policy::builtins::{
     scheduling::{self, ActiveRuns, Cadence, Scope, Task},
     Check, ScheduleAuthority, Scheduler,
 };
+use policy::compat::Fact;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 
@@ -28,6 +29,44 @@ fn pause_only(input: &Value) -> bool {
                 )
             })
         })
+}
+
+pub(super) fn is_write(harness: &str, tool: &str, input: &Value) -> bool {
+    matches!(
+        tool,
+        "schedule_task" | "run_scheduled_task_now" | "delete_scheduled_task"
+            | "CronCreate" | "CronDelete" | "ScheduleWakeup"
+    ) || (tool == "schedule" && harness == "antigravity")
+        || (tool == "Skill" && input["skill"] == "loop")
+}
+
+pub(super) fn check_live(
+    ctx: &Context<'_>,
+    tool: &str,
+    input: &Value,
+    findings: &mut Observations,
+) {
+    if findings.iter().any(|(check, _)| check.denies()) {
+        return;
+    }
+    let Some(rules) = super::live_rules(ctx, findings) else {
+        return;
+    };
+    let operation = match tool {
+        "run_scheduled_task_now" => Some("run"),
+        "delete_scheduled_task" | "CronDelete" => Some("delete"),
+        "schedule_task" if pause_only(input) => Some("pause"),
+        "schedule_task" if field(input, "scheduledTaskId").is_some() => Some("update"),
+        "schedule_task" if has(input, "scheduledTaskId") || !input.is_object() => None,
+        _ => Some("create"),
+    };
+    let mut facts = super::sender_facts(ctx);
+    if let Some(operation) = operation {
+        facts.insert("scheduleOperation".into(), Fact::Label(operation.into()));
+    }
+    if let Some(reason) = rules.denial("schedule.write", &facts) {
+        super::signal(findings, Check::ConfiguredRule, reason);
+    }
 }
 
 pub(super) fn schedule(

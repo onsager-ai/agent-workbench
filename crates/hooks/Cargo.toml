@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 base64 = "0.22"
+install = { path = "../install" }
 ring = "0.17"
 policy = { path = "../policy" }
 resources = { path = "../resources" }

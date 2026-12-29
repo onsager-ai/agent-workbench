@@ -21,7 +21,7 @@ description: 查询 awb 命令、状态字段和退出码。
 | `awb prune --repo PATH [--json]` | 预览指定仓库中符合清理条件的本地 worktree 和分支。 |
 | `awb ops thermal` | 查看温度管理命令。`now` 读取温度，`gate` 在温度约束下执行命令，`status` 查看状态，`install` 和 `uninstall` 管理可选的日志记录器。 |
 | `awb ops run-once JOB` | 在启用了用户级 systemd 和 cgroup v2 CPU 配额的 Linux 上执行一次已配置的任务。 |
-| `awb rules test` | 试运行仓库策略规则。 |
+| [`awb rules test`](./repository-config.md#dry-run) | 试算类型化规则，并可查看规则来源和覆盖顺序。 |
 | `awb policy schema` | 输出智能体策略的 JSON Schema。 |
 | `awb policy check [FILE [RESTRICTION...]]` | 检查草稿，列出角色、运行配置、目标和策略摘要。默认读取 `$AWB_HOME/agents.yml` 或 `~/.awb/agents.yml`。 |
 | [`awb policy guard [--t3-run RUN_ID] HARNESS ROLE WORKSPACE FILE [RESTRICTION...]`](./policy-hooks.md#declarative-guard) | 生成限制 Unix 工作区文件操作的钩子配置。使用 Claude 或 Codex 时，可限定为[某一次 T3 Worker 运行](./policy-hooks.md#t3-run-guard)。 |

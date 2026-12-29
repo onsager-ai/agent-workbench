@@ -1,4 +1,5 @@
 //! Catalog validation and resolution against authenticated operation targets.
+pub mod protected;
 pub mod workspace;
 
 use schema::{
@@ -675,7 +676,7 @@ fn valid_ref(value: &str) -> bool {
 }
 
 fn protected_segment(segment: &str) -> bool {
-    [".git", ".awb", ".agent-workbench"]
+    [".git", protected::AWB_HOME, ".agent-workbench"]
         .iter()
         .any(|name| segment.eq_ignore_ascii_case(name))
 }

@@ -1,0 +1,384 @@
+#![cfg(unix)]
+
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+
+const REPOSITORY_POLICY: &str = r#"version: 3
+policy:
+  thread_limits: {read_limit: 2}
+  rules:
+    - {id: fixture-repository-schedule, decide: deny}
+    - id: fixture-repository-recipient
+      action: inbox.send
+      when: {recipientThread: fixture-repository}
+      decide: deny
+      reason: fixture-private-repository-text
+"#;
+
+const UNAVAILABLE: &str = "Could not verify enforced configured policy.";
+const SEND: &str = "mcp__t3_code_direct__t3_thread_send";
+const DELETE: &str = "mcp__t3_code_direct__delete_scheduled_task";
+const READ: &str = "mcp__t3_code_direct__t3_thread_read";
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    home: PathBuf,
+    checkout: PathBuf,
+    elsewhere: PathBuf,
+}
+
+impl Fixture {
+    fn new(mode: Option<&str>) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let fixture = Self {
+            _temp: temp,
+            home: root.join("home"),
+            checkout: root.join("checkout"),
+            elsewhere: root.join("outside"),
+        };
+        for dir in [&fixture.home, &fixture.checkout, &fixture.elsewhere] {
+            fs::create_dir(dir).unwrap();
+        }
+        successful(
+            Command::new("git")
+                .env_clear()
+                .env("HOME", &fixture.home)
+                .current_dir(&fixture.checkout)
+                .args(["init", "--quiet"])
+                .output()
+                .unwrap(),
+        );
+        fixture.install("setup", mode);
+        fixture
+    }
+
+    fn awb(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_awb"));
+        command
+            .env_clear()
+            .env("HOME", &self.home)
+            .current_dir(&self.checkout);
+        command
+    }
+
+    fn install(&self, command: &str, mode: Option<&str>) {
+        let mode = mode.map_or_else(String::new, |mode| format!("  rule_mode: {mode}\n"));
+        let checkout = serde_json::to_string(&self.checkout).unwrap();
+        write(
+            &self.home.join(".awb/config.yml"),
+            format!(
+                r#"version: 3
+select: [{{path: {checkout}, profile: fixture-checkout}}]
+profiles:
+  fixture-checkout:
+    policy: {{thread_limits: {{read_limit: 5}}}}
+policy:
+{mode}  rules:
+    - id: fixture-personal-recipient
+      action: inbox.send
+      when: {{recipientThread: fixture-personal}}
+      decide: deny
+      reason: fixture-private-personal-text
+    - id: fixture-repository-schedule
+      action: schedule.write
+      when: {{scheduleOperation: [create, delete]}}
+      decide: allow
+      reason: fixture-user-schedule
+"#
+            ),
+        );
+        successful(self.awb().arg(command).output().unwrap());
+    }
+
+    fn compiled(&self) -> PathBuf {
+        self.home.join(".local/state/agent-workbench/workers.json")
+    }
+
+    fn repo_policy(&self, contents: &str) {
+        write(&self.checkout.join(".awb/config.yml"), contents);
+    }
+
+    fn hook(&self, tool: &str, input: Value) -> Value {
+        let registration: Value =
+            serde_json::from_slice(&fs::read(self.home.join(".codex/hooks.json")).unwrap())
+                .unwrap();
+        let command = registration["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        let mut child = Command::new("sh")
+            .args(["-c", command])
+            .current_dir(&self.elsewhere)
+            .env_clear()
+            .env("HOME", &self.home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let event = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": self.checkout,
+            "tool_name": tool,
+            "tool_input": input,
+        });
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(event.to_string().as_bytes())
+            .unwrap();
+        let output = successful(child.wait_with_output().unwrap());
+        if output.is_empty() {
+            Value::Null
+        } else {
+            let reply: Value = serde_json::from_str(&output).unwrap();
+            reply["hookSpecificOutput"].clone()
+        }
+    }
+
+    fn send(&self, thread: &str) -> Value {
+        self.hook(
+            SEND,
+            json!({"threadId": thread, "environmentId": "fixture-environment",
+                "message": "Fixture message", "mode": "queue", "workdir": self.elsewhere}),
+        )
+    }
+
+    fn delete(&self) -> Value {
+        self.hook(DELETE, json!({"scheduledTaskId": "fixture-task"}))
+    }
+
+    fn create_schedule(&self) -> Value {
+        self.hook(
+            "mcp__t3_code_direct__schedule_task",
+            json!({"prompt": "Fixture", "schedule": {"type": "interval", "everyMs": 60_000}}),
+        )
+    }
+
+    fn read(&self, limit: u32) -> Value {
+        self.hook(READ, json!({"limit": limit, "workdir": self.elsewhere}))
+    }
+
+    fn dry_run(&self, action: &str, facts: Value) -> String {
+        successful(
+            self.awb()
+                .args(["rules", "test", "--action", action, "--repo"])
+                .arg(&self.checkout)
+                .args(["--show-origin", "--facts", &facts.to_string()])
+                .output()
+                .unwrap(),
+        )
+    }
+}
+
+fn write(file: &Path, contents: impl AsRef<[u8]>) {
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, contents).unwrap();
+}
+
+fn successful(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn allowed(reply: &Value) {
+    assert_ne!(reply["permissionDecision"], "deny", "{reply}");
+}
+
+fn denied(reply: &Value) -> &str {
+    assert_eq!(reply["permissionDecision"], "deny", "{reply}");
+    assert!(reply.get("updatedInput").is_none(), "{reply}");
+    reply["permissionDecisionReason"].as_str().unwrap()
+}
+
+fn send_facts(recipient: &str) -> Value {
+    json!({"recipientThread": recipient, "intakeEnabled": false})
+}
+
+#[test]
+fn installed_policy_composes_user_rules_and_checkout_restrictions_in_memory() {
+    let fixture = Fixture::new(Some("enforce"));
+    let compiled = fs::read(fixture.compiled()).unwrap();
+    let document: Value = serde_json::from_slice(&compiled).unwrap();
+    assert_eq!(document["base"]["policy"]["rule_mode"], "enforce");
+    assert_eq!(
+        document["profiles"]["fixture-checkout"]["policy"]["rules"],
+        document["base"]["policy"]["rules"]
+    );
+
+    let personal = fixture.dry_run("inbox.send", send_facts("fixture-personal"));
+    assert!(
+        personal.contains("Decision: deny\nEffect: deny"),
+        "{personal}"
+    );
+    assert!(
+        personal.contains("Rule: fixture-personal-recipient"),
+        "{personal}"
+    );
+    let reply = fixture.send("fixture-personal");
+    let reason = denied(&reply);
+    assert!(reason.contains("fixture-personal-recipient"), "{reply}");
+    assert!(!reason.contains("fixture-private-personal-text"), "{reply}");
+    allowed(&fixture.send("fixture-repository"));
+    allowed(&fixture.delete());
+    let hard = fixture.create_schedule();
+    assert!(
+        denied(&hard).contains(policy::builtins::WORKER_AUTOMATION_REASON),
+        "{hard}"
+    );
+    let schedule = fixture.dry_run("schedule.write", json!({"scheduleOperation": "delete"}));
+    assert!(
+        schedule.contains("Decision: allow\nEffect: keep-guard"),
+        "{schedule}"
+    );
+    assert!(fixture.read(3)["additionalContext"].is_null());
+    assert!(fixture.read(6)["additionalContext"].is_string());
+
+    fixture.repo_policy(REPOSITORY_POLICY);
+    let repository = fixture.dry_run("inbox.send", send_facts("fixture-repository"));
+    assert!(
+        repository.contains("Decision: deny\nEffect: deny"),
+        "{repository}"
+    );
+    assert!(
+        repository.contains("Rule: fixture-repository-recipient"),
+        "{repository}"
+    );
+    assert!(repository.contains("Origin: repository "), "{repository}");
+    let reply = fixture.send("fixture-repository");
+    let reason = denied(&reply);
+    assert!(reason.contains("inbox.send"), "{reply}");
+    assert!(!reason.contains("fixture-private-repository-text"), "{reply}");
+    assert!(!reason.contains("fixture-repository-recipient"), "{reply}");
+    allowed(&fixture.send("fixture-other"));
+
+    let schedule = fixture.dry_run("schedule.write", json!({"scheduleOperation": "delete"}));
+    assert!(
+        schedule.contains("Decision: deny\nEffect: deny"),
+        "{schedule}"
+    );
+    assert!(
+        schedule.contains("Rule: fixture-repository-schedule"),
+        "{schedule}"
+    );
+    assert!(schedule.contains("Origin: repository "), "{schedule}");
+    assert!(denied(&fixture.delete()).contains("fixture-repository-schedule"));
+    assert!(fixture.read(2)["additionalContext"].is_null());
+    assert!(fixture.read(3)["additionalContext"]
+        .as_str()
+        .unwrap()
+        .contains("configured thread observation bound"));
+    assert_eq!(fs::read(fixture.compiled()).unwrap(), compiled);
+}
+
+#[test]
+fn repository_rules_reach_native_tools_and_tightened_approval_requirements() {
+    let fixture = Fixture::new(Some("enforce"));
+    let shell = || fixture.hook("exec_command", json!({"cmd": "pwd", "workdir": fixture.elsewhere}));
+    allowed(&shell());
+    fixture.repo_policy(
+        r#"version: 3
+policy:
+  rules:
+    - {id: fixture-repository-schedule, decide: ask}
+    - id: restrict-shell
+      action: agent.tool.invoke
+      when: {harness: codex, toolFamily: shell}
+      decide: deny
+      reason: local-only
+"#,
+    );
+    assert!(denied(&shell()).contains("agent.tool.invoke"));
+    assert!(denied(&fixture.delete()).contains("approval is required"));
+    allowed(&fixture.send("fixture-other"));
+}
+
+#[test]
+fn preview_and_absent_modes_keep_the_installed_hook_defaults() {
+    let fixture = Fixture::new(Some("preview"));
+    fixture.repo_policy(REPOSITORY_POLICY);
+    let dry_run = fixture.dry_run("inbox.send", send_facts("fixture-repository"));
+    assert!(dry_run.contains("Decision: deny\nEffect: deny"), "{dry_run}");
+    for mode in [Some("preview"), None] {
+        if mode.is_none() {
+            fixture.install("install", mode);
+        }
+        let document: Value =
+            serde_json::from_slice(&fs::read(fixture.compiled()).unwrap()).unwrap();
+        assert_eq!(
+            document["base"]["policy"].get("rule_mode"),
+            mode.map(Value::from).as_ref()
+        );
+        allowed(&fixture.send("fixture-personal"));
+        allowed(&fixture.send("fixture-repository"));
+        allowed(&fixture.delete());
+        assert!(fixture.read(3)["additionalContext"].is_null());
+        let hard = fixture.create_schedule();
+        assert!(
+            denied(&hard).contains(policy::builtins::WORKER_AUTOMATION_REASON),
+            "{hard}"
+        );
+    }
+
+    let path = fixture.compiled();
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    legacy["base"].as_object_mut().unwrap().remove("policy");
+    write(&path, legacy.to_string());
+    allowed(&fixture.send("fixture-personal"));
+    allowed(&fixture.delete());
+}
+
+#[test]
+fn malformed_live_inputs_fail_closed_without_exposing_their_contents() {
+    let fixture = Fixture::new(Some("enforce"));
+    let expect_invalid = || {
+        let reply = fixture.send("fixture-other");
+        let reason = denied(&reply);
+        assert!(reason.contains(UNAVAILABLE), "{reply}");
+        assert!(!reason.contains("fixture-private-invalid"), "{reply}");
+        assert!(denied(&fixture.delete()).contains(UNAVAILABLE));
+    };
+    for contents in [
+        "version: 3\npolicy: [fixture-private-invalid",
+        "version: 3\npolicy: {thread_limits: {read_limit: 6}}\n",
+    ] {
+        fixture.repo_policy(contents);
+        expect_invalid();
+    }
+    fs::remove_file(fixture.checkout.join(".awb/config.yml")).unwrap();
+
+    let path = fixture.compiled();
+    let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut corrupted = original.clone();
+    corrupted["base"]["policy"]["rule_mode"] = json!("fixture-private-invalid");
+    write(&path, corrupted.to_string());
+    expect_invalid();
+
+    let mut corrupted = original.clone();
+    corrupted["base"]["policy"] = json!("fixture-private-invalid");
+    write(&path, corrupted.to_string());
+    expect_invalid();
+
+    let mut corrupted = original.clone();
+    corrupted["profiles"]["fixture-checkout"]["policy"]["rules"] = json!("fixture-private-invalid");
+    write(&path, corrupted.to_string());
+    expect_invalid();
+
+    let mut corrupted = original;
+    corrupted["profiles"]["fixture-checkout"] = Value::Null;
+    write(&path, corrupted.to_string());
+    expect_invalid();
+
+    write(&path, "{fixture-private-invalid");
+    expect_invalid();
+}

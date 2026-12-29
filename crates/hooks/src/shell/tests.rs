@@ -79,6 +79,43 @@ fn operator_aliases_wrappers_and_packages() {
 }
 
 #[test]
+fn roster_sync_and_advisory_journal_writes_are_operator_commands() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path();
+    for command in [
+        "awb sync",
+        "agent-workbench sync --home ./home",
+        "awb sync --home --help",
+        "env -C . awb --home ./home policy preview agents.yml context.json",
+        "agent-workbench policy --home=./home approve 1 digest",
+        "node ./workbench.mjs policy apply 1 context.json",
+        "npx --yes @onsager/awb policy rollback 1 context.json",
+        "./awb-linux-x64 policy managed target scope role state-dir",
+    ] {
+        assert!(
+            inspect(command, cwd)
+                .iter()
+                .any(|(check, _)| *check == Check::OperatorCommand),
+            "{command}"
+        );
+    }
+    for command in [
+        "awb sync --help",
+        "agent-workbench help sync",
+        "awb policy --home ./home history",
+        "awb policy inspect context.json",
+        "npx --yes @onsager/awb policy schema",
+        "awb policy check agents.yml",
+        "awb policy guard codex reader . agents.yml",
+        "awb policy evaluate",
+        "awb policy unsupported",
+        "awb unsupported sync",
+    ] {
+        assert!(inspect(command, cwd).is_empty(), "{command}");
+    }
+}
+
+#[test]
 fn protected_parse_errors_accompany_block_and_keep_independent_advice() {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path();
@@ -449,6 +486,85 @@ fn protects_native_state_with_selected_workers() {
             inspect_with_dialect(&command, cwd, Some(&workers), "posix").is_empty(),
             "{command}"
         );
+    }
+}
+
+#[test]
+fn hook_protects_selected_home_and_loaded_workers_in_shell_commands_and_git_aliases() {
+    use crate::{inspect_request, Audit, Context, Harness, HookEffects, Policy, Request};
+    use serde_json::{json, Map};
+    use std::cell::OnceCell;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let cwd = repository(
+        root,
+        "repo",
+        "feature",
+        "[alias]\nprotect-test = !touch ../profile/custom.yml\n",
+    );
+    let home = root.join("profile");
+    let state = home.join(resources::protected::AWB_STATE);
+    let workers = "bundle.json";
+    let original = json!({"personalPolicyPaths": [home.join("custom.yml")]});
+    fs::write(root.join(workers), original.to_string()).unwrap();
+    let policy = Policy::new(Some(workers.into()), root);
+    assert_eq!(policy.load(), Some(&original));
+    fs::write(root.join(workers), r#"{"personalPolicyPaths": []}"#).unwrap();
+
+    let context = Context {
+        harness: Harness::Codex,
+        event: &Map::new(),
+        home: &home,
+        state: &state,
+        cwd: root,
+        policy: &policy,
+        paths: OnceCell::new(),
+        admit: None,
+    };
+    let inspect = |command: &str| {
+        let request = Request {
+            tool: "exec_command".into(),
+            input: json!({"command": command, "shell": "bash", "workdir": cwd}),
+        };
+        let mut audit = Audit::new(context.harness);
+        let mut result = HookEffects::default();
+        inspect_request(&context, &request, &mut audit, &mut result, root, 0);
+        result
+    };
+    for (command, check) in [
+        (
+            "touch ../profile/.codex/hooks.json",
+            Check::ProtectedConfigWrite,
+        ),
+        (
+            "touch ../profile/.local/state/agent-workbench/exception-claims/test.json",
+            Check::ExceptionState,
+        ),
+        ("touch ../bundle.json", Check::OneShotState),
+        ("touch ../profile/custom.yml", Check::OneShotState),
+        ("git protect-test", Check::OneShotState),
+    ] {
+        let result = inspect(command);
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|finding| finding.source == check.rule().id),
+            "{command}: {:?}",
+            result.findings
+        );
+    }
+    if super::home().is_some_and(|home| home.is_absolute()) {
+        let result = inspect("touch $HOME/.codex/hooks.json; touch ~/custom.yml");
+        assert!(result
+            .findings
+            .iter()
+            .any(|finding| finding.source == Check::ProtectedConfigWrite.rule().id));
+        assert!(!result
+            .findings
+            .iter()
+            .any(|finding| finding.source == Check::OneShotState.rule().id));
     }
 }
 

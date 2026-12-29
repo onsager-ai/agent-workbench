@@ -1,10 +1,12 @@
 //! Native identity-sensitive AWB policy. Identity comes from harness-owned
 //! fields, local enrollment, and the T3 projection, never from dispatch text.
 
-use policy::builtins::{self, Check};
+use policy::builtins::{self, Check, LiveRules};
+use policy::compat::{valid_fact_identifier, Fact, Facts};
 
 pub(crate) mod codex;
 mod dispatch;
+mod invocation;
 mod message;
 mod roster;
 mod schedule;
@@ -161,6 +163,45 @@ pub(crate) fn inspect_pretool_shell(
     commands: &[&codex::Command],
     default_shell: bool,
 ) -> Inspection {
+    inspect_pretool_as(
+        harness,
+        event,
+        (tool, tool),
+        input,
+        location,
+        commands,
+        default_shell,
+    )
+}
+
+/// Apply schedule checks to shell automation, retaining the observed shell route.
+pub(crate) fn inspect_shell_schedule(
+    harness: &str,
+    event: &Map<String, Value>,
+    tool: &str,
+    input: &Value,
+    location: Location<'_>,
+) -> Inspection {
+    inspect_pretool_as(
+        harness,
+        event,
+        ("CronCreate", tool),
+        input,
+        location,
+        &[],
+        false,
+    )
+}
+
+fn inspect_pretool_as(
+    harness: &str,
+    event: &Map<String, Value>,
+    (tool, observed_tool): (&str, &str),
+    input: &Value,
+    location: Location<'_>,
+    commands: &[&codex::Command],
+    default_shell: bool,
+) -> Inspection {
     if harness == "copilot" {
         return Inspection {
             findings: Vec::new(),
@@ -178,8 +219,41 @@ pub(crate) fn inspect_pretool_shell(
         };
     }
     let paths = Paths::local(location.home, location.state);
-    let ctx = Context::new(harness, event, &paths, location.workers, Some(location.cwd));
+    let mut ctx = Context::load(
+        harness,
+        event,
+        &paths,
+        location.workers,
+        Some(location.cwd),
+        pretool_event(event),
+    );
+    ctx.observed_tool = Some(observed_tool);
     inspect_with_context(&ctx, tool, input, (commands, default_shell, location.cwd))
+}
+
+/// Check an observed invocation at a native admission path that consumes the
+/// request before ordinary identity checks run.
+pub(crate) fn inspect_invocation(
+    harness: &str,
+    event: &Map<String, Value>,
+    tool: &str,
+    input: &Value,
+    location: Location<'_>,
+) -> Observations {
+    let mut findings = Vec::new();
+    if invocation::observed(harness, tool) && pretool_event(event) {
+        let paths = Paths::local(location.home, location.state);
+        let ctx = Context::load(
+            harness,
+            event,
+            &paths,
+            location.workers,
+            Some(location.cwd),
+            true,
+        );
+        invocation::check(&ctx, tool, input, &mut findings);
+    }
+    findings
 }
 
 fn inspect_with_context(
@@ -215,12 +289,24 @@ fn inspect_at(
     paths: &Paths,
 ) -> Observations {
     evaluate(
-        &Context::new(harness, event, paths, None, None),
+        &Context::load(
+            harness,
+            event,
+            paths,
+            None,
+            None,
+            pretool_event(event),
+        ),
         tool,
         input,
         None,
         (&[], false, &paths.home),
     )
+}
+
+fn pretool_event(event: &Map<String, Value>) -> bool {
+    matches!(event.get("hook_event_name"), None | Some(Value::Null))
+        || event.get("hook_event_name").and_then(Value::as_str) == Some("PreToolUse")
 }
 
 fn evaluate(
@@ -252,12 +338,14 @@ fn evaluate(
 
     let normalized = tool.replace('-', "_");
     let route = route(&normalized);
+    let observed_tool = ctx.observed_tool.unwrap_or(tool);
     // The outer wrapper has no identity-sensitive action. Its resolved
     // members go through the same admission rules at the adapter boundary.
     if matches!(
         route,
         "tool_call" | "call_mcp_tool" | "batch" | "batch_tools" | "parallel_tool_calls"
     ) {
+        invocation::check(ctx, observed_tool, input, &mut findings);
         return findings;
     }
     roster::observe(ctx, &mut findings);
@@ -334,11 +422,21 @@ fn evaluate(
         "Skill" if input["skill"] == "loop" => {
             schedule::schedule(ctx, route, input, &mut findings);
         }
-        "t3_thread_send" => {
-            message::check(ctx, input, output.is_some(), &mut findings, &mut effects)
-        }
         "watch_pull_request" => watch(ctx, input, &mut findings),
         _ => {}
+    }
+    if let Some(delivery) = message::Delivery::for_tool(route, input) {
+        message::check(
+            ctx,
+            input,
+            delivery,
+            output.is_some(),
+            &mut findings,
+            &mut effects,
+        );
+    }
+    if schedule::is_write(harness, route, input) {
+        schedule::check_live(ctx, route, input, &mut findings);
     }
 
     let edit = is_edit(harness, route, input);
@@ -359,6 +457,7 @@ fn evaluate(
             &mut effects.approvals_used,
         );
     }
+    invocation::check(ctx, observed_tool, input, &mut findings);
     if let Some(output) = output {
         output.codex_shell_read = effects.codex_shell_read;
         if !findings.iter().any(|(check, _)| check.denies()) {
@@ -367,6 +466,47 @@ fn evaluate(
     }
     findings.dedup();
     findings
+}
+
+fn live_rules(ctx: &Context<'_>, findings: &mut Observations) -> Option<LiveRules> {
+    let result = if ctx.live_policy_error {
+        Err(builtins::LIVE_POLICY_UNAVAILABLE)
+    } else {
+        LiveRules::load(
+            ctx.base()["policy"].get("rule_mode"),
+            ctx.checkout_policy().get("rules"),
+        )
+    };
+    match result {
+        Ok(rules) => rules,
+        Err(reason) => {
+            signal(findings, Check::ConfiguredRule, reason);
+            None
+        }
+    }
+}
+
+fn sender_facts(ctx: &Context<'_>) -> Facts {
+    let mut facts = Facts::new();
+    if let role @ ("manager" | "worker") = ctx.role() {
+        facts.insert("senderRole".into(), Fact::Label(role.into()));
+    }
+    identifier_fact(
+        &mut facts,
+        "senderThread",
+        ctx.caller
+            .get()
+            .filter(|thread| !ctx.native_worker || thread.child())
+            .map(|thread| thread.id.as_str()),
+    );
+    identifier_fact(&mut facts, "senderEnvironment", ctx.environment.as_deref());
+    facts
+}
+
+fn identifier_fact(facts: &mut Facts, name: &str, value: Option<&str>) {
+    if let Some(value) = value.filter(|value| valid_fact_identifier(value)) {
+        facts.insert(name.into(), Fact::Label(value.into()));
+    }
 }
 
 fn route(tool: &str) -> &str {
@@ -410,7 +550,8 @@ fn is_edit(harness: &str, tool: &str, input: &Value) -> bool {
 }
 
 fn observe_thread(ctx: &Context<'_>, tool: &str, input: &Value, findings: &mut Observations) {
-    if let Some(reason) = builtins::thread_observation(&ctx.policy()["thread_limits"], tool, input)
+    if let Some(reason) =
+        builtins::thread_observation(&ctx.checkout_policy()["thread_limits"], tool, input)
     {
         signal(findings, Check::ThreadObservation, reason);
     }
@@ -472,11 +613,13 @@ fn dispatch_post(ctx: &Context<'_>, tool: &str, findings: &mut Observations) {
 struct Context<'a> {
     harness: &'a str,
     event: &'a Map<String, Value>,
+    observed_tool: Option<&'a str>,
     paths: &'a Paths,
     db: Slot<sqlite::Database>,
     caller: Slot<Thread>,
     profiles: Option<Profiles>,
     profiles_error: bool,
+    live_policy_error: bool,
     environment: Option<String>,
     roster: roster::Shadow,
     session: Option<&'a str>,
@@ -485,12 +628,24 @@ struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
+    #[cfg(test)]
     fn new(
         harness: &'a str,
         event: &'a Map<String, Value>,
         paths: &'a Paths,
-        workers: Option<&std::path::Path>,
+        workers: Option<&'a std::path::Path>,
         cwd: Option<&std::path::Path>,
+    ) -> Self {
+        Self::load(harness, event, paths, workers, cwd, false)
+    }
+
+    fn load(
+        harness: &'a str,
+        event: &'a Map<String, Value>,
+        paths: &'a Paths,
+        workers: Option<&'a std::path::Path>,
+        cwd: Option<&std::path::Path>,
+        live_scope: bool,
     ) -> Self {
         let session = native_session(event);
         let native_worker = native_subagent(event);
@@ -541,16 +696,21 @@ impl<'a> Context<'a> {
                 },
                 _ => false,
             };
-        let profiles = Profiles::load(paths, event, workers, cwd);
+        let profiles = Profiles::load(paths, event, workers, cwd, live_scope);
         let profiles_error = profiles.is_err();
+        let profiles = profiles.ok().flatten();
+        let live_policy_error = profiles_error
+            || profiles.as_ref().is_some_and(|profiles| profiles.live_policy_error);
         Self {
             harness,
             event,
+            observed_tool: None,
             paths,
             db,
             caller,
-            profiles: profiles.ok().flatten(),
+            profiles,
             profiles_error,
+            live_policy_error,
             environment: paths.environment(),
             roster: roster::Shadow::load(paths),
             session,
@@ -629,6 +789,10 @@ impl<'a> Context<'a> {
 
     fn policy(&self) -> &Value {
         &self.config()["policy"]
+    }
+
+    fn checkout_policy(&self) -> &Value {
+        self.profiles.as_ref().map_or(&Value::Null, Profiles::policy)
     }
 
     fn base(&self) -> &Value {

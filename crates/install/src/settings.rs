@@ -19,6 +19,17 @@ pub fn bundle(home: &Path) -> Result<Vec<u8>, String> {
     workers::bundle(home)
 }
 
+/// Compose the nearest repository layer into a fresh effective compiled policy.
+/// The caller checks the trusted base `rule_mode` before calling. Errors leave
+/// the policy untouched and are safe to report in hook diagnostics.
+pub fn apply_repository_policy(
+    policy: &mut serde_json::Value,
+    cwd: &Path,
+    home: &Path,
+) -> Result<(), String> {
+    rules::apply_repository_policy(policy, cwd, home)
+}
+
 pub fn run(args: &[String]) -> i32 {
     let Some((command, args)) = args.split_first() else {
         return 2;
@@ -133,6 +144,27 @@ fn trusted_text(file: &Path, home: &Path, limit: usize) -> Result<Option<String>
 }
 
 fn read_bounded(file: &Path, limit: usize, require_owner: bool) -> Result<Option<String>, String> {
+    read_bounded_from(file, limit, require_owner, &[], open_regular)
+}
+
+fn open_regular(file: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    options.open(file)
+}
+
+fn read_bounded_from(
+    file: &Path,
+    limit: usize,
+    require_owner: bool,
+    excluded: &[fs::Metadata],
+    open: impl FnOnce(&Path) -> io::Result<fs::File>,
+) -> Result<Option<String>, String> {
     let error = |message: &str| format!("{}: {message}", file.display());
     let initial = match fs::symlink_metadata(file) {
         Ok(meta) if meta.is_file() && (!require_owner || owned(&meta)) => meta,
@@ -140,6 +172,9 @@ fn read_bounded(file: &Path, limit: usize, require_owner: bool) -> Result<Option
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(error("could not inspect file")),
     };
+    if excluded.iter().any(|other| same_file(&initial, other)) {
+        return Ok(None);
+    }
     let too_large = || {
         error(if require_owner {
             "file exceeds the size limit"
@@ -150,16 +185,7 @@ fn read_bounded(file: &Path, limit: usize, require_owner: bool) -> Result<Option
     if initial.len() > limit as u64 {
         return Err(too_large());
     }
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let descriptor = options
-        .open(file)
-        .map_err(|_| error("could not open file safely"))?;
+    let descriptor = open(file).map_err(|_| error("could not open file safely"))?;
     let actual = descriptor
         .metadata()
         .map_err(|_| error("could not inspect open file"))?;
@@ -295,11 +321,77 @@ policy:
             home.join("code").to_str().unwrap()
         );
         let rules = compiled["base"]["policy"]["rules"].as_array().unwrap();
-        assert_eq!(rules.len(), 1);
+        assert_eq!(rules.len(), 2);
         assert_eq!(rules[0]["id"], "chief-inbox");
+        assert_eq!(
+            rules[0]["when"]["messageKind"],
+            serde_json::json!(["ack", "eta", "progress", "status"])
+        );
+        assert_eq!(
+            rules[1],
+            serde_json::json!({
+                "id": "personal",
+                "action": "schedule.write",
+                "when": {"senderRole": "worker"},
+                "decide": "deny",
+                "reason": "Local settings"
+            })
+        );
+        assert_eq!(
+            compiled["profiles"]["review"]["policy"]["rules"],
+            compiled["base"]["policy"]["rules"]
+        );
+        assert!(compiled["base"]["policy"].get("rule_mode").is_none());
         assert!(compiled["personalPolicyPaths"]
             .as_array()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn migration_compiles_staged_rules_and_mode() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        let file = home.join(".awb/config.yml");
+        let source = "version: 3
+policy:
+  rule_mode: enforce
+  rules:
+    - id: staged
+      action: schedule.write
+      when: {senderRole: [worker, worker]}
+      decide: deny
+      reason: Staged settings
+";
+        let compiled: serde_json::Value =
+            serde_json::from_slice(&migration_bundle(&home, &file, Some(source)).unwrap()).unwrap();
+        let policy = &compiled["base"]["policy"];
+        assert_eq!(policy["rule_mode"], "enforce");
+        assert_eq!(policy["rules"][1]["id"], "staged");
+        assert_eq!(policy["rules"][1]["when"]["senderRole"], "worker");
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn bundle_rejects_a_personal_rule_that_weakens_the_shipped_decision() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        let file = home.join(".awb/config.yml");
+        fs::create_dir(file.parent().unwrap()).unwrap();
+        fs::write(
+            file,
+            "policy:
+  rules:
+    - id: chief-inbox
+      action: inbox.send
+      when: {messageKind: [ack, status, progress, eta], intakeEnabled: true}
+      decide: ask
+      reason: Weaker local override
+",
+        )
+        .unwrap();
+        assert!(bundle(&home)
+            .unwrap_err()
+            .contains("decision weaker than the upstream rule"));
     }
 }

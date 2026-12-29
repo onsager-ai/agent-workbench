@@ -1,22 +1,22 @@
 use super::yaml::{self, Mark, Node, Syntax};
 use super::{
-    absolute, home, read_bounded, same_file, trusted_text, user_config_file, workbench_state,
+    absolute, home, read_bounded_from, same_file, trusted_text, user_config_file, workbench_state,
 };
 use policy::{
     builtins,
     compat::{
         self, compiled_inbox_mode, configured_action, configured_fact, effective_thread_limit,
         evaluate_configured, evaluate_demo_fixture, normalize_fact, normalize_facts,
-        ConfiguredEffect as Decision, ConfiguredRule, PersonalConflict, THREAD_LIMITS,
+        ConfiguredEffect as Decision, ConfiguredRule, Fact, PersonalConflict, THREAD_LIMITS,
     },
     engine::Effect,
 };
 use serde::Serialize;
-use serde_json::Value as Json;
+use serde_json::{json, Value as Json};
 use serde_yaml::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -127,6 +127,7 @@ fn inventory_command(
     }
     let home = home(explicit_home)?;
     let mut rules: Vec<InventoryRule> = Vec::new();
+    let policy = std::cell::OnceCell::new();
     for rule in builtins::inventory() {
         let rule_id = rule.id;
         if id.is_some_and(|id| id != rule_id) {
@@ -139,19 +140,31 @@ fn inventory_command(
             Effect::Warn => "advisory",
             Effect::Rewrite => "rewrite",
         };
-        let (mode_source, effective_mode, cause) =
-            if rule_id == "chief-inbox" && rule.effect == Effect::Warn {
-                match inbox_mode(&home) {
-                    Ok(mode) => (Some("workers.json (base.policy)"), mode.into(), None),
-                    Err(cause) => (
-                        Some("workers.json (base.policy)"),
-                        "unknown".into(),
-                        Some(cause),
-                    ),
-                }
-            } else {
-                (None, supported_mode.into(), None)
-            };
+        let mode = match (rule_id, rule.effect) {
+            ("chief-inbox", Effect::Warn) | ("github-polling", _) | ("configured-rule", _) => {
+                let base = policy.get_or_init(|| compiled_base_policy(&home));
+                Some(match base {
+                    Err(cause) => Err(*cause),
+                    Ok(base) if rule_id == "chief-inbox" => compiled_inbox_mode(base),
+                    Ok(base) if rule_id == "github-polling" => {
+                        Ok(if builtins::github_polling_enabled(base) {
+                            "advisory"
+                        } else {
+                            "off"
+                        })
+                    }
+                    Ok(base) => builtins::LiveRules::load(base.get("rule_mode"), base.get("rules"))
+                        .map(|rules| if rules.is_some() { "enforce" } else { "preview" }),
+                })
+            }
+            _ => None,
+        };
+        let mode_source = mode.map(|_| "workers.json (base.policy)");
+        let (effective_mode, cause) = match mode {
+            None => (supported_mode.into(), None),
+            Some(Ok(mode)) => (mode.into(), None),
+            Some(Err(cause)) => ("unknown".into(), Some(cause)),
+        };
         let check = Check {
             scope: rule.scope.into(),
             supported_mode: supported_mode.into(),
@@ -208,14 +221,18 @@ fn inventory_command(
     Ok(())
 }
 
-fn inbox_mode(home: &Path) -> Result<&'static str, &'static str> {
+fn compiled_base_policy(home: &Path) -> Result<Json, &'static str> {
     let file = workbench_state(home).join("workers.json");
     let text = trusted_text(&file, home, 10 * 1024 * 1024)
         .map_err(|_| "Compiled workers.json could not be read safely.")?
         .ok_or("Compiled workers.json is missing.")?;
     let config: Json =
         serde_json::from_str(&text).map_err(|_| "Compiled workers.json contains invalid JSON.")?;
-    compiled_inbox_mode(&config["base"]["policy"])
+    let base = &config["base"]["policy"];
+    if !base.is_object() {
+        return Err("Compiled workers.json has no valid base policy.");
+    }
+    Ok(base.clone())
 }
 
 const RULE_FIELDS: &[&str] = &["id", "action", "when", "decide", "reason"];
@@ -233,6 +250,37 @@ impl Origin {
 }
 
 pub(super) type Rule = ConfiguredRule<Origin>;
+
+pub(super) fn compiled_rules(rules: &[Rule]) -> Vec<Json> {
+    rules
+        .iter()
+        .map(|rule| {
+            let when: serde_json::Map<_, _> = rule
+                .conditions
+                .iter()
+                .map(|(name, choices)| {
+                    let mut values = choices.iter().map(|value| match value {
+                        Fact::Flag(flag) => Json::Bool(*flag),
+                        Fact::Label(label) => Json::String(label.clone()),
+                    });
+                    let value = if choices.len() == 1 {
+                        values.next().unwrap()
+                    } else {
+                        Json::Array(values.collect())
+                    };
+                    (name.clone(), value)
+                })
+                .collect();
+            json!({
+                "id": rule.id,
+                "action": rule.action,
+                "when": when,
+                "decide": rule.decision.to_string(),
+                "reason": rule.reason,
+            })
+        })
+        .collect()
+}
 
 fn nonblank(node: &Node) -> Option<&str> {
     node.text().filter(|text| !text.trim().is_empty())
@@ -425,7 +473,7 @@ fn dry_run(args: &[String], explicit_home: Option<&Path>) -> Result<(), String> 
     let cwd = absolute(Path::new(repo))?;
     let (policy, mut rules) = if demo {
         (
-            Value::Null,
+            Json::Null,
             vec![Rule {
                 id: "demo-worker-dispatch".into(),
                 action: "worker.dispatch".into(),
@@ -442,11 +490,21 @@ fn dry_run(args: &[String], explicit_home: Option<&Path>) -> Result<(), String> 
         )
     } else {
         let effective = super::workers::effective(&home, &user_file, &cwd)?;
-        (effective.config["policy"].clone(), effective.rules)
+        (
+            serde_json::to_value(&effective.config["policy"])
+                .map_err(|_| "could not serialize effective policy")?,
+            effective.rules,
+        )
     };
 
     if let Some(root) = root {
-        apply_repository(&root, &user_file, &policy, &mut rules, demo)?;
+        let excluded = fs::metadata(user_file).into_iter().collect::<Vec<_>>();
+        let usage = if demo {
+            RepositoryUse::Demo
+        } else {
+            RepositoryUse::Preview
+        };
+        apply_repository(&root, &excluded, &policy, &mut rules, usage)?;
     }
     if demo {
         if let Some(rule) = evaluate_demo_fixture(action, &rules) {
@@ -586,21 +644,85 @@ impl RepositoryLayer {
 
 const SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
-fn repository_source(
-    file: &Path,
-    user_file: &Path,
-    modern: bool,
-) -> Result<Option<RepositoryLayer>, String> {
-    if let (Ok(user), Ok(repo)) = (fs::metadata(user_file), fs::metadata(file)) {
-        if same_file(&user, &repo) {
-            return Ok(None);
+fn regular_entry(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
         }
     }
+    metadata.is_file() || metadata.is_dir()
+}
+
+#[cfg(unix)]
+fn open_repository_file(file: &Path) -> io::Result<fs::File> {
+    use std::{
+        ffi::CString,
+        os::fd::{AsRawFd, FromRawFd},
+        os::unix::ffi::OsStrExt,
+    };
+
+    let open_child = |dir: &fs::File, name: &std::ffi::OsStr, flags| {
+        let name = CString::new(name.as_bytes())?;
+        // SAFETY: the parent is a live descriptor and name is NUL-terminated.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat succeeded and returned a fresh descriptor.
+        Ok(unsafe { fs::File::from_raw_fd(fd) })
+    };
+
+    // Discovery provides a canonical absolute path. Pin each directory as it
+    // is opened so concurrent symlink changes cannot redirect the source read.
+    let mut dir = fs::File::open("/")?;
+    let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    for part in file.parent().unwrap().components().skip(1) {
+        dir = open_child(&dir, part.as_os_str(), flags | libc::O_DIRECTORY)?;
+    }
+    open_child(
+        &dir,
+        file.file_name().unwrap(),
+        flags | libc::O_NONBLOCK | libc::O_NOCTTY,
+    )
+}
+
+#[cfg(not(unix))]
+fn open_repository_file(file: &Path) -> io::Result<fs::File> {
+    for dir in file.ancestors().skip(1).take_while(|dir| dir.is_absolute()) {
+        let metadata = fs::symlink_metadata(dir)?;
+        if !metadata.is_dir() || !regular_entry(&metadata) {
+            return Err(io::Error::other("unsafe repository directory"));
+        }
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let descriptor = options.open(file)?;
+    let metadata = descriptor.metadata()?;
+    if !metadata.is_file() || !regular_entry(&metadata) {
+        return Err(io::Error::other("unsafe repository file"));
+    }
+    Ok(descriptor)
+}
+
+fn repository_source(
+    file: &Path,
+    excluded: &[fs::Metadata],
+    modern: bool,
+) -> Result<Option<RepositoryLayer>, String> {
     let directory = file
         .parent()
         .ok_or("repository config has no parent directory")?;
     let parent = match fs::symlink_metadata(directory) {
-        Ok(meta) if meta.is_dir() => meta,
+        Ok(meta) if meta.is_dir() && regular_entry(&meta) => meta,
         Ok(_) => {
             return Err(format!(
                 "{}: .awb must be a directory without symlinks",
@@ -615,12 +737,13 @@ fn repository_source(
             ))
         }
     };
-    let Some(source) = read_bounded(file, 64 * 1024, false)? else {
+    let Some(source) = read_bounded_from(file, 64 * 1024, false, excluded, open_repository_file)?
+    else {
         return Ok(None);
     };
     let current =
         fs::symlink_metadata(directory).map_err(|_| ".awb directory changed while opening")?;
-    if !current.is_dir() || !same_file(&parent, &current) {
+    if !current.is_dir() || !regular_entry(&current) || !same_file(&parent, &current) {
         return Err(".awb directory changed while opening".into());
     }
     let version = if modern { 3 } else { 1 };
@@ -738,17 +861,24 @@ fn repository_limit(node: &Node, min: i64, key: &str, file: &Path) -> Result<i64
         })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RepositoryUse {
+    Preview,
+    Demo,
+    Live,
+}
+
 fn apply_repository(
     root: &Path,
-    user_file: &Path,
-    policy: &Value,
+    excluded: &[fs::Metadata],
+    policy: &Json,
     rules: &mut Vec<Rule>,
-    demo: bool,
-) -> Result<(), String> {
+    usage: RepositoryUse,
+) -> Result<Option<RepositoryLayer>, String> {
     let modern_file = root.join(".awb/config.yml");
     let legacy_file = root.join(".awb.yml");
-    let modern = repository_source(&modern_file, user_file, true)?;
-    let legacy = repository_source(&legacy_file, user_file, false)?;
+    let modern = repository_source(&modern_file, excluded, true)?;
+    let legacy = repository_source(&legacy_file, excluded, false)?;
     if let (Some(modern), Some(legacy)) = (&modern, &legacy) {
         if modern.comparable()? != legacy.comparable()? {
             return Err(format!(
@@ -758,8 +888,10 @@ fn apply_repository(
             ));
         }
     }
-    let Some(layer) = modern.as_ref().or(legacy.as_ref()) else {
-        return Ok(());
+    let is_modern = modern.is_some();
+    let is_legacy = legacy.is_some();
+    let Some(layer) = modern.or(legacy) else {
+        return Ok(None);
     };
     let file = &layer.file;
     for row in &layer.rows {
@@ -769,7 +901,7 @@ fn apply_repository(
             let change = row.decision.compare(old.decision);
             if change.is_lt() {
                 let location = row.decision_mark.location(file);
-                return Err(if modern.is_some() {
+                return Err(if is_modern {
                     format!(
                         "{location}: repository rule cannot weaken {} to {}",
                         old.decision, row.decision
@@ -779,7 +911,7 @@ fn apply_repository(
                 });
             }
             if change.is_gt() {
-                if demo {
+                if usage == RepositoryUse::Demo {
                     old.reason = format!(
                         "repository policy tightens {} to {}",
                         old.decision, row.decision
@@ -795,7 +927,7 @@ fn apply_repository(
                 );
             }
         } else {
-            if modern.is_none() {
+            if !is_modern {
                 return Err(format!("{}: unknown rule id", row.id_mark.location(file)));
             }
             if row.decision != Decision::Deny {
@@ -834,8 +966,8 @@ fn apply_repository(
             }
         }
     }
-    if legacy.is_some() {
-        if modern.is_some() {
+    if is_legacy && usage != RepositoryUse::Live {
+        if is_modern {
             eprintln!(
                 "warning: using {}; equivalent legacy repository configuration at {}",
                 modern_file.display(),
@@ -848,6 +980,107 @@ fn apply_repository(
                 modern_file.display()
             );
         }
+    }
+    Ok(Some(layer))
+}
+
+fn repository_root(cwd: &Path) -> io::Result<Option<PathBuf>> {
+    let cwd = match fs::canonicalize(cwd) {
+        Ok(path) if path.is_dir() => path,
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    for directory in cwd.ancestors() {
+        match fs::symlink_metadata(directory.join(".git")) {
+            Ok(marker) if regular_entry(&marker) => return Ok(Some(directory.to_path_buf())),
+            Ok(_) => return Err(io::Error::other("unsafe repository boundary")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn apply_repository_policy(
+    policy: &mut Json,
+    cwd: &Path,
+    home: &Path,
+) -> Result<(), String> {
+    let Some(root) = repository_root(cwd).map_err(|_| "could not locate repository policy safely")?
+    else {
+        return Ok(());
+    };
+    // A repository may itself be the selected home or contain an AWB_HOME
+    // override. Comparing file identity also excludes hardlinked aliases.
+    let excluded: Vec<_> = [user_config_file(home, true), user_config_file(home, false)]
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter_map(|file| fs::metadata(file).ok())
+        .collect();
+    const INVALID_COMPILED: &str = "invalid compiled repository policy input";
+    if !policy.is_object() {
+        return Err(INVALID_COMPILED.into());
+    }
+    let mut rules = Vec::new();
+    let mut ids = BTreeSet::new();
+    if let Some(rows) = policy.get("rules") {
+        for row in rows.as_array().ok_or(INVALID_COMPILED)? {
+            let (rule, _) = compat::compiled_rule(row).ok_or(INVALID_COMPILED)?;
+            if !ids.insert(rule.id.clone()) {
+                return Err(INVALID_COMPILED.into());
+            }
+            rules.push(Rule {
+                id: rule.id,
+                action: rule.action,
+                conditions: rule.conditions,
+                decision: rule.decision,
+                reason: rule.reason,
+                origin: Origin {
+                    layer: "compiled",
+                    file: "compiled policy".into(),
+                    mark: Mark::FIRST,
+                },
+                shadowed: Vec::new(),
+            });
+        }
+    }
+    let compiled_count = rules.len();
+    let Some(layer) = apply_repository(&root, &excluded, policy, &mut rules, RepositoryUse::Live)
+        .map_err(|_| "repository policy is invalid or unsafe")?
+    else {
+        return Ok(());
+    };
+
+    let thread_limits = THREAD_LIMITS.iter().filter_map(|(key, _)| {
+        let (limit, _) = layer.limits.get(&format!("policy.thread_limits.{key}"))?;
+        Some((*key, *limit))
+    });
+    let mut thread_limits = thread_limits.peekable();
+    if thread_limits.peek().is_some()
+        && policy
+            .get("thread_limits")
+            .is_some_and(|limits| !limits.is_object())
+    {
+        return Err(INVALID_COMPILED.into());
+    }
+
+    if rules.iter().any(|rule| rule.origin.layer == "repository") {
+        // The matcher needs unique IDs and typed conditions. Raw IDs and
+        // rationales for new repository rules stay in the dry run output.
+        let mut ordinals = 1..;
+        for rule in &mut rules[compiled_count..] {
+            rule.id = ordinals
+                .by_ref()
+                .map(|n| format!("repository-rule-{n}"))
+                .find(|id| !ids.contains(id))
+                .unwrap();
+            rule.reason = "Repository policy denies this action.".into();
+        }
+        policy["rules"] = Json::Array(compiled_rules(&rules));
+    }
+    for (key, limit) in thread_limits {
+        policy["thread_limits"][key] = Json::from(limit);
     }
     Ok(())
 }

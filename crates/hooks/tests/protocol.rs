@@ -864,6 +864,20 @@ fn non_pretool_and_malformed() {
     );
     assert!(rows[0]["tool"].is_null());
     assert!(rows[4]["hook_event"].is_null());
+
+    let policy = json!({
+        "select": [], "base": {
+            "tiers": {"fixture": {"model": "fixture-model"}}, "ladder": [{"tiers": ["fixture"]}],
+            "policy": {"rule_mode": "enforce", "rules": []}
+        }
+    });
+    fs::write(fixture.state().join("workers.json"), policy.to_string()).unwrap();
+    for input in [b"{malformed".as_slice(), b"{}", br#"{"tool_name":"bad name"}"#] {
+        denied("codex", fixture.invoke_raw("codex", &[], input));
+    }
+    assert!(receipts(&fixture.state(), "denials")
+        .iter()
+        .any(|row| row["rule"] == "configured-rule" && row["outcome"] == "block"));
 }
 
 fn claude_prompt_triage() {

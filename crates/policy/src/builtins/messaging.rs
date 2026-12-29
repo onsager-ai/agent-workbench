@@ -81,6 +81,15 @@ pub struct Footer<'a> {
     pub reply_thread_suffix: Option<&'a str>,
 }
 
+pub fn references_thread(footer: Footer<'_>, thread: &str) -> bool {
+    let start = thread
+        .char_indices()
+        .rev()
+        .nth(7)
+        .map_or(0, |(index, _)| index);
+    footer.reply_thread_suffix == Some(&thread[start..])
+}
+
 pub fn chief_admits<'a>(
     thread: &str,
     footer: Option<Footer<'_>>,
@@ -100,20 +109,11 @@ pub fn chief_admits<'a>(
     if footer.kind != Some("result") && !(footer.kind == Some("status") && status_allowed && eta) {
         return false;
     }
-    footer.reply_thread_suffix.is_some_and(|suffix| {
-        let matches = |thread: &str| {
-            let start = thread
-                .char_indices()
-                .rev()
-                .nth(7)
-                .map_or(0, |(index, _)| index);
-            &thread[start..] == suffix
-        };
-        matches(thread)
+    footer.reply_thread_suffix.is_some()
+        && (references_thread(footer, thread)
             || previous.into_iter().any(|(thread, age)| {
-                age <= Duration::from_secs(30 * 24 * 60 * 60) && matches(thread)
-            })
-    })
+                age <= Duration::from_secs(30 * 24 * 60 * 60) && references_thread(footer, thread)
+            }))
 }
 
 pub struct ChiefRouting<'a> {

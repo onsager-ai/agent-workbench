@@ -98,10 +98,7 @@ fn policy_history_uses_the_selected_home() {
         let value: Value = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(value, json!({"applied": 0, "history": []}));
     }
-    assert!(temp
-        .path()
-        .join(".awb/advisories/local/policy.lock")
-        .is_file());
+    assert!(!temp.path().join(".awb/advisories").exists());
     assert!(!conflicting.exists());
 }
 

@@ -86,7 +86,18 @@ A matching run grants no write access. The hook cannot verify the underlying LLM
 
 Setup compiles Worker settings into `workers.json`. The hook reads that bundle for checks such as Worker tiers and inbox routing. Setting `policy.manager_turn_cap_mode` to `block` in an older configuration still produces a warning when the count exceeds the limit. The Stop hook ignores `policy.stop_classifier`.
 
-The workspace guard uses a separately pinned `agents.yml`. Editing that file does not change an installed guard's pin. The schema accepts `rules.github-polling: off`, but the shell hook still warns about recognized GitHub waits. A result from `awb rules test` is a preview and cannot authorize a live call.
+The table describes checks before a tool runs. A hook block can stop a covered call. An allow or advisory leaves the call subject to native permissions. Check the tool or service result to verify delivery, scheduling, or a file change.
+
+| Capability | Configurable | Evaluable | Enforced | Auditable |
+| --- | --- | --- | --- | --- |
+| Typed `inbox.send` rules | User rules and repository restrictions | `awb rules test` with typed facts | In `enforce` mode for covered T3 text and attachment sends, queue edits, and promotions to steer | Live blocks use `configured-rule` |
+| Typed `schedule.write` rules | User rules and repository restrictions | `awb rules test` with typed facts | In `enforce` mode for covered schedule writes | Live blocks use `configured-rule` |
+| Typed `agent.tool.invoke` rules | User rules and repository restrictions | `awb rules test` with typed facts | In `enforce` mode for supported tool invocations seen by Claude, Codex, and Antigravity hooks | Live blocks use `configured-rule` |
+| Shipped Chief inbox advice | Base inbox settings | Hook checks message and routing facts | Advice stays advisory. The existing queue, sender, and failover checks apply. | Advisory and block records, plus the required failover receipt |
+| GitHub polling advice | `rules.github-polling` in the [operator's agent policy](./workers-config.md#team-policy) | Shell hook checks recognized GitHub waits and polling | Advisory only | Advisory rule records when enabled and triggered |
+| Workspace guard | Separately pinned `agents.yml` and hook entry | `awb policy check` validates the draft. The guard checks structured file requests. | The registered guard blocks unsupported or disallowed calls | `guard_revision` and `declarative-guard` on refusals |
+
+Typed rules can add restrictions to an ordinary hook call. The installed [rule mode](./workers-config.md#typed-rule-rollout) controls when they take effect. The workspace guard keeps its own pin until the registration is regenerated. It refuses unrecognized calls, shell commands, MCP calls, and dispatch in a session using that filter.
 
 ## Set a default for an assigned role {#role-defaults}
 
@@ -127,7 +138,7 @@ The hook appends rule records, including required failover audits, to `agent-wor
 
 ### `awb-hook/v1` schema
 
-Every hook execution writes one `invocation` row, including a clean pre-tool allow. It also writes `rule` rows for fired advisories, the first hard block, repository diagnostics, approval uses, and required exception audits. The hook appends rule rows before appending the invocation row from the same execution. Concurrent executions can interleave. Match records across the files by `invocation_id`. CLI commands that print hook registration are outside these streams.
+Every hook execution writes one `invocation` row, including a clean pre-tool allow. It also writes `rule` rows for fired advisories, the first hard block, approval uses, and required exception audits. The hook appends rule rows before appending the invocation row from the same execution. Concurrent executions can interleave. Match records across the files by `invocation_id`. CLI commands that print hook registration are outside these streams.
 
 | Required field | Type and meaning |
 | --- | --- |
@@ -141,7 +152,7 @@ Every hook execution writes one `invocation` row, including a clean pre-tool all
 | `tool`, `tool_namespace` | Native hook tool name and namespace, each a string or `null`. Hard blocks use the legacy `unknown` tool when the native name is unavailable. Manager cap records use the effective name for recognized routes and the native wrapper for other deferred calls. Namespace is `native`, the server segment of `mcp__<server>__<tool>`, or `t3_code` for recognized T3 aliases and wrappers. Unrecognized MCP forms can have a null namespace. |
 | `awb_version` | Installed AWB release string, or `null` if the setup CLI is unavailable. |
 | `hook_event` | `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`, or `null`. Antigravity and Copilot use `PreToolUse`. |
-| `rule` | Stable rule ID, or `null` for invocation rows and repository configuration diagnostics. |
+| `rule` | Stable rule ID, or `null` for invocation rows. Older repository diagnostics can also have a null ID. |
 | `group` | `hard`, `monitored`, or `default` on rule rows. `null` on invocation rows. |
 | `outcome` | Rule pairs are `hard/block`, `monitored/warn`, `default/override`, and `hard/override` for approvals used at hard gates. Invocation outcomes are `allow`, `block`, `ask`, `observed` (a non-pre-tool hook event), `error`, or `unknown`. An `allow` records the AWB decision at this hook. The native tool can still require permission, fail, or never execute. |
 | `origin_id` | Registered ingest origin ID or `null`. The hook currently emits `null`. An ingest service may supply an ID after verifying its registered source binding. |
@@ -154,10 +165,10 @@ Every hook execution writes one `invocation` row, including a clean pre-tool all
 | Optional legacy fields | When present |
 | --- | --- |
 | `role`, `model` | Hard blocks include `role` (`manager`, `worker`, or `unknown`) and a recognized model string or `null`. |
-| `decision` | `would-deny` on advisories, `repository-warning` on repository diagnostics, `exception-used` on the required failover audit, and `approval-used` on approval uses. |
+| `decision` | `would-deny` on advisories, `repository-warning` on older repository diagnostics, `exception-used` on the required failover audit, and `approval-used` on approval uses. |
 | `decision_ref` | Normalized citation on an `approval-used` row. `null` means the reference is unavailable. |
-| `origin`, `scope` | Categorical policy layer and scope. Repository observations can use `origin: "repository"` or `"user"` and `scope: "repository"`. Failover uses `origin: "user"`, `scope: "host"`. |
-| `warning`, `file` | A repository configuration diagnostic code and `.awb.yml`, `config.yml`, or `null`. |
+| `origin`, `scope` | Categorical policy layer and scope. Older repository observations can use `origin: "repository"` or `"user"` and `scope: "repository"`. Failover uses `origin: "user"`, `scope: "host"`. |
+| `warning`, `file` | An older repository configuration diagnostic code and `.awb.yml`, `config.yml`, or `null`. |
 | `event`, `count`, `limit`, `mode`, `approved`, `scope` | Older logs may include these fields for Manager turn counts. The native hook identifies the advisory by `rule: "manager-work-limit"`. |
 
 #### Native mapping and provenance
@@ -188,7 +199,7 @@ The Antigravity adapter may use a T3 thread or a prompt-derived key internally f
 
 On retry or resume, each execution gets a new `invocation_id`. The native IDs follow the harness envelope and can repeat across retries and across pre- and post-tool events. Preserve nulls. Deduplicate native calls with a verified `(origin_id, harness, harness_session_id, call_id)` key, keeping a separate record of each hook invocation. T3 thread and run keys need their environment namespace. Use only verified native or ingest links for joins. Count metered cost once at the inference record and link calls, invocations, and rules to it. AWB emits no costs or timestamp-based joins.
 
-The streams carry metadata only. The hook accepts bounded identifiers from explicit fields, rejects raw paths, whitespace, and common credential shapes in IDs, and writes no prompts, command text, tool arguments, message bodies, reasons, or credentials. It adds no per-invocation subprocess or network work. An interrupted hook or failed audit write can leave missing rows. Retained CI compares a synthetic fixture with real hook output.
+The streams carry metadata only. The hook accepts bounded identifiers from explicit fields, rejects raw paths, whitespace, and common credential shapes in IDs, and writes no prompts, command text, tool arguments, message bodies, reasons, or credentials. The audit writer itself adds no subprocess or network work. An interrupted hook or failed audit write can leave missing rows. Retained CI compares a synthetic fixture with real hook output.
 
 `awb status` reads up to 9 MiB per daily file in `denials` and counts `rule` rows with `outcome: "block"` and legacy hard denials. It skips advisories, repository diagnostics, approval and exception uses, and any older invocation rows in those files. Readers should tolerate older rows without a schema or lineage fields.
 

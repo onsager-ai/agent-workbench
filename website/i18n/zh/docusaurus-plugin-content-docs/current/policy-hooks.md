@@ -84,7 +84,18 @@ awb policy guard --t3-run "${RUN_ID:?请设置 T3 Worker 的运行 ID}" claude w
 
 安装时，AWB 会把 Worker 配置编译到 `workers.json`。钩子从这里读取 Worker 档位、收件箱路由等设置。即使旧配置里把 `policy.manager_turn_cap_mode` 设为 `block`，Manager 每轮调用次数超限时也只会收到提醒。Stop 钩子会忽略 `policy.stop_classifier`。
 
-工作区钩子单独校验 `agents.yml` 的摘要。修改文件不会自动更新安装时固定的摘要。虽然配置格式允许把 `rules.github-polling` 设为 `off`，但 shell 钩子识别到等待 GitHub 检查的命令时仍会提醒。`awb rules test` 只预览结果，不能给实际调用授权。
+下表描述 AWB 在工具执行前做的检查。钩子可以拦截覆盖范围内的调用。放行或仅发出提醒时，调用仍受客户端原生权限约束。消息是否送达、计划是否写入、文件是否修改，都要查看工具或服务的执行结果。
+
+| 能力 | 能否配置 | 如何评估 | 何时强制执行 | 如何审计 |
+| --- | --- | --- | --- | --- |
+| `inbox.send` 类型化规则 | 用户规则和仓库限制 | 用 `awb rules test` 输入对应的条件值 | 在 `enforce` 模式下，适用于钩子覆盖的 T3 文本和附件发送、编辑排队消息，以及把排队消息改为 `steer` 模式 | 实际拦截记录为 `configured-rule` |
+| `schedule.write` 类型化规则 | 用户规则和仓库限制 | 用 `awb rules test` 输入对应的条件值 | 在 `enforce` 模式下，适用于钩子覆盖的计划写入 | 实际拦截记录为 `configured-rule` |
+| `agent.tool.invoke` 类型化规则 | 用户规则和仓库限制 | 用 `awb rules test` 输入对应的条件值 | 在 `enforce` 模式下，适用于 Claude、Codex 和 Antigravity 钩子收到且支持的工具调用 | 实际拦截记录为 `configured-rule` |
+| 内置的 Chief 收件箱提醒 | 基础配置中的收件箱设置 | 钩子核对消息和路由条件 | 提醒本身只提供建议。队列模式、发送者和备用路径仍按现有规则检查。 | 提醒和拦截记录，以及必须写入的备用路径审计凭据 |
+| GitHub 轮询提醒 | [运维人员提供的策略文件](./workers-config.md#team-policy)中的 `rules.github-polling` | shell 钩子检查能识别的 GitHub 等待和轮询命令 | 只提醒 | 启用且命中时会写入提醒记录 |
+| 工作区钩子 | 单独固定的 `agents.yml` 和钩子配置 | `awb policy check` 校验草稿，钩子检查结构化文件请求 | 注册后，钩子拦截不受支持或未经允许的调用 | 拒绝记录包含 `guard_revision` 和 `declarative-guard` |
+
+类型化规则可以给普通钩子覆盖的调用增加限制。限制何时生效取决于[安装后的规则模式](./workers-config.md#typed-rule-rollout)。工作区钩子在重新生成配置前继续使用原先固定的策略摘要。在使用该钩子的会话中，无法识别的调用、shell 命令、MCP 调用和委派都会被拒绝。
 
 ## 为角色设置默认权限 {#role-defaults}
 
@@ -147,7 +158,7 @@ awb rules show worker-automation --json
 
 逐项查看 `checks`。跟踪 PR 只会触发提醒，创建周期任务则会被拦截。这里列出的是每种操作的预期处理方式。要排查某次调用，用 `invocation_id` 找到对应的规则记录，再查看客户端返回的结果，确认操作是否实际执行。
 
-启用直接投递的备用路径后，钩子在通过队列检查并成功改写页脚后记录 `decision: "exception-used"`。如果审计写入失败，钩子会以 `chief-routing-failover` 拦截发送。仓库配置诊断沿用 `decision: "repository-warning"`，包含警告代码，以及能确定时的文件名。
+启用直接投递的备用路径后，钩子在通过队列检查并成功改写页脚后记录 `decision: "exception-used"`。如果审计写入失败，钩子会以 `chief-routing-failover` 拦截发送。旧日志中，仓库配置诊断可能使用 `decision: "repository-warning"`，并附上警告代码和能确定的文件名。
 
 整个调用通过钩子检查后，只有实际用到审批才记录 `decision: "approval-used"`。对应的规则包括 `manager-edit`、`manager-shell-write`、`browser-grant` 和 `l3-approval`。审批引用支持显式决策编号、T3 短消息编号或 T3 v2 线程链接，日志只保存规范化的标识。钩子按 `(invocation_id, rule, decision_ref)` 去重。调用是否执行或成功需要另外核实。`awb status` 的拒绝统计不计入审批使用记录。
 

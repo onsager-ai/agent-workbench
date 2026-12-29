@@ -1,32 +1,10 @@
-use policy::builtins::Check;
+use crate::{PathClass, ProtectedFiles, WRITE_PROTECTIONS};
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use super::{expand_home, home, operator::option, parse::Redirect, Observation, Word};
-
-const CONFIG: Observation = (
-    Check::ProtectedConfigWrite,
-    "Agent tools cannot change installed credentials, grants, or trusted harness configuration.",
-);
-const JOBS: Observation = (
-    Check::OneShotState,
-    "Agent tools cannot change the installed one-shot job policy, registry, or claims.",
-);
-const EXCEPTIONS: Observation = (
-    Check::ExceptionState,
-    "Agent tools cannot change the AWB exception configuration or claims.",
-);
-
-const PERSONAL_NAMES: &[&str] = &[
-    "config.yml",
-    "config.d",
-    "workers.yml",
-    "workers.d",
-    "automations.yml",
-    "automations.d",
-];
+use super::{expand_home, operator::option, parse::Redirect, Observation, Word};
 
 fn normalize(path: &Path) -> PathBuf {
     let mut result = PathBuf::new();
@@ -181,8 +159,10 @@ fn glob(pattern: &Path, value: &Path, depth: usize) -> bool {
 struct Group(Vec<PathBuf>);
 
 impl Group {
-    fn add(&mut self, path: PathBuf) {
-        self.0.extend(variants(&path));
+    fn add_workspace(&mut self, cwd: &Path) {
+        self.0.extend(
+            resources::protected::workspace_paths().flat_map(|name| variants(&cwd.join(name))),
+        );
     }
 
     fn matches(&self, raw: &str, cwd: &Path, ancestors: bool) -> bool {
@@ -206,177 +186,29 @@ impl Group {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Protected {
-    config: Group,
-    jobs: Group,
-    exceptions: Group,
-}
-
-fn env_path(key: &str) -> Option<PathBuf> {
-    std::env::var_os(key)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+    base: PathBuf,
+    groups: [Group; 3],
 }
 
 impl Protected {
-    pub(super) fn new(cwd: &Path, workers: Option<&Path>) -> Self {
-        let mut policy = Self::default();
-        for file in crate::WORKSPACE_CONFIG {
-            policy.config.add(cwd.join(file));
-        }
-        let real_home = home();
-        let installed_suffix = Path::new(".local/state/agent-workbench/workers.json");
-        let selected = workers.and_then(|workers| {
-            workers.ancestors().find(|prefix| {
-                workers
-                    .strip_prefix(prefix)
-                    .is_ok_and(|suffix| suffix == installed_suffix)
-            })
-        });
-        let home = selected.or(real_home.as_deref());
-        for path in crate::runtime_paths::protected(home) {
-            policy.config.add(path);
-        }
-        let Some(home) = home else { return policy };
-        let installed = home.join(".local/state/agent-workbench");
-        let default_config = home.join(".config/agent-workbench");
-        let custom_config = env_path("XDG_CONFIG_HOME")
-            .filter(|path| path.is_absolute())
-            .map(|path| path.join("agent-workbench"));
-        let runtime = env_path("AGENT_WORKBENCH_STATE_HOME")
-            .or_else(|| env_path("XDG_STATE_HOME"))
-            .map_or_else(|| installed.clone(), |path| path.join("agent-workbench"));
-        let skills = home.join(".agents/skills");
-        let codex = env_path("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
-        let claude = env_path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude"));
-        let t3 = env_path("T3CODE_HOME").unwrap_or_else(|| home.join(".t3"));
-        let awb = env_path("AWB_HOME").unwrap_or_else(|| home.join(".awb"));
-        let gh = env_path("GH_CONFIG_DIR").unwrap_or_else(|| home.join(".config/gh"));
-        for path in crate::decision_credentials(home) {
-            policy.config.add(path);
-        }
-        for path in [
-            default_config.join("share.json"),
-            gh.join("hosts.yml"),
-            codex.join("auth.json"),
-            claude.join(".credentials.json"),
-            home.join(".ssh"),
-            home.join(".aws/credentials"),
-            codex.join("hooks.json"),
-            codex.join("config.toml"),
-            claude.join("settings.json"),
-            claude.join("agents"),
-            t3.join("userdata/statev2.sqlite"),
-            t3.join("userdata/statev2.sqlite-wal"),
-            t3.join("userdata/statev2.sqlite-shm"),
-            t3.join("userdata/statev2.sqlite-journal"),
-            t3.join("userdata/environment-id"),
-            awb.join("config.yml"),
-            skills.join("orchestrate-harnesses/scripts"),
-            skills.join("workbench-setup/scripts"),
-            home.join(".agents/.skill-lock.json"),
-        ] {
-            policy.config.add(path);
-        }
-        for file in [
-            "codex-managers.json",
-            "antigravity-managers.json",
-            "manager-turns",
-            "wbmsg",
-            "workers.json",
-            "one-shot-claims",
-            "identity-mode.json",
-            "upgrade",
-            "roster-shadow.jsonl",
-            "roster-shadow.jsonl.lock",
-            "rust-install.json",
-            "rust-install.pending.json",
-            "rust-install.lock",
-            "state.json",
-            "state.pre-native.json",
-        ] {
-            policy.config.add(installed.join(file));
-            policy.config.add(runtime.join(file));
-        }
-        for path in [
-            installed.join("workers.json"),
-            installed.join("one-shot-claims"),
-            skills.join("orchestrate-harnesses/config.yml"),
-            skills.join("orchestrate-harnesses/workers.yml"),
-            default_config.join("operator.json"),
-            default_config.join("workers.yml"),
-        ] {
-            policy.jobs.add(path);
-        }
-        policy.exceptions.add(default_config.join("exceptions.yml"));
-        policy.exceptions.add(installed.join("exception-claims"));
-        for root in ["XDG_STATE_HOME", "AGENT_WORKBENCH_STATE_HOME"]
-            .into_iter()
-            .filter_map(env_path)
-            .filter(|path| path.is_absolute())
-        {
-            policy
-                .exceptions
-                .add(root.join("agent-workbench/exception-claims"));
-        }
-        if let Some(config) = custom_config {
-            policy.exceptions.add(config.join("exceptions.yml"));
-            policy.config.add(config.join("share.json"));
-            if Some(home) == real_home.as_deref() {
-                policy.jobs.add(config.join("workers.yml"));
-            }
-        }
-        let installed_workers = installed.join("workers.json");
-        let workers = workers.unwrap_or(&installed_workers);
-        policy.jobs.add(workers.to_path_buf());
-        let personal = fs::read(workers)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|value| {
-                value
-                    .get("personalPolicyPaths")?
-                    .as_array()?
-                    .iter()
-                    .map(|value| {
-                        value
-                            .as_str()
-                            .map(PathBuf::from)
-                            .filter(|path| path.is_absolute())
-                    })
-                    .collect::<Option<Vec<_>>>()
-            });
-        let roots: Vec<_> = if let Some(personal) = personal {
-            let mut roots = Vec::new();
-            for file in personal {
-                if let (Some(name), Some(parent)) = (
-                    file.file_name().and_then(|name| name.to_str()),
-                    file.parent(),
-                ) {
-                    if PERSONAL_NAMES.contains(&name) {
-                        roots.push(parent.to_path_buf());
-                    }
+    pub(super) fn new(cwd: &Path, files: &ProtectedFiles) -> Self {
+        Self {
+            base: cwd.to_owned(),
+            groups: WRITE_PROTECTIONS.map(|(kind, _, _)| {
+                let mut group = Group(
+                    files
+                        .get(kind)
+                        .iter()
+                        .flat_map(|path| variants(path))
+                        .collect(),
+                );
+                if matches!(kind, PathClass::Trusted) {
+                    group.add_workspace(cwd);
                 }
-                policy.jobs.add(file);
-            }
-            roots
-        } else {
-            fs::read_dir(skills)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|entry| {
-                    let kind = entry.file_type().ok()?;
-                    (kind.is_dir() || kind.is_symlink()).then(|| entry.path())
-                })
-                .collect()
-        };
-        for root in roots {
-            for name in PERSONAL_NAMES {
-                policy.jobs.add(root.join(name));
-            }
+                group
+            }),
         }
-        policy
     }
 
     pub(super) fn inspect(
@@ -395,13 +227,15 @@ impl Protected {
                 ) && matcher.matches(&redirect.target.text, cwd, false)
             }) || writes_operand(matcher, name, args, cwd)
         };
-        for (group, finding) in [
-            (&self.exceptions, EXCEPTIONS),
-            (&self.jobs, JOBS),
-            (&self.config, CONFIG),
-        ] {
-            if writes(group) {
-                findings.push(finding);
+        for ((kind, rule, reason), group) in WRITE_PROTECTIONS.into_iter().zip(&self.groups) {
+            if writes(group)
+                || (matches!(kind, PathClass::Trusted) && cwd != self.base && {
+                    let mut local = Group::default();
+                    local.add_workspace(cwd);
+                    writes(&local)
+                })
+            {
+                findings.push((rule, reason));
                 break;
             }
         }

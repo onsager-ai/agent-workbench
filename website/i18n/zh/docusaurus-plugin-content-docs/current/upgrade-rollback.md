@@ -23,6 +23,8 @@ awb status --json
 
 确认输出为 `Setup: applied`（JSON 中 `setup_state` 为 `"applied"`），且 AWB 管理的 Codex 钩子均显示 `trusted`。如果还有未受信任的钩子，请[检查信任记录](./troubleshooting.md#codex-trust)。新开会话使配置生效。
 
+如果当前版本支持强制执行类型化规则，请参见[规则模式的启用和回退步骤](./workers-config.md#typed-rule-rollout)。安装后默认使用预览模式，直到受信任的用户或团队明确启用强制执行。
+
 ### 排查旧版启动器
 
 在 POSIX 系统上，检查当前终端使用的路径。

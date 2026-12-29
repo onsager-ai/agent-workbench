@@ -1,86 +1,72 @@
 ---
 title: Repository configuration
-description: Declare tighter repository policy and inspect its effect with a dry run.
+description: Tighten policy for a Git worktree and inspect the result before enabling enforcement.
 ---
 
-The v3 repository subset lives at `.awb/config.yml` in the Git worktree root. A repository can only tighten the policy from the resolved profile. The rule dry run and the dispatch observation hook both read this file.
+Put repository restrictions in `.awb/config.yml` at the Git worktree root. For covered calls in enforce mode, the hook starts at the working directory reported by the harness and uses the nearest Git worktree. It applies one repository layer over the selected installed profile.
 
 ## File location and schema {#schema}
 
-The v3 loader reads up to 64 KiB from a regular file in the canonical Git worktree, including a linked worktree. It rejects symlinks at `.awb` and `config.yml`, duplicate keys and rule IDs, YAML aliases, null values, and keys outside the subset below. A missing file leaves the upstream policy in effect.
+The loader reads up to 64 KiB from a regular file, including in a linked worktree. It rejects symlinks at `.awb` and `config.yml`, duplicate keys and rule IDs, YAML aliases, null values, and keys outside the subset below. With no repository file, the upstream policy applies.
 
 | Key | Allowed value |
 | --- | --- |
 | `version` | Required integer `3`. |
-| `policy.rules` | For an inherited ID, supply only `{id, decide}`. Decisions can stay the same or tighten in the order `allow`, `ask`, `deny`. For a new ID, supply a complete rule with `id`, `action`, `when`, `decide: deny`, and `reason`. |
-| `policy.max_auto_rework` | Nonnegative integer at or below the resolved limit. Zero disables automatic rework. |
-| `policy.thread_limits` | Positive integers for `list_limit`, `read_limit`, or `run_limit` at or below their effective upstream caps, including the built-in ceilings. Omitted fields inherit. |
-
-For example, this v3 file disables automatic rework in the repository when read by the v3 loader.
-
-```yaml
-version: 3
-policy:
-  max_auto_rework: 0
-```
+| `policy.rules` | For an inherited ID, supply only `{id, decide}`. The decision can stay the same or tighten in the order `allow`, `ask`, `deny`. A change from `allow` to `ask` withholds the call when the hook cannot obtain approval. For a new ID, supply a complete rule with `id`, `action`, `when`, `decide: deny`, and `reason`. |
+| `policy.max_auto_rework` | A nonnegative integer at or below the resolved cap. The loader validates the value. The repository setting does not control live retries. |
+| `policy.thread_limits` | Positive integers for `list_limit`, `read_limit`, or `run_limit` at or below the upstream caps and built-in ceilings. Omitted fields inherit. In enforce mode, these limits inform the hook's advisories on covered T3 thread reads and lists. |
 
 ## Migration and runtime coverage {#runtime}
 
-For one release, AWB accepts a version 1 `.awb.yml` at the worktree root when `.awb/config.yml` is absent. The legacy format cannot carry `thread_limits`. If both files describe the same settings, AWB uses `.awb/config.yml`. Both cases produce a warning. Different settings are a conflict, and AWB rejects the repository layer.
+During migration, AWB also reads a version 1 `.awb.yml` at the worktree root. That format supports overrides of inherited rule IDs and has no `thread_limits` setting. When both files describe equivalent settings, AWB uses `.awb/config.yml`. A dry run warns about legacy use and reports conflicts if the files disagree.
 
-To migrate, set `version: 3`, move top-level `rules` under `policy`, and commit the file as `.awb/config.yml`. Install and update leave tracked repository files to their maintainers.
-
-Repository rules are observe-only. Dry runs report decisions. The dispatch hook records migration warnings, conflicts, and invalid configuration in the local policy log and can log a `would-deny` for the built-in demo rule. The existing policy hooks still govern tool calls. See [policy hooks](./policy-hooks.md).
-
-Hook write protection for the new configuration paths is pending. This includes the worktree’s `.awb/config.yml` and the user’s `config.yml` and `decide.key` under `~/.awb` or `AWB_HOME`.
+Set `version: 3`, move top-level `rules` under `policy`, and commit the resulting `.awb/config.yml` and the removal of `.awb.yml`. Install and update leave tracked repository files to their maintainers. In enforce mode a covered call can be blocked when its repository policy is invalid, conflicting, or unsafe to load. See [hook coverage and audit records](./policy-hooks.md#live-settings).
 
 ## Try a repository rule {#dry-run}
 
-The typed dry run composes distributed rules, user rules, and then repository overrides. User rules can add IDs or tighten existing decisions while preserving the action and equivalent match conditions. Profiles, team files, and fragments stay outside this composition.
+AWB composes typed rules by ID, starting with distributed rules and then rules from the user config. A user rule can add an ID or tighten a distributed rule while preserving its action and equivalent conditions. Team files, fragments, and profiles do not define typed rules. The selected profile supplies the upstream settings for limits. The repository layer comes last and can only restrict.
 
-Add this example under `policy.rules` in your [user config.yml](./workers-config.md#files).
+To block new schedules by Managers in one worktree, start with the following rule in [your user config](./workers-config.md#files).
 
 ```yaml
 policy:
   rules:
-    - id: example-worker-schedule
+    - id: example-manager-schedule
       action: schedule.write
       when:
-        senderRole: worker
+        senderRole: manager
         scheduleOperation: create
-      decide: ask
-      reason: Ask before a Worker creates a schedule.
+      decide: allow
+      reason: Use the installed scheduling checks by default.
 ```
 
-Save this example as `.awb/config.yml` at the worktree root.
+Save this restriction at the worktree root as `.awb/config.yml`.
 
 ```yaml
 version: 3
 policy:
   rules:
-    - id: example-worker-schedule
+    - id: example-manager-schedule
       decide: deny
 ```
 
 ```sh
 awb rules test --action schedule.write --repo . \
-  --facts '{"senderRole":"worker","scheduleOperation":"create"}' --show-origin
+  --facts '{"senderRole":"manager","scheduleOperation":"create"}' --show-origin
 ```
 
-Expect a `deny` decision. With `--show-origin`, AWB prints the location of the winning rule and the upstream decision it replaced.
+Expect a `deny` decision. `--show-origin` prints the winning rule's location and the upstream decision it replaced. With enforcement enabled, the repository rule blocks covered create calls even when they pass the built-in scheduling checks.
 
-## Rule contract and rollout {#rule-contract}
+## Rule contract {#rule-contract}
 
-All conditions in a rule's `when` must match. A scalar checks equality, and a nonempty list checks whether the fact is one of its values. Each action accepts a defined set of facts and types. Validation rejects unknown fields or values, duplicate IDs, and empty condition maps or lists.
+All conditions in a rule's `when` must match. A scalar checks equality. A nonempty list matches any listed value. Actions have defined facts and types. Validation rejects unknown fields or values, duplicate IDs, and empty condition maps or lists.
 
-The strictest matching decision wins. The default is `allow`, subject to the installed guards. The dry run reports the decision and its effect separately. It reports the effect as `unenforced` if missing facts could make the decision stricter or if a matching `ask` depends on reaching a human. Use `--show-origin` to see the file location and decisions overridden by each winning rule.
+The strictest matching decision wins. The default is `allow`, which leaves the installed checks in force. The dry run reports the decision and a predicted effect separately. A matching `ask` or missing facts that could lead to a stricter decision produces an `unenforced` preview. On covered live calls in enforce mode, the hook blocks if it cannot satisfy a matching `ask` or verify facts required to rule out a stricter decision.
 
-### Try the dispatch demonstration {#dispatch-demo}
+- `inbox.send` accepts `senderRole`, `senderThread`, `senderEnvironment`, `recipientRole`, `recipientThread`, `recipientEnvironment`, `sendMode`, and `messageKind`. The boolean facts are `toChief`, `intakeEnabled`, `hasFinalFooter`, `hasChiefReference`, and `hasValidEta`.
+- `schedule.write` accepts `senderRole`, `senderThread`, `senderEnvironment`, and `scheduleOperation`. Operation values are `create`, `update`, `pause`, `run`, and `delete`.
+- `agent.tool.invoke` accepts `senderRole`, `harness`, `tool`, `toolFamily`, `model`, and `provider`. Use exact normalized tool names such as `delegate_task`. The families are `file`, `shell`, `browser`, `delegation`, `mcp`, and `other`. Model and provider facts describe the explicit requested target where the hook can extract it. For recognized T3 model selections, `provider` is the provider instance ID.
 
-In a test worktree, add `{id: demo-worker-dispatch, decide: deny}` under `policy.rules` in the same file and run the demo.
+### Dispatch demonstration {#dispatch-demo}
 
-```sh
-awb rules test --action worker.dispatch --fixture demo --repo .
-```
-
-The demo uses a built-in rule layer. For an otherwise allowed T3 delegation, a matching demo denial can write a `would-deny` record to the local AWB denial log while the existing hook decision still applies. `awb status` excludes these observations and repository warnings from enforcement denial counts.
+`awb rules test --action worker.dispatch --fixture demo --repo .` uses a built-in CLI fixture to demonstrate precedence. To see the decision tighten from `ask` to `deny`, add `{id: demo-worker-dispatch, decide: deny}` under `policy.rules` in a disposable worktree. Remove the demo entry before using the file for real policy. The fixture only prints its result.

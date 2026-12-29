@@ -23,6 +23,8 @@ awb status --json
 
 Confirm `Setup: applied` (`setup_state: "applied"` in JSON) and `trusted` for each managed Codex hook. [Check the trust records](./troubleshooting.md#codex-trust) if any still need attention. Open a new session to pick up the changes.
 
+If your release supports typed rule enforcement, follow the [rule mode rollout and rollback steps](./workers-config.md#typed-rule-rollout). The installed mode stays in preview until a trusted user or team explicitly enables enforcement.
+
 ### Check for older launchers
 
 On POSIX, check the paths your shell selects.

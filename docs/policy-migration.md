@@ -1,10 +1,89 @@
 # Agent Workbench Policy Migration Inventory
 
-This inventory compares the unified policy branch with public Agent Workbench
-v0.6.0 (`306b8312`). Section 1 describes the baseline package. Sections 2–5
-describe the current call paths, compatibility behavior, and coverage. Named
-tests identify assertions in the source. Execution results are outside this
-inventory.
+This inventory distinguishes the published v0.6.0 package (`306b8312`),
+the shared Rust resolver merged in #463 (`c525b64b`), and the enforcement
+changes in this source tree. Named tests describe assertions. A passing build
+or a catalog listing alone cannot establish that a particular host enforces a
+rule. See [configuration and compatibility](#4-configuration-and-compatibility)
+for migration details.
+
+## Authority and composition
+
+**Start with the operation.** The caller needs every applicable permission.
+A configured restriction can stop a request. Only the system that controls
+the effect can establish that the operation ran.
+
+1. **Product.** The Rust catalog defines known resource/action pairs, evidence
+   requirements and limits. Built-in checks protect configuration, secrets,
+   branches, runtime state and operator commands regardless of user rules.
+   The bundled Worker configuration supplies defaults. Its routine intake
+   rule has a historical advisory contract.
+2. **Installation.** The operator selects the optional team skill and local
+   settings. The compiler resolves defaults, team settings, local overrides
+   and selected Worker profiles into `workers.json`. This file is generated.
+   Editing it is outside the supported configuration path. A team preference
+   that the same operator can replace is unsuitable as an organization-wide
+   security guarantee. Mandatory organization restrictions need a separately
+   controlled policy layer or native service.
+3. **Rules.** A local rule can add a predicate or tighten a distributed rule
+   with the same ID, action and conditions. Ordered effects are `allow`,
+   `ask`, `deny` from least to most restrictive. Equal decisions retain the
+   original source. An operator opts into live checks with
+   `policy.rule_mode: enforce`. Absent or `preview` preserves old behavior.
+   A repository may tighten an existing decision or add a denial in the
+   modern format. It cannot enable enforcement, add grants, select the
+   caller's role or replace an existing predicate. A writable checkout is
+   suitable for local conventions. Keep mandatory protections upstream.
+4. **Agents and assignments.** A pinned agent policy describes resources,
+   role grants, defaults, denials and evidence. A category default applies
+   to a resource type and action within a role. A matching category with
+   explicit `can` entries requires a matching selector. A deny default permits
+   explicit grants and an allow default remains bounded by the authenticated
+   assignment and every denial. Additional layers can only restrict.
+   A Manager may delegate to an independently authorized writer without
+   holding write access. Later delegation cannot widen the child's ceiling.
+   Explicit denials, read-only constraints and applicable limits follow it.
+5. **Time and execution.** Evidence of approval must cover the relevant
+   operation and still be valid at use. A missing or stale mandatory fact
+   cannot produce a permit. The exception inventory alone grants nothing.
+   Native permissions, descriptor checks and destination checks can still
+   refuse. When a response is lost, reconcile with the destination before
+   repeating an effect.
+
+The [resolver](../crates/policy/src/engine.rs) orders denial, approval,
+rewrite and allow. Warnings carry information only. Equal priorities use
+the first finding. Conflicting rewrites refuse, and a denied batch yields no
+replacement. When a live typed rule needs approval and the adapter cannot
+deliver it, AWB withholds the call. An incomplete potentially stronger
+restriction cannot be silently skipped. An allow only clears that layer.
+
+## Capability matrix
+
+The first two columns after the family describe inputs and decision logic.
+The third identifies the component that can stop an operation. **Preflight**
+means the hook can withhold a request it receives. The last column distinguishes
+that decision from evidence of execution. A local audit entry is best effort
+except where the operation explicitly requires a receipt. §§3–5 give source
+and test references, including platform exclusions.
+
+| Family | Configurable by | Evaluable from | Enforced at | Auditable evidence |
+| --- | --- | --- | --- | --- |
+| File reads, writes, patches and protected state | Pinned role and workspace, fixed exclusions | Structured paths, action, parent creation, policy digest | Guard preflight on supported requests, hard protection on recognized writes | Hook block and revision, no file receipt |
+| Contained writes | Host assignment and role | Verified checkout, bound targets and fresh evidence | Linux embedded writer only | Host callbacks and completed count, partial write possible |
+| Shell, Git and GitHub | Fixed safety rules, observed tool restrictions, GitHub advice setting | Parsed commands, local repository, refs and recognized filters | Hook preflight on classified forms, branch and credential rules can block | Block or advice, no proof of process or remote outcome |
+| Native tool and MCP calls | Trusted typed rules and restrictive repository rules | Observed tool and available caller facts | Covered hook requests and decoded batch members | Hook finding, no downstream server receipt |
+| Browser | Profile URLs, grants and tool restrictions | Profile, URL, tab and turn evidence | Supported preview tools before use | Refusal or approval use, no page outcome |
+| Worker launch, model and provider | Operator tiers and profiles, pinned Worker run, role and assignment | Identity projection, model, provider, effort, isolation, run facts | Registered dispatch checks, native sandbox or embedding host for isolation | Denials, input changes and approval use, no proof of runtime identity from a prompt |
+| Messages and routing | Trusted addresses, sender rules, modes and typed restrictions | Sender evidence, target, class, footer and mode | Send preflight, required queue or rewrite, failover receipt | Local refusal, rewrite or required failover record, T3 owns delivery |
+| Routine intake, Manager limits and thread reads | Intake options, configured limits and tighter repository caps | Routine classification, requested limits and turn state | Advice only, separate hard queue and Worker checks still apply | Advisory event only |
+| Schedule creation and changes | Registered preferences, typed restrictions, fixed ownership checks | Operation, caller, existing state, cadence and overlap | Observed schedule calls and recognized automation, scheduler owns firing | Refusal or supplied request ID, no proof of firing |
+| One-shot jobs and thermal limits | Registered jobs, profiles, host and resource settings | Local lineage, expiry, claims and sensors | Hook admission and direct Linux runner | Claims, process outcome and operational records |
+| Planned retry, timeout and spend | Worker settings | Configured budget and caps | Guidance unless a harness actually owns the limit | Configuration and diagnostics only |
+| Service calls and shared retry counters | Role and assignment, target, evidence, usage limits | Fresh host facts and catalog bindings | Embedded authorization and transaction recheck at destination | Decision callback, destination receipt or unknown outcome |
+| Installer, trust, transfer and operator mutations | Fixed ownership and safety policy, selected home and transfer roots | Command, file identity, journal, digest, private configuration | Recognized agent calls plus direct checks at the owning CLI | CLI results, journals or verified artifact, no automatic fleet adoption |
+| Advisory journal, responsibilities and triage | Advisory revision, visibility rules and opt-in settings | Scoped facts and authorized observations | Visibility and publication checks, recommendations confer no authority | Advisory output or journal revision |
+| Exception inventory and roster | Operator files and selected supported mode | Definitions, claim metadata and local projection | File integrity checks only, no live exception grant or roster authority | Status and comparison records |
+| CI policy decision record | PR description and changed paths | Trusted base workflow and PR metadata | Repository check only | Check conclusion, no tool or deployment authority |
 
 ## 1. Source Tree vs. Shipped Package Verification
 
@@ -32,8 +111,10 @@ sources:
   with the adapters. [Built-ins](../crates/policy/src/builtins.rs) supply rule
   metadata and some decisions. A catalog entry alone shows no call coverage.
 - `awb rules test` reads the existing config layers and evaluates
-  `inbox.send` and `schedule.write` through [compatibility code](../crates/policy/src/compat/configured.rs).
-  Only the installed routine inbox rule has a live consumer, where it gives advice.
+  `inbox.send`, `schedule.write` and `agent.tool.invoke` through the
+  [same typed evaluator](../crates/policy/src/compat/configured.rs) used by
+  [live rules](../crates/policy/src/builtins.rs). Hook coverage depends on
+  registration, the compiled mode and the facts exposed by the harness.
 - `awb policy check` and opt-in `awb policy guard` load `agents.yml` and
   explicit restrictive overlays. Guard registration invokes structured
   workspace preflight with a policy digest and optional T3 run pin. The
@@ -52,12 +133,12 @@ cases it exercises. It does not establish parity for every matcher or command.
 
 | Baseline item | Current path and scope | Verification |
 | --- | --- | --- |
-| `protected-config-write`, `exception-state`, `one-shot-state` | Structured edits and patch paths use `ProtectedPaths` in [hook lib](../crates/hooks/src/lib.rs). Shell operands and redirects use [shell paths](../crates/hooks/src/shell/paths.rs). Transfers use [admission](../crates/hooks/src/shell/admission.rs) and CLI share checks. These hard checks cover trusted settings, runtime and credential paths, exception files and claims, Worker policy and one-shot state. The path lists, alias resolution and matchers remain separate. | [Shell tests](../crates/hooks/src/shell/tests.rs), `protects_write_operands_redirects_and_selected_home`, `protects_native_state_with_selected_workers`, and `protects_destinations_through_dangling_symlinks`. [runtime path tests](../crates/hooks/src/runtime_paths/tests.rs), `both_routes_resolve_target_aliases_but_reject_untrusted_state`. No cross-adapter path-list parity test is cited here. |
+| `protected-config-write`, `exception-state`, `one-shot-state` | Structured edits and patch paths use `ProtectedPaths` in [hook lib](../crates/hooks/src/lib.rs). Shell operands and redirects use [shell paths](../crates/hooks/src/shell/paths.rs). Transfers use [admission](../crates/hooks/src/shell/admission.rs) and CLI share checks. These hard checks cover trusted settings, runtime and credential paths, exception files and claims, Worker policy and one-shot state. The [shared inventory](../crates/resources/src/protected.rs) supplies protected roots. Operand decoding, alias checks and descriptor checks depend on the caller. | [Shell tests](../crates/hooks/src/shell/tests.rs), `protects_write_operands_redirects_and_selected_home`, `protects_native_state_with_selected_workers`, and `protects_destinations_through_dangling_symlinks`. [runtime path tests](../crates/hooks/src/runtime_paths/tests.rs), `both_routes_resolve_target_aliases_but_reject_untrusted_state`. No cross-adapter path-list parity test is cited here. |
 | `declarative-guard`, `WORKSPACE_CONFIG` | [Guard](../crates/hooks/src/guard.rs) pins digest, role and checkout. [workspace preflight](../crates/hooks/src/workspace.rs) checks supported structured targets and independent permission for missing parents. Shell, wrapped or unsupported requests do not enter this path as workspace operations. [Workspace resources](../crates/resources/src/workspace.rs) retain hard exclusions for trusted harness metadata, Git and AWB config, links and unsafe paths. Preflight does not contain the harness's later file operation. | [CLI guard tests](../crates/cli/tests/guard.rs), `generated_registration_pins_real_hook_scope_role_and_layers`. [workspace tests](../crates/hooks/tests/workspace.rs), `rejects_links_path_aliases_protected_metadata_and_wrong_checkout`, `parent_creation_needs_its_own_permission`, and `malformed_and_unsupported_requests_never_reach_the_host_check`. |
 | Contained workspace execution | [Contained writer](../crates/hooks/src/contained.rs) uses Linux descriptor-relative checks and revalidation. It handles Claude `Write`/`Edit`, a subset of Codex patches and Antigravity `write_to_file`. Move, delete and directory creation are outside this executor, as are `MultiEdit` and `NotebookEdit`. This remains a library API. | [Contained tests](../crates/hooks/tests/contained.rs), `codex_rejects_unsupported_effects_and_duplicate_bindings_before_any_write`, `wrong_checkout_descriptor_and_unimplemented_directory_creation_refuse_effects`, and `links_never_receive_file_effects`. |
 | `read-only-worker` for edits, state and shell | [Identity](../crates/hooks/src/identity.rs) and [hook lib](../crates/hooks/src/lib.rs) deny matching edits, patch and state mutations. [Shell mutation](../crates/hooks/src/shell/mutation.rs) classifies writes and multi-command calls, with a narrow Windows read allowlist. This static shell check does not confer native sandbox protection or classify arbitrary interpreter and network effects. | [Protocol](../crates/hooks/tests/protocol.rs), `edit_and_patch`. [shell tests](../crates/hooks/src/shell/tests.rs), `read_only_posix_shell_classifies_writes_and_reads` and `read_only_windows_shell_accepts_standalone_literal_reads`. |
 | `manager-edit`, `manager-shell-write` | [Turn state](../crates/hooks/src/identity/turn.rs) and [hook lib](../crates/hooks/src/lib.rs) record advice or approval use. Memory edit and shell redirect exemptions are still separate, with different tool and field coverage. The single-command `ostrom-goal` and share handling remain in the hook. | [Shell tests](../crates/hooks/src/shell/tests.rs), `memory_redirect_exception_requires_a_literal_memory_destination`. No common edit/patch/redirect exemption test is cited here. |
-| `operator-command`, `operator-command-error`, `ostrom-connect` | [Operator parser](../crates/hooks/src/shell/operator.rs) retains protected launcher and package grammar, including refusals on unverifiable protected commands. `policy approve\|apply\|rollback` and `sync` remain outside its protected subcommand list. [Shell scan](../crates/hooks/src/shell.rs) retains the Ostrom connect block outside Copilot. | [Shell tests](../crates/hooks/src/shell/tests.rs), `operator_aliases_wrappers_and_packages`, `protected_parse_errors_accompany_block_and_keep_independent_advice`, and `inventory_help_and_shell_data_are_safe`. The listed stateful subcommands have no operator-classification guarantee. |
+| `operator-command`, `operator-command-error`, `ostrom-connect` | [Operator parser](../crates/hooks/src/shell/operator.rs) retains protected launcher and package grammar, including refusals on unverifiable protected commands. The protected set includes `sync` and policy journal mutations (`preview`, `approve`, `apply`, `rollback`, `managed`). `history` and `inspect` are read operations. [Shell scan](../crates/hooks/src/shell.rs) retains the Ostrom connect block outside Copilot. | [Shell tests](../crates/hooks/src/shell/tests.rs), `operator_aliases_wrappers_and_packages`, `protected_parse_errors_accompany_block_and_keep_independent_advice`, and `inventory_help_and_shell_data_are_safe`. See the same suite for journal and sync aliases. |
 | `one-shot-job`, `host-job-admission`, interrupted-install `worker-config` | [Shell admission](../crates/hooks/src/shell/admission.rs) identifies standalone foreground invocations and matching host jobs. [compatibility](../crates/policy/src/compat/worker.rs) checks registry and Worker facts. Linux CLI admission checks the job and caller, and matching registered hosts deny bare `systemd-run` through the hook. [Hook lib](../crates/hooks/src/lib.rs) retains the hard interrupted-install check before protected requests. | [Protocol](../crates/hooks/tests/protocol.rs), `registered_job_admission`. [CLI dispatch](../crates/cli/tests/dispatch.rs), `global_home_applies_to_hook_recovery_checks`. Direct job execution is tracked below. |
 | `share-safety`, `manager-share-path` | [Shell admission](../crates/hooks/src/shell/admission.rs) and [hook lib](../crates/hooks/src/lib.rs) retain the Unix transfer checks, including credential aliases, protected downloads and existing paths. Path and staging advice has no authorizing effect. The hook skips these transfer path checks on Windows. Native transfer itself requires Unix. | [Protocol](../crates/hooks/tests/protocol.rs), `share_and_automation_admission`. Direct transfer checks are tracked below. |
 | `ostrom-checkpoint` | Removed with the historical JS runtime and the stale inventory row. It had no shipped Rust check at baseline. | The [built-in catalog](../crates/policy/src/builtins.rs) omits the rule. The [layout test](../tests/layout.test.mjs) “source tree has no legacy runtime entry points” covers removal of the source entry point. |
@@ -67,7 +148,7 @@ cases it exercises. It does not establish parity for every matcher or command.
 | Baseline item | Current path and scope | Verification |
 | --- | --- | --- |
 | `protected-branch`, `protected-branch-push`, `protected-branch-reset`, `force-push` | [Git adapter](../crates/hooks/src/shell/git.rs) still parses local context, aliases and refspecs. [Built-ins](../crates/policy/src/builtins.rs) own the fixed branch predicate and metadata. Local branch advice is distinct from push, reset and force-push refusals. | [Shell tests](../crates/hooks/src/shell/tests.rs), `git_uses_local_branch_and_effective_directory`, `git_push_uses_refspecs_remote_config_and_aliases`, and `git_push_resolves_tracking_and_per_invocation_config`. |
-| `github-polling`, `github-jq-secret`, `github-api-shape` | [Shell scan](../crates/hooks/src/shell.rs) still advises on polling and unsafe API read shapes, and denies recognized credential-reading jq forms using the [built-in predicate](../crates/policy/src/builtins.rs). The schema still accepts `agents.yml` polling `warn\|off`. It is unwired to this hook. Setup prose now describes polling as a warning. | [Shell tests](../crates/hooks/src/shell/tests.rs), `github_polling_is_advisory_and_only_tracks_commands` and `native_windows_syntax_and_github_api`. The unwired setting has no active-hook behavior to verify. |
+| `github-polling`, `github-jq-secret`, `github-api-shape` | [Shell scan](../crates/hooks/src/shell.rs) still advises on polling and unsafe API read shapes, and denies recognized credential-reading jq forms using the [built-in predicate](../crates/policy/src/builtins.rs). The operator can explicitly import the agent document's `warn` or `off` preference during setup. Only the polling advisory can be disabled. | [Shell tests](../crates/hooks/src/shell/tests.rs), `github_polling_is_advisory_and_only_tracks_commands` and `native_windows_syntax_and_github_api`. [Shell integration](../crates/cli/tests/shell_policy.rs) covers both modes and exclusion of grants. |
 | `pr-watch-target`, PR-watch `worker-automation`, `pr-watch-status` | [Identity watch handler](../crates/hooks/src/identity.rs) retains target and Worker advice. The watch advisory still shares an ID with the persistent-automation denial, but [built-ins](../crates/policy/src/builtins.rs) list the checks separately. Historical JS-only `pr-watch-status` is removed, including its catalog entry. | [CLI inventory test](../crates/cli/tests/settings.rs), `inventory_reads_selected_compiled_policy_and_returns_real_metadata`, covers the metadata. No separate PR-watch protocol test is cited here. |
 | Declarative Git, repository and service actions | [Catalog](../crates/resources/catalog.json), [authorization](../crates/policy/src/enforcement.rs) and [service dispatch](../crates/policy/src/dispatch.rs) require operation and assignment evidence, including applicable review and CI facts. The dispatcher denies unsupported or unaccounted-for effects before executing a batch. No native Git or GitHub hook invokes this service dispatcher. | [Authorization tests](../crates/policy/tests/enforcement.rs), `proposal_uses_the_observed_base_and_assigned_source_branch` and `release_publishes_only_the_reviewed_and_tested_bytes_to_the_pinned_target`. [dispatch tests](../crates/policy/tests/dispatch.rs), `dispatch_rechecks_release_evidence_and_current_policy_at_commit` and `dispatch_withholds_unsupported_and_missing_members_before_any_effect`. |
 | Wrapper and batch handling | [Protocol](../crates/hooks/src/protocol.rs) normalizes registered tool names and extracts child calls. [Hook lib](../crates/hooks/src/lib.rs) evaluates the children and combines compatible rewrites subject to denial precedence. A harness that cannot apply a required rewrite receives a denial. | [Protocol tests](../crates/hooks/tests/protocol.rs), `nested_calls` and `selected_home_and_rewrite`. [engine tests](../crates/policy/src/engine.rs), `rewrites_coalesce_by_replacement_and_conflicts_fail_closed`. |
@@ -102,12 +183,31 @@ own job, lineage and executor checks. See
 
 ### 3.4 Messaging and automation
 
+The hook treats T3 requests as proposals. A sender's claimed footer cannot
+select the caller or its role. Local harness and T3 evidence supplies those
+facts, with the limits in §3.3. A matching Chief, Coordinator, parent or
+configured Manager address describes a route. It cannot authenticate the
+recipient's process. A queue rewrite must be supported by the adapter, and
+typed checks cover both the requested and rewritten delivery. An attachment
+send has automatic delivery. Editing a queued message supplies new text,
+while promotion to steer supplies no message text. Rules that require missing
+facts can therefore block a promotion. Read, reorder and cancel are outside
+`inbox.send`. T3 owns queue state, final delivery and downstream effects.
+
+Use [typed conditions](../website/docs/repository-config.md#rule-contract)
+for additional restrictions on the sender, recipient, message kind, footer
+and mode. Built-ins implement required rewrites, escalation destinations and
+the failover receipt. Rules cannot invent an authenticated sender, rewrite
+arbitrary content or add a new destination. An Ostrom lookup can inform
+advice. It does not authorize delivery. See [message facts](../crates/hooks/src/identity/message.rs)
+and [batch regressions](../crates/hooks/tests/live_rules.rs).
+
 | Baseline item | Current path and scope | Verification |
 | --- | --- | --- |
 | `wb-msg-footer`, queue rewrite, stamping, shadow signing, `worker-send-mode` | [Built-ins](../crates/policy/src/builtins.rs) choose queue handling. [Message adapter](../crates/hooks/src/identity/message.rs) still verifies sender and footer, allocates the sequence, applies the rewrite and calls [shadow signing](../crates/hooks/src/identity/signing.rs). Worker sends to recognized Managers must already queue. Stop warns about a misplaced footer. Claude PostToolUse can return the stamped ID. The optional shadow signature supplies no authority. | [Identity tests](../crates/hooks/src/identity/tests.rs), `pretool_rewrites_manager_inbox_and_preserves_worker_queue_denial` and `shadow_signing_uses_the_existing_verified_binding_and_v1_envelope`. |
-| `chief-inbox`, `chief-routing`, `chief-routing-failover` | [Messaging built-ins](../crates/policy/src/builtins/messaging.rs) evaluate admission, sender routing and failover facts. [Compatibility](../crates/policy/src/compat/configured.rs) evaluates the installed routine intake rule using `intakeEnabled` and `messageKind` only. A configured `deny` here generates advice. The separate queue check can deny. Direct Chief admission still omits `handover`. The [audit adapter](../crates/hooks/src/audit.rs) must record a verified failover receipt before allowing that send. | [Messaging tests](../crates/policy/src/builtins/messaging.rs), `chief_checks_reply_scope_and_status_intake` and `routine_inbox_advice_precedes_the_legacy_admission_warning`. [protocol tests](../crates/hooks/tests/protocol.rs), `worker_inbox_intake` and `required_failover_receipt`. [Identity tests](../crates/hooks/src/identity/tests.rs), `chief_failover_receipt_requires_a_verified_stamped_queued_send`. A required failover now blocks on an unsupported send or failed stamp, including a queue-only rewrite. Historical JS handover admission is outside this coverage. |
+| `chief-inbox`, `chief-routing`, `chief-routing-failover` | [Messaging built-ins](../crates/policy/src/builtins/messaging.rs) evaluate admission, sender routing and failover facts. [Compatibility](../crates/policy/src/compat/configured.rs) evaluates the installed routine intake rule using `intakeEnabled` and `messageKind` only. The bundled `chief-inbox` decision remains advice. A different ID in enforce mode can block the same send. The separate queue check can deny. Direct Chief admission still omits `handover`. The [audit adapter](../crates/hooks/src/audit.rs) must record a verified failover receipt before allowing that send. | [Messaging tests](../crates/policy/src/builtins/messaging.rs), `chief_checks_reply_scope_and_status_intake` and `routine_inbox_advice_precedes_the_legacy_admission_warning`. [protocol tests](../crates/hooks/tests/protocol.rs), `worker_inbox_intake` and `required_failover_receipt`. [Identity tests](../crates/hooks/src/identity/tests.rs), `chief_failover_receipt_requires_a_verified_stamped_queued_send`. A required failover now blocks on an unsupported send or failed stamp, including a queue-only rewrite. Historical JS handover admission is outside this coverage. |
 | `awb escalate` and prompt triage | [Report CLI](../crates/cli/src/report.rs) formats escalation through [inbox compatibility](../crates/policy/src/compat/inbox.rs) and rejects `--send`. Its footer still uses second precision. The send hook stamps minute precision for validators. [Hook lib](../crates/hooks/src/lib.rs) retains opt-in top-level Claude prompt triage and audit. `awb triage report` reads private audit records. | [CLI report tests](../crates/cli/tests/report.rs), `escalation_requires_config_and_never_sends` and `triage_report_reads_only_private_synthetic_audit_files`. [protocol tests](../crates/hooks/tests/protocol.rs), `claude_prompt_triage`. |
-| `worker-automation`, `worker-persistent-automation`, `unknown-automation` | [Built-in authority](../crates/policy/src/builtins.rs) decides from verified caller and maintenance facts. [Schedule adapter](../crates/hooks/src/identity/schedule.rs) and [shell admission](../crates/hooks/src/shell/admission.rs) collect them for native and shell persistence. Delete and pause-only forms are outside the persistent-automation gate. Other checks still apply. Typed `schedule.write` remains dry-run only. | [Protocol tests](../crates/hooks/tests/protocol.rs), `share_and_automation_admission` and `shell_automation_manager_schedule`. |
+| `worker-automation`, `worker-persistent-automation`, `unknown-automation` | [Built-in authority](../crates/policy/src/builtins.rs) decides from verified caller and maintenance facts. [Schedule adapter](../crates/hooks/src/identity/schedule.rs) and [shell admission](../crates/hooks/src/shell/admission.rs) collect them for native and shell persistence. Delete and pause-only forms are outside the persistent-automation gate. Other checks still apply. Typed `schedule.write` applies separately to recognized scheduling tool calls in enforce mode. Shell persistence checks do not imply typed scheduler coverage. | [Protocol tests](../crates/hooks/tests/protocol.rs), `share_and_automation_admission` and `shell_automation_manager_schedule`. |
 | `schedule-scope`, `schedule-loop`, `schedule-duplicate`, `schedule-overlap`, `schedule`, `schedule-authority`, deterministic `clientRequestId` | [Scheduling built-ins](../crates/policy/src/builtins/scheduling.rs) apply scope, state and equivalence rules. The [adapter](../crates/hooks/src/identity/schedule.rs) validates input, queries local ownership, active runs and duplicates, normalizes cadence, and provides the create rewrite. Missing required evidence denies remote scheduling. Schedule preference and authority records remain advice. | [Identity tests](../crates/hooks/src/identity/tests.rs), `schedule_requires_current_manager_binding_and_rejects_equivalent_or_running_tasks` and `configured_schedule_creation_uses_stable_idempotency_key`. [scheduling tests](../crates/policy/src/builtins/scheduling.rs), `explicit_scope_requires_matching_evidence` and `scheduled_turn_takes_precedence_over_manual_overlap`. |
 
 ### 3.5 Operational checks and direct CLI effects
@@ -162,9 +262,9 @@ question and routing guidance. There is no active prose-question Stop classifier
 | --- | --- | --- |
 | Bundled defaults and user config | [Worker loader](../crates/install/src/settings/workers.rs) still embeds v2 `workers.yml` and reads v3 `$AWB_HOME/config.yml` (default `~/.awb/config.yml`), with pre-marker legacy YAML and operator JSON. [Migration](../crates/install/src/migration.rs) keeps the one-time marker. Decide and the job runner retain separate selected-home and legacy checks. | [Settings tests](../crates/cli/tests/settings.rs), `updated_worker_path_precedence_and_migration_marker_are_read_only`, and [config-home tests](../crates/install/tests/config_home.rs), `external_migration_rejects_writes_before_setup_and_explicit_home_takes_precedence`. |
 | Team or personal skill overlays | The same loader still accepts v2 `workers.yml`/`workers.d` and v3 `config.yml`/`config.d`, with fragments restricted to schedules, Manager threads and model pairs. Protection of automation inventory paths does not make those files runtime config. | [Settings tests](../crates/cli/tests/settings.rs), `workers_resolves_selected_home_team_profile_and_inherited_tier_defaults`. |
-| Compiled `workers.json` | [Profiles](../crates/install/src/profiles.rs) still writes the compiled JSON bundle. Hooks, one-shot execution, escalation and status read it. User `policy.rules` continue to be removed before compilation. The bundled rule remains available to the limited inbox consumer. Worker tier matching and the fallback selection for one-shot execution use [compatibility code](../crates/policy/src/compat/worker.rs). The hook retains its cwd and profile loading in [identity state](../crates/hooks/src/identity/state.rs). | [Identity fixtures](../crates/hooks/src/identity/tests.rs), `explicit_compiled_workers_and_tool_cwd_select_the_admission_profile`. [settings tests](../crates/cli/tests/settings.rs), `inventory_reads_selected_compiled_policy_and_returns_real_metadata`. |
-| Repository overlays and typed rules | [Rules CLI](../crates/install/src/settings/rules.rs) composes tightening-only rules and caps from v3 `.awb/config.yml` or legacy `.awb.yml` for dry runs. Hook execution loads neither file. The historical JS repository `would-deny` observation is gone. | [Settings tests](../crates/cli/tests/settings.rs), `typed_rules_resolve_legacy_yaml_and_report_exact_shadowing_locations`, `selected_user_config_is_not_also_a_repository_layer`, and `demo_dry_run_matches_exact_action_and_handles_legacy_repository_configs`. |
-| Declarative `agents.yml` | [Schema](../crates/schema/awb.schema.json), [catalog](../crates/resources/catalog.json) and [loader](../crates/policy/src/loading.rs) serve declarative inspection, opt-in guard registration and the typed host APIs. The schema and precedence are separate from config.yml and workers.json. Loading one does not import the other. | [Schema tests](../crates/schema/tests/document.rs), `published_resource_shapes_and_resolved_pairs_match_the_catalog` and `role_category_default_labels_match_the_typed_policy`. [CLI guard tests](../crates/cli/tests/guard.rs), `generated_registration_pins_real_hook_scope_role_and_layers`. |
+| Compiled `workers.json` | [Profiles](../crates/install/src/profiles.rs) still writes the compiled JSON bundle. Hooks, one-shot execution, escalation and status read it. Setup preserves normalized shipped and user rules in the base and selected profiles. An explicit base mode controls live evaluation. Existing bundles without a mode retain preview behavior. Worker tier matching and the fallback selection for one-shot execution use [compatibility code](../crates/policy/src/compat/worker.rs). The hook retains its cwd and profile loading in [identity state](../crates/hooks/src/identity/state.rs). | [Identity fixtures](../crates/hooks/src/identity/tests.rs), `explicit_compiled_workers_and_tool_cwd_select_the_admission_profile`. [settings tests](../crates/cli/tests/settings.rs), `inventory_reads_selected_compiled_policy_and_returns_real_metadata`. |
+| Repository overlays and typed rules | [Rules CLI](../crates/install/src/settings/rules.rs) composes tightening-only rules and caps from v3 `.awb/config.yml` or legacy `.awb.yml` for previews and live use. Enforced hooks apply repository denials and lower observation limits in memory. Retry targets stay informational. See [installed hook coverage](../crates/cli/tests/live_policy.rs). | [Settings tests](../crates/cli/tests/settings.rs), `typed_rules_resolve_legacy_yaml_and_report_exact_shadowing_locations`, `selected_user_config_is_not_also_a_repository_layer`, and `demo_dry_run_matches_exact_action_and_handles_legacy_repository_configs`. |
+| Declarative `agents.yml` | [Schema](../crates/schema/awb.schema.json), [catalog](../crates/resources/catalog.json) and [loader](../crates/policy/src/loading.rs) serve declarative inspection, opt-in guard registration and the typed host APIs. A base `policy.agent_policy` path imports the validated polling preference and digest at setup. It transfers no grants. Role authorization requires the pinned Guard or a host. | [Schema tests](../crates/schema/tests/document.rs), `published_resource_shapes_and_resolved_pairs_match_the_catalog` and `role_category_default_labels_match_the_typed_policy`. [CLI guard tests](../crates/cli/tests/guard.rs), `generated_registration_pins_real_hook_scope_role_and_layers`. |
 | `exceptions.yml` and automation inventory | Version-1 exceptions and on-disk claims remain status inputs, with coverage in §3.5. The [automation inventory JSON schema](../skills/orchestrate-harnesses/references/automations.schema.json) remains bundled documentation. There is no native inventory enforcement. | [Bundled skill manifest](../crates/install/public-skills.txt). No automation inventory runtime test applies. |
 | Historical JS and Python | `bin/awb.mjs`, `bin/prune.mjs`, skill scripts and `workbench.py` were removed from the source tree. The npm commands still use `bin/native.mjs`. [Reference CI](../.github/actions/js-reference/action.yml) checks out a pinned historical tree for [reference tests](../tests/reference), with no fallback in the installed runtime. | [Layout test](../tests/layout.test.mjs), “source tree has no legacy runtime entry points”. Historical tests verify their reference runtime only. |
 
@@ -172,10 +272,11 @@ question and routing guidance. There is no active prose-question Stop classifier
 
 ### Shared decisions and retained checks
 
-- Rule precedence and effect metadata are shared. Protected path lists,
-  symlink/glob handling, memory exemptions, and edit and patch classification
-  still have separate paths for shell intake, structured preflight, sharing and
-  contained writes. The tests in §3.1 check those boundaries individually.
+- [Protected roots](../crates/resources/src/protected.rs) are shared. Native
+  edits and shell writes draw on the same protected files. Shell operands
+  and globs, patch targets, transfer sources and destinations, and the Linux
+  writer require different resolution steps. A lexical match cannot replace
+  an open-file identity check or descriptor-relative containment. See §3.1.
 - Worker tier matching moved to compatibility code. [Dispatch preparation](../crates/policy/src/builtins/dispatch.rs),
   hook profile loading and one-shot configuration still use caller-specific
   inputs. Claude's PostToolUse response and transcript checks and the two roster
@@ -183,7 +284,7 @@ question and routing guidance. There is no active prose-question Stop classifier
   evaluation while retaining separate visibility checks. The tests in §§3.3
   and 3.5 exercise these paths.
 - [Typed fact domains](../crates/policy/src/compat/configured.rs) are shared by
-  rule diagnostics and routine inbox intake. A supplied false value can fail
+  rule diagnostics and live hook checks. A supplied false value can fail
   a true condition. An omitted fact does not match that condition and a
   potentially stronger rule with missing facts makes the enforcement preview
   report `unenforced`. Only `--fixture demo` preserves historical action-only
@@ -250,15 +351,13 @@ host's result.
   `legacy_turn_cap_and_stop_settings_do_not_activate_blocking` checks that
   the turn cap stays advisory and the Stop classifier stays inactive. Setup now describes Stop footer advice and
   GitHub polling advice accurately. Exceptions remain status-only.
-- User and repository typed rules, declarative GitHub polling mode, and roster
-  authority are still inactive in live enforcement. The legacy `routing` key
-  still holds tier fallback lists and Chief/failover objects. The two config
-  families and their authority remain separate as described in §4.
+- The roster remains observational. The legacy `routing` key still holds
+  tier fallback lists and Chief/failover objects. See §4 for the explicit
+  import path between agent policy and the compiled hook settings.
 
 ### Remaining coverage limits
 
-- The operator parser still omits advisory journal mutation and `sync`.
-  Antigravity's generic matcher, Copilot's shell subset and Windows share
+- Antigravity's generic matcher, Copilot's shell subset and Windows share
   behavior remain as described in §3. Direct CLI checks apply at their own
   entry points. See §3.5 for the paths covered by the decision record check.
 - `chief-inbox` still means advice on routine intake and a separate hard
@@ -275,9 +374,34 @@ host's result.
 - `policy::engine` resolves denial before approval, rewrite and allow. Warnings add context and cannot authorize a request. The first finding of equal priority explains the result. Competing replacements must agree. The hook composes changes to independent members of a batch into one replacement and withholds it when any member is denied.
 - Full authorization bounds every role to its authenticated assignment. An explicit `can` for the same resource type and action takes precedence over a base allow default, even outside that grant's selector. Explicit denials follow descendants. An additional policy layer can restrict access. It cannot set an allow default. See [role defaults](../website/docs/policy-hooks.md#role-defaults).
 - A Manager can delegate a specific assignment without permission to perform its actions. The first independently approved Worker needs its own authority inside that assignment. A subsequent handoff must narrow or preserve the inherited ceiling. Ancestor denials, read-only restrictions, applicable conditions and shared usage limits still apply.
-- `policy::compat` interprets existing configuration for dry runs, inbox intake, escalation and Worker matching. A dry-run answer cannot approve a real operation. Existing `workers.json` and `agents.yml` serve distinct callers. Installing one does not silently enable the other.
+- `policy::compat` interprets existing configuration for dry runs, live typed preflight, escalation and Worker matching. A dry-run answer cannot approve a real operation. Existing `workers.json` and `agents.yml` serve distinct callers. Installing one does not silently enable the other.
 
 ### Inventory and older installations
+
+1. Inspect existing settings with `awb rules test --action schedule.write
+   --facts '{"scheduleOperation":"delete"}' --repo . --show-origin`.
+   The preview reads source files. It cannot confirm installed coverage.
+2. Set `policy.rule_mode: enforce` in the trusted v3 base to enable
+   restrictions. Recompile with `awb install`. Check `awb rules show
+   configured-rule` and `awb rules show github-polling` for compiled modes.
+   Confirm the required harness matcher is installed and trusted. Policy
+   reads and hook registration are separate steps in diagnosing a missing
+   block. No mode activates the optional Guard or authorizes a new role.
+3. To back out, set the base mode to `preview` and recompile. Revert the
+   operator import separately to restore the default polling warning.
+   Repository changes apply on subsequent covered events without rebuilding.
+   The [upgrade guide](../website/docs/upgrade-rollback.md) covers recovery.
+
+An enforced hook blocks unreadable event input, unidentified tool requests
+and invalid live policy on covered paths. Without an enforcement mode,
+the ordinary malformed-input path retains its prior error receipt. Guard
+and Copilot use their own refusal protocols. A missing registration, absent
+bundle or failed hook process requires native controls. The invocation
+record identifies the compiled bundle revision when available. A block
+uses `configured-rule`, and the hook response supplies a safe identifier or
+ordinal. Repository rule IDs and rationales stay out of the live reply.
+The bundle digest excludes the mutable repository overlay. Reconstructing
+a decision requires the worktree policy at the time, plus the request facts.
 
 The Linux job runner now uses the same read-only database checks as the hook.
 Its query returns only the parent relationship, parent ID, provider instance,
