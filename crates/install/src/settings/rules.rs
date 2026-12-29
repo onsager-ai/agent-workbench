@@ -1,7 +1,15 @@
 use super::yaml::{self, Mark, Node, Syntax};
 use super::{
-    absolute, home, read_bounded, same_file, trusted_text, user_config_file, valid_address,
-    workbench_state,
+    absolute, home, read_bounded, same_file, trusted_text, user_config_file, workbench_state,
+};
+use policy::{
+    builtins,
+    compat::{
+        self, compiled_inbox_mode, configured_action, configured_fact, effective_thread_limit,
+        evaluate_configured, evaluate_demo_fixture, normalize_fact, normalize_facts,
+        ConfiguredEffect as Decision, ConfiguredRule, PersonalConflict, THREAD_LIMITS,
+    },
+    engine::Effect,
 };
 use serde::Serialize;
 use serde_json::Value as Json;
@@ -118,41 +126,46 @@ fn inventory_command(
         return Err("rules show requires one rule ID".into());
     }
     let home = home(explicit_home)?;
-    // Metadata from rules-inventory.mjs. Compiled state supplies only the inbox mode.
-    let catalog: Vec<(String, String, String, String)> =
-        serde_json::from_str(include_str!("inventory.json"))
-            .map_err(|_| "invalid bundled policy inventory")?;
     let mut rules: Vec<InventoryRule> = Vec::new();
-    for (rule_id, scope, supported_mode, expected_effect) in catalog {
+    for rule in builtins::inventory() {
+        let rule_id = rule.id;
         if id.is_some_and(|id| id != rule_id) {
             continue;
         }
-        let (mode_source, effective_mode, cause) = if rule_id == "chief-inbox" {
-            match inbox_mode(&home) {
-                Ok(mode) => (Some("workers.json (base.policy)"), mode.into(), None),
-                Err(cause) => (
-                    Some("workers.json (base.policy)"),
-                    "unknown".into(),
-                    Some(cause),
-                ),
-            }
-        } else {
-            (None, supported_mode.clone(), None)
+        let supported_mode = match rule.effect {
+            Effect::Allow => "allow",
+            Effect::Deny => "deny",
+            Effect::Ask => "ask",
+            Effect::Warn => "advisory",
+            Effect::Rewrite => "rewrite",
         };
+        let (mode_source, effective_mode, cause) =
+            if rule_id == "chief-inbox" && rule.effect == Effect::Warn {
+                match inbox_mode(&home) {
+                    Ok(mode) => (Some("workers.json (base.policy)"), mode.into(), None),
+                    Err(cause) => (
+                        Some("workers.json (base.policy)"),
+                        "unknown".into(),
+                        Some(cause),
+                    ),
+                }
+            } else {
+                (None, supported_mode.into(), None)
+            };
         let check = Check {
-            scope,
-            supported_mode,
+            scope: rule.scope.into(),
+            supported_mode: supported_mode.into(),
             mode_source,
             effective_mode,
             cause,
-            expected_effect,
+            expected_effect: rule.description.into(),
         };
         if let Some(rule) = rules.iter_mut().find(|rule| rule.id == rule_id) {
             rule.checks.push(check);
         } else {
             rules.push(InventoryRule {
-                id: rule_id,
-                origin: "policy-hook.mjs",
+                id: rule_id.into(),
+                origin: "policy::builtins",
                 checks: vec![check],
                 approval: "unknown",
                 actual_outcome: "unknown",
@@ -196,138 +209,18 @@ fn inventory_command(
 }
 
 fn inbox_mode(home: &Path) -> Result<&'static str, &'static str> {
-    fn address(value: &Json) -> Option<(&str, &str)> {
-        if value.as_object()?.len() != 2 {
-            return None;
-        }
-        let environment = value["environment"].as_str()?;
-        let thread = value["thread"].as_str()?;
-        valid_address(environment, thread).then_some((environment, thread))
-    }
-
     let file = workbench_state(home).join("workers.json");
     let text = trusted_text(&file, home, 10 * 1024 * 1024)
         .map_err(|_| "Compiled workers.json could not be read safely.")?
         .ok_or("Compiled workers.json is missing.")?;
     let config: Json =
         serde_json::from_str(&text).map_err(|_| "Compiled workers.json contains invalid JSON.")?;
-    let policy = config["base"]["policy"]
-        .as_object()
-        .ok_or("Compiled workers.json has no valid base policy.")?;
-    let chief = policy
-        .get("chief_pm")
-        .map(|value| {
-            address(value).ok_or(
-                "Compiled workers.json has an invalid inbox destination in base.policy.chief_pm.",
-            )
-        })
-        .transpose()?;
-    if let Some(intake) = policy
-        .get("inbox_intake")
-        .filter(|value| value.as_bool() != Some(false))
-    {
-        if intake
-            .as_object()
-            .is_none_or(|map| map.len() != 1 || !map.contains_key("coordinator"))
-        {
-            return Err("Compiled workers.json has an invalid base.policy.inbox_intake shape.");
-        }
-        let coordinator = address(&intake["coordinator"])
-            .ok_or("Compiled workers.json has an invalid inbox destination in base.policy.inbox_intake.coordinator.")?;
-        let chief =
-            chief.ok_or("Compiled workers.json enables inbox intake without a Chief address.")?;
-        if chief == coordinator {
-            return Err(
-                "Compiled workers.json uses the same address for the Chief and Coordinator.",
-            );
-        }
-    }
-    Ok(if chief.is_some() {
-        "advisory"
-    } else {
-        "inactive"
-    })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Decision {
-    Allow,
-    Ask,
-    Deny,
-}
-
-impl Decision {
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "allow" => Some(Self::Allow),
-            "ask" => Some(Self::Ask),
-            "deny" => Some(Self::Deny),
-            _ => None,
-        }
-    }
-}
-
-impl std::fmt::Display for Decision {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Allow => "allow",
-            Self::Ask => "ask",
-            Self::Deny => "deny",
-        })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Fact {
-    Flag(bool),
-    Label(String),
-}
-
-enum Domain {
-    Flag,
-    Labels(&'static [&'static str]),
-}
-
-impl Domain {
-    fn read(&self, value: &Json) -> Option<Fact> {
-        match self {
-            Self::Flag => value.as_bool().map(Fact::Flag),
-            Self::Labels(labels) => value
-                .as_str()
-                .filter(|label| labels.contains(label))
-                .map(|label| Fact::Label(label.into())),
-        }
-    }
-}
-
-fn fact_domain(action: &str, fact: &str) -> Option<Domain> {
-    Some(match (action, fact) {
-        (
-            "inbox.send",
-            "toChief" | "intakeEnabled" | "hasFinalFooter" | "hasChiefReference" | "hasValidEta",
-        ) => Domain::Flag,
-        ("inbox.send", "messageKind") => Domain::Labels(&[
-            "decision-request",
-            "blocked",
-            "alert",
-            "result",
-            "status",
-            "eta",
-            "progress",
-            "ack",
-            "other",
-        ]),
-        ("inbox.send" | "schedule.write", "senderRole") => Domain::Labels(&["manager", "worker"]),
-        ("inbox.send", "sendMode") => Domain::Labels(&["auto", "queue", "steer", "restart"]),
-        ("schedule.write", "scheduleOperation") => Domain::Labels(&["create", "update", "pause"]),
-        _ => return None,
-    })
+    compiled_inbox_mode(&config["base"]["policy"])
 }
 
 const RULE_FIELDS: &[&str] = &["id", "action", "when", "decide", "reason"];
 
-#[derive(Clone)]
-struct Origin {
+pub(super) struct Origin {
     layer: &'static str,
     file: PathBuf,
     mark: Mark,
@@ -339,16 +232,7 @@ impl Origin {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct Rule {
-    id: String,
-    action: String,
-    conditions: BTreeMap<String, BTreeSet<Fact>>,
-    decision: Decision,
-    reason: String,
-    origin: Origin,
-    shadowed: Vec<(Decision, Origin)>,
-}
+pub(super) type Rule = ConfiguredRule<Origin>;
 
 fn nonblank(node: &Node) -> Option<&str> {
     node.text().filter(|text| !text.trim().is_empty())
@@ -387,7 +271,7 @@ fn typed_rule(node: &Node, origin: Origin) -> Result<Rule, String> {
     keys(node, RULE_FIELDS, file, "policy.rules entry")?;
     let id = required_text(node, "id", file)?;
     let action = required_text(node, "action", file)?;
-    if !matches!(action, "inbox.send" | "schedule.write") {
+    if !configured_action(action) {
         return Err(format!("{}: unknown action in rule", origin.location()));
     }
     let decision = required_text(node, "decide", file)?;
@@ -410,14 +294,18 @@ fn typed_rule(node: &Node, origin: Origin) -> Result<Rule, String> {
         })?;
     let mut conditions = BTreeMap::new();
     for (name, mark, value) in when {
-        let domain = fact_domain(action, name)
-            .ok_or_else(|| format!("{}: unknown condition fact {name}", mark.location(file)))?;
+        if !configured_fact(action, name) {
+            return Err(format!(
+                "{}: unknown condition fact {name}",
+                mark.location(file)
+            ));
+        }
         let choices = value.list().unwrap_or(std::slice::from_ref(value));
         let mut allowed = BTreeSet::new();
         for choice in choices {
             let value =
                 serde_json::to_value(choice.value(file)?).map_err(|_| "invalid condition value")?;
-            allowed.insert(domain.read(&value).ok_or_else(|| {
+            allowed.insert(normalize_fact(action, name, &value).ok_or_else(|| {
                 format!(
                     "{}: invalid condition value for {name}",
                     choice.mark.location(file)
@@ -475,30 +363,16 @@ pub(super) fn compose_personal(
     upstream: &mut Vec<Rule>,
     personal: Vec<Rule>,
 ) -> Result<(), String> {
-    for mut rule in personal {
-        if let Some(old) = upstream.iter_mut().find(|old| old.id == rule.id) {
-            if old.action != rule.action || old.conditions != rule.conditions {
-                return Err(format!(
-                    "{}: personal rule must preserve its action and conditions",
-                    rule.origin.location()
-                ));
-            }
-            if rule.decision < old.decision {
-                return Err(format!(
-                    "{}: decision weaker than the upstream rule",
-                    rule.origin.location()
-                ));
-            }
-            if rule.decision > old.decision {
-                rule.shadowed = std::mem::take(&mut old.shadowed);
-                rule.shadowed.insert(0, (old.decision, old.origin.clone()));
-                *old = rule;
-            }
-        } else {
-            upstream.push(rule);
-        }
-    }
-    Ok(())
+    compat::compose_personal(upstream, personal).map_err(|conflict| match conflict {
+        PersonalConflict::ChangedConditions(origin) => format!(
+            "{}: personal rule must preserve its action and conditions",
+            origin.location()
+        ),
+        PersonalConflict::WeakerDecision(origin) => format!(
+            "{}: decision weaker than the upstream rule",
+            origin.location()
+        ),
+    })
 }
 
 fn dry_run(args: &[String], explicit_home: Option<&Path>) -> Result<(), String> {
@@ -542,18 +416,7 @@ fn dry_run(args: &[String], explicit_home: Option<&Path>) -> Result<(), String> 
     let parsed_facts = if demo {
         BTreeMap::new()
     } else {
-        if !matches!(action, "inbox.send" | "schedule.write") {
-            return Err("unknown action".into());
-        }
-        let mut parsed = BTreeMap::new();
-        for (name, value) in facts {
-            let domain = fact_domain(action, name).ok_or_else(|| format!("unknown fact {name}"))?;
-            let value = domain
-                .read(value)
-                .ok_or_else(|| format!("invalid value for fact {name}"))?;
-            parsed.insert(name.clone(), value);
-        }
-        parsed
+        normalize_facts(action, facts)?
     };
 
     let home = home(explicit_home)?;
@@ -586,15 +449,7 @@ fn dry_run(args: &[String], explicit_home: Option<&Path>) -> Result<(), String> 
         apply_repository(&root, &user_file, &policy, &mut rules, demo)?;
     }
     if demo {
-        if let Some(rule) =
-            rules
-                .iter()
-                .filter(|rule| rule.action == action)
-                .fold(None::<&Rule>, |best, rule| match best {
-                    Some(best) if best.decision >= rule.decision => Some(best),
-                    _ => Some(rule),
-                })
-        {
+        if let Some(rule) = evaluate_demo_fixture(action, &rules) {
             println!(
                 "Action: {action}\nDecision: {}\nRule: {}\nRationale: {}",
                 rule.decision, rule.id, rule.reason
@@ -613,56 +468,14 @@ fn dry_run(args: &[String], explicit_home: Option<&Path>) -> Result<(), String> 
         return Ok(());
     }
 
-    let mut decision = Decision::Allow;
-    let mut unresolved = Decision::Allow;
-    let mut matches = Vec::new();
-    for rule in rules.iter().filter(|rule| rule.action == action) {
-        if rule.conditions.iter().any(|(name, choices)| {
-            parsed_facts
-                .get(name)
-                .is_some_and(|value| !choices.contains(value))
-        }) {
-            continue;
-        }
-        if rule
-            .conditions
-            .keys()
-            .any(|name| !parsed_facts.contains_key(name))
-        {
-            unresolved = unresolved.max(rule.decision);
-            continue;
-        }
-        if rule.decision > decision {
-            decision = rule.decision;
-            matches.clear();
-        }
-        if rule.decision == decision {
-            matches.push(rule);
-        }
-    }
-    let (effect, reason) = if unresolved > decision {
-        (
-            "unenforced",
-            Some("Required facts are unavailable. The existing guard applies."),
-        )
-    } else {
-        match decision {
-            Decision::Allow => (
-                "keep-guard",
-                Some("Rules-layer allow grants no authority. The existing guard applies."),
-            ),
-            Decision::Ask => (
-                "unenforced",
-                Some("Human prompt delivery is unproven. The existing guard applies."),
-            ),
-            Decision::Deny => ("deny", None),
-        }
-    };
+    let result = evaluate_configured(action, &parsed_facts, &rules);
+    let decision = result.decision;
+    let (effect, reason) = result.preview_effect();
     println!("Action: {action}\nDecision: {decision}\nEffect: {effect}");
     if let Some(reason) = reason {
         println!("Effect reason: {reason}");
     }
-    for rule in matches {
+    for rule in result.matching {
         println!("Rule: {}\nRationale: {}", rule.id, rule.reason);
         if show_origin {
             println!("Origin: {} {}", rule.origin.layer, rule.origin.location());
@@ -771,7 +584,6 @@ impl RepositoryLayer {
     }
 }
 
-const THREAD_LIMITS: [(&str, i64); 3] = [("list_limit", 25), ("read_limit", 20), ("run_limit", 3)];
 const SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
 fn repository_source(
@@ -852,7 +664,7 @@ fn repository_source(
         if let Some(threads) = policy.get("thread_limits") {
             keys(
                 threads,
-                &["list_limit", "read_limit", "run_limit"],
+                &THREAD_LIMITS.map(|(name, _)| name),
                 file,
                 "policy.thread_limits",
             )?;
@@ -954,7 +766,8 @@ fn apply_repository(
         let old = rules.iter_mut().find(|old| old.id == row.id);
         if let Some(old) = old {
             keys(&row.data, &["id", "decide"], file, "repository rule")?;
-            if row.decision < old.decision {
+            let change = row.decision.compare(old.decision);
+            if change.is_lt() {
                 let location = row.decision_mark.location(file);
                 return Err(if modern.is_some() {
                     format!(
@@ -965,20 +778,21 @@ fn apply_repository(
                     format!("{location}: decision weaker than the upstream rule")
                 });
             }
-            if row.decision > old.decision {
+            if change.is_gt() {
                 if demo {
                     old.reason = format!(
                         "repository policy tightens {} to {}",
                         old.decision, row.decision
                     );
                 }
-                old.shadowed.insert(0, (old.decision, old.origin.clone()));
-                old.origin = Origin {
-                    layer: "repository",
-                    file: file.clone(),
-                    mark: row.decision_mark,
-                };
-                old.decision = row.decision;
+                old.tighten(
+                    row.decision,
+                    Origin {
+                        layer: "repository",
+                        file: file.clone(),
+                        mark: row.decision_mark,
+                    },
+                );
             }
         } else {
             if modern.is_none() {
@@ -1011,10 +825,7 @@ fn apply_repository(
     }
     for (key, ceiling) in THREAD_LIMITS {
         if let Some((limit, mark)) = layer.limits.get(&format!("policy.thread_limits.{key}")) {
-            let cap = policy["thread_limits"][key]
-                .as_i64()
-                .unwrap_or(ceiling)
-                .min(ceiling);
+            let cap = effective_thread_limit(policy["thread_limits"][key].as_i64(), ceiling);
             if *limit > cap {
                 return Err(format!(
                     "{}: policy.thread_limits.{key} exceeds the effective cap of {cap}",

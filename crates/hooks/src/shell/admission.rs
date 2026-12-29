@@ -1,6 +1,8 @@
 //! Recognize admission-sensitive shell commands without evaluating shell expansions.
 
-use super::{arg, executable, Finding, Word};
+use policy::builtins::Check;
+
+use super::{arg, executable, Observation, Word};
 use crate::{resolve_links, ProtectedPaths};
 use serde_json::Value;
 use std::{fs, io, path::Path};
@@ -175,25 +177,21 @@ pub(crate) fn share_paths(
     home: &Path,
     cwd: &Path,
     paths: &ProtectedPaths,
-) -> Vec<Finding> {
-    const TILDE: Finding = (
-        "manager-share-path",
-        "advisory",
+) -> Vec<Observation> {
+    const TILDE: Observation = (
+        Check::ManagerSharePath,
         "Use a literal absolute path or a path relative to the shell working directory.",
     );
-    const STAGING: Finding = (
-        "manager-share-path",
-        "advisory",
+    const STAGING: Observation = (
+        Check::ManagerSharePath,
         "Prefer the private share staging directory for transfers.",
     );
-    const UNVERIFIED: Finding = (
-        "share-safety",
-        "block",
+    const UNVERIFIED: Observation = (
+        Check::ShareSafety,
         "Could not verify the share source or destination.",
     );
-    const OVERWRITE: Finding = (
-        "share-safety",
-        "block",
+    const OVERWRITE: Observation = (
+        Check::ShareSafety,
         "Share downloads cannot overwrite an existing path.",
     );
     let mut findings = Vec::new();
@@ -223,8 +221,7 @@ pub(crate) fn share_paths(
                 .is_some_and(|stat| credential_alias(stat, paths))
         {
             findings.push((
-                "share-safety",
-                "block",
+                Check::ShareSafety,
                 "Share uploads cannot include credential files.",
             ));
         } else if stat.is_err() {
@@ -254,7 +251,7 @@ pub(crate) fn share_paths(
                 && value.get_variant() == uuid::Variant::RFC4122
                 && value.hyphenated().to_string() == id
         }) {
-            findings.push(("manager-share-path", "advisory", ""));
+            findings.push((Check::ManagerSharePath, ""));
             return findings;
         }
         let mut directory = home.clone();
@@ -276,22 +273,22 @@ pub(crate) fn share_paths(
     for (kind, rule, reason) in [
         (
             0,
-            "exception-state",
+            Check::ExceptionState,
             "Agent tools cannot change the AWB exception configuration or claims.",
         ),
         (
             1,
-            "one-shot-state",
+            Check::OneShotState,
             "Share downloads cannot change the installed one-shot job policy or claims.",
         ),
         (
             2,
-            "protected-config-write",
+            Check::ProtectedConfigWrite,
             "Share downloads cannot change trusted configuration.",
         ),
     ] {
         if paths.matches(kind, target, cwd, false) {
-            findings.push((rule, "block", reason));
+            findings.push((rule, reason));
             return findings;
         }
     }

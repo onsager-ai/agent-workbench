@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { launcherName, prependPath, runLauncher } from "../tests/fixtures/executables.mjs";
-import { codexHookHash, codexHookKey } from "../skills/workbench-setup/scripts/workbench.mjs";
 import { parse as parseToml } from "../skills/workbench-setup/vendor/smol-toml/index.js";
+import { referenceModule, referenceRoot } from "./js-reference.mjs";
+
+const { codexHookHash, codexHookKey } = await referenceModule("skills/workbench-setup/scripts/workbench.mjs");
 
 const windows = process.platform === "win32";
 const aliases = ["awb", "agent-workbench"];
@@ -90,7 +92,7 @@ function invokeHook(run, harness, handler, options, payload, powershell = false)
   // Replay only the synthetic hook envelope. Neither hook executes the requested tool.
   if (referenceHome) {
     const reference = run(process.execPath, [
-      path.resolve("skills/orchestrate-harnesses/scripts/policy-hook.mjs"),
+      path.join(referenceRoot(), "skills/orchestrate-harnesses/scripts/policy-hook.mjs"),
       "--host", harness, "--workers", path.join(stateDir(referenceHome), "workers.json"),
     ], { ...execution, env: { ...native.env, HOME: referenceHome, USERPROFILE: referenceHome } });
     const output = runHandler(run, handler, execution, powershell);

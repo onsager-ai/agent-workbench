@@ -1,6 +1,6 @@
-use super::{
-    advice, block, field, has, nonblank, receipt_number, rows, Context, Effects, Findings,
-};
+use super::{field, has, nonblank, receipt_number, rows, signal, Context, Effects, Observations};
+use policy::builtins::{self, messaging, Check, MessageMode};
+use policy::compat::{routine_intake, CHIEF_FAILOVER_PREFIX};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -26,22 +26,6 @@ const KINDS: [&str; 15] = [
     "progress",
     "ack",
 ];
-const INBOX_KINDS: &[&str] = &[
-    "decision-request",
-    "blocked",
-    "alert",
-    "result",
-    "status",
-    "eta",
-    "progress",
-    "ack",
-    "other",
-];
-const ROUTINE_INBOX_REASON: &str =
-    "Record routine status, ETAs, progress, and acknowledgments in your Ostrom lane record.";
-const CHECKPOINT_INBOX_REASON: &str =
-    "Record routine results and acknowledgments with `ostrom checkpoint add`.";
-
 pub(super) struct Footer<'a> {
     pub kind: Option<&'a str>,
     pub re: Option<&'a str>,
@@ -145,11 +129,11 @@ fn valid_receipt(id: &str) -> bool {
     })
 }
 
-fn address(address: &Value, target: Option<&str>, environment: Option<&str>) -> bool {
-    target.is_some()
-        && environment.is_some()
-        && field(address, "thread") == target
-        && field(address, "environment") == environment
+fn address(value: &Value) -> Option<messaging::Address<'_>> {
+    Some(messaging::Address {
+        environment: field(value, "environment")?,
+        thread: field(value, "thread")?,
+    })
 }
 
 fn eta_valid(text: &str) -> bool {
@@ -196,16 +180,14 @@ fn eta<'a>(parsed: &Footer<'a>, can_infer: bool) -> (Option<&'a str>, bool) {
     (None, false)
 }
 
-fn refers_to(thread: &str, receipt: &str) -> bool {
-    let index = thread
-        .char_indices()
-        .rev()
-        .nth(7)
-        .map_or(0, |(index, _)| index);
-    receipt
-        .strip_prefix(&thread[index..])
-        .and_then(|receipt| receipt.strip_prefix(':'))
-        .is_some_and(receipt_number)
+fn inbox_footer<'a>(parsed: &Footer<'a>) -> Option<messaging::Footer<'a>> {
+    parsed.final_footer.then(|| messaging::Footer {
+        kind: parsed.kind,
+        reply_thread_suffix: parsed.re.and_then(|receipt| {
+            let (suffix, number) = receipt.rsplit_once(':')?;
+            receipt_number(number).then_some(suffix)
+        }),
+    })
 }
 
 pub(super) fn chief_admits(
@@ -215,71 +197,50 @@ pub(super) fn chief_admits(
     eta: bool,
     status: bool,
 ) -> bool {
-    let Some(parsed) = parsed.filter(|parsed| parsed.final_footer) else {
-        return false;
-    };
-    if matches!(
-        parsed.kind,
-        Some("decision-request" | "blocked" | "alert" | "review" | "decision")
-    ) {
-        return true;
-    }
-    if !matches!(parsed.kind, Some("result")) && !(parsed.kind == Some("status") && status && eta) {
-        return false;
-    }
-    parsed.re.is_some_and(|receipt| {
-        refers_to(thread, receipt)
-            || rows(previous).any(|row| {
-                let since = field(row, "moved_at")
-                    .and_then(super::parse_timestamp)
-                    .map(|then| time::OffsetDateTime::now_utc() - then);
-                since.is_some_and(|since| {
-                    since >= time::Duration::ZERO && since <= time::Duration::days(30)
-                }) && field(row, "thread").is_some_and(|thread| refers_to(thread, receipt))
-            })
-    })
+    let previous = rows(previous).filter_map(|row| {
+        let thread = field(row, "thread")?;
+        let moved_at = super::parse_timestamp(field(row, "moved_at")?)?;
+        let age = Duration::try_from(time::OffsetDateTime::now_utc() - moved_at).ok()?;
+        Some((thread, age))
+    });
+    messaging::chief_admits(thread, parsed.and_then(inbox_footer), previous, eta, status)
 }
 
-fn routing_valid(routing: &Value) -> bool {
-    let chief = &routing["chief"];
-    let senders = &chief["allowed_senders"];
+fn chief_routing(routing: &Value) -> Option<messaging::ChiefRouting<'_>> {
+    let chief = routing["chief"]
+        .as_object()
+        .filter(|chief| chief.len() == 1)?;
     let failover = &routing["failover"];
-    let id_valid = |id: &str| {
-        !id.is_empty()
-            && id.len() <= 256
-            && id
-                .bytes()
-                .next()
-                .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':'))
-            && id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_:.-".contains(&byte))
-    };
-    let mut seen = std::collections::BTreeSet::new();
-    chief.as_object().is_some_and(|chief| chief.len() == 1)
-        && senders.as_array().is_some_and(|senders| {
-            senders.len() <= 32
-                && senders.iter().all(|sender| {
-                    sender.as_object().is_some_and(|sender| sender.len() == 2)
-                        && sender["environment"]
-                            .as_str()
-                            .zip(sender["thread"].as_str())
-                            .is_some_and(|pair| {
-                                id_valid(pair.0) && id_valid(pair.1) && seen.insert(pair)
-                            })
-                })
+    if has(routing, "failover")
+        && !failover.is_array()
+        && !(failover.as_object().is_some_and(|obj| obj.len() == 1)
+            && failover["audit"].is_boolean())
+    {
+        return None;
+    }
+    let allowed_senders = chief
+        .get("allowed_senders")?
+        .as_array()?
+        .iter()
+        .map(|sender| {
+            (sender.as_object()?.len() == 2).then_some(())?;
+            Some(messaging::Address {
+                environment: sender["environment"].as_str()?,
+                thread: sender["thread"].as_str()?,
+            })
         })
-        && (!has(routing, "failover")
-            || failover.is_array()
-            || (failover.as_object().is_some_and(|obj| obj.len() == 1)
-                && failover["audit"].is_boolean()))
+        .collect::<Option<_>>()?;
+    Some(messaging::ChiefRouting {
+        allowed_senders,
+        audit_failover: failover["audit"] == true,
+    })
 }
 
 pub(super) fn check(
     ctx: &Context<'_>,
     input: &Value,
     rewrite: bool,
-    findings: &mut Findings,
+    findings: &mut Observations,
     effects: &mut Effects,
 ) {
     if !input.is_object() {
@@ -308,9 +269,18 @@ pub(super) fn check(
     let base = &ctx.base()["policy"];
     let chief = &base["chief_pm"];
     let coordinator = &base["inbox_intake"]["coordinator"];
-    let to_chief = address(chief, target, environment);
-    let to_coordinator = address(coordinator, target, environment);
-    let queue_inbox = coordinator.is_object() && (to_chief || to_coordinator);
+    let recipient = target
+        .zip(environment)
+        .map(|(thread, environment)| messaging::Address {
+            environment,
+            thread,
+        });
+    let inbox = messaging::Inbox::classify(
+        recipient,
+        address(chief),
+        address(coordinator),
+        coordinator.is_object(),
+    );
     let inherited_parent = ctx
         .caller
         .get()
@@ -322,7 +292,7 @@ pub(super) fn check(
     let manager_target = parent_target
         || target.is_some_and(|target| {
             super::contains(&ctx.policy()["manager_threads"], target)
-                || address(&ctx.policy()["chief_pm"], Some(target), environment)
+                || (recipient.is_some() && recipient == address(&ctx.policy()["chief_pm"]))
         });
     let enrolled = !sending_worker
         && (ctx.harness != "claude" || caller.is_some_and(super::state::Thread::top));
@@ -330,9 +300,9 @@ pub(super) fn check(
     let parsed = footer(message, enrolled);
     let malformed = enrolled && !parsed.as_ref().is_some_and(|footer| footer.valid);
     if malformed {
-        advice(
+        signal(
             findings,
-            "wb-msg-footer",
+            Check::WbMsgFooter,
             "Add one final WB_MSG footer with a defined kind and a valid re field.",
         );
     }
@@ -340,108 +310,97 @@ pub(super) fn check(
 
     let mut require_failover = false;
     let routing = &ctx.base()["routing"];
-    if to_chief
+    let sender = caller
+        .zip(ctx.environment.as_deref())
+        .map(|(row, environment)| messaging::Address {
+            environment,
+            thread: &row.id,
+        });
+    if inbox.chief
         && ["chief", "failover"]
             .into_iter()
             .any(|key| has(routing, key) && !routing[key].is_array())
     {
-        if !routing_valid(routing) {
-            findings.push((
-                "policy-error",
-                "error",
-                "The Chief inbox routing could not be verified.".into(),
-            ));
-        } else if !rows(&routing["chief"]["allowed_senders"]).any(|sender| {
-            address(
-                sender,
-                caller.map(|row| row.id.as_str()),
-                ctx.environment.as_deref(),
-            )
-        }) {
-            let failover = message
-                .split_once('\n')
-                .and_then(|(first, _)| first.strip_prefix("AWB Chief failover: "))
-                .is_some_and(|reason| {
-                    nonblank(reason) == Some(reason)
-                        && reason.chars().count() <= 300
-                        && !reason
-                            .chars()
-                            .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
-                })
-                && routing["failover"]["audit"] == true
-                && parsed.is_some_and(|footer| {
-                    matches!(footer.kind, Some("decision-request" | "blocked" | "alert"))
-                });
-            if failover {
-                require_failover = true;
+        let reason = message
+            .split_once('\n')
+            .and_then(|(first, _)| first.strip_prefix(CHIEF_FAILOVER_PREFIX));
+        let result = chief_routing(routing)
+            .ok_or(messaging::CHIEF_ROUTING_UNVERIFIED)
+            .and_then(|routing| {
+                routing.admit(sender, reason, parsed.and_then(|footer| footer.kind))
+            });
+        match result {
+            Ok(required) => require_failover = required,
+            Err((check, reason)) => signal(findings, check, reason),
+        }
+    }
+    let queue = match builtins::message_mode(
+        target.is_some(),
+        input["mode"] == "queue",
+        inbox.queue,
+        manager_target,
+        sending_worker,
+        rewrite,
+    ) {
+        MessageMode::Keep => false,
+        MessageMode::Queue => true,
+        MessageMode::Reject(check) => {
+            let reason = if check == Check::WorkerSendMode {
+                builtins::WORKER_QUEUE_REASON
             } else {
-                advice(
-                    findings,
-                    "chief-routing",
-                    "Send owner matters and blockers through the configured Coordinator.",
-                );
-            }
-        }
-    }
-    let queue = queue_inbox && input["mode"] != "queue";
-    if target.is_some() && input["mode"] != "queue" {
-        if sending_worker && (queue_inbox || manager_target) {
-            block(
-                findings,
-                "worker-send-mode",
-                r#"Worker sends to a Manager must use mode: "queue" to preserve pending questions. Retry with mode: "queue"."#,
-            );
+                check.rule().description
+            };
+            signal(findings, check, reason);
             return;
         }
-        if queue && !rewrite {
-            block(
-                findings,
-                "chief-inbox",
-                "Use queue mode for the Chief or Coordinator inbox.",
-            );
-            return;
-        }
-    }
+    };
     let worker_without_sender =
         ctx.native_worker && (caller.is_none() || ctx.environment.is_none());
     let (eta, eta_issue) = parsed.map_or((None, false), |footer| {
         self::eta(footer, !worker_without_sender)
     });
     if eta_issue {
-        advice(
+        signal(
             findings,
-            "wb-msg-footer",
+            Check::WbMsgFooter,
             "Use one valid UTC ETA in YYYY-MM-DDTHH:MMZ format.",
         );
     }
     let kind = parsed.and_then(|footer| footer.kind);
-    let routine = routine_intake(&base["rules"], queue_inbox, kind);
-    let legacy = !to_chief
-        || sending_worker
-        || target.is_some_and(|target| {
-            chief_admits(target, parsed, &Value::Null, eta.is_some(), !queue_inbox)
-        });
-    let result = !sending_worker && (to_chief || to_coordinator) && kind == Some("result");
-    if let Some(reason) = routine {
-        advice(findings, "chief-inbox", reason.to_owned());
-    } else if (!legacy && !result)
-        || (result && base["manager_result_checkpoint"] == "ostrom" && ostrom_available())
-    {
-        advice(findings, "chief-inbox", CHECKPOINT_INBOX_REASON);
+    let legacy = inbox.legacy_admits(
+        recipient,
+        parsed.and_then(inbox_footer),
+        sending_worker,
+        eta.is_some(),
+    );
+    match inbox.advisory(
+        routine_intake(&base["rules"], inbox.queue, kind),
+        kind,
+        sending_worker,
+        legacy,
+        base["manager_result_checkpoint"] == "ostrom",
+    ) {
+        Some(messaging::InboxAdvisory::Message(reason)) => {
+            signal(findings, Check::ChiefInboxAdvisory, reason.to_owned());
+        }
+        Some(messaging::InboxAdvisory::CheckOstrom) if ostrom_available() => {
+            signal(
+                findings,
+                Check::ChiefInboxAdvisory,
+                messaging::CHECKPOINT_REASON,
+            );
+        }
+        _ => {}
     }
     super::roster::observe_chief(ctx, target, environment, parsed, eta.is_some(), legacy);
-    if require_failover && (!rewrite || caller.is_none() || ctx.environment.is_none()) {
-        block(
-            findings,
-            "chief-routing-failover",
-            "Could not record the Chief PM failover audit event. Send through the Coordinator.",
-        );
+    let can_stamp = rewrite && valid_send(input, enrolled);
+    if let Some((check, reason)) =
+        messaging::failover_audit_rule(require_failover, can_stamp, sender)
+    {
+        signal(findings, check, reason);
         return;
     }
-    if !rewrite
-        || findings.iter().any(|finding| finding.1 == "block")
-        || !valid_send(input, enrolled)
-    {
+    if !can_stamp || findings.iter().any(|(check, _)| check.denies()) {
         return;
     }
     let mut updated = input.clone();
@@ -450,7 +409,7 @@ pub(super) fn check(
     }
     let default_request = !sending_worker && manager_target && !malformed;
     if worker_without_sender && parsed.is_some() {
-        advice(findings, "wb-msg-footer", "");
+        signal(findings, Check::WbMsgFooter, "");
     } else if parsed.is_some() || default_request {
         match stamp(ctx, caller, target.zip(environment), message, parsed, eta) {
             Ok((stamped, id)) => {
@@ -458,7 +417,7 @@ pub(super) fn check(
                 if enrolled {
                     updated["clientRequestId"] = json!(id);
                 }
-                if require_failover && (!queue_inbox || updated["mode"] == "queue") {
+                if require_failover && (!inbox.queue || updated["mode"] == "queue") {
                     effects.required_failover = Some(json!({
                         "rule": "chief-routing-failover", "group": "default", "outcome": "override",
                         "decision": "exception-used", "origin": "user", "scope": "host",
@@ -466,74 +425,24 @@ pub(super) fn check(
                 }
             }
             Err(_) => {
-                findings.push(("policy-error", "error", "".into()));
-                advice(
+                findings.push((Check::PolicyError, "".into()));
+                signal(
                     findings,
-                    "wb-msg-footer",
+                    Check::WbMsgFooter,
                     "Could not stamp the WB_MSG footer from a verified local sender.",
                 );
             }
         }
     }
+    if require_failover && effects.required_failover.is_none() {
+        signal(
+            findings,
+            Check::ChiefRoutingFailover,
+            crate::FAILOVER_RECEIPT_ERROR,
+        );
+        return;
+    }
     effects.input = (&updated != input).then_some(updated);
-}
-
-fn routine_intake<'a>(rules: &'a Value, intake: bool, kind: Option<&str>) -> Option<&'a str> {
-    if !intake {
-        return None;
-    }
-    let normalized = kind
-        .filter(|kind| INBOX_KINDS.contains(kind))
-        .unwrap_or("other");
-    let fallback =
-        matches!(normalized, "status" | "eta" | "progress" | "ack").then_some(ROUTINE_INBOX_REASON);
-    let rule = rows(rules).find(|rule| {
-        rule["id"] == "chief-inbox" && rule["action"] == "inbox.send" && rule["decide"] == "deny"
-    });
-    let Some((reason, when)) = rule.and_then(intake_rule) else {
-        return fallback;
-    };
-    when.iter()
-        .all(|(name, value)| {
-            choices(value).iter().any(|choice| match name.as_str() {
-                "intakeEnabled" => *choice == true,
-                "messageKind" => *choice == normalized,
-                _ => false, // The legacy adapter supplied only these two facts.
-            })
-        })
-        .then_some(reason)
-}
-
-fn choices(value: &Value) -> &[Value] {
-    value
-        .as_array()
-        .map_or(std::slice::from_ref(value), Vec::as_slice)
-}
-
-fn intake_rule(rule: &Value) -> Option<(&str, &serde_json::Map<String, Value>)> {
-    let reason = super::exact_field(rule, "reason")?;
-    let when = rule["when"].as_object()?;
-    if rule.as_object()?.len() != 5 || when.is_empty() {
-        return None;
-    }
-    when.iter()
-        .all(|(name, value)| {
-            let values = choices(value);
-            !values.is_empty()
-                && values.iter().all(|value| match name.as_str() {
-                    "toChief" | "intakeEnabled" | "hasFinalFooter" | "hasChiefReference"
-                    | "hasValidEta" => value.is_boolean(),
-                    "messageKind" => value
-                        .as_str()
-                        .is_some_and(|kind| INBOX_KINDS.contains(&kind)),
-                    "senderRole" => matches!(value.as_str(), Some("manager" | "worker")),
-                    "sendMode" => {
-                        matches!(value.as_str(), Some("auto" | "queue" | "steer" | "restart"))
-                    }
-                    _ => false,
-                })
-        })
-        .then_some((reason, when))
 }
 
 fn valid_send(input: &Value, enrolled: bool) -> bool {
@@ -744,7 +653,7 @@ fn ostrom_available() -> bool {
     })
 }
 
-pub(super) fn stop(ctx: &Context<'_>, findings: &mut Findings) {
+pub(super) fn stop(ctx: &Context<'_>, findings: &mut Observations) {
     if !ctx.manager || ctx.event.get("stop_hook_active") == Some(&Value::Bool(true)) {
         return;
     }
@@ -756,9 +665,9 @@ pub(super) fn stop(ctx: &Context<'_>, findings: &mut Findings) {
         .and_then(|text| footer(text, false))
         .is_some_and(|footer| footer.final_footer)
     {
-        advice(
+        signal(
             findings,
-            "wb-msg-footer",
+            Check::WbMsgFooter,
             "Use WB_MSG only for cross-thread messages.",
         );
     }

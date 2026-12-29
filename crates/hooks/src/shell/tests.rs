@@ -1,13 +1,15 @@
 use super::{
-    inspect, inspect_with_context, inspect_with_dialect, mutates, mutates_with_shell, Finding,
+    inspect, inspect_with_context, inspect_with_dialect, mutates, mutates_with_shell, Check,
+    Observation,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn found(findings: &[Finding], rule: &str, outcome: &str) -> bool {
-    findings
-        .iter()
-        .any(|finding| finding.0 == rule && finding.1 == outcome)
+fn found(findings: &[Observation], rule: &str, outcome: &str) -> bool {
+    findings.iter().any(|&(check, _)| {
+        (check.rule().id == rule && check.audit_outcome() == outcome)
+            || (check == Check::OperatorParse && rule == "operator-command" && outcome == "block")
+    })
 }
 
 #[test]
@@ -208,7 +210,7 @@ fn git_uses_local_branch_and_effective_directory() {
             "{command}: {findings:?}"
         );
         assert!(
-            !findings.iter().any(|finding| finding.1 == "block"),
+            !findings.iter().any(|finding| finding.0.denies()),
             "{command}: {findings:?}"
         );
     }
@@ -238,7 +240,7 @@ fn git_uses_local_branch_and_effective_directory() {
     ] {
         let findings = inspect(command, &topic);
         assert!(
-            !findings.iter().any(|finding| finding.1 == "block"),
+            !findings.iter().any(|finding| finding.0.denies()),
             "{command}: {findings:?}"
         );
     }
@@ -317,7 +319,7 @@ fn git_push_uses_refspecs_remote_config_and_aliases() {
     ] {
         let findings = inspect(command, cwd);
         assert!(
-            !findings.iter().any(|finding| finding.1 == "block"),
+            !findings.iter().any(|finding| finding.0.denies()),
             "{command}: {findings:?}"
         );
     }
@@ -340,7 +342,7 @@ fn git_push_resolves_tracking_and_per_invocation_config() {
         );
     }
     let safe = inspect("git -c push.default=current push origin", &topic);
-    assert!(!safe.iter().any(|finding| finding.1 == "block"), "{safe:?}");
+    assert!(!safe.iter().any(|finding| finding.0.denies()), "{safe:?}");
 }
 
 #[test]
@@ -588,7 +590,7 @@ fn github_polling_is_advisory_and_only_tracks_commands() {
             "{command}: {findings:?}"
         );
         assert!(
-            !findings.iter().any(|finding| finding.1 == "block"),
+            !findings.iter().any(|finding| finding.0.denies()),
             "{command}: {findings:?}"
         );
     }

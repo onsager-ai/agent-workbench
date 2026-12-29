@@ -231,19 +231,20 @@ fn assess(rule: &Rule, snapshot: Option<&Observation>) -> Outcome {
         return Outcome::Unknown;
     };
 
-    let mut matched = true;
-    for fact in &rule.when {
-        let Some(&value) = observation.facts.get(fact) else {
-            return Outcome::Unknown;
-        };
-        matched &= value;
+    let mut outcome = if observation.held {
+        Outcome::Held
+    } else {
+        Outcome::Matched
+    };
+    for (_, unmet) in engine::unmet_conditions(rule.when.iter().map(String::as_str), |fact| {
+        observation.facts.get(fact).copied()
+    }) {
+        match unmet {
+            engine::Unmet::Unknown => return Outcome::Unknown,
+            engine::Unmet::False => outcome = Outcome::Clear,
+        }
     }
-
-    match (matched, observation.held) {
-        (false, _) => Outcome::Clear,
-        (true, true) => Outcome::Held,
-        (true, false) => Outcome::Matched,
-    }
+    outcome
 }
 
 fn unique_map<'de, D, V>(deserializer: D) -> Result<BTreeMap<String, V>, D::Error>
@@ -509,10 +510,12 @@ mod tests {
     }
 }
 
+pub mod builtins;
+pub mod compat;
 pub mod dispatch;
 mod enforcement;
+pub mod engine;
 mod loading;
 pub use loading::load_layers;
 
-// The v0.4 advisory reader above retains its existing observe-only contract.
 pub use enforcement::*;

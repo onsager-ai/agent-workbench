@@ -5,6 +5,13 @@ import path from "node:path";
 export const windows = process.platform === "win32";
 export const launcherName = (name) => name + (windows ? ".cmd" : "");
 
+export function npmInvocation(command, args) {
+  if (!windows) return [command, args];
+  // The Windows Node distribution ships npm and npx batch shims beside node.exe.
+  const entry = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", command + "-cli.js");
+  return [process.execPath, [entry, ...args]];
+}
+
 export function prependPath(env, directory) {
   // A copy of process.env is case-sensitive even when Windows supplies "Path".
   const key = windows ? Object.keys(env).find((name) => name.toUpperCase() === "PATH") : "PATH";

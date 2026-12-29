@@ -2,6 +2,15 @@
 
 use super::{status_code, thermal, valid_job_id};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use hooks::{local_one_shot_worker, LocalOneShotWorker};
+use policy::{
+    compat::{
+        one_shot_host_active, one_shot_thermal_required, one_shot_worker_decision,
+        recheck_one_shot, registered_one_shot, selected_worker_config, valid_one_shot_host,
+        OneShotWorker, NO_ACTIVE_ONE_SHOT,
+    },
+    engine::Effect,
+};
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::fs;
@@ -28,10 +37,6 @@ fn short_host() -> String {
         .position(|b| *b == 0 || *b == b'.')
         .unwrap_or(hostname.len());
     String::from_utf8_lossy(&hostname[..end]).into_owned()
-}
-
-fn valid_host(s: &str) -> bool {
-    s.len() <= 63 && valid_skill_name(s)
 }
 
 fn valid_text(s: &str) -> bool {
@@ -66,7 +71,7 @@ fn parse_job(v: &Value) -> Option<Job> {
     let timeout = v.get("timeout_s")?.as_u64()?;
     let expires_s = v.get("expires_at")?.as_str()?;
     if !valid_job_id(&id)
-        || !valid_host(&host)
+        || !valid_one_shot_host(&host)
         || parent.is_empty()
         || parent.chars().any(char::is_whitespace)
         || !valid_text(cwd_text)
@@ -115,8 +120,6 @@ fn state_dir(home: &Path) -> PathBuf {
     home.join(".local/state/agent-workbench")
 }
 
-const NO_ACTIVE_JOB: &str = "no active job for this host and T3 Worker";
-const INVALID_THERMAL_HOSTS: &str = "missing or invalid policy.one_shot_thermal_hosts in workers.json; confirm host enrollment in workers.yml and run awb install before retrying";
 const CGROUP_REQUIRED: &str =
     "registered job requires an enforced systemd cgroup v2 quota and Nice=19";
 
@@ -139,7 +142,12 @@ impl Phase {
 
 impl Job {
     fn active_on(&self, host: &str) -> bool {
-        self.host == host && self.expires > OffsetDateTime::now_utc().unix_timestamp()
+        one_shot_host_active(
+            &self.host,
+            host,
+            self.expires,
+            OffsetDateTime::now_utc().unix_timestamp(),
+        )
     }
 
     fn unit(&self) -> String {
@@ -166,7 +174,7 @@ pub(super) fn hook_job_admitted(id: &str, home: &Path, workers: &Path) -> bool {
 }
 
 fn admitted_job(bundle: &Value, id: &str) -> Option<Job> {
-    registered_job(&bundle["base"]["policy"], id)
+    registered_one_shot(&bundle["base"]["policy"], id)
         .and_then(parse_job)
         .filter(|job| job.active_on(&short_host()) && authorized_thread(job, bundle))
 }
@@ -177,8 +185,8 @@ fn launch_registered_job(id: &str, home: &Path) -> Result<i32, String> {
 
     let bundle = read_workers(&home)?;
     let policy = &bundle["base"]["policy"];
-    let job = admitted_job(&bundle, id).ok_or(NO_ACTIVE_JOB)?;
-    let phase = if thermal_required(policy, &job.host)? {
+    let job = admitted_job(&bundle, id).ok_or(NO_ACTIVE_ONE_SHOT)?;
+    let phase = if one_shot_thermal_required(policy, &job.host)? {
         Phase::Thermal
     } else {
         Phase::Plain
@@ -298,34 +306,13 @@ fn execute_in_unit(args: &[String], home: &Path) -> Result<i32, String> {
 }
 
 fn validate_registration(bundle: &Value, job: &Job, phase: Phase) -> Result<(), String> {
-    let policy = &bundle["base"]["policy"];
-    if registered_job(policy, &job.id) != Some(&job.raw)
-        || thermal_required(policy, &job.host)? != (phase != Phase::Plain)
-    {
-        return Err("registered job is no longer authorized".into());
-    }
-    Ok(())
-}
-
-fn registered_job<'a>(policy: &'a Value, id: &str) -> Option<&'a Value> {
-    let mut entries = policy["one_shot_jobs"]
-        .as_array()?
-        .iter()
-        .filter(|entry| entry["id"].as_str() == Some(id));
-    let job = entries.next()?;
-    entries.next().is_none().then_some(job)
-}
-
-fn thermal_required(policy: &Value, host: &str) -> Result<bool, &'static str> {
-    let hosts = policy["one_shot_thermal_hosts"]
-        .as_array()
-        .filter(|hosts| {
-            hosts
-                .iter()
-                .all(|name| name.as_str().is_some_and(valid_host))
-        })
-        .ok_or(INVALID_THERMAL_HOSTS)?;
-    Ok(hosts.iter().any(|name| name.as_str() == Some(host)))
+    recheck_one_shot(
+        &bundle["base"]["policy"],
+        &job.id,
+        &job.raw,
+        &job.host,
+        phase != Phase::Plain,
+    )
 }
 
 fn in_job_cgroup(job: &Job) -> bool {
@@ -542,10 +529,6 @@ fn authorized_thread(job: &Job, bundle: &Value) -> bool {
     let Ok(id) = std::env::var("T3CODE_THREAD_ID") else {
         return false;
     };
-    let id = id.trim();
-    if id.is_empty() {
-        return false;
-    }
     // --home selects AWB configuration only. T3 uses its own home discovery.
     let Some(t3_home) = std::env::var_os("T3CODE_HOME")
         .filter(|value| !value.is_empty())
@@ -554,127 +537,25 @@ fn authorized_thread(job: &Job, bundle: &Value) -> bool {
     else {
         return false;
     };
-    sqlite_thread(&t3_home.join("userdata/statev2.sqlite"), id)
+    local_one_shot_worker(&t3_home, &id)
         .is_some_and(|thread| authorized_worker(job, bundle, &thread))
 }
 
-struct Thread {
-    relationship: Option<String>,
-    parent: Option<String>,
-    provider: Option<String>,
-    model: Option<String>,
-}
-
-fn sqlite_thread(db_path: &Path, thread: &str) -> Option<Thread> {
-    use rusqlite::{Connection, OpenFlags};
-    let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    db.busy_timeout(std::time::Duration::from_secs(1)).ok()?;
-    db.query_row(
-        "SELECT json_extract(payload_json, '$.lineage.relationshipToParent'),
-                json_extract(payload_json, '$.lineage.parentThreadId'),
-                json_extract(payload_json, '$.providerInstanceId'),
-                json_extract(payload_json, '$.modelSelection.model')
-         FROM orchestration_v2_projection_threads WHERE thread_id = ?1 LIMIT 1",
-        [thread],
-        |row| {
-            Ok(Thread {
-                relationship: row.get(0)?,
-                parent: row.get(1)?,
-                provider: row.get(2)?,
-                model: row.get(3)?,
-            })
-        },
-    )
-    .ok()
-}
-
-fn authorized_worker(job: &Job, bundle: &Value, thread: &Thread) -> bool {
-    if thread.relationship.as_deref() != Some("subagent")
-        || thread.parent.as_deref() != Some(job.parent.as_str())
-    {
-        return false;
-    }
-    let Some(model) = thread
-        .model
-        .as_deref()
-        .filter(|model| !model.trim().is_empty())
-    else {
-        return false;
+fn authorized_worker(job: &Job, bundle: &Value, thread: &LocalOneShotWorker) -> bool {
+    let facts = OneShotWorker {
+        relationship: Some(&thread.relationship),
+        parent: Some(&thread.parent),
+        provider: thread.provider.as_deref(),
+        model: Some(&thread.model),
     };
-    let Ok(cwd) = fs::canonicalize(&job.cwd) else {
-        return false;
-    };
-    let Some(select) = bundle["select"].as_array() else {
-        return false;
-    };
-    let profile = select
-        .iter()
-        .find(|rule| {
-            rule["path"].as_str().is_some_and(|path| {
-                let path = Path::new(path);
-                cwd.starts_with(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
-            })
+    let decision = one_shot_worker_decision(&job.parent, facts, || {
+        let cwd = fs::canonicalize(&job.cwd).ok()?;
+        selected_worker_config(bundle, |path| {
+            let path = Path::new(path);
+            cwd.starts_with(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
         })
-        .and_then(|rule| rule["profile"].as_str())
-        .or_else(|| bundle["profile"].as_str());
-    let config = match profile {
-        Some(name) => &bundle["profiles"][name],
-        None => &bundle["base"],
-    };
-    let Some(tiers) = config["tiers"].as_object() else {
-        return false;
-    };
-
-    let provider = thread
-        .provider
-        .as_deref()
-        .filter(|provider| !provider.is_empty());
-    let provider_tiers = tiers.values().filter(|tier| {
-        tier["provider"]
-            .as_str()
-            .is_some_and(|name| !name.is_empty())
     });
-    let tier = if provider.is_some_and(|name| {
-        provider_tiers
-            .clone()
-            .any(|tier| tier["provider"].as_str() == Some(name))
-    }) {
-        provider_tiers.clone().find(|tier| {
-            tier["provider"].as_str() == provider && tier["model"].as_str() == Some(model)
-        })
-    } else if provider.is_none()
-        && provider_tiers
-            .clone()
-            .any(|tier| tier["model"].as_str() == Some(model))
-    {
-        None
-    } else {
-        let full = model
-            .rsplit_once('[')
-            .filter(|(_, suffix)| {
-                suffix.ends_with(']') && !suffix[..suffix.len() - 1].contains(']')
-            })
-            .map_or(model, |(full, _)| full);
-        let short = full.rsplit('/').next().unwrap_or(full);
-        tiers
-            .iter()
-            .find(|(name, tier)| {
-                tier["provider"].as_str().is_none_or(str::is_empty)
-                    && (name.as_str() == full
-                        || ["model", "claude_route"].iter().any(|key| {
-                            tier[*key]
-                                .as_str()
-                                .is_some_and(|value| value == full || value == short)
-                        }))
-            })
-            .map(|(_, tier)| tier)
-    };
-    tier.is_some_and(|tier| {
-        tier.is_object()
-            && tier
-                .get("access")
-                .is_none_or(|access| access.as_str() == Some("write"))
-    })
+    decision.effect == Effect::Allow
 }
 
 #[cfg(test)]
@@ -761,15 +642,22 @@ mod tests {
 
     #[test]
     fn sqlite_lineage_and_selected_worker_tier_control_admission() {
+        use std::os::unix::fs::symlink;
+
         let temp = tempfile::tempdir().unwrap();
         let cwd = fs::canonicalize(temp.path()).unwrap();
-        let db_path = cwd.join("test.sqlite");
+        let userdata = cwd.join("userdata");
+        fs::create_dir(&userdata).unwrap();
+        assert!(local_one_shot_worker(&cwd, "allowed").is_none());
+        let db_path = userdata.join("statev2.sqlite");
         let db = rusqlite::Connection::open(&db_path).unwrap();
         db.execute_batch(
-            "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT);",
-        ).unwrap();
+            "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, payload_json TEXT);",
+        )
+        .unwrap();
         for (id, relationship, parent, provider, model) in [
             ("allowed", "subagent", "manager", "codex", "writer"),
+            ("manager", "subagent", "manager", "codex", "writer"),
             ("wrong-parent", "subagent", "other", "codex", "writer"),
             ("standalone", "fork", "manager", "codex", "writer"),
             ("unknown-model", "subagent", "manager", "codex", "fallback"),
@@ -794,6 +682,37 @@ mod tests {
             )
             .unwrap();
         }
+        db.execute_batch(
+            "INSERT INTO orchestration_v2_projection_threads
+                SELECT 'duplicate', payload_json FROM orchestration_v2_projection_threads WHERE thread_id = 'allowed';
+             INSERT INTO orchestration_v2_projection_threads
+                SELECT 'duplicate', payload_json FROM orchestration_v2_projection_threads WHERE thread_id = 'allowed';
+             INSERT INTO orchestration_v2_projection_threads
+                SELECT 'deleted', json_set(payload_json, '$.deletedAt', '2026-12-28T00:00:00Z')
+                FROM orchestration_v2_projection_threads WHERE thread_id = 'allowed';
+             INSERT INTO orchestration_v2_projection_threads
+                SELECT 'mixed', payload_json FROM orchestration_v2_projection_threads
+                WHERE thread_id IN ('allowed', 'deleted');
+             INSERT INTO orchestration_v2_projection_threads
+                SELECT 'missing-parent', json_remove(payload_json, '$.lineage.parentThreadId')
+                FROM orchestration_v2_projection_threads WHERE thread_id = 'allowed';
+             INSERT INTO orchestration_v2_projection_threads
+                SELECT 'missing-relationship', json_remove(payload_json, '$.lineage.relationshipToParent')
+                FROM orchestration_v2_projection_threads WHERE thread_id = 'allowed';
+             INSERT INTO orchestration_v2_projection_threads
+                SELECT 'malformed-provider', json_set(payload_json, '$.providerInstanceId', 123)
+                FROM orchestration_v2_projection_threads WHERE thread_id = 'legacy';
+             INSERT INTO orchestration_v2_projection_threads VALUES ('malformed-json', '{');",
+        )
+        .unwrap();
+        // Unrelated fields must not count against the 64 KiB result limit.
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_threads
+             SELECT 'extra', json_set(payload_json, '$.projectId', ?1, '$.lineage.extra', ?1)
+             FROM orchestration_v2_projection_threads WHERE thread_id = 'allowed'",
+            ["x".repeat(65_537)],
+        )
+        .unwrap();
         drop(db);
         let bundle = json!({
             "base": {"tiers": {}},
@@ -808,6 +727,11 @@ mod tests {
         let job = parse_job(&job_value(&cwd)).unwrap();
         for (id, allowed) in [
             ("allowed", true),
+            ("extra", true),
+            ("mixed", false),
+            ("missing-parent", false),
+            ("missing-relationship", false),
+            ("manager", false),
             ("wrong-parent", false),
             ("standalone", false),
             ("unknown-model", false),
@@ -815,14 +739,28 @@ mod tests {
             ("read-only", false),
             ("legacy", true),
             ("missing", false),
+            ("duplicate", false),
+            ("deleted", false),
+            ("malformed-provider", false),
+            ("malformed-json", false),
         ] {
             assert_eq!(
-                sqlite_thread(&db_path, id)
+                local_one_shot_worker(&cwd, id)
                     .is_some_and(|thread| authorized_worker(&job, &bundle, &thread)),
                 allowed,
                 "{id}"
             );
         }
+
+        let wal = userdata.join("statev2.sqlite-wal");
+        symlink(&db_path, &wal).unwrap();
+        assert!(local_one_shot_worker(&cwd, "allowed").is_none());
+        fs::remove_file(wal).unwrap();
+
+        let moved = userdata.join("moved.sqlite");
+        fs::rename(&db_path, &moved).unwrap();
+        symlink(moved, db_path).unwrap();
+        assert!(local_one_shot_worker(&cwd, "allowed").is_none());
     }
 
     #[test]

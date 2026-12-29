@@ -113,11 +113,17 @@ fn inventory_reads_selected_compiled_policy_and_returns_real_metadata() {
         "workers.json (base.policy)"
     );
     assert!(inbox["checks"][0].get("cause").is_none());
+    assert_eq!(inbox["checks"][0]["supportedMode"], "advisory");
+    assert_eq!(inbox["checks"][1]["supportedMode"], "deny");
+    assert_eq!(inbox["checks"][1]["effectiveMode"], "deny");
+    assert!(inbox["checks"][1].get("modeSource").is_none());
     let listed = inventory
         .iter()
         .find(|rule| rule["id"] == "worker-automation")
         .unwrap();
     assert_eq!(listed["checks"].as_array().unwrap().len(), 2);
+    assert_eq!(listed["checks"][0]["scope"], "Persistent automation");
+    assert_eq!(listed["checks"][1]["scope"], "Worker PR watches");
     let shown = fixture
         .awb()
         .args(["rules", "show", "--json", "protected-branch-push", "--home"])
@@ -129,7 +135,7 @@ fn inventory_reads_selected_compiled_policy_and_returns_real_metadata() {
         rule,
         json!({
             "id": "protected-branch-push",
-            "origin": "policy-hook.mjs",
+            "origin": "policy::builtins",
             "checks": [{
                 "scope": "Git pushes",
                 "supportedMode": "deny",

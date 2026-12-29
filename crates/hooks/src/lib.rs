@@ -11,11 +11,15 @@ mod shell;
 pub mod workspace;
 
 pub use guard::{uses_t3_run, valid_t3_run_pin};
-pub use identity::decision_credentials;
+pub use identity::{decision_credentials, local_one_shot_worker, LocalOneShotWorker};
 pub use resources::workspace::WORKSPACE_CONFIG;
 pub use workspace::execute_workspace;
 
 use audit::{env_path, home, metadata_prefix, state_directory, Audit};
+use policy::{
+    builtins::{self, AuditKind, Check},
+    engine::{self, Effect, Finding},
+};
 use protocol::{additional_context, Children, Harness, Request};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -35,7 +39,6 @@ const JOURNALS: &[&str] = &[
     "rust-install.pending.json",
 ];
 const JOURNAL_REASON: &str = "Could not verify the installed AWB runtime. Ask the operator to finish or recover the interrupted installation.";
-const OPERATOR_ERROR: &str = "Could not verify the AWB command. Use literal AWB arguments and separate npm exec arguments with --.";
 const STOP_WARNING: &str = "WB_MSG footers belong only in t3_thread_send message bodies. Remove the footer from this reply.";
 const FAILOVER_RECEIPT_ERROR: &str =
     "Could not record the Chief PM failover audit event. Send through the Coordinator.";
@@ -168,7 +171,7 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
                         .as_ref()
                         .is_some_and(|request| request.t3_wrapper(harness)),
                 );
-                let mut decision = Evaluation::default();
+                let mut decision = HookEffects::default();
                 let has_request = request.is_some();
                 let updated = request.as_ref().and_then(|request| {
                     inspect_request(
@@ -183,7 +186,7 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
                 if let Some((guard, workspace)) = guard
                     .as_ref()
                     .zip(workspace.as_ref())
-                    .filter(|_| decision.block.is_none())
+                    .filter(|_| !decision.rejects())
                 {
                     let checked = match (&request, &updated) {
                         (Some(request), None) => {
@@ -192,19 +195,34 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
                         _ => Err("Could not verify the declarative guard tool request.".into()),
                     };
                     if let Err(reason) = checked {
-                        decision.deny(guard::RULE, &reason);
+                        decision.observe(Check::DeclarativeGuard, &reason);
                     }
                 }
-                if decision.block.is_none()
+                if !decision.rejects()
                     && !decision.protocol_error
                     && !decision.required.is_empty()
                     && audit
                         .required_failover(&state, &decision.required, policy.revision())
                         .is_err()
                 {
-                    decision.deny("chief-routing-failover", FAILOVER_RECEIPT_ERROR);
+                    decision.observe(Check::ChiefRoutingFailover, FAILOVER_RECEIPT_ERROR);
                 }
-                if let Some((rule, reason)) = decision.block {
+                if updated.is_some() {
+                    let check = if context.harness == Harness::Copilot {
+                        Check::UnsupportedRewrite
+                    } else {
+                        Check::HookInput
+                    };
+                    decision.observe(check, check.rule().description);
+                }
+                let finding = decision.resolve();
+                if matches!(finding.effect, Effect::Deny | Effect::Ask) {
+                    let rule = if finding.source == Check::OperatorParse.rule().id {
+                        Check::OperatorCommand.rule().id
+                    } else {
+                        finding.source.as_str()
+                    };
+                    let reason = finding.reason;
                     let role = decision.role.unwrap_or_else(|| audit_role(harness, &event));
                     let model = (harness != Harness::Copilot)
                         .then(|| context.policy.denial_model(&event, &cwd))
@@ -220,7 +238,10 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
                 } else if decision.protocol_error {
                     audit.finish(&state, "error", policy.revision());
                     return copilot_error();
-                } else if let (Some(updated), Some(request)) = (updated, request) {
+                } else if finding.effect == Effect::Rewrite {
+                    // A rewrite finding is recorded only for the composed request payload.
+                    let updated = updated.expect("rewrite has an updated request");
+                    let request = request.expect("rewrite has an original request");
                     let overwrite = changed_fields(&request.input, &updated);
                     (
                         "allow",
@@ -500,8 +521,8 @@ struct Context<'a> {
 }
 
 #[derive(Default)]
-struct Evaluation {
-    block: Option<(&'static str, String)>,
+struct HookEffects {
+    findings: Vec<Finding>,
     enrolment_hint: Option<String>,
     warnings: Vec<String>,
     visited: usize,
@@ -510,60 +531,35 @@ struct Evaluation {
     required: Vec<(Value, Option<String>)>,
 }
 
-impl Evaluation {
-    fn deny(&mut self, rule: &'static str, reason: &str) {
-        self.block.get_or_insert_with(|| (rule, reason.to_owned()));
+impl HookEffects {
+    fn observe(&mut self, check: Check, reason: &str) {
+        self.findings.push(check.finding(reason));
     }
 
-    fn record(&mut self, findings: &[(&'static str, &str, impl AsRef<str>)], audit: &mut Audit) {
-        for &(rule, outcome, ref reason) in findings {
+    fn resolve(&self) -> Finding {
+        engine::resolve(Effect::Allow, &self.findings)
+    }
+
+    fn rejects(&self) -> bool {
+        matches!(self.resolve().effect, Effect::Deny | Effect::Ask)
+    }
+
+    fn record(&mut self, signals: &[(Check, impl AsRef<str>)], audit: &mut Audit) {
+        for &(check, ref reason) in signals {
             let reason = reason.as_ref();
-            match outcome {
-                "advisory" => {
-                    let group = match rule {
-                        "policy-error"
-                        | "worker-config-unavailable"
-                        | "inherited-model"
-                        | "schedule-authority"
-                        | "thread-launch-authority"
-                        | "thread-observation"
-                        | "worker-persistent-automation"
-                        | "unknown-automation" => "monitored",
-                        _ => "default",
-                    };
-                    audit.advisory(rule, group, None);
-                    if !reason.is_empty() && !self.warnings.iter().any(|warning| warning == reason)
-                    {
-                        self.warnings.push(reason.to_owned());
-                    }
-                }
-                "block" => self.deny(rule, reason),
-                "error" if matches!(rule, "operator-command" | "operator-command-error") => {
-                    audit.rule("operator-command-error", "hard", "error", None);
-                    self.deny(
-                        "operator-command",
-                        if reason.is_empty() {
-                            OPERATOR_ERROR
-                        } else {
-                            reason
-                        },
-                    );
-                }
-                "error" if rule == "policy-error" => {
-                    audit.advisory(rule, "monitored", None);
-                    if !reason.is_empty() && !self.warnings.iter().any(|warning| warning == reason)
-                    {
-                        self.warnings.push(reason.to_owned());
-                    }
-                }
-                "error" => {
-                    audit.rule(rule, "monitored", "error", None);
-                    if !reason.is_empty() && !self.warnings.iter().any(|warning| warning == reason)
-                    {
-                        self.warnings.push(reason.to_owned());
-                    }
-                }
-                _ => {}
+            let rule = check.rule();
+            self.observe(check, reason);
+            match rule.audit {
+                AuditKind::AdvisoryDefault => audit.advisory(rule.id, "default", None),
+                AuditKind::AdvisoryMonitored => audit.advisory(rule.id, "monitored", None),
+                AuditKind::Error => audit.rule(rule.id, "hard", "error", None),
+                AuditKind::Block | AuditKind::Rewrite => {}
+            }
+            if rule.effect == Effect::Warn
+                && !reason.is_empty()
+                && !self.warnings.iter().any(|warning| warning == reason)
+            {
+                self.warnings.push(reason.to_owned());
             }
         }
     }
@@ -573,7 +569,7 @@ fn inspect_request(
     context: &Context<'_>,
     request: &Request,
     audit: &mut Audit,
-    result: &mut Evaluation,
+    result: &mut HookEffects,
     parent_cwd: &Path,
     depth: usize,
 ) -> Option<Value> {
@@ -589,10 +585,13 @@ fn inspect_request(
         Ok(children) => children,
         Err(()) => return ambiguous(result, audit),
     };
-    if (!commands.is_empty() || edit || patch || protected_operation(&request.tool))
+    if (!commands.is_empty()
+        || edit
+        || patch
+        || builtins::protected_operation(t3_route(&request.tool)))
         && interrupted(context)
     {
-        result.deny("worker-config", JOURNAL_REASON);
+        result.observe(Check::WorkerConfig, JOURNAL_REASON);
         return None;
     }
 
@@ -605,37 +604,22 @@ fn inspect_request(
         shell_findings.extend(findings);
         parsed_commands.push(parsed);
     }
-    if context.harness == Harness::Copilot {
-        shell_findings.retain(|(rule, _, _)| {
-            matches!(
-                *rule,
-                "operator-command"
-                    | "operator-command-error"
-                    | "protected-branch"
-                    | "protected-branch-push"
-                    | "protected-branch-reset"
-                    | "force-push"
-                    | "policy-error"
-            )
-        });
-    }
+    shell_findings.retain(|(check, _)| check.enabled_for_shell(context.harness.name()));
 
-    // Operator parser failures and mutations take priority over other findings.
-    if let Some(&(rule, outcome, reason)) = shell_findings
+    // Operator parse failures and mutations precede other checks on this invocation.
+    if let Some(&finding) = shell_findings
         .iter()
-        .filter(|(rule, outcome, _)| {
-            matches!(*rule, "operator-command" | "operator-command-error") && *outcome != "advisory"
-        })
-        .min_by_key(|(_, outcome, _)| *outcome != "error")
+        .filter(|(check, _)| check.operator_priority().is_some())
+        .min_by_key(|(check, _)| check.operator_priority())
     {
-        // The legacy receipt includes independent shell advisories after its
-        // parser error, then one hard denial for the invocation.
-        result.record(&[(rule, outcome, reason)], audit);
+        result.record(&[finding], audit);
         result.record(
             &shell_findings
                 .iter()
                 .copied()
-                .filter(|(_, outcome, _)| *outcome == "advisory")
+                .filter(|(check, _)| {
+                    check.rule().effect == Effect::Warn && *check != Check::PolicyError
+                })
                 .collect::<Vec<_>>(),
             audit,
         );
@@ -648,27 +632,35 @@ fn inspect_request(
     };
     if parsed_commands.iter().any(|parsed| parsed.one_shot) {
         let id = only_command.and_then(admission::one_shot_id);
-        let eligible = depth == 0
-            && matches!(&children, Children::None)
-            && dialect == "posix"
-            && context.harness != Harness::Copilot
-            && context.event.get("agent_id").is_none_or(Value::is_null)
-            && context.event.get("agent_type").is_none_or(Value::is_null)
-            && request
-                .input
-                .get("run_in_background")
-                .is_none_or(|value| value.is_null() || value.as_bool() == Some(false))
+        let foreground = request
+            .input
+            .get("run_in_background")
+            .is_none_or(|value| value.is_null() || value.as_bool() == Some(false))
             && request
                 .input
                 .get("Blocking")
-                .is_none_or(|value| value.is_null() || value.as_bool() == Some(true))
-            && (!matches!(request.tool.as_str(), "exec_command")
-                || ["command", "cmd"].iter().all(|key| {
-                    request
-                        .input
-                        .get(*key)
-                        .is_none_or(|value| value.is_null() || value.is_string())
-                }));
+                .is_none_or(|value| value.is_null() || value.as_bool() == Some(true));
+        let literal_command = request.tool != "exec_command"
+            || ["command", "cmd"].iter().all(|key| {
+                request
+                    .input
+                    .get(*key)
+                    .is_none_or(|value| value.is_null() || value.is_string())
+            });
+        let native_worker = ["agent_id", "agent_type"].iter().any(|key| {
+            context
+                .event
+                .get(*key)
+                .is_some_and(|value| !value.is_null())
+        });
+        let eligible = builtins::eligible_one_shot(
+            depth == 0 && matches!(&children, Children::None),
+            dialect == "posix",
+            context.harness.name(),
+            native_worker,
+            foreground,
+            literal_command,
+        );
         let _ = context.policy.load();
         if eligible
             && id
@@ -680,26 +672,17 @@ fn inspect_request(
         }
         if shell_findings
             .iter()
-            .any(|(rule, _, _)| *rule == "github-polling")
+            .any(|(check, _)| *check == Check::GithubPolling)
         {
             audit.advisory("github-polling", "monitored", None);
         }
-        result.deny("one-shot-job", admission::ONE_SHOT_REASON);
+        result.observe(Check::OneShotJob, admission::ONE_SHOT_REASON);
         return None;
     }
 
     if context.harness == Harness::Copilot
-        && shell_findings.iter().any(|&(rule, outcome, reason)| {
-            (rule, outcome, reason)
-                == (
-                    "policy-error",
-                    "error",
-                    "Could not evaluate part of the AWB policy.",
-                )
-        })
-        && !shell_findings
-            .iter()
-            .any(|&(_, outcome, _)| outcome == "block")
+        && shell_findings.contains(&shell::POLICY_ERROR)
+        && !shell_findings.iter().any(|(check, _)| check.denies())
     {
         result.protocol_error = true;
         return None;
@@ -764,17 +747,11 @@ fn inspect_request(
         } else {
             &request.tool
         });
-        if automation
-            && !host_job
-            && !inspection
-                .findings
-                .iter()
-                .any(|finding| finding.1 == "block")
-        {
+        if automation && !host_job && !inspection.findings.iter().any(|(check, _)| check.denies()) {
             let schedule = inspection
                 .findings
                 .into_iter()
-                .filter(|finding| finding.0 == "schedule-authority");
+                .filter(|(check, _)| *check == Check::ScheduleAuthority);
             inspection = inspect_identity(&request.tool);
             inspection.findings.extend(schedule);
         }
@@ -782,16 +759,16 @@ fn inspect_request(
         result.enrolment_hint = inspection.enrolment_hint;
         audit.project(inspection.projection);
         // Preserve the caller-specific denial before applying the generic write guard.
-        for &(rule, outcome, ref reason) in &inspection.findings {
-            if rule == "read-only-worker" && outcome == "block" {
-                result.deny(rule, reason.as_ref());
+        for &(check, ref reason) in &inspection.findings {
+            if check == Check::ReadOnlyWorker {
+                result.observe(check, reason.as_ref());
             }
         }
         let share_help = default_shell && only_command.is_some_and(admission::share_help);
         let has_share = !share_help && parsed_commands.iter().any(|command| command.share);
         if has_share {
             if inspection.read_only {
-                result.deny("read-only-worker", "Read-only Workers cannot edit files or run shell commands that change files or state.");
+                result.observe(Check::ReadOnlyWorker, "Read-only Workers cannot edit files or run shell commands that change files or state.");
                 return None;
             }
             for (&command, _) in commands
@@ -804,17 +781,13 @@ fn inspect_request(
                         let paths = ProtectedPaths::new(context, &cwd);
                         let findings = admission::share_paths(share, context.home, &cwd, &paths);
                         result.record(&findings, audit);
-                        if result.block.is_some() {
+                        if result.rejects() {
                             return None;
                         }
                     }
                 } else {
                     result.record(
-                        &[(
-                            "manager-share-path",
-                            "advisory",
-                            admission::SHARE_COMMAND_REASON,
-                        )],
+                        &[(Check::ManagerSharePath, admission::SHARE_COMMAND_REASON)],
                         audit,
                     );
                 }
@@ -822,8 +795,8 @@ fn inspect_request(
         }
         if host_job && !inspection.read_only {
             result.record(&shell_findings, audit);
-            result.deny(
-                "host-job-admission",
+            result.observe(
+                Check::HostJobAdmission,
                 "Use the registered one-shot runner so this host can apply resource limits.",
             );
             return None;
@@ -870,15 +843,13 @@ fn inspect_request(
             && (inspection.read_only || inspection.manager)
             && commands.iter().any(|command| mutates(command, false));
         if inspection.read_only && (shell_write || commands.len() > 1) {
-            result.deny("read-only-worker", "Read-only Workers cannot edit files or run shell commands that change files or state.");
+            result.observe(Check::ReadOnlyWorker, "Read-only Workers cannot edit files or run shell commands that change files or state.");
         }
         // A hard shell denial ends the request before Manager write advice.
         if inspection.manager
             && shell_write
             && !has_share
-            && !shell_findings
-                .iter()
-                .any(|(_, outcome, _)| *outcome == "block")
+            && !shell_findings.iter().any(|(check, _)| check.denies())
         {
             let allow_memory = context.harness == Harness::Claude && mutation_dialect == "posix";
             let needs_approval = |command: &&str| {
@@ -888,7 +859,7 @@ fn inspect_request(
             };
             if commands.first().is_some_and(&needs_approval) {
                 if !inspection.work_approved {
-                    audit.advisory("manager-shell-write", "default", None);
+                    result.record(&[(Check::ManagerShellWrite, "")], audit);
                 } else if commands.len() == 1
                     || commands.iter().all(|command| {
                         shell::mutates_with_shell(
@@ -923,22 +894,21 @@ fn inspect_request(
         if let Some(updated) = inspection.updated_input {
             prepared = Some(updated);
         }
-        if inspection.manager && t3_route(&request.tool) == "delegate_task" {
-            let input = prepared.as_ref().unwrap_or(&request.input);
-            let task = field(input, "task").unwrap_or_default();
-            if input.is_object() && !task.lines().any(|line| line == "Role: Worker") {
-                let mut stamped = input.clone();
-                stamped["task"] = json!(format!("Role: Worker\n{task}"));
-                prepared = Some(stamped);
+        if let Some(stamped) = builtins::stamp_worker_role(
+            t3_route(&request.tool),
+            inspection.manager,
+            prepared.as_ref().unwrap_or(&request.input),
+        ) {
+            prepared = Some(stamped);
+        }
+        if automation {
+            for (check, reason) in &mut inspection.findings {
+                if *check == Check::WorkerAutomation {
+                    *reason = "Only registered Managers can create, change, enable, or trigger schedules or persistent automation. Ask your Manager to schedule the work.".into();
+                }
             }
         }
-        inspection.findings.into_iter().map(|finding| {
-            if automation && finding.0 == "worker-automation" && finding.1 == "block" {
-                ("worker-automation", "block", "Only registered Managers can create, change, enable, or trigger schedules or persistent automation. Ask your Manager to schedule the work.".into())
-            } else {
-                finding
-            }
-        }).collect::<Vec<_>>()
+        inspection.findings
     };
     if context.harness != Harness::Copilot && (edit || patch) {
         let local;
@@ -951,16 +921,14 @@ fn inspect_request(
             &local
         };
         for (kind, rule, reason) in [
-                (0, "exception-state", "Agent tools cannot change the AWB exception configuration or claims."),
-                (1, "one-shot-state", "Agent tools cannot change the installed one-shot job policy, registry, or claims."),
-                (2, "protected-config-write", "Agent tools cannot change installed credentials, grants, or trusted harness configuration."),
+                (0, Check::ExceptionState, "Agent tools cannot change the AWB exception configuration or claims."),
+                (1, Check::OneShotState, "Agent tools cannot change the installed one-shot job policy, registry, or claims."),
+                (2, Check::ProtectedConfigWrite, "Agent tools cannot change installed credentials, grants, or trusted harness configuration."),
             ] {
                 if writes_protected(paths, kind, patch, request, &cwd) {
-                    result.deny(rule, reason);
+                    result.observe(rule, reason);
                     // A protected edit never reaches the routine Manager write rule.
-                    identity_findings.retain(|(id, outcome, _)| {
-                        (*id, *outcome) != ("manager-edit", "advisory")
-                    });
+                    identity_findings.retain(|(check, _)| *check != Check::ManagerEdit);
                     break;
                 }
             }
@@ -969,7 +937,7 @@ fn inspect_request(
     result.record(&identity_findings, audit);
 
     match children {
-        Children::None if result.block.is_none() => prepared,
+        Children::None if !result.rejects() => prepared,
         Children::None => None,
         Children::Wrapped {
             request: nested,
@@ -1008,53 +976,13 @@ fn inspect_request(
     }
 }
 
-fn ambiguous(result: &mut Evaluation, audit: &mut Audit) -> Option<Value> {
-    audit.advisory("policy-error", "monitored", None);
-    result.deny("worker-config", "Could not verify this protected action.");
+fn ambiguous(result: &mut HookEffects, audit: &mut Audit) -> Option<Value> {
+    result.record(&[(Check::PolicyError, "")], audit);
+    result.observe(
+        Check::WorkerConfig,
+        "Could not verify this protected action.",
+    );
     None
-}
-
-fn protected_operation(tool: &str) -> bool {
-    let route = t3_route(tool);
-    route.starts_with("preview_")
-        || route.starts_with("t3_preview_")
-        || matches!(
-            route,
-            "Agent"
-                | "Task"
-                | "spawn_agent"
-                | "run_command"
-                | "exec_command"
-                | "Bash"
-                | "PowerShell"
-                | "bash"
-                | "powershell"
-                | "manage_task"
-                | "manage_subagents"
-                | "invoke_subagent"
-                | "define_subagent"
-                | "swarm"
-                | "run_workflow"
-                | "CronCreate"
-                | "CronDelete"
-                | "ScheduleWakeup"
-                | "ask_question"
-                | "create_threads"
-                | "delegate_task"
-                | "request_secret"
-                | "schedule_task"
-                | "run_scheduled_task_now"
-                | "delete_scheduled_task"
-                | "t3_environment_link"
-                | "t3_environment_unlink"
-                | "t3_thread_send"
-                | "t3_thread_launch"
-                | "t3_thread_configure"
-                | "watch_pull_request"
-                | "unwatch_pull_request"
-                | "pull_request_create"
-                | "pull_request_merge"
-        )
 }
 
 fn t3_route(tool: &str) -> &str {
@@ -1628,182 +1556,20 @@ fn globstar(pattern: &str, path: &str) -> bool {
     previous[path.len()]
 }
 
-const READ_ONLY_STAMP: &str = "This Worker is read-only: no file writes or edits (including write_file and edit_file), commits, pushes, PRs, or other state changes. Do not use heredocs, python3 or node scripts, git fetch, or shell redirections. Use native read tools or simple read-only commands. Return drafted text or reports in your reply without writing them to disk.";
-
 fn prepare_input(context: &Context<'_>, request: &Request) -> Option<Value> {
-    if context.harness == Harness::Copilot {
-        return None;
-    }
+    let harness = context.harness;
     let route = t3_route(&request.tool);
-    if route != "delegate_task" && !(context.harness == Harness::Codex && route == "spawn_agent") {
+    if harness == Harness::Copilot
+        || (route != "delegate_task" && !(harness == Harness::Codex && route == "spawn_agent"))
+    {
         return None;
     }
-    let mut updated = request.input.as_object()?.clone();
-    let config = context.policy.profile(context.cwd).unwrap_or(&Value::Null);
-    let empty = Map::new();
-    let tiers = config
-        .get("tiers")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty);
-    let preferred_effort = |tier: &Value| {
-        let effort = field(tier, "effort")?;
-        (tier["harness"] == "codex"
-            && matches!(
-                effort,
-                "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
-            ))
-        .then(|| Value::String(effort.to_owned()))
-    };
-    if route == "spawn_agent" {
-        let model = updated.get("model").and_then(Value::as_str)?;
-        let tier = match_tier(tiers, model, None)?;
-        if updated.get("reasoning_effort").is_none_or(Value::is_null) {
-            updated.insert("reasoning_effort".into(), preferred_effort(tier)?);
-        }
-    } else {
-        let mut target = updated
-            .get("target")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let provider = target
-            .get("providerInstanceId")
-            .or_else(|| target.get("driverKind"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        if target
-            .get("model")
-            .and_then(Value::as_str)
-            .is_none_or(|model| model.trim().is_empty())
-        {
-            let tier = config["ladder"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|row| row["approval"] != "required" && row["level"] != "L3")
-                .flat_map(|row| row["tiers"].as_array().into_iter().flatten())
-                .filter_map(|name| tiers.get(name.as_str()?))
-                .find(|tier| {
-                    tier["opt_in"] != true
-                        && tier["access"] != "read-only"
-                        && field(tier, "provider").map_or_else(
-                            || {
-                                field(tier, "harness")
-                                    == Some(provider.as_deref().unwrap_or(context.harness.name()))
-                            },
-                            |value| Some(value) == provider.as_deref(),
-                        )
-                });
-            if let Some(model) = tier
-                .and_then(|tier| tier.get("model"))
-                .filter(|model| model.is_string())
-            {
-                target.insert("model".into(), model.clone());
-            }
-        }
-        let tier = target
-            .get("model")
-            .and_then(Value::as_str)
-            .and_then(|model| match_tier(tiers, model, provider.as_deref()));
-        if let Some(effort) = tier.and_then(preferred_effort).filter(|_| {
-            provider.as_deref() == Some("codex")
-                || target.get("driverKind").and_then(Value::as_str) == Some("codex")
-                || provider.is_none() && context.harness == Harness::Codex
-        }) {
-            match target.get_mut("options") {
-                Some(Value::Object(options))
-                    if options.get("reasoningEffort").is_none_or(Value::is_null) =>
-                {
-                    options.insert("reasoningEffort".into(), effort);
-                }
-                Some(Value::Array(options))
-                    if !options.iter().any(|option| {
-                        option["id"] == "reasoningEffort" && !option["value"].is_null()
-                    }) =>
-                {
-                    options.push(json!({"id": "reasoningEffort", "value": effort}));
-                }
-                None | Some(Value::Null) => {
-                    target.insert("options".into(), json!({"reasoningEffort": effort}));
-                }
-                _ => {}
-            }
-        }
-        if !target.is_empty() {
-            updated.insert("target".into(), Value::Object(target));
-        }
-        let mut stamps = Vec::new();
-        if tier.is_some_and(|tier| tier["access"] == "read-only") {
-            stamps.push(READ_ONLY_STAMP);
-        }
-        if let Some(stamp) = tier
-            .and_then(|tier| field(tier, "stamp"))
-            .filter(|stamp| !stamp.is_empty())
-        {
-            stamps.push(stamp);
-        }
-        if context.harness == Harness::Antigravity || !stamps.is_empty() {
-            let task = updated
-                .get("task")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let existing = task
-                .split_inclusive('\n')
-                .scan(0, |offset, line| {
-                    let start = *offset;
-                    *offset += line.len();
-                    Some((start, line))
-                })
-                .find(|(_, line)| line.trim_end_matches(['\r', '\n']) == "Role: Worker");
-            let mut stamped = if existing.is_some() {
-                task.to_owned()
-            } else {
-                format!("Role: Worker\n{task}")
-            };
-            if !stamps.is_empty() {
-                let start = existing.map_or(0, |(start, _)| start);
-                let header = format!("Role: Worker\n{}", stamps.join("\n"));
-                let rest = &stamped[start..];
-                if !rest
-                    .strip_prefix(&header)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('\n'))
-                {
-                    stamped.replace_range(start..start + "Role: Worker".len(), &header);
-                }
-            }
-            if stamped != task {
-                updated.insert("task".into(), Value::String(stamped));
-            }
-        }
-    }
-    let updated = Value::Object(updated);
-    (updated != request.input).then_some(updated)
-}
-
-fn match_tier<'a>(
-    tiers: &'a Map<String, Value>,
-    model: &str,
-    provider: Option<&str>,
-) -> Option<&'a Value> {
-    if let Some(provider) = provider {
-        let mut candidates = tiers
-            .values()
-            .filter(|tier| field(tier, "provider") == Some(provider))
-            .peekable();
-        if candidates.peek().is_some() {
-            return candidates.find(|tier| field(tier, "model") == Some(model));
-        }
-    }
-    let model = model.split_once('[').map_or(model, |(name, _)| name);
-    let short = model.rsplit('/').next().unwrap_or(model);
-    tiers.iter().find_map(|(name, tier)| {
-        (field(tier, "provider").is_none()
-            && (name == model
-                || ["model", "claude_route"].into_iter().any(|key| {
-                    field(tier, key).is_some_and(|value| value == model || value == short)
-                })))
-        .then_some(tier)
-    })
+    builtins::prepare_dispatch(
+        harness.name(),
+        route,
+        &request.input,
+        context.policy.profile(context.cwd).unwrap_or(&Value::Null),
+    )
 }
 
 fn observed_event(context: &Context<'_>, kind: &str, audit: &mut Audit) -> Option<Value> {
@@ -1864,12 +1630,12 @@ fn observed_event(context: &Context<'_>, kind: &str, audit: &mut Audit) -> Optio
     );
     audit.project(inspection.projection);
     let findings = inspection.findings;
-    let mut result = Evaluation::default();
+    let mut result = HookEffects::default();
     result.record(&findings, audit);
     if kind == "Stop" {
         return findings
             .iter()
-            .any(|(rule, _, _)| *rule == "wb-msg-footer")
+            .any(|(check, _)| *check == Check::WbMsgFooter)
             .then(|| json!({"systemMessage": STOP_WARNING}));
     }
     if kind == "UserPromptSubmit"

@@ -1,3 +1,4 @@
+use policy::builtins::{protected_branch, Check};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::Read;
@@ -5,31 +6,26 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use super::{expand_home, operator::option, Finding, Word};
+use super::{expand_home, operator::option, Observation, Word};
 
-const BRANCH: Finding = (
-    "protected-branch",
-    "advisory",
+const BRANCH: Observation = (
+    Check::ProtectedBranchAdvisory,
     "Prefer a task branch based on origin/main.",
 );
-const RESET: Finding = (
-    "protected-branch-reset",
-    "block",
+const RESET: Observation = (
+    Check::ProtectedBranchReset,
     "This Git operation could discard work or rewrite protected history.",
 );
-const PUSH: Finding = (
-    "protected-branch-push",
-    "block",
+const PUSH: Observation = (
+    Check::ProtectedBranchPush,
     "Push changes to a task branch and use the repository's merge process.",
 );
-const FORCE: Finding = (
-    "force-push",
-    "block",
+const FORCE: Observation = (
+    Check::ForcePush,
     "Remote history rewrites require the repository's authorization path.",
 );
-const CONTEXT: Finding = (
-    "policy-error",
-    "error",
+const CONTEXT: Observation = (
+    Check::PolicyError,
     "Could not determine Git's repository or branch after an earlier shell command.",
 );
 
@@ -300,13 +296,6 @@ fn branch_key(branch: &str, key: &str) -> String {
     )
 }
 
-fn protected(reference: &str) -> bool {
-    matches!(
-        reference.strip_prefix("refs/heads/").unwrap_or(reference),
-        "main" | "master"
-    )
-}
-
 fn boolean_true(value: &str) -> bool {
     matches!(
         value.to_ascii_lowercase().as_str(),
@@ -314,9 +303,9 @@ fn boolean_true(value: &str) -> bool {
     )
 }
 
-fn destination(target: &str) -> Result<(), Finding> {
+fn destination(target: &str) -> Result<(), Observation> {
     if target.is_empty()
-        || protected(target.strip_prefix("heads/").unwrap_or(target))
+        || protected_branch(target.strip_prefix("heads/").unwrap_or(target))
         || matches!(target, "HEAD" | "@")
         || target.contains(|c: char| c.is_whitespace() || "$`*?[]{}^~\\:".contains(c))
     {
@@ -326,7 +315,7 @@ fn destination(target: &str) -> Result<(), Finding> {
     }
 }
 
-fn refspec(value: &str) -> Result<(), Finding> {
+fn refspec(value: &str) -> Result<(), Observation> {
     if value.starts_with('+') {
         return Err(FORCE);
     }
@@ -383,7 +372,11 @@ fn configured_mapping(specs: &[String], source: &str) -> Option<(bool, String)> 
     })
 }
 
-fn unmapped(name: &str, matched: Option<(String, String)>, current: &str) -> Result<(), Finding> {
+fn unmapped(
+    name: &str,
+    matched: Option<(String, String)>,
+    current: &str,
+) -> Result<(), Observation> {
     match matched {
         None if matches!(name, "HEAD" | "@") => destination(current),
         Some((reference, symbolic)) if symbolic.is_empty() => destination(&reference),
@@ -399,7 +392,7 @@ struct Push<'a> {
     set_upstream: bool,
 }
 
-fn push_arguments(args: &[Word]) -> Result<Push<'_>, Finding> {
+fn push_arguments(args: &[Word]) -> Result<Push<'_>, Observation> {
     let mut index = 0;
     let mut options = true;
     let mut operands = Vec::new();
@@ -540,7 +533,7 @@ fn push(
     git: Option<&Git>,
     config: Option<&Config>,
     metadata: u8,
-) -> Result<u8, Finding> {
+) -> Result<u8, Observation> {
     let push = push_arguments(args)?;
     let (git, config) = git.zip(config).ok_or(PUSH)?;
     let refs_changed = metadata & (REFS | TRACKING) != 0;
@@ -885,11 +878,11 @@ fn force_branch(args: &[&str], flags: &[&str]) -> bool {
         (flags.contains(&flag)
             && inline
                 .or_else(|| args.get(index + 1).copied())
-                .is_some_and(protected))
+                .is_some_and(protected_branch))
             || flags
                 .iter()
                 .filter(|flag| flag.len() == 2)
-                .any(|short| arg.strip_prefix(*short).is_some_and(protected))
+                .any(|short| arg.strip_prefix(*short).is_some_and(protected_branch))
     })
 }
 
@@ -907,7 +900,7 @@ impl State {
         directory: Option<PathBuf>,
         assignments: &[&Word],
         uncertain: bool,
-        findings: &mut Vec<Finding>,
+        findings: &mut Vec<Observation>,
     ) {
         let Invocation { args, git } = invocation(words, directory, assignments, uncertain);
         let Some((operation, rest)) = args.split_first() else {
@@ -929,7 +922,7 @@ impl State {
         words: &[Word],
         git: Option<&Git>,
         uncertain: bool,
-        findings: &mut Vec<Finding>,
+        findings: &mut Vec<Observation>,
         aliases: bool,
     ) {
         let args: Vec<_> = words.iter().map(|word| word.text.as_str()).collect();
@@ -994,7 +987,8 @@ impl State {
         }
         let mixed_head = args == ["--mixed", "HEAD"];
         if (resets
-            && (args.contains(&"--hard") || branch(mixed_head).as_deref().is_none_or(protected)))
+            && (args.contains(&"--hard")
+                || branch(mixed_head).as_deref().is_none_or(protected_branch)))
             || (matches!(operation, "checkout" | "switch")
                 && force_branch(&args, &["-B", "-C", "--force-create"]))
             || (operation == "worktree"
@@ -1012,8 +1006,8 @@ impl State {
                     .any(|arg| matches!(*arg, "-b" | "-c" | "--create" | "--"));
             let worktree =
                 operation == "worktree" && args.first() == Some(&"add") && !args.contains(&"-b");
-            if ((switching || worktree) && args.last().is_some_and(|arg| protected(arg)))
-                || (writing && branch(false).as_deref().is_some_and(protected))
+            if ((switching || worktree) && args.last().is_some_and(|arg| protected_branch(arg)))
+                || (writing && branch(false).as_deref().is_some_and(protected_branch))
             {
                 findings.push(BRANCH);
             }

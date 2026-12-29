@@ -4,9 +4,12 @@
 //! invocation. Tool arguments, policy files and remote callers cannot supply
 //! an adapter or its observations directly.
 
+use crate::engine::{
+    AuthorizationAudit, AuthorizationCheck, AuthorizationPhase, Effect as Disposition, Finding,
+};
 use crate::{
-    BoundDelegation, Decision, Effect, HeldChild, Identity, LayeredPolicy, Operation,
-    OperationBinding, TaskBinding,
+    BoundDelegation, Effect, HeldChild, Identity, LayeredPolicy, Operation, OperationBinding,
+    TaskBinding,
 };
 use std::fmt;
 
@@ -124,6 +127,10 @@ pub trait ServiceAdapter {
     /// Inspect without performing any submitted effects.
     fn observe(&mut self, request: &Self::Request) -> Result<ServiceObservation, DispatchError>;
 
+    /// Receive initial policy diagnostics before entering the transaction.
+    /// This callback must not affect the pending invocation or its authority.
+    fn audit_authorization(&self, _event: AuthorizationAudit<'_>) {}
+
     /// Enter the service's commit boundary without performing submitted effects.
     /// Dropping the returned handle must leave the invocation unapplied.
     fn prepare_commit<'a>(
@@ -143,6 +150,10 @@ pub trait ServiceCommit {
 
     /// Fresh observation of the complete invocation inside the commit boundary.
     fn observation(&self) -> &ServiceObservation;
+
+    /// Receive commit-time policy diagnostics while the transaction is held.
+    /// This callback must not affect the pending invocation or its authority.
+    fn audit_authorization(&self, _event: AuthorizationAudit<'_>) {}
 
     /// Execute only this invocation. Before the first submitted effect, the
     /// owning authorities must atomically reserve all bounded retries and
@@ -186,16 +197,20 @@ fn dispatch_checked<A: ServiceAdapter>(
     binding: Option<&BoundDelegation>,
 ) -> Result<A::Receipt, DispatchError> {
     let initial = adapter.observe(request)?;
-    check_delegation(&initial, binding)?;
-    authorize_batch(&initial)?;
+    let mut audit = |event: AuthorizationAudit<'_>| adapter.audit_authorization(event);
+    check_delegation(&initial, binding, AuthorizationPhase::Initial, &mut audit)?;
+    authorize_batch(&initial, AuthorizationPhase::Initial, audit)?;
 
     let commit = adapter.prepare_commit(request)?;
     let current = commit.observation();
+    let phase = AuthorizationPhase::Commit;
+    let mut audit = |event: AuthorizationAudit<'_>| commit.audit_authorization(event);
     if !same_request(&initial, current) {
+        audit(AuthorizationAudit::Changed { phase });
         return Err(DispatchError::Changed);
     }
-    check_delegation(current, binding)?;
-    let retry_limits = authorize_batch(current)?;
+    check_delegation(current, binding, phase, &mut audit)?;
+    let retry_limits = authorize_batch(current, phase, &mut audit)?;
     // resume_delegation already compares both policies to the bound digest.
     if binding.is_none()
         && initial
@@ -207,6 +222,7 @@ fn dispatch_checked<A: ServiceAdapter>(
                 .digest()
                 .map_err(DispatchError::Unavailable)?
     {
+        audit(AuthorizationAudit::PolicyChanged { phase });
         return Err(DispatchError::Changed);
     }
     commit.execute(CommitChecks {
@@ -217,6 +233,8 @@ fn dispatch_checked<A: ServiceAdapter>(
 fn check_delegation(
     observation: &ServiceObservation,
     binding: Option<&BoundDelegation>,
+    phase: AuthorizationPhase,
+    mut audit: impl FnMut(AuthorizationAudit<'_>),
 ) -> Result<(), DispatchError> {
     let Some(binding) = binding else {
         if observation.delegation.is_some() || !observation.task.ancestors.is_empty() {
@@ -230,13 +248,21 @@ fn check_delegation(
         DispatchError::Unavailable("current delegation authority is missing".into())
     })?;
     if observation.task != current.child.task {
+        audit(AuthorizationAudit::Changed { phase });
         return Err(DispatchError::Unavailable(
             "service task differs from the held child assignment".into(),
         ));
     }
     observation
         .policy
-        .resume_delegation(binding, &current.parent, &current.dispatch, &current.child)
+        .resume_delegation_audited(
+            binding,
+            &current.parent,
+            &current.dispatch,
+            &current.child,
+            phase,
+            audit,
+        )
         .map_err(DispatchError::Unavailable)
 }
 
@@ -255,7 +281,11 @@ fn same_request(initial: &ServiceObservation, current: &ServiceObservation) -> b
             })
 }
 
-fn authorize_batch(observation: &ServiceObservation) -> Result<Vec<RetryLimit>, DispatchError> {
+fn authorize_batch(
+    observation: &ServiceObservation,
+    phase: AuthorizationPhase,
+    mut audit: impl FnMut(AuthorizationAudit<'_>),
+) -> Result<Vec<RetryLimit>, DispatchError> {
     if observation.request_version.is_empty() || observation.operations.is_empty() {
         return Err(DispatchError::Unavailable(
             "missing invocation or operations".into(),
@@ -295,15 +325,23 @@ fn authorize_batch(observation: &ServiceObservation) -> Result<Vec<RetryLimit>, 
             )));
         }
 
-        let permit = match observation.policy.authorize(&observation.task, operation) {
-            Decision::Allow(permit) => permit,
-            Decision::Deny(reason) => {
-                return Err(DispatchError::Denied {
-                    operation: index,
-                    reason,
-                })
-            }
+        let mut report = |finding: &Finding| {
+            audit(AuthorizationAudit::Finding {
+                phase,
+                check: AuthorizationCheck::Operation(index),
+                finding,
+            });
         };
+        let (permit, grant) = observation
+            .policy
+            .authorize_with_finding(&observation.task, operation)
+            .map_err(|finding| {
+                report(&finding);
+                DispatchError::Denied {
+                    operation: index,
+                    reason: finding.reason,
+                }
+            })?;
         if let Some(max_retries) = permit.limit {
             // The catalog permits at most one retry of the assigned job and
             // artifact. A batch cannot spend that allowance twice, even when
@@ -312,9 +350,15 @@ fn authorize_batch(observation: &ServiceObservation) -> Result<Vec<RetryLimit>, 
                 prior.binding.target == permit.binding.target
                     && prior.binding.digest == permit.binding.digest
             }) {
+                let finding = Finding {
+                    source: "dispatch.duplicate_retry".into(),
+                    effect: Disposition::Deny,
+                    reason: "duplicate retry exceeds the shared operation limit".into(),
+                };
+                report(&finding);
                 return Err(DispatchError::Denied {
                     operation: index,
-                    reason: "duplicate retry exceeds the shared operation limit".into(),
+                    reason: finding.reason,
                 });
             }
             retry_limits.push(RetryLimit {
@@ -322,6 +366,7 @@ fn authorize_batch(observation: &ServiceObservation) -> Result<Vec<RetryLimit>, 
                 max_retries,
             });
         }
+        report(&grant);
     }
     Ok(retry_limits)
 }

@@ -1,6 +1,7 @@
 //! Host-side checks for a worker session created and resumed under a hold.
 
-use super::{AuthorizedChild, Decision, LayeredPolicy, Operation, TaskBinding};
+use super::{refusal, AuthorizedChild, LayeredPolicy, Operation, TaskBinding};
+use crate::engine::{AuthorizationAudit, AuthorizationCheck, AuthorizationPhase, Finding};
 pub use schema::RunChoice;
 
 /// The selected host confirms this exact run, including support for every
@@ -86,16 +87,41 @@ impl LayeredPolicy {
         operation: &Operation,
         confirmed: &ConfirmedRun,
     ) -> Result<PreparedDelegation, String> {
+        let (child, _) = self
+            .authorize_delegation(parent, operation, confirmed)
+            .map_err(|finding| finding.reason)?;
+        self.check_run(&child.role, confirmed)?;
+        Ok(PreparedDelegation {
+            policy_digest: self.digest()?,
+            parent: parent.clone(),
+            confirmed_run: confirmed.clone(),
+            child,
+        })
+    }
+
+    fn authorize_delegation(
+        &self,
+        parent: &TaskBinding,
+        operation: &Operation,
+        confirmed: &ConfirmedRun,
+    ) -> Result<(AuthorizedChild, Finding), Finding> {
         let mut dispatch = operation.clone();
-        let request = dispatch.child.as_mut().ok_or("child request is missing")?;
+        let request = dispatch
+            .child
+            .as_mut()
+            .ok_or_else(|| refusal("delegation.request", "child request is missing"))?;
         request.isolated_launch_supported = confirmed.isolated_hold;
         request.native_read_only_supported = confirmed.native_read_only;
-        let child = match self.authorize(parent, &dispatch) {
-            Decision::Allow(permit) => permit.child.ok_or("delegate authorization is missing")?,
-            Decision::Deny(reason) => return Err(reason),
-        };
+        let (permit, finding) = self.authorize_with_finding(parent, &dispatch)?;
+        let child = permit
+            .child
+            .ok_or_else(|| refusal("delegation.approval", "delegate authorization is missing"))?;
+        Ok((child, finding))
+    }
+
+    fn check_run(&self, role: &str, confirmed: &ConfirmedRun) -> Result<(), String> {
         let requested_run = self
-            .configured_run(&child.role)
+            .configured_run(role)
             .ok_or("worker has no configured execution settings")?;
         if !same_run(requested_run, &confirmed.settings)
             || confirmed
@@ -112,12 +138,7 @@ impl LayeredPolicy {
                 "confirmed worker run differs from the configured execution settings".into(),
             );
         }
-        Ok(PreparedDelegation {
-            policy_digest: self.digest()?,
-            parent: parent.clone(),
-            confirmed_run: confirmed.clone(),
-            child,
-        })
+        Ok(())
     }
 
     /// Consume the prepared authorization and bind the authenticated session
@@ -130,7 +151,14 @@ impl LayeredPolicy {
         operation: &Operation,
         held: HeldChild,
     ) -> Result<BoundDelegation, String> {
-        self.check_held_child(&prepared, parent, operation, &held)?;
+        self.check_held_child(
+            &prepared,
+            parent,
+            operation,
+            &held,
+            AuthorizationPhase::Commit,
+            &mut |_| {},
+        )?;
         Ok(BoundDelegation {
             prepared,
             child: held,
@@ -146,10 +174,38 @@ impl LayeredPolicy {
         operation: &Operation,
         held: &HeldChild,
     ) -> Result<(), String> {
-        self.check_held_child(&bound.prepared, parent, operation, held)?;
+        self.resume_delegation_audited(
+            bound,
+            parent,
+            operation,
+            held,
+            AuthorizationPhase::Initial,
+            |_| {},
+        )
+    }
+
+    /// Recheck the delegation and expose its policy finding and any
+    /// binding drift to the consuming host before it performs effects.
+    pub fn resume_delegation_audited(
+        &self,
+        bound: &BoundDelegation,
+        parent: &TaskBinding,
+        operation: &Operation,
+        held: &HeldChild,
+        phase: AuthorizationPhase,
+        mut audit: impl FnMut(AuthorizationAudit<'_>),
+    ) -> Result<(), String> {
+        let grant =
+            self.check_held_child(&bound.prepared, parent, operation, held, phase, &mut audit)?;
         if held.task != bound.child.task {
+            audit(AuthorizationAudit::Changed { phase });
             return Err("resumed worker differs from its bound session or assignment".into());
         }
+        audit(AuthorizationAudit::Finding {
+            phase,
+            check: AuthorizationCheck::Delegation,
+            finding: &grant,
+        });
         Ok(())
     }
 
@@ -159,15 +215,35 @@ impl LayeredPolicy {
         parent: &TaskBinding,
         operation: &Operation,
         held: &HeldChild,
-    ) -> Result<(), String> {
+        phase: AuthorizationPhase,
+        audit: &mut impl FnMut(AuthorizationAudit<'_>),
+    ) -> Result<Finding, String> {
         if !held.held {
+            audit(AuthorizationAudit::Changed { phase });
             return Err("worker session is not held for assignment verification".into());
         }
-        let current = self.prepare_delegation(parent, operation, &held.run)?;
-        if current.policy_digest != prepared.policy_digest
-            || &prepared.parent != parent
-            || current.child != prepared.child
-        {
+        let (child, grant) = self
+            .authorize_delegation(parent, operation, &held.run)
+            .map_err(|finding| {
+                audit(AuthorizationAudit::Finding {
+                    phase,
+                    check: AuthorizationCheck::Delegation,
+                    finding: &finding,
+                });
+                finding.reason
+            })?;
+        // A changed run can invalidate a grant before the binding comparison.
+        // Distinguish an edited policy from a different run reported by the host.
+        let policy_changed = self.digest()? != prepared.policy_digest;
+        let change = if policy_changed {
+            AuthorizationAudit::PolicyChanged { phase }
+        } else {
+            AuthorizationAudit::Changed { phase }
+        };
+        self.check_run(&child.role, &held.run)
+            .inspect_err(|_| audit(change))?;
+        if policy_changed || &prepared.parent != parent || child != prepared.child {
+            audit(change);
             return Err("worker policy, parent or assignment changed after authorization".into());
         }
         let actual = &held.run;
@@ -177,9 +253,15 @@ impl LayeredPolicy {
             || expected.isolated_hold != actual.isolated_hold
             || expected.native_read_only != actual.native_read_only
         {
+            audit(AuthorizationAudit::Changed { phase });
             return Err("actual worker run or capabilities differ from the confirmed route".into());
         }
-        prepared.child.validate_session(&held.task)?;
+        prepared
+            .child
+            .validate_session(&held.task)
+            .inspect_err(|_| {
+                audit(AuthorizationAudit::Changed { phase });
+            })?;
         if held.parent_session != parent.session_id
             || held.task.ceiling.is_empty()
             || parent
@@ -191,9 +273,10 @@ impl LayeredPolicy {
                 .iter()
                 .any(|(selector, target)| held.task.selectors.get(selector) != Some(target))
         {
+            audit(AuthorizationAudit::Changed { phase });
             return Err("worker identity or inherited assignment does not match the parent".into());
         }
-        Ok(())
+        Ok(grant)
     }
 }
 

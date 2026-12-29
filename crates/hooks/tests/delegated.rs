@@ -6,13 +6,14 @@ use hooks::{
     workspace::{WorkspaceDenial, WorkspaceHarness, WorkspaceInvocation},
 };
 use policy::{
+    engine::{AuthorizationAudit, AuthorizationCheck, AuthorizationPhase, Effect},
     Access, BoundDelegation, ConfirmedRun, DelegationApproval, DelegationRequest, Evidence,
     HeldChild, LayeredPolicy, Operation, OperationBinding, PolicyLayer, PreparedDelegation, Scope,
     TaskBinding,
 };
 use serde_json::{json, Value};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     fs::{self, File},
     path::Path,
     sync::{Mutex, MutexGuard},
@@ -31,8 +32,7 @@ agents:
     - {action: write, resource: private-docs}
   writer:
     run: {harness: claude, model: test-writer}
-    can:
-    - {action: write, resource: docs}
+    defaults: [{resource: filesystem.file, action: write, effect: allow}]
   reviewer:
     access: read-only
     run: {harness: claude, model: test-reviewer}
@@ -356,11 +356,26 @@ struct NativeState {
     current: Snapshot,
     native_denied: bool,
     guard_checks: Cell<usize>,
+    audit: RefCell<Vec<(AuthorizationPhase, AuthorizationCheck, Effect, String)>>,
 }
 
 struct Transaction<'a>(MutexGuard<'a, NativeState>);
 
 impl NativeTransaction for Transaction<'_> {
+    fn audit_authorization(&self, event: AuthorizationAudit<'_>) {
+        if let AuthorizationAudit::Finding {
+            phase,
+            check,
+            finding,
+        } = event
+        {
+            self.0
+                .audit
+                .borrow_mut()
+                .push((phase, check, finding.effect, finding.source.clone()));
+        }
+    }
+
     fn policy(&self) -> &LayeredPolicy {
         &self.0.current.policy
     }
@@ -407,6 +422,7 @@ fn native_launch(
             current,
             native_denied: false,
             guard_checks: Cell::new(0),
+            audit: RefCell::default(),
         }),
     )
 }
@@ -435,6 +451,30 @@ fn native_session_edits_and_resumes_after_review() {
         .unwrap()
         .unwrap();
     assert_eq!(fs::read_to_string(&target).unwrap(), "after\n");
+    let expected = |phase| {
+        [
+            (
+                phase,
+                AuthorizationCheck::Delegation,
+                Effect::Allow,
+                String::from("layer[0].agents.manager.can"),
+            ),
+            (
+                phase,
+                AuthorizationCheck::Operation(0),
+                Effect::Allow,
+                String::from("layer[0].agents.writer.defaults"),
+            ),
+        ]
+    };
+    assert_eq!(
+        host.lock().unwrap().audit.get_mut().as_slice(),
+        &[
+            expected(AuthorizationPhase::Initial),
+            expected(AuthorizationPhase::Commit)
+        ]
+        .concat()
+    );
 
     // A review finding arrives between requests. The host holds the same
     // child again and checks fresh authority before resuming the assignment.
@@ -475,12 +515,22 @@ fn native_session_edits_and_resumes_after_review() {
         session.resume(&mut transaction),
         Err(WorkspaceDenial::Policy(_))
     ));
+    transaction.0.audit.get_mut().clear();
     assert_policy_denial(
         session.execute(&mut transaction),
         "not independently authorized",
     );
     assert_eq!(fs::read_to_string(&target).unwrap(), "corrected\n");
     assert_eq!(transaction.0.guard_checks.get(), 2);
+    assert_eq!(
+        transaction.0.audit.get_mut().as_slice(),
+        &[(
+            AuthorizationPhase::Initial,
+            AuthorizationCheck::Delegation,
+            Effect::Deny,
+            String::from("delegation.approval")
+        )]
+    );
 }
 
 #[test]
@@ -527,6 +577,11 @@ fn native_session_rejects_changed_state_and_read_only_edits() {
         NativeSession::bind(prepared, File::open(&workspace).unwrap(), &mut review).unwrap();
     // The pending event still claims a writer session and role.
     assert_policy_denial(session.execute(&mut review), "Native session is read-only");
+    assert!(matches!(
+        review.0.audit.get_mut().last(),
+        Some((AuthorizationPhase::Initial, AuthorizationCheck::Invocation, Effect::Deny, source))
+            if source == "assignment.native_read_only"
+    ));
 
     assert_eq!(fs::read_to_string(&target).unwrap(), "before\n");
 }

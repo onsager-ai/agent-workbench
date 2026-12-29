@@ -1,8 +1,11 @@
 use super::rules::{self, Rule};
 use super::yaml::{self, Syntax};
 use super::{
-    absolute, home, inspect_parents, owned, trusted_text, user_config_file, valid_address,
-    workbench_state,
+    absolute, home, inspect_parents, owned, trusted_text, user_config_file, workbench_state,
+};
+use policy::compat::{
+    valid_chief_route_id, valid_configured_address, valid_one_shot_host, valid_one_shot_id,
+    THREAD_LIMITS,
 };
 use serde::Serialize;
 use serde_yaml::{Mapping, Value};
@@ -617,7 +620,7 @@ fn address(value: &Value) -> Option<(&str, &str)> {
     }
     let environment = value["environment"].as_str()?;
     let thread = value["thread"].as_str()?;
-    valid_address(environment, thread).then_some((environment, thread))
+    valid_configured_address(environment, thread).then_some((environment, thread))
 }
 
 fn validate_shape(config: &Value, allow_rules: bool) -> Result<(), String> {
@@ -853,7 +856,7 @@ fn validate_policy(policy: &Value, allow_rules: bool) -> Result<(), String> {
         }
     }
     if let Some(limits) = policy.get("thread_limits") {
-        let names = ["list_limit", "read_limit", "run_limit"];
+        let names = THREAD_LIMITS.map(|(name, _)| name);
         check_keys(limits, &names, "policy.thread_limits")?;
         for name in names {
             optional_field(
@@ -959,9 +962,7 @@ fn validate_policy(policy: &Value, allow_rules: bool) -> Result<(), String> {
 }
 
 fn short_host(value: &Value) -> bool {
-    value
-        .as_str()
-        .is_some_and(|host| host.len() <= 63 && skill_name(host))
+    value.as_str().is_some_and(valid_one_shot_host)
 }
 
 fn validate_job(job: &Value) -> Result<(), String> {
@@ -986,9 +987,8 @@ fn validate_job(job: &Value) -> Result<(), String> {
     };
     let argv = list(&job["argv"], "one-shot job argv")?;
     let expiry = job["expires_at"].as_str().unwrap_or_default();
-    if job["id"].as_str().is_none_or(|id| {
-        id.len() > 64 || !skill_name(id) || !id.starts_with(|c: char| c.is_ascii_lowercase())
-    }) || !short_host(&job["host"])
+    if !job["id"].as_str().is_some_and(valid_one_shot_id)
+        || !short_host(&job["host"])
         || text(&job["parent_thread"]).is_none_or(|thread| thread.contains(char::is_whitespace))
         || !path(&job["cwd"])
         || argv.first().is_none_or(|value| !path(value))
@@ -1325,16 +1325,12 @@ fn validate_routing(routing: &Mapping, tiers: &Mapping, has_chief: bool) -> Resu
         check_keys(chief, &["allowed_senders"], "routing.chief")?;
         let mut seen = BTreeSet::new();
         let allowed = list(&chief["allowed_senders"], "routing.chief.allowed_senders")?;
-        let valid_id = |value: &str| {
-            let simple = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b':');
-            value.len() <= 256
-                && value.bytes().next().is_some_and(simple)
-                && value.bytes().all(|c| simple(c) || matches!(c, b'.' | b'-'))
-        };
         if allowed.len() > 32
             || allowed.iter().any(|value| {
                 address(value).is_none_or(|(env, thread)| {
-                    !valid_id(env) || !valid_id(thread) || !seen.insert((env, thread))
+                    !valid_chief_route_id(env)
+                        || !valid_chief_route_id(thread)
+                        || !seen.insert((env, thread))
                 })
             })
         {

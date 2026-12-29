@@ -1,7 +1,8 @@
 use super::{
-    advice, approval_reference, block, decision_reference, field, has, nonblank, record_approval,
-    sha256, Context, Findings,
+    approval_reference, decision_reference, field, has, nonblank, record_approval, sha256, signal,
+    Context, Observations,
 };
+use policy::builtins::{self, BrowserRequest, Check};
 use serde_json::{json, Value};
 use std::{
     fs::{self, OpenOptions},
@@ -203,7 +204,7 @@ fn new_turn(previous: &Value, id: &str, prompt: &str) -> Value {
                 .and_then(|line| line.split_once(' '))
             {
                 if profile_id(profile)
-                    && url_parts(url.trim_end()).is_some()
+                    && builtins::valid_browser_url(url.trim_end())
                     && !profiles.contains(&profile)
                 {
                     profiles.push(profile);
@@ -221,7 +222,7 @@ fn new_turn(previous: &Value, id: &str, prompt: &str) -> Value {
     next
 }
 
-pub(super) fn prompt_submit(ctx: &Context<'_>, findings: &mut Findings) {
+pub(super) fn prompt_submit(ctx: &Context<'_>, findings: &mut Observations) {
     if !ctx.manager || ctx.harness == "antigravity" {
         return;
     }
@@ -249,8 +250,7 @@ pub(super) fn prompt_submit(ctx: &Context<'_>, findings: &mut Findings) {
     .is_err()
     {
         findings.push((
-            "policy-error",
-            "error",
+            Check::PolicyError,
             "Could not record the current Manager turn.".into(),
         ));
     }
@@ -262,7 +262,7 @@ pub(super) fn check(
     input: &Value,
     edit: bool,
     preview: Option<&str>,
-    findings: &mut Findings,
+    findings: &mut Observations,
     approvals: &mut Vec<Value>,
 ) {
     let mut turn = Turn::load(ctx);
@@ -285,8 +285,7 @@ pub(super) fn check(
                     Err(_) => {
                         turn.invalid = true;
                         findings.push((
-                            "policy-error",
-                            "error",
+                            Check::PolicyError,
                             "Could not verify the current Manager turn.".into(),
                         ));
                     }
@@ -301,7 +300,7 @@ pub(super) fn check(
     }
     if ctx.manager {
         if edit && !turn.as_ref().is_some_and(Turn::approved) && !memory_edit(ctx, input) {
-            advice(findings, "manager-edit", "");
+            signal(findings, Check::ManagerEdit, "");
         }
         if let Some(turn) = turn.as_ref().filter(|turn| turn.current()) {
             count(ctx, turn, tool, input, findings);
@@ -339,8 +338,8 @@ fn memory_edit(ctx: &Context<'_>, input: &Value) -> bool {
     })
 }
 
-fn count(ctx: &Context<'_>, turn: &Turn, tool: &str, input: &Value, findings: &mut Findings) {
-    if findings.iter().any(|finding| finding.1 == "block")
+fn count(ctx: &Context<'_>, turn: &Turn, tool: &str, input: &Value, findings: &mut Observations) {
+    if findings.iter().any(|(check, _)| check.denies())
         || tool.is_empty()
         || matches!(
             tool,
@@ -408,16 +407,15 @@ fn count(ctx: &Context<'_>, turn: &Turn, tool: &str, input: &Value, findings: &m
         Ok(state)
     }) {
         Ok(state) if counted && state["count"].as_u64().unwrap_or(0) > limit => {
-            advice(
+            signal(
                 findings,
-                "manager-work-limit",
+                Check::ManagerWorkLimit,
                 "The Manager work count is advisory. Separate permissions still apply.",
             );
         }
         Ok(_) => {}
         Err(_) => findings.push((
-            "policy-error",
-            "error",
+            Check::PolicyError,
             "Could not update the Manager work count.".into(),
         )),
     }
@@ -475,13 +473,13 @@ fn browser(
     turn: Option<&Turn>,
     tool: &str,
     input: &Value,
-    findings: &mut Findings,
+    findings: &mut Observations,
     approvals: &mut Vec<Value>,
 ) {
     if turn.is_some_and(|turn| turn.invalid) {
-        block(
+        signal(
             findings,
-            "manager-turn-grant",
+            Check::ManagerTurnGrant,
             "Could not verify the browser session assignment.",
         );
         return;
@@ -493,51 +491,25 @@ fn browser(
     let fresh = input["reuseExistingTab"] == false && !has(input, "tabId") && !has(input, "target");
     if let Some(profile) = private {
         let urls = &ctx.policy()["browser"]["profiles"][profile]["urls"];
-        if !urls.is_array() {
-            block(
-                findings,
-                "browser-profile",
-                "This bot browser profile is not configured.",
-            );
-        } else if worker
-            || !ctx.native_authority()
-            || !turn.is_some_and(|turn| {
-                turn.approved()
-                    && super::contains(&turn.state["browser"], profile)
-                    && (ctx.harness != "claude" || transcript_matches(ctx, &turn.state))
-            })
-        {
-            block(findings, "browser-grant", "This bot browser profile needs a current approved Manager turn with a Browser task grant.");
-        } else if tool == "evaluate" {
-            block(
-                findings,
-                "browser-evaluate",
-                "Script evaluation is blocked in a bot browser session.",
-            );
-        } else if tool == "open" && !fresh {
-            block(
-                findings,
-                "browser-tab",
-                "Bot browser opens require a fresh tab with no target or tab ID.",
-            );
-        } else if (tool == "navigate" || (tool == "open" && has(input, "url")))
-            && !field(input, "url").is_some_and(|url| {
-                super::rows(urls)
-                    .filter_map(Value::as_str)
-                    .any(|allowed| matches_url(url, allowed))
-            })
-        {
-            block(
-                findings,
-                "browser-url",
-                "The URL is outside the configured HTTPS prefixes.",
-            );
-        } else if tool == "open" && opened.is_some_and(|opened| opened != profile) {
-            block(
-                findings,
-                "browser-profile-switch",
-                "Use a fresh session to open a different bot browser profile.",
-            );
+        let request = BrowserRequest {
+            tool,
+            fresh,
+            opened,
+            bound: profile,
+            has_url: has(input, "url"),
+            url: field(input, "url"),
+        };
+        let has_grant = || {
+            !worker
+                && ctx.native_authority()
+                && turn.is_some_and(|turn| {
+                    turn.approved()
+                        && super::contains(&turn.state["browser"], profile)
+                        && (ctx.harness != "claude" || transcript_matches(ctx, &turn.state))
+                })
+        };
+        if let Some((check, reason)) = builtins::bot_browser_rule(urls, request, has_grant) {
+            signal(findings, check, reason);
         } else if tool == "open" && opened.is_some() {
             let Some(turn) = turn else { return };
             if update(&turn.path, |mut state| {
@@ -551,81 +523,35 @@ fn browser(
             })
             .is_err()
             {
-                block(
+                signal(
                     findings,
-                    "browser-state",
+                    Check::BrowserState,
                     "Could not record the bot browser profile for this session.",
                 );
             }
         }
-        if !findings.iter().any(|finding| finding.1 == "block") {
+        if !findings.iter().any(|(check, _)| check.denies()) {
             let reference = turn
                 .and_then(|turn| field(&turn.state, "approval_ref"))
                 .and_then(decision_reference);
             record_approval(approvals, "browser-grant", reference);
         }
     } else if worker {
-        advice(findings, "browser-manager", "");
+        signal(findings, Check::BrowserManager, "");
         if ctx.read_only() || tool != "open" {
-            block(
+            signal(
                 findings,
-                "browser-state",
+                Check::BrowserState,
                 "Use a fresh incognito session for public browser work.",
             );
         } else if input["profileId"] != "incognito" || !fresh {
-            block(
+            signal(
                 findings,
-                "browser-tab",
+                Check::BrowserTab,
                 "Use a fresh incognito tab with no target or tab ID.",
             );
         }
     }
-}
-
-fn url_parts(url: &str) -> Option<(String, &str)> {
-    if url
-        .chars()
-        .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\\')
-    {
-        return None;
-    }
-    let (scheme, rest) = url.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("https") {
-        return None;
-    }
-    let split = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (origin, rest) = rest.split_at(split);
-    let origin = origin.strip_suffix(":443").unwrap_or(origin);
-    let path = rest
-        .split(['?', '#'])
-        .next()
-        .filter(|path| !path.is_empty())
-        .unwrap_or("/");
-    // Proxy/browser URL parsers may normalize encoded dots, slash, or escapes.
-    // Reject encoded path segments and dot segments before matching a prefix.
-    if origin.is_empty()
-        || origin.contains('@')
-        || !origin
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b".:-[]".contains(&byte))
-        || path.contains('%')
-        || path.split('/').any(|segment| matches!(segment, "." | ".."))
-    {
-        return None;
-    }
-    Some((origin.to_ascii_lowercase(), path))
-}
-
-fn matches_url(url: &str, allowed: &str) -> bool {
-    url_parts(url)
-        .zip(url_parts(allowed))
-        .is_some_and(|((origin, path), (allowed, base))| {
-            origin == allowed
-                && (path == base
-                    || path
-                        .strip_prefix(base)
-                        .is_some_and(|remaining| base.ends_with('/') || remaining.starts_with('/')))
-        })
 }
 
 fn transcript_matches(ctx: &Context<'_>, state: &Value) -> bool {

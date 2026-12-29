@@ -82,6 +82,39 @@ After review feedback or an interruption, check the current diff before retrying
 
 A matching run grants no write access. The hook cannot verify the underlying LLM provider (`run.llm_provider`) or `run.options`. The host must verify these settings and maintain isolation and current approval through each write.
 
+## Which settings affect a live call? {#live-settings}
+
+Setup compiles Worker settings into `workers.json`. The hook reads that bundle for checks such as Worker tiers and inbox routing. Setting `policy.manager_turn_cap_mode` to `block` in an older configuration still produces a warning when the count exceeds the limit. The Stop hook ignores `policy.stop_classifier`.
+
+The workspace guard uses a separately pinned `agents.yml`. Editing that file does not change an installed guard's pin. The schema accepts `rules.github-polling: off`, but the shell hook still warns about recognized GitHub waits. A result from `awb rules test` is a preview and cannot authorize a live call.
+
+## Set a default for an assigned role {#role-defaults}
+
+A documentation writer needs to read source files to check examples. The host already limits the assignment to one project. To let the writer read files throughout that assignment, edit only documentation, and leave private notes alone, use this base policy.
+
+```yaml
+resources:
+  pages: { type: filesystem.file, root: $task.workspace, path: 'docs/**' }
+  private: { type: filesystem.file, root: $task.workspace, path: 'docs/private/**' }
+agents:
+  writer:
+    defaults:
+      - { resource: filesystem.file, action: read, effect: allow }
+    can:
+      - { resource: pages, action: write }
+    deny:
+      - { resource: private, action: read }
+      - { resource: private, action: write }
+```
+
+With a verified assignment that covers these operations, the writer can read `src/api.rs` and edit `docs/api.md`. It cannot edit `src/api.rs` or read `docs/private/notes.md`.
+
+In `defaults`, `resource` names an exact resource type. In `can` and `deny`, it names a selection such as `pages`. The base default applies only if the role has no `can` entry for that resource type and action. For example, adding `read` on `pages` limits reads to those pages, even with the default above. Each grant still requires all its conditions. Unlisted pairs default to `deny`. Explicit denials, including inherited ones, always win.
+
+A restriction layer can set a category to `deny` to block it even when a grant matches. It cannot add an allow default. Delegation always requires an explicit grant. The host must still enforce the assignment and native permissions.
+
+**Using only `awb policy guard`?** The workspace filter cannot authenticate an assignment. It requires an explicit `can` entry for reads too. With the example above, it refuses the source read.
+
 ## Registered job admission {#job-admission}
 
 On a host with jobs registered in `policy.one_shot_jobs`, the hook can block a recognized direct `systemd-run` call. An eligible T3 Worker can run an unexpired job registered for that host and parent thread using a standalone foreground `agent-workbench ops run-once <job-id>` call. The runner uses the registered command, applies its CPU quota and timeout, and applies thermal checks on hosts configured for them.
@@ -125,7 +158,7 @@ Every hook execution writes one `invocation` row, including a clean pre-tool all
 | `decision_ref` | Normalized citation on an `approval-used` row. `null` means the reference is unavailable. |
 | `origin`, `scope` | Categorical policy layer and scope. Repository observations can use `origin: "repository"` or `"user"` and `scope: "repository"`. Failover uses `origin: "user"`, `scope: "host"`. |
 | `warning`, `file` | A repository configuration diagnostic code and `.awb.yml`, `config.yml`, or `null`. |
-| `event`, `count`, `limit`, `mode`, `approved`, `scope` | Manager cap advisories retain `event: "manager_turn_cap_exceeded"`, integer count and limit, `mode: "advisory"`, boolean approval, and `scope: "turn"`. |
+| `event`, `count`, `limit`, `mode`, `approved`, `scope` | Older logs may include these fields for Manager turn counts. The native hook identifies the advisory by `rule: "manager-work-limit"`. |
 
 #### Native mapping and provenance
 
@@ -159,11 +192,13 @@ The streams carry metadata only. The hook accepts bounded identifiers from expli
 
 `awb status` reads up to 9 MiB per daily file in `denials` and counts `rule` rows with `outcome: "block"` and legacy hard denials. It skips advisories, repository diagnostics, approval and exception uses, and any older invocation rows in those files. Readers should tolerate older rows without a schema or lineage fields.
 
-| Group | Built-in rule IDs |
-| --- | --- |
-| Hard | `protected-branch-push`, `protected-branch-reset`, `force-push`, `protected-config-write`, `github-jq-secret`, `reviewer-isolation`, `l3-approval`, `worker-config`, `worker-sandbox`, `share-safety`, `manager-turn-grant`, `read-only-worker`, `worker-secret`, `worker-environment-link`, `worker-automation` (scheduling and persistent automation), `schedule-scope`, `schedule-duplicate`, `schedule-loop`, `schedule-overlap`, `one-shot-job`, `one-shot-state`, `host-job-admission`, `exception-state`, `worker-send-mode`, `antigravity-ask-question`, `ostrom-connect`, `browser-profile`, `browser-grant`, `browser-evaluate`, `browser-tab`, `browser-url`, `browser-profile-switch`, `browser-state` |
-| Monitored | `github-polling`, `worker-config-unavailable`, `thread-launch-authority`, `schedule-authority`, `manager-work-limit`, `inherited-model`, `worker-persistent-automation`, `unknown-automation`, `policy-error`, `node-runtime` |
-| Default | `protected-branch`, `github-api-shape`, `delegation-model`, `delegation-tier`, `delegation-isolation`, `worker-effort`, `thread-launch`, `schedule`, `browser-manager`, `manager-edit`, `manager-shell-write`, `manager-share-path`, `model-override`, `native-subagent`, `pr-watch-target`, `pr-watch-status`, `worker-automation`, `chief-inbox`, `chief-routing`, `chief-routing-failover`, `wb-msg-footer`, `ostrom-checkpoint`, `thread-observation` |
+Use `awb rules list` to see the built-in checks for the installed version. A rule ID can cover several operations. The following command shows why a Worker can watch a pull request but cannot create a recurring job.
+
+```sh
+awb rules show worker-automation --json
+```
+
+Look at each entry in `checks`. The pull request watch is advisory. Creating persistent automation is blocked. The inventory describes the expected behavior for each scope. To investigate a particular call, match its rule records by `invocation_id` and check the harness result to see whether the operation actually ran.
 
 A configured direct inbox failover records `decision: "exception-used"` after the queue check and a successful footer rewrite, before emitting the rewritten tool input. If that write fails, the hook blocks the send under `chief-routing-failover`. Other writes are best-effort.
 

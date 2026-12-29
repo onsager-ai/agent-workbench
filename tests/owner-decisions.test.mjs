@@ -7,31 +7,9 @@ const workflow = parse(readFileSync(new URL("../.github/workflows/owner-decision
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const check = new AsyncFunction("github", "context", "core", workflow.jobs.record.steps[0].with.script);
 
-const files = [
-  ["package.json", '  "version": "0.1.0",', '  "version": "0.1.1",'],
-  ["skills/workbench-setup/scripts/workbench.mjs", 'export const RELEASE = "0.1.0";', 'export const RELEASE = "0.1.1";'],
-].map(([filename, before, after]) => ({
-  filename, status: "modified", additions: 1, deletions: 1,
-  patch: `@@ -1 +1 @@\n-${before}\n+${after}`,
-}));
-
-function releaseDiff(modeChanged = false) {
-  return files.map(({ filename, patch }, index) => {
-    const header = modeChanged && index === 0
-      ? "old mode 100755\nnew mode 100644\nindex abc1234..def5678"
-      : "index abc1234..def5678 100644";
-    return `diff --git a/${filename} b/${filename}\n${header}\n--- a/${filename}\n+++ b/${filename}\n${patch}\n`;
-  }).join("");
-}
-
-async function failuresFor(diff, body = "") {
+async function failuresFor(body = "", files = [{ filename: "crates/policy/src/engine.rs" }]) {
   const pulls = {
-    get: async ({ mediaType }) => {
-      if (!mediaType) return { data: { body, changed_files: files.length } };
-      assert.deepEqual(mediaType, { format: "diff" });
-      if (diff instanceof Error) throw diff;
-      return { data: diff };
-    },
+    get: async () => ({ data: { body, changed_files: files.length } }),
     listFiles: () => {},
   };
   const failures = [];
@@ -41,27 +19,43 @@ async function failuresFor(diff, body = "") {
   return failures;
 }
 
-test("a release bump with unchanged file modes is exempt from the decision record", async () => {
-  assert.deepEqual(await failuresFor(releaseDiff()), []);
-});
-
-test("a release bump with a file mode change requires a decision record", async () => {
-  const diff = releaseDiff(true);
-  assert.match((await failuresFor(diff)).join("\n"), /Owner decisions:/);
-  assert.deepEqual(await failuresFor(diff, "Owner decisions: none"), []);
-});
-
-test("a release bump requires a decision record when the raw diff cannot be verified", async () => {
-  for (const diff of [new Error("diff unavailable"), {}, "", releaseDiff().replace("index ", "unexpected header ")]) {
-    assert.match((await failuresFor(diff)).join("\n"), /Owner decisions:/);
+test("native policies, schemas and renamed policy files need a decision record", async () => {
+  for (const file of [
+    { filename: "crates/policy/src/engine.rs" },
+    { filename: "crates/hooks/src/identity/message.rs" },
+    { filename: "crates/schema/awb.schema.json" },
+    { filename: "crates/resources/catalog.json" },
+    { filename: "agents.yml" },
+    { filename: "archive.txt", previous_filename: "skills/workbench-setup/scripts/workbench.mjs" },
+  ]) {
+    assert.match((await failuresFor("", [file])).join("\n"), /Owner decisions:/);
+    assert.deepEqual(await failuresFor("Owner decisions: none", [file]), []);
   }
+});
+
+test("repository policy config requires a decision on either side of a rename", async () => {
+  for (const path of [".awb/config.yml", ".awb.yml"]) {
+    for (const file of [
+      { filename: path },
+      { filename: path, previous_filename: "settings.yml" },
+      { filename: "settings.yml", previous_filename: path },
+    ]) {
+      assert.match((await failuresFor("", [file])).join("\n"), /Owner decisions:/);
+      assert.deepEqual(await failuresFor("Owner decisions: none", [file]), []);
+    }
+  }
+  assert.deepEqual(await failuresFor("", [{ filename: "config.yml" }]), []);
+});
+
+test("an npm version bump alone does not change policy", async () => {
+  assert.deepEqual(await failuresFor("", [{ filename: "package.json" }]), []);
 });
 
 test("a decision record accepts HTTPS links and valid recording dates", async () => {
   const link = "Owner decisions: change approval process [owner approval](https://example.com/decision)";
   const recorded = "Owner decisions: drop the old process (recorded 2024-02-29)";
   for (const body of [link, recorded, `${link}\n${recorded}`]) {
-    assert.deepEqual(await failuresFor(releaseDiff(true), body), []);
+    assert.deepEqual(await failuresFor(body), []);
   }
 });
 
@@ -80,7 +74,7 @@ test("a decision record rejects unsupported references and mixed none lines", as
     "Owner decisions: drop old process (recorded 2026-13-01)",
     `Owner decisions: none\n${link}`,
   ]) {
-    const [failure] = await failuresFor(releaseDiff(true), body);
+    const [failure] = await failuresFor(body);
     assert.match(failure, /Owner decisions:/, body);
   }
 });
@@ -94,14 +88,14 @@ test("a decision record ignores fenced and indented code", async () => {
     "```\nOwner decisions: none",
     "    Owner decisions: none",
   ]) {
-    const [failure] = await failuresFor(releaseDiff(true), body);
+    const [failure] = await failuresFor(body);
     assert.match(failure, /Owner decisions:/, body);
   }
 });
 
 test("a decision record can appear alongside a fenced block", async () => {
   const body = "  ~~~markdown\r\nOwner decisions: example\r\n  ~~~~\r\n   Owner decisions: none  ";
-  assert.deepEqual(await failuresFor(releaseDiff(true), body), []);
+  assert.deepEqual(await failuresFor(body), []);
 });
 
 test("a decision record ignores lines inside closed and unclosed HTML comments", async () => {
@@ -110,7 +104,7 @@ test("a decision record ignores lines inside closed and unclosed HTML comments",
     "<!--\nOwner decisions: none",
     "<!-- a --> <!-- b\nOwner decisions: none",
   ]) {
-    const [failure] = await failuresFor(releaseDiff(true), body);
+    const [failure] = await failuresFor(body);
     assert.match(failure, /Owner decisions:/, body);
   }
 });
@@ -120,6 +114,6 @@ test("a decision record accepts visible lines alongside HTML comments", async ()
     "<!--\nOwner decisions: example\n-->\nOwner decisions: none",
     "Owner decisions: none\n<!--\nOwner decisions: example",
   ]) {
-    assert.deepEqual(await failuresFor(releaseDiff(true), body), [], body);
+    assert.deepEqual(await failuresFor(body), [], body);
   }
 });

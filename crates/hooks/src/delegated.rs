@@ -6,6 +6,7 @@ use crate::{
     workspace::{WorkspaceDenial, WorkspaceInvocation},
 };
 use policy::{
+    engine::{AuthorizationAudit, AuthorizationPhase},
     BoundDelegation, HeldChild, LayeredPolicy, Operation, PreparedDelegation, TaskBinding,
 };
 use std::fs::File;
@@ -38,6 +39,10 @@ pub trait DelegatedHost: ContainedHost {
 /// [`ContainedHost::isolated_root`] also apply. The host must prevent any
 /// other write route and settle each request without replay.
 pub trait NativeTransaction {
+    /// Receive policy diagnostics while the transaction is held. This
+    /// callback must not change the pending invocation or its authority.
+    fn audit_authorization(&self, _event: AuthorizationAudit<'_>) {}
+
     /// The current enrolled policy.
     fn policy(&self) -> &LayeredPolicy;
 
@@ -108,11 +113,13 @@ impl NativeSession {
             .ok_or(WorkspaceDenial::MissingAssignment)?;
         transaction
             .policy()
-            .resume_delegation(
+            .resume_delegation_audited(
                 &self.binding,
                 current.parent,
                 current.dispatch,
                 current.child,
+                AuthorizationPhase::Initial,
+                |event| transaction.audit_authorization(event),
             )
             .map_err(WorkspaceDenial::Policy)?;
         self.verify_root()
@@ -165,6 +172,10 @@ impl<T: NativeTransaction> ContainedHost for NativeDispatch<'_, T> {
         Some(&self.session.root)
     }
 
+    fn audit_authorization(&self, event: AuthorizationAudit<'_>) {
+        self.transaction.audit_authorization(event);
+    }
+
     fn revalidate(&self, invocation: &WorkspaceInvocation<'_>) -> Result<(), WorkspaceDenial> {
         self.transaction.revalidate_pending(invocation)
     }
@@ -187,7 +198,7 @@ pub fn execute<H: DelegatedHost>(
     let invocation = host
         .authenticated_invocation()
         .ok_or(WorkspaceDenial::MissingAssignment)?;
-    verify(host, binding, &invocation)?;
+    verify(host, binding, &invocation, AuthorizationPhase::Initial)?;
     contained::execute(&Dispatch {
         host,
         binding,
@@ -199,6 +210,7 @@ fn verify(
     host: &impl DelegatedHost,
     binding: &BoundDelegation,
     invocation: &WorkspaceInvocation<'_>,
+    phase: AuthorizationPhase,
 ) -> Result<(), WorkspaceDenial> {
     let current = host
         .current_delegation()
@@ -207,11 +219,19 @@ fn verify(
         || Harness::parse(&current.child.run.settings.harness).map(Into::into)
             != Some(invocation.harness)
     {
+        host.audit_authorization(AuthorizationAudit::Changed { phase });
         return Err(WorkspaceDenial::MissingAssignment);
     }
     invocation
         .policy
-        .resume_delegation(binding, current.parent, current.dispatch, current.child)
+        .resume_delegation_audited(
+            binding,
+            current.parent,
+            current.dispatch,
+            current.child,
+            phase,
+            |event| host.audit_authorization(event),
+        )
         .map_err(WorkspaceDenial::Policy)
 }
 
@@ -230,7 +250,12 @@ impl<H: DelegatedHost> ContainedHost for Dispatch<'_, H> {
         self.host.isolated_root()
     }
 
+    fn audit_authorization(&self, event: AuthorizationAudit<'_>) {
+        self.host.audit_authorization(event);
+    }
+
     fn revalidate(&self, invocation: &WorkspaceInvocation<'_>) -> Result<(), WorkspaceDenial> {
+        let phase = AuthorizationPhase::Commit;
         self.host.revalidate(invocation)?;
         let current = self
             .host
@@ -240,9 +265,10 @@ impl<H: DelegatedHost> ContainedHost for Dispatch<'_, H> {
             || current.cwd != invocation.cwd
             || current.event != invocation.event
         {
+            self.audit_authorization(AuthorizationAudit::Changed { phase });
             return Err(WorkspaceDenial::MissingContainment);
         }
         // Both checks require the same bound task and enrolled policy digest.
-        verify(self.host, self.binding, &current)
+        verify(self.host, self.binding, &current, phase)
     }
 }

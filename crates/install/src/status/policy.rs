@@ -2,6 +2,7 @@
 mod exceptions;
 
 use super::*;
+use ::policy::compat::configured_rule_ids as rule_ids;
 use std::ffi::OsStr;
 use time::OffsetDateTime;
 
@@ -195,70 +196,6 @@ fn hostname() -> Option<String> {
     #[cfg(not(any(unix, windows)))]
     {
         None
-    }
-}
-
-fn rule_ids(policy: &Value) -> Option<BTreeSet<&str>> {
-    let Some(rules) = policy.get("rules") else {
-        return Some(BTreeSet::new());
-    };
-    let mut ids = BTreeSet::new();
-    for rule in rules.as_array()? {
-        let id = rule["id"].as_str()?;
-        let action = rule["action"].as_str()?;
-        let conditions = rule["when"].as_object()?;
-        if rule.as_object()?.len() != 5
-            || id.trim().is_empty()
-            || !ids.insert(id)
-            || !matches!(rule["decide"].as_str(), Some("allow" | "ask" | "deny"))
-            || rule["reason"]
-                .as_str()
-                .is_none_or(|reason| reason.trim().is_empty())
-            || conditions.is_empty()
-            || !conditions.iter().all(|(fact, value)| {
-                let choices = value
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or(std::slice::from_ref(value));
-                !choices.is_empty() && choices.iter().all(|value| valid_fact(action, fact, value))
-            })
-        {
-            return None;
-        }
-    }
-    Some(ids)
-}
-
-fn valid_fact(action: &str, fact: &str, value: &Value) -> bool {
-    match (action, fact) {
-        (
-            "inbox.send",
-            "toChief" | "intakeEnabled" | "hasFinalFooter" | "hasChiefReference" | "hasValidEta",
-        ) => value.is_boolean(),
-        ("inbox.send", "messageKind") => matches!(
-            value.as_str(),
-            Some(
-                "decision-request"
-                    | "blocked"
-                    | "alert"
-                    | "result"
-                    | "status"
-                    | "eta"
-                    | "progress"
-                    | "ack"
-                    | "other"
-            )
-        ),
-        ("inbox.send" | "schedule.write", "senderRole") => {
-            matches!(value.as_str(), Some("manager" | "worker"))
-        }
-        ("inbox.send", "sendMode") => {
-            matches!(value.as_str(), Some("auto" | "queue" | "steer" | "restart"))
-        }
-        ("schedule.write", "scheduleOperation") => {
-            matches!(value.as_str(), Some("create" | "update" | "pause"))
-        }
-        _ => false,
     }
 }
 

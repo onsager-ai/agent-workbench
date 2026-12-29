@@ -465,8 +465,7 @@ fn thermal_uninstall(home: &Path) -> i32 {
             }
         };
         if !path.symlink_metadata().is_ok_and(|meta| meta.is_file())
-            || fs::read_to_string(&path).ok().as_deref()
-                != Some(thermal_service_text(&executable).as_str())
+            || !fs::read_to_string(&path).is_ok_and(|text| owned_service(&text, &executable))
         {
             eprintln!("thermal: foreign service: {}", path.display());
             return 1;
@@ -486,7 +485,36 @@ fn thermal_uninstall(home: &Path) -> i32 {
 }
 
 fn thermal_service_text(executable: &Path) -> String {
-    format!("[Unit]\nDescription=Host Ops thermal logger\n\n[Service]\nExecStart=\"{}\" ops --home \"%h\" thermal watch\nRestart=always\nRestartSec=5\nNice=19\n\n[Install]\nWantedBy=default.target\n", executable.display())
+    service_unit(&format!(
+        r#""{}" ops --home "%h" thermal watch"#,
+        executable.display()
+    ))
+}
+
+fn service_unit(command: &str) -> String {
+    format!("[Unit]\nDescription=Host Ops thermal logger\n\n[Service]\nExecStart={command}\nRestart=always\nRestartSec=5\nNice=19\n\n[Install]\nWantedBy=default.target\n")
+}
+
+// Only an explicit uninstall can remove the old script-backed unit.
+// Never adopt it in place or execute a command read from the unit.
+fn owned_service(text: &str, executable: &Path) -> bool {
+    text == thermal_service_text(executable)
+        || text
+            == service_unit(r#"/bin/sh "%h/.agents/skills/workbench-setup/scripts/thermal" watch"#)
+}
+
+#[test]
+fn uninstall_recognizes_only_exact_owned_units() {
+    let awb = Path::new("/opt/awb");
+    let legacy = "[Unit]\nDescription=Host Ops thermal logger\n\n[Service]\nExecStart=/bin/sh \"%h/.agents/skills/workbench-setup/scripts/thermal\" watch\nRestart=always\nRestartSec=5\nNice=19\n\n[Install]\nWantedBy=default.target\n";
+    assert!(owned_service(legacy, awb));
+    assert!(owned_service(&thermal_service_text(awb), awb));
+    assert!(!owned_service(&legacy.replace("Nice=19", "Nice=10"), awb));
+    assert!(!owned_service(&legacy.replace("thermal\"", "other\""), awb));
+    assert!(!owned_service(
+        &thermal_service_text(Path::new("/other/awb")),
+        awb
+    ));
 }
 
 fn thermal_watch(home: &Path) -> i32 {

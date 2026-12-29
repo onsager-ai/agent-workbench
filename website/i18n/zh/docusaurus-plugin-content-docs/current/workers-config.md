@@ -110,7 +110,7 @@ awb install
 | --- | --- |
 | `policy.max_auto_rework` | `2`。自动返工的次数上限，取非负整数。达到上限后交回 Manager。 |
 | `policy.thread_limits` | `{list_limit: 25, read_limit: 20, run_limit: 3}`。T3 会话查询的正整数上限，可逐项调低。 |
-| `policy.stop_classifier` | `null` 时，Stop 钩子按问号判断。设为 `{url, model}` 后，会把助手的最终回复发送给 HTTP(S) 分类服务，请使用可信地址。请求失败或结果不明确时回退到本地判断。 |
+| `policy.stop_classifier` | 为兼容旧配置，AWB 仍会校验这个字段。原生 Stop 钩子会忽略它，不会把回复发给配置的分类服务。 |
 | `policy.context.max_tokens` | `300000`。Claude Code 和 Codex 的默认上下文压缩目标。 |
 | `policy.context.gateway_window` | `null`。可为 Claude Code 网关模型设置预期上下文窗口，取网关公布的值。 |
 | `policy.context.codex_window` | `null`。可设置 Codex 的 `model_context_window`。 |

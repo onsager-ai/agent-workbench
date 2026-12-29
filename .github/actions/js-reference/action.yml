@@ -1,0 +1,16 @@
+name: Check out the historical JavaScript reference
+description: Prepare the pinned runtime used by the historical and native parity checks
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        reference="$RUNNER_TEMP/awb-js-reference"
+        revision=306b831271d765d46ca8d5af8a915c8196c63ef3
+        git init --quiet "$reference"
+        git -C "$reference" fetch --no-tags --depth=1 https://github.com/onsager-ai/agent-workbench.git "$revision"
+        git -C "$reference" checkout --quiet --detach "$revision"
+        if [[ "$RUNNER_OS" == "Windows" ]]; then
+          reference="$(cygpath -am "$reference")"
+        fi
+        printf 'DUHEM_AWB_JS_REFERENCE=%s\n' "$reference" >> "$GITHUB_ENV"

@@ -682,6 +682,47 @@ fn selected_home_and_rewrite() {
     );
     assert_eq!(updated["hookSpecificOutput"]["permissionDecision"], "allow");
 
+    let member = |message| {
+        json!({
+            "recipient_name": "functions.spawn_agent",
+            "parameters": {"model": "gpt-6.2-sol", "message": message},
+        })
+    };
+    let batch = |members| {
+        json!({
+            "session_id": "worker-session",
+            "tool_name": "multi_tool_use.parallel",
+            "tool_input": {"tool_uses": members},
+        })
+    };
+    let invoke = |event: Value| {
+        fixture.invoke_raw("codex", &arguments, &serde_json::to_vec(&event).unwrap())
+    };
+
+    let rewritten = reply(invoke(batch(vec![member("first"), member("second")])));
+    let members = &rewritten["hookSpecificOutput"]["updatedInput"]["tool_uses"];
+    for (index, message) in ["first", "second"].into_iter().enumerate() {
+        assert_eq!(members[index]["parameters"]["message"], message);
+        assert_eq!(members[index]["parameters"]["reasoning_effort"], "medium");
+    }
+
+    let forbidden = json!({
+        "recipient_name": "mcp__t3_code__request_secret",
+        "parameters": {},
+    });
+    for members in [
+        vec![member("synthetic brief"), forbidden.clone()],
+        vec![forbidden, member("synthetic brief")],
+    ] {
+        let blocked = denied("codex", invoke(batch(members)));
+        let output = &blocked["hookSpecificOutput"];
+        assert!(output.get("updatedInput").is_none());
+        assert_eq!(
+            output["permissionDecisionReason"],
+            "Only Managers can request secrets. Report which secret is needed to your Manager. This top-level Codex session is not enrolled as a Manager. To use Manager rules, ask the harness owner to enrol session worker-session."
+        );
+    }
+
     let mut read_only = fixture.shell("codex", "pwd");
     read_only["agent_type"] = json!("reviewer");
     assert!(reply(fixture.invoke_raw(

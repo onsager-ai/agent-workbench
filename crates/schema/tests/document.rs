@@ -125,3 +125,40 @@ fn published_advisories_and_task_selectors_match_the_catalog() {
         .collect();
     assert_eq!(strings(&defs["target"]["oneOf"][1]["enum"]), selectors);
 }
+
+#[test]
+fn role_category_default_labels_match_the_typed_policy() {
+    use schema::{DefaultEffect, PolicyLayer};
+
+    let document = agent_schema().unwrap();
+    let shape = &document["$defs"]["actionDefault"];
+    let defaults = &document["$defs"]["agent"]["properties"]["defaults"];
+    assert_eq!(defaults["items"]["$ref"], "#/$defs/actionDefault");
+    assert_eq!(
+        strings(&shape["required"]),
+        BTreeSet::from(["action", "effect", "resource"])
+    );
+    assert_eq!(shape["additionalProperties"], false);
+    let labels = strings(&shape["properties"]["effect"]["enum"]);
+    assert_eq!(labels, BTreeSet::from(["allow", "deny"]));
+    for (label, expected) in [
+        ("allow", DefaultEffect::Allow),
+        ("deny", DefaultEffect::Deny),
+    ] {
+        let yaml = format!(
+            "agents:\n  editor:\n    defaults: [{{resource: filesystem.file, action: read, effect: {label}}}]"
+        );
+        let layer = PolicyLayer::from_yaml(&yaml).unwrap();
+        let default = &layer.agents["editor"].defaults[0];
+        assert_eq!(default.effect, expected);
+        assert_eq!(serde_json::to_value(default).unwrap()["effect"], label);
+    }
+    for yaml in [
+        "agents: {editor: {defaults: null}}",
+        "agents: {editor: {defaults: [{resource: filesystem.file, action: read, effect: ask}]}}",
+        "agents: {editor: {defaults: [{resource: agent.assignment, action: delegate, effect: allow}]}}",
+        "agents: {editor: {defaults: [{resource: filesystem.file, action: read, effect: allow}, {resource: filesystem.file, action: read, effect: deny}]}}",
+    ] {
+        assert!(PolicyLayer::from_yaml(yaml).is_err(), "{yaml}");
+    }
+}

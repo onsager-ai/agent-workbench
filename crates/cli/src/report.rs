@@ -1,5 +1,9 @@
 //! Native implementations of the local reporting commands.
 
+use policy::compat::{
+    escalation_destination, escalation_footer_kind, escalation_route, EscalationRoute,
+    CHIEF_FAILOVER_PREFIX,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -8,7 +12,6 @@ use time::{Date, Duration, OffsetDateTime};
 
 const ESCALATE_HELP: &str = "Usage: awb escalate --kind <decision|blocker|alert> --summary <text> [options]\n\nOptions:\n  --option <label>       Repeat 2–5 times, up to 40 characters each (first is recommended)\n  --deadline <time>      Optional UTC deadline as YYYY-MM-DDTHH:MM:SSZ\n  --lane <name>          Lane name (defaults to the current directory name)\n  --source-thread <id>   Sender thread (defaults to T3CODE_THREAD_ID, then T3_THREAD_ID)\n  --re <id>              Related WB_MSG ID (defaults to \"none\")\n  --to chief             Select Chief PM explicitly\n  --failover             Mark an intentional audited failover to Chief PM\n  --reason <text>        Required with --failover (one line, up to 300 characters)\n  --home <path>          Use a selected home directory for formatting\n  --json                 Print the target, payload and message as JSON\n  --help, -h             Show command help\n\nThe summary must contain 1–300 characters. Summaries and labels must be\nsingle-line text without control characters. Decisions require options.\nUse the configured Coordinator by default for routine and non-routine requests.\nWithout a Coordinator the default is the configured Chief PM. Selecting --to chief\ngrants no send authority. For audited failover use --to chief --failover --reason <text>.\nUse --json and pass target.environmentId, target.threadId, and message to MCP t3_thread_send.";
 const TRIAGE_HELP: &str = "Usage: awb triage report\n\nShow today's UTC summary and the last seven UTC days ranked by sender.";
-const FAILOVER_PREFIX: &str = "AWB Chief failover: ";
 
 #[derive(Default)]
 struct Flags {
@@ -110,10 +113,6 @@ fn token(s: &str) -> bool {
 fn chars(s: &str) -> usize {
     s.chars().count()
 }
-fn json_string<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
-    v.get(key)?.as_str()
-}
-
 fn local_t3_environment() -> Option<String> {
     let t3_home = std::env::var_os("T3CODE_HOME")
         .map(PathBuf::from)
@@ -123,7 +122,10 @@ fn local_t3_environment() -> Option<String> {
     token(value).then(|| value.to_owned())
 }
 
-fn target(home: &Path, chief: bool) -> Result<(String, String, &'static str), String> {
+fn target(
+    home: &Path,
+    route: EscalationRoute<'_>,
+) -> Result<(String, String, &'static str), String> {
     let state = std::env::var_os("AGENT_WORKBENCH_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("XDG_STATE_HOME").map(PathBuf::from))
@@ -135,34 +137,11 @@ fn target(home: &Path, chief: bool) -> Result<(String, String, &'static str), St
     let config: Value = serde_json::from_slice(&bytes).map_err(|_| {
         "cannot read installed workers.json; configure an escalation address and run awb install"
     })?;
-    let policy = config.pointer("/base/policy");
-    let intake = policy.and_then(|p| p.get("inbox_intake"));
-    let coordinator = !chief && intake.is_some_and(|v| !v.is_null() && v != false);
-    let (address, key, recipient) = if coordinator {
-        (
-            intake.and_then(|v| v.get("coordinator")),
-            "policy.inbox_intake.coordinator",
-            "Coordinator",
-        )
-    } else {
-        (
-            policy.and_then(|p| p.get("chief_pm")),
-            "policy.chief_pm",
-            "Chief PM",
-        )
-    };
-    let environment = address.and_then(|v| json_string(v, "environment"));
-    let thread = address.and_then(|v| json_string(v, "thread"));
-    if !environment.is_some_and(token)
-        || !thread.is_some_and(token)
-        || thread.unwrap_or("").starts_with('-')
-    {
-        return Err(format!("{key} requires valid environment and thread IDs in installed workers.json; configure it and run awb install"));
-    }
+    let target = escalation_destination(&config, route)?;
     Ok((
-        environment.unwrap().to_owned(),
-        thread.unwrap().to_owned(),
-        recipient,
+        target.environment.into(),
+        target.thread.into(),
+        target.recipient,
     ))
 }
 
@@ -175,27 +154,18 @@ fn escalate(args: &[String]) -> i32 {
         println!("{ESCALATE_HELP}");
         return 0;
     }
-    let fail_reason = field(&flags, "--reason");
-    if field(&flags, "--to").is_some_and(|v| v != "chief") {
-        return error("escalate", "--to must be chief");
-    }
-    if flags.failover
-        && (field(&flags, "--to") != Some("chief")
-            || !fail_reason
-                .is_some_and(|s| !s.trim().is_empty() && chars(s.trim()) <= 300 && !control(s)))
-    {
-        return error(
-            "escalate",
-            "--failover requires --to chief and a single-line --reason of 1–300 characters",
-        );
-    }
-    if !flags.failover && fail_reason.is_some() {
-        return error("escalate", "--reason requires --failover");
-    }
+    let route = match escalation_route(
+        field(&flags, "--to"),
+        flags.failover,
+        field(&flags, "--reason"),
+    ) {
+        Ok(route) => route,
+        Err(reason) => return error("escalate", reason),
+    };
     let kind = field(&flags, "--kind").unwrap_or("");
-    if !matches!(kind, "decision" | "blocker" | "alert") {
+    let Some(footer_kind) = escalation_footer_kind(kind) else {
         return error("escalate", "--kind must be decision, blocker or alert");
-    }
+    };
     let raw_summary = field(&flags, "--summary").unwrap_or("");
     let summary = raw_summary.trim();
     if summary.is_empty() || chars(summary) > 300 || control(raw_summary) {
@@ -270,11 +240,10 @@ fn escalate(args: &[String]) -> i32 {
     if !token(re) {
         return error("escalate", "--re must be a nonblank WB_MSG ID or none");
     }
-    let (environment, thread, recipient) =
-        match target(&home, field(&flags, "--to") == Some("chief")) {
-            Ok(t) => t,
-            Err(e) => return error("escalate", e),
-        };
+    let (environment, thread, recipient) = match target(&home, route) {
+        Ok(target) => target,
+        Err(reason) => return error("escalate", reason),
+    };
     let now = OffsetDateTime::now_utc();
     let sent_format = time::format_description::parse_borrowed::<1>(
         "[year]-[month]-[day]T[hour]:[minute]:[second]Z",
@@ -309,17 +278,9 @@ fn escalate(args: &[String]) -> i32 {
     let id = format!("{suffix}:{number}");
     let sender_environment = local_t3_environment().unwrap_or_else(|| "unknown".into());
     let payload = json!({"schema":"awb-escalation/v1","requestId":id,"kind":kind,"summary":summary,"options":options,"deadline":deadline,"lane":lane,"sourceThreadId":source,"sentAt":sent});
-    let footer_kind = match kind {
-        "decision" => "decision-request",
-        "blocker" => "blocked",
-        _ => "alert",
-    };
     let mut lines = Vec::new();
-    if flags.failover {
-        lines.extend([
-            format!("{FAILOVER_PREFIX}{}", fail_reason.unwrap().trim()),
-            String::new(),
-        ]);
+    if let Some(reason) = route.failover_reason {
+        lines.extend([format!("{CHIEF_FAILOVER_PREFIX}{reason}"), String::new()]);
     }
     lines.extend([
         format!(

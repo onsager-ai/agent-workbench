@@ -1,4 +1,4 @@
-use super::{inspect, inspect_at, state::Paths, Finding};
+use super::{inspect, inspect_at, state::Paths, Observation};
 use serde_json::{json, Map, Value};
 use std::{fs, path::Path};
 use tempfile::TempDir;
@@ -113,7 +113,7 @@ impl Fixture {
             .unwrap();
     }
 
-    fn call(&self, harness: &str, event: Value, tool: &str, input: Value) -> Vec<Finding> {
+    fn call(&self, harness: &str, event: Value, tool: &str, input: Value) -> Vec<Observation> {
         inspect_at(
             harness,
             event.as_object().unwrap(),
@@ -223,19 +223,19 @@ fn run_pin_rejects_incomplete_or_ambiguous_projection() {
     }
 }
 
-fn outcome(findings: &[Finding], rule: &str, kind: &str) -> bool {
+fn outcome(findings: &[Observation], rule: &str, kind: &str) -> bool {
     findings
         .iter()
-        .any(|finding| finding.0 == rule && finding.1 == kind)
+        .any(|finding| finding.0.rule().id == rule && finding.0.audit_outcome() == kind)
 }
 
-fn blocked(findings: &[Finding], rule: &str) {
+fn blocked(findings: &[Observation], rule: &str) {
     assert!(outcome(findings, rule, "block"), "{findings:?}");
 }
 
-fn allowed(findings: &[Finding]) {
+fn allowed(findings: &[Observation]) {
     assert!(
-        !findings.iter().any(|finding| finding.1 == "block"),
+        !findings.iter().any(|finding| finding.0.denies()),
         "{findings:?}"
     );
 }
@@ -246,7 +246,7 @@ fn codex_shell(
     event: Value,
     sources: &[&str],
     default_shell: bool,
-) -> (super::Findings, super::Effects) {
+) -> (super::Observations, super::Effects) {
     let cwd = &fixture.paths.home;
     let ctx = super::Context::new(
         harness,
@@ -381,11 +381,11 @@ fn only_a_standalone_literal_codex_review_can_use_the_read_exception() {
     let (findings, effects) = run("codex", &review, false);
     blocked(&findings, "read-only-worker");
     assert!(!effects.codex_shell_read);
-    let (findings, effects) = run("antigravity", &review, true);
+    let (findings, _) = run("antigravity", &review, true);
     blocked(&findings, "read-only-worker");
-    assert!(findings.iter().any(|finding| finding
-        .2
-        .contains("cannot verify that this Codex launch disables MCP")));
+    assert!(findings
+        .iter()
+        .any(|(_, reason)| reason.contains("cannot verify that this Codex launch disables MCP")));
     blocked(
         &run("antigravity", "codex review --uncommitted", true).0,
         "read-only-worker",
@@ -683,6 +683,38 @@ fn batch_launch_checks_each_model_and_configure_uses_exact_local_pair() {
     };
     allowed(&configure("env"));
     blocked(&configure("remote"), "l3-approval");
+}
+
+#[test]
+fn legacy_turn_cap_and_stop_settings_do_not_activate_blocking() {
+    let fixture = Fixture::new();
+    fixture.write("codex-managers.json", &json!({"sessions": ["native"]}));
+    fixture.config(json!({
+        "manager_turn_cap_mode": "block",
+        "stop_classifier": {"model": "fixture", "url": "https://example.invalid/classify"}
+    }));
+    let mut event = json!({
+        "session_id": "native", "turn_id": "turn1",
+        "hook_event_name": "UserPromptSubmit", "prompt": "Read the docs."
+    });
+    fixture.call("codex", event.clone(), "", Value::Null);
+    event["hook_event_name"] = json!("PreToolUse");
+    for count in 1..=6 {
+        let findings = fixture.call(
+            "codex",
+            event.clone(),
+            "Read",
+            json!({"file_path": "README.md"}),
+        );
+        allowed(&findings);
+        assert_eq!(
+            outcome(&findings, "manager-work-limit", "advisory"),
+            count > 5
+        );
+    }
+    event["hook_event_name"] = json!("Stop");
+    event["last_assistant_message"] = json!("Should I proceed?");
+    assert!(fixture.call("codex", event, "", Value::Null).is_empty());
 }
 
 #[test]
@@ -1022,16 +1054,25 @@ fn chief_failover_receipt_requires_a_verified_stamped_queued_send() {
             })
         );
     }
+    let unsupported = fixture.pretool(
+        json!({"session_id": "native-manager"}),
+        "t3_thread_send",
+        json!({"threadId": "chief", "mode": "queue", "unexpected": true,
+            "message": "AWB Chief failover: private reason\nPrivate message.\n\n-- WB_MSG kind=alert re=none"}),
+    );
+    blocked(&unsupported.findings, "chief-routing-failover");
+    assert!(unsupported.updated_input.is_none());
+    assert!(unsupported.required_failover.is_none());
     let counter = fixture
         .paths
         .state
         .join("wbmsg")
         .join(format!("{}.seq", super::sha256("manager")));
     fs::write(counter, "not-a-counter").unwrap();
-    let queue_only = pretool("native-manager", "steer");
-    allowed(&queue_only.findings);
-    assert_eq!(queue_only.updated_input.unwrap()["mode"], "queue");
-    assert!(queue_only.required_failover.is_none());
+    let unstamped = pretool("native-manager", "steer");
+    blocked(&unstamped.findings, "chief-routing-failover");
+    assert!(unstamped.updated_input.is_none());
+    assert!(unstamped.required_failover.is_none());
 }
 
 #[cfg(unix)]
