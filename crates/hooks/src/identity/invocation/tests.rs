@@ -21,7 +21,8 @@ fn bundle(mode: Option<&str>, rules: Vec<Value>) -> Value {
 
 fn inspect(harness: &str, tool: &str, input: Value, bundle: Value) -> Observations {
     let directory = tempfile::tempdir().unwrap();
-    let cwd = directory.path();
+    let root = directory.path().canonicalize().unwrap();
+    let cwd = root.as_path();
     let workers = cwd.join("workers.json");
     fs::write(&workers, bundle.to_string()).unwrap();
     let event = json!({"hook_event_name": "PreToolUse", "cwd": cwd});
@@ -95,6 +96,8 @@ fn invocation_uses_checkout_rules_without_switching_the_legacy_profile() {
     let mut config = bundle(Some("enforce"), vec![]);
     let mut checkout_profile = config["base"].clone();
     checkout_profile["policy"]["rules"] = json!([rule(json!({"tool": "exec_command"}), "deny")]);
+    checkout_profile["tiers"]["worker"]["access"] = json!("read-only");
+    checkout_profile["policy"]["thread_limits"] = json!({"list_limit": 2});
     let mut workdir_profile = config["base"].clone();
     workdir_profile["tiers"]["worker"]["model"] = json!("workdir-model");
     config["profiles"] = json!({"checkout": checkout_profile, "workdir": workdir_profile});
@@ -103,7 +106,7 @@ fn invocation_uses_checkout_rules_without_switching_the_legacy_profile() {
         {"path": workdir, "profile": "workdir"}
     ]);
     fs::write(&workers, config.to_string()).unwrap();
-    let event = json!({"hook_event_name": "PreToolUse", "cwd": checkout});
+    let event = json!({"hook_event_name": "PreToolUse", "cwd": checkout, "agent_type": "worker"});
     let ctx = Context::load(
         "codex",
         event.as_object().unwrap(),
@@ -116,6 +119,23 @@ fn invocation_uses_checkout_rules_without_switching_the_legacy_profile() {
     check(&ctx, "exec_command", &json!({}), &mut findings);
     assert!(denied(&findings, Check::ConfiguredRule));
     assert_eq!(ctx.config()["tiers"]["worker"]["model"], "workdir-model");
+    assert!(ctx.read_only());
+    assert_eq!(ctx.policy()["thread_limits"]["list_limit"], 2);
+    config["base"]["policy"]["rule_mode"] = json!("preview");
+    fs::write(&workers, config.to_string()).unwrap();
+    let preview = Context::load(
+        "codex",
+        event.as_object().unwrap(),
+        &paths,
+        Some(&workers),
+        Some(&workdir),
+        true,
+    );
+    assert!(preview.read_only());
+    assert_eq!(preview.policy()["thread_limits"]["list_limit"], 2);
+    findings.clear();
+    check(&preview, "exec_command", &json!({}), &mut findings);
+    assert!(findings.is_empty());
 }
 
 #[test]
@@ -149,20 +169,14 @@ fn observed_browser_and_mcp_routes_can_be_restricted() {
 
 #[test]
 fn explicit_delegation_targets_are_compared_per_child() {
-    let directory = tempfile::tempdir().unwrap();
-    let cwd = directory.path();
-    let workers = cwd.join("workers.json");
     let restriction = rule(
         json!({"toolFamily": "delegation", "model": "vendor/target-model",
             "provider": "target-instance"}),
         "deny",
     );
-    fs::write(
-        &workers,
-        bundle(Some("enforce"), vec![restriction]).to_string(),
-    )
-    .unwrap();
-    let event = json!({"hook_event_name": "PreToolUse", "cwd": cwd});
+    let rules = LiveRules::load(Some(&json!("enforce")), Some(&json!([restriction])))
+        .unwrap()
+        .unwrap();
     let cases = [
         (json!({"providerInstanceId": "another-instance"}), false),
         (
@@ -179,29 +193,31 @@ fn explicit_delegation_targets_are_compared_per_child() {
         ),
     ];
     for (target, refuses) in cases {
-        let findings = identity::inspect_invocation(
+        let mut findings = Vec::new();
+        check_observed(
             "codex",
-            event.as_object().unwrap(),
+            "manager",
             "mcp__t3_code__create_threads",
             &json!({"threads": [
                 {"target": {"model": "safe-model", "providerInstanceId": "safe-provider"}},
                 {"target": target},
             ]}),
-            identity::Location {
-                home: cwd,
-                state: cwd,
-                cwd,
-                workers: Some(&workers),
-            },
+            &rules,
+            &mut findings,
         );
-        assert_eq!(denied(&findings, Check::ConfiguredRule), refuses, "{target}");
+        assert_eq!(
+            denied(&findings, Check::ConfiguredRule),
+            refuses,
+            "{target}"
+        );
     }
 }
 
 #[test]
 fn batch_inspection_applies_the_rule_to_an_unknown_child_route() {
     let directory = tempfile::tempdir().unwrap();
-    let cwd = directory.path();
+    let root = directory.path().canonicalize().unwrap();
+    let cwd = root.as_path();
     let workers = cwd.join("workers.json");
     let restriction = rule(
         json!({"tool": "future_operation", "toolFamily": "other"}),

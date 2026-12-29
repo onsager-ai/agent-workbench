@@ -176,6 +176,12 @@ impl LiveRules {
         Ok(Some(Self(compiled)))
     }
 
+    /// Independently compiled scopes can use the same local IDs. Resolve
+    /// their findings together so neither scope can grant past the other.
+    pub fn restrict_with(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+
     pub fn denial(&self, action: &str, facts: &Facts) -> Option<String> {
         let result = evaluate_configured(action, facts, &self.0);
         let (rule, detail) = if let Some(rule) = result.missing_rule {
@@ -189,15 +195,18 @@ impl LiveRules {
             (*result.matching.first()?, detail)
         };
         let id = if rule.id.len() <= 128
-            && rule.id.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
-            })
+            && rule
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
         {
             rule.id.clone()
         } else {
             format!("at position {}", rule.origin)
         };
-        Some(format!("Configured rule {id} blocks {action} because {detail}."))
+        Some(format!(
+            "Configured rule {id} blocks {action} because {detail}."
+        ))
     }
 }
 
@@ -419,9 +428,10 @@ pub fn mutates_policy_journal(operation: &str) -> bool {
     )
 }
 
-pub fn protected_operation(route: &str) -> bool {
+pub fn protected_operation(route: &str, input: &Value) -> bool {
     route.starts_with("preview_")
         || route.starts_with("t3_preview_")
+        || (route == "t3_queue" && !matches!(input["action"].as_str(), Some("list" | "read")))
         || matches!(
             route,
             "Agent"

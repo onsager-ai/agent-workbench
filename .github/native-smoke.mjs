@@ -136,7 +136,13 @@ function expectShellPolicy(run, home, options) {
 }
 
 function expectIntake(run, home, options, coordinator) {
-  for (const [harness, matcher] of [["claude", ".*"], ["codex", `^${sendTool}$`]]) {
+  const groups = readJson(codexFile(home)).hooks.PreToolUse;
+  const delivery = groups.filter(({ matcher }) => new RegExp(matcher).test(sendTool));
+  assert.equal(delivery.length, 1);
+  for (const tool of [`${sendTool}_attachments`, "mcp__t3_code_direct__t3_queue"]) {
+    assert.deepEqual(groups.filter(({ matcher }) => new RegExp(matcher).test(tool)), delivery, tool);
+  }
+  for (const [harness, matcher] of [["claude", ".*"], ["codex", delivery[0].matcher]]) {
     const handler = installedHook(home, harness, "PreToolUse", matcher);
     const send = (threadId, mode, message) => invokeHook(run, harness, handler, options, {
       hook_event_name: "PreToolUse", agent_id: "intake-smoke-worker", tool_name: sendTool,

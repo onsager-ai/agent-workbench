@@ -1,73 +1,7 @@
-use crate::{PathClass, ProtectedFiles, WRITE_PROTECTIONS};
-use std::collections::VecDeque;
-use std::ffi::OsString;
-use std::fs;
-use std::path::{Component, Path, PathBuf};
+use crate::{path_variants as variants, PathClass, ProtectedFiles, WRITE_PROTECTIONS};
+use std::path::{Path, PathBuf};
 
 use super::{expand_home, operator::option, parse::Redirect, Observation, Word};
-
-fn normalize(path: &Path) -> PathBuf {
-    let mut result = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                result.pop();
-            }
-            _ => result.push(component),
-        }
-    }
-    result
-}
-
-pub(super) fn resolved(path: &Path) -> Option<PathBuf> {
-    let mut result = PathBuf::new();
-    let mut pending: VecDeque<OsString> = path
-        .components()
-        .map(|component| component.as_os_str().into())
-        .collect();
-    let mut hops = 0;
-    while let Some(component) = pending.pop_front() {
-        let path = Path::new(&component);
-        if component == ".." {
-            result.pop();
-        } else if path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_)))
-        {
-            result.push(path);
-        } else if component != "." {
-            result.push(path);
-            match fs::symlink_metadata(&result) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    if hops == 40 {
-                        return None;
-                    }
-                    hops += 1;
-                    let target = fs::read_link(&result).ok()?;
-                    if target.is_absolute() {
-                        result.clear();
-                    } else {
-                        result.pop();
-                    }
-                    for component in target.components().rev() {
-                        pending.push_front(component.as_os_str().into());
-                    }
-                }
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return None,
-                _ => {}
-            }
-        }
-    }
-    Some(result)
-}
-
-fn variants(path: &Path) -> impl Iterator<Item = PathBuf> {
-    use crate::runtime_paths::path_key;
-    let lexical = normalize(path);
-    let actual = resolved(if cfg!(windows) { &lexical } else { path });
-    [Some(path_key(&lexical)), actual.as_deref().map(path_key)]
-        .into_iter()
-        .flatten()
-}
 
 fn glob_component(pattern: &str, value: &str) -> bool {
     let input: Vec<_> = value.chars().collect();

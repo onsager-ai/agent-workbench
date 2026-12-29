@@ -159,22 +159,42 @@ pub(crate) fn additional_context(event: &str, context: &str) -> Value {
 }
 
 pub(crate) fn normalize_tool(raw: &str) -> String {
-    for prefix in [
-        "mcp_t3-code_",
-        "mcp__t3-code__",
-        "mcp__t3-code-direct__",
-        "mcp__t3-code_direct__",
-    ] {
-        if let Some(route) = raw.strip_prefix(prefix) {
-            let server = if prefix.ends_with("direct__") {
-                "t3_code_direct"
-            } else {
-                "t3_code"
-            };
+    if let Some((server, route)) = raw
+        .strip_prefix("mcp__")
+        .and_then(|tool| tool.split_once("__"))
+    {
+        // Retain the mixed spelling accepted in qualified tool names.
+        let server = if server == "t3-code_direct" {
+            Some("t3_code_direct")
+        } else {
+            canonical_t3_server(server)
+        };
+        if let Some(server) = server {
             return format!("mcp__{server}__{route}");
         }
+    } else if let Some(route) = raw.strip_prefix("mcp_t3-code_") {
+        return format!("mcp__t3_code__{route}");
     }
     raw.to_owned()
+}
+
+fn canonical_t3_server(server: &str) -> Option<&'static str> {
+    match server {
+        "t3-code" | "t3_code" => Some("t3_code"),
+        "t3-code-direct" | "t3_code_direct" => Some("t3_code_direct"),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_t3_server(server: &str) -> bool {
+    canonical_t3_server(server).is_some()
+}
+
+pub(crate) fn route(tool: &str) -> &str {
+    ["mcp__t3_code_direct__", "mcp__t3_code__", "mcp_t3_code_"]
+        .into_iter()
+        .find_map(|prefix| tool.strip_prefix(prefix))
+        .unwrap_or(tool)
 }
 
 fn t3_route(raw: &str) -> String {
@@ -214,40 +234,39 @@ pub(crate) enum Children {
 }
 
 impl Request {
-    pub(crate) fn t3_wrapper(&self, harness: Harness) -> bool {
+    pub(crate) fn t3_wrapper(&self) -> bool {
         matches!(
             self.tool.as_str(),
             "mcp__t3_code__tool_call" | "mcp__t3_code_direct__tool_call"
         ) || (self.tool == "call_mcp_tool"
-            && (self.input.get("ServerName").and_then(Value::as_str) == Some("t3-code")
-                || harness != Harness::Antigravity
-                    && self.input.get("ServerName").and_then(Value::as_str) == Some("t3_code")))
+            && self
+                .input
+                .get("ServerName")
+                .and_then(Value::as_str)
+                .is_some_and(is_t3_server))
     }
 
-    pub(crate) fn children(&self, harness: Harness) -> Result<Children, ()> {
-        if self.t3_wrapper(harness) {
+    pub(crate) fn children(&self) -> Result<Children, ()> {
+        if self.t3_wrapper() {
             let (container, names, fields, mut path) = if self.tool == "call_mcp_tool" {
                 let target = self
                     .input
                     .get("ToolName")
                     .and_then(Value::as_str)
                     .ok_or(())?;
-                if target.trim() != "tool_call" {
-                    let input = self
-                        .input
-                        .get("Arguments")
-                        .cloned()
-                        .unwrap_or_else(|| json!({}));
+                let target = valid_tool(target)?;
+                let arguments = self.input.get("Arguments");
+                if target != "tool_call" {
+                    let tool = t3_route(target);
+                    let input = arguments.cloned().unwrap_or_else(|| json!({}));
+                    validate_wrapped_input(&tool, &input)?;
                     return Ok(Children::Wrapped {
-                        request: Request {
-                            tool: t3_route(valid_tool(target)?),
-                            input,
-                        },
+                        request: Request { tool, input },
                         path: vec!["Arguments"],
                     });
                 }
                 (
-                    self.input.get("Arguments").ok_or(())?,
+                    arguments.ok_or(())?,
                     &["name"][..],
                     &["arguments"][..],
                     vec!["Arguments"],
@@ -263,6 +282,7 @@ impl Request {
             let (_, tool) = pick(container, names)?.ok_or(())?;
             let tool = t3_route(valid_tool(tool.as_str().ok_or(())?)?);
             let (field, input) = pick(container, fields)?.unwrap_or(("arguments", &Value::Null));
+            validate_wrapped_input(&tool, input)?;
             path.push(field);
             return Ok(Children::Wrapped {
                 request: Request {
@@ -334,16 +354,39 @@ impl Request {
     }
 
     pub(crate) fn cwd(&self, cwd: &Path) -> PathBuf {
-        match self
-            .input
-            .get("workdir")
-            .filter(|value| !value.is_null())
-            .or_else(|| self.input.get("Cwd").filter(|value| !value.is_null()))
-            .and_then(Value::as_str)
-        {
-            Some(dir) => cwd.join(dir),
-            None => cwd.to_path_buf(),
-        }
+        let dir = match self.tool.as_str() {
+            "exec_command" => self.input.get("workdir"),
+            "run_command" => self.input.get("Cwd"),
+            // The file adapters also accept relative edit paths.
+            "Edit"
+            | "Write"
+            | "NotebookEdit"
+            | "MultiEdit"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "write_file"
+            | "edit_file"
+            | "create_file"
+            | "delete_file"
+            | "file_delete"
+            | "client_edit_file" => self
+                .input
+                .get("workdir")
+                .filter(|value| !value.is_null())
+                .or_else(|| self.input.get("Cwd")),
+            _ => None,
+        };
+        dir.and_then(Value::as_str)
+            .map_or_else(|| cwd.to_path_buf(), |dir| cwd.join(dir))
+    }
+}
+
+fn validate_wrapped_input(tool: &str, input: &Value) -> Result<(), ()> {
+    if input.is_null() || input.is_object() || (tool == "apply_patch" && input.is_string()) {
+        Ok(())
+    } else {
+        Err(())
     }
 }
 
@@ -543,6 +586,55 @@ fn valid_minute(sent: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_tools_with_a_working_directory_resolve_it_from_input() {
+        let cwd = Path::new("checkout");
+        for (tool, input, expected) in [
+            ("exec_command", json!({"workdir": "shell"}), "shell"),
+            ("run_command", json!({"Cwd": "shell"}), "shell"),
+            ("Write", json!({"workdir": "files"}), "files"),
+            ("write_to_file", json!({"Cwd": "files"}), "files"),
+            ("exec_command", json!({"Cwd": "elsewhere"}), ""),
+            ("run_command", json!({"workdir": "elsewhere"}), ""),
+            ("Read", json!({"workdir": "elsewhere"}), ""),
+        ] {
+            let request = Request {
+                tool: tool.into(),
+                input,
+            };
+            assert_eq!(request.cwd(cwd), cwd.join(expected), "{tool}");
+        }
+        for tool in [
+            "mcp__t3_code_direct__t3_thread_send",
+            "mcp__t3_code__delegate_task",
+            "spawn_agent",
+            "mcp__t3_code__tool_call",
+            "call_mcp_tool",
+            "multi_tool_use.parallel",
+            "mcp__other__exec_command",
+        ] {
+            let request = Request {
+                tool: tool.into(),
+                input: json!({"workdir": "elsewhere", "Cwd": "elsewhere"}),
+            };
+            assert_eq!(request.cwd(cwd), cwd, "{tool}");
+        }
+    }
+
+    #[test]
+    fn wrapped_patch_keeps_its_text_input() {
+        let request = Request {
+            tool: "mcp__t3_code__tool_call".into(),
+            input: json!({"name": "apply_patch", "arguments": "patch text"}),
+        };
+        let Children::Wrapped { request, path } = request.children().unwrap() else {
+            panic!("expected a wrapped request");
+        };
+        assert_eq!(request.tool, "apply_patch");
+        assert_eq!(request.input, "patch text");
+        assert_eq!(path, ["arguments"]);
+    }
 
     #[test]
     fn safe_pretool_response_preserves_native_permissions() {

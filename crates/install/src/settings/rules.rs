@@ -154,7 +154,13 @@ fn inventory_command(
                         })
                     }
                     Ok(base) => builtins::LiveRules::load(base.get("rule_mode"), base.get("rules"))
-                        .map(|rules| if rules.is_some() { "enforce" } else { "preview" }),
+                        .map(|rules| {
+                            if rules.is_some() {
+                                "enforce"
+                            } else {
+                                "preview"
+                            }
+                        }),
                 })
             }
             _ => None,
@@ -1007,7 +1013,8 @@ pub(super) fn apply_repository_policy(
     cwd: &Path,
     home: &Path,
 ) -> Result<(), String> {
-    let Some(root) = repository_root(cwd).map_err(|_| "could not locate repository policy safely")?
+    let Some(root) =
+        repository_root(cwd).map_err(|_| "could not locate repository policy safely")?
     else {
         return Ok(());
     };

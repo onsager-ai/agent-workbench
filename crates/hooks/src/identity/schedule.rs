@@ -20,7 +20,7 @@ const DUPLICATE: Observation = (
 
 fn pause_only(input: &Value) -> bool {
     input["enabled"] == false
-        && field(input, "scheduledTaskId").is_some()
+        && task_id(input, false).is_ok_and(|id| id.is_some())
         && input.as_object().is_some_and(|args| {
             args.keys().all(|key| {
                 matches!(
@@ -34,8 +34,12 @@ fn pause_only(input: &Value) -> bool {
 pub(super) fn is_write(harness: &str, tool: &str, input: &Value) -> bool {
     matches!(
         tool,
-        "schedule_task" | "run_scheduled_task_now" | "delete_scheduled_task"
-            | "CronCreate" | "CronDelete" | "ScheduleWakeup"
+        "schedule_task"
+            | "run_scheduled_task_now"
+            | "delete_scheduled_task"
+            | "CronCreate"
+            | "CronDelete"
+            | "ScheduleWakeup"
     ) || (tool == "schedule" && harness == "antigravity")
         || (tool == "Skill" && input["skill"] == "loop")
 }
@@ -56,8 +60,11 @@ pub(super) fn check_live(
         "run_scheduled_task_now" => Some("run"),
         "delete_scheduled_task" | "CronDelete" => Some("delete"),
         "schedule_task" if pause_only(input) => Some("pause"),
-        "schedule_task" if field(input, "scheduledTaskId").is_some() => Some("update"),
-        "schedule_task" if has(input, "scheduledTaskId") || !input.is_object() => None,
+        "schedule_task" => {
+            task_id(input, false)
+                .ok()
+                .map(|id| if id.is_some() { "update" } else { "create" })
+        }
         _ => Some("create"),
     };
     let mut facts = super::sender_facts(ctx);
@@ -91,7 +98,14 @@ pub(super) fn schedule(
             findings.push(super::READ_ONLY);
             return None;
         }
-        ScheduleAuthority::Maintenance => return None,
+        ScheduleAuthority::Maintenance => {
+            if !task_id(input, false).is_ok_and(|id| id.is_some())
+                || requested_id(&input["environmentId"]).is_err()
+            {
+                findings.push(SCOPE);
+            }
+            return None;
+        }
         ScheduleAuthority::Unenrolled(check) => {
             super::signal(findings, check, builtins::SCHEDULE_ENROLLMENT_REASON);
             super::signal(
@@ -182,8 +196,30 @@ fn requested_id(value: &Value) -> Result<Option<&str>, Observation> {
     if value.is_null() {
         Ok(None)
     } else {
-        value.as_str().map(Some).ok_or(SCOPE)
+        value
+            .as_str()
+            .filter(|id| {
+                !id.is_empty() && !id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+            })
+            .map(Some)
+            .ok_or(SCOPE)
     }
+}
+
+fn task_id(input: &Value, run_now: bool) -> Result<Option<&str>, Observation> {
+    let (key, other) = if run_now {
+        ("taskId", "scheduledTaskId")
+    } else {
+        ("scheduledTaskId", "taskId")
+    };
+    if !input.is_object() || !input[other].is_null() {
+        return Err(SCOPE);
+    }
+    let id = requested_id(&input[key])?;
+    if run_now && id.is_none() {
+        return Err(SCOPE);
+    }
+    Ok(id)
 }
 
 fn task_state(row: &Value) -> Result<Task, Observation> {
@@ -212,19 +248,20 @@ fn check(
         project,
         thread,
     };
+    let bind = match &input["bindToCurrentThread"] {
+        Value::Null => true,
+        Value::Bool(bind) => *bind,
+        _ => return Err(SCOPE),
+    };
     scope
         .verify(
             ctx.paths.ambient.as_deref(),
             requested_id(&input["environmentId"])?,
             requested_id(&input["projectId"])?,
-            input["bindToCurrentThread"] != false,
+            bind,
         )
         .map_err(|(check, reason)| (check, Cow::Borrowed(reason)))?;
-    let id_key = if run_now { "taskId" } else { "scheduledTaskId" };
-    let id = field(input, id_key);
-    if (run_now || has(input, id_key)) && id.is_none() {
-        return Err(SCOPE);
-    }
+    let id = task_id(input, run_now)?;
     let prompt = field(input, "prompt");
     let raw_schedule = &input["schedule"];
     let parsed;

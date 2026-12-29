@@ -501,12 +501,28 @@ fn hook_protects_selected_home_and_loaded_workers_in_shell_commands_and_git_alia
         root,
         "repo",
         "feature",
-        "[alias]\nprotect-test = !touch ../profile/custom.yml\n",
+        "[alias]\nprotect-test = !touch ../profile/custom.yml\nlinked-test = !touch ../profile/linked.yml\n",
     );
+    let linked = root.join("separate/linked");
+    let metadata = cwd.join(".git/worktrees/linked");
+    fs::create_dir_all(&linked).unwrap();
+    fs::create_dir_all(&metadata).unwrap();
+    fs::write(
+        linked.join(".git"),
+        "gitdir: ../../repo/.git/worktrees/linked\n",
+    )
+    .unwrap();
+    fs::write(metadata.join("commondir"), "../..\n").unwrap();
+    fs::write(metadata.join("HEAD"), "ref: refs/heads/linked\n").unwrap();
+    fs::write(
+        metadata.join("gitdir"),
+        format!("{}\n", linked.join(".git").display()),
+    )
+    .unwrap();
     let home = root.join("profile");
     let state = home.join(resources::protected::AWB_STATE);
     let workers = "bundle.json";
-    let original = json!({"personalPolicyPaths": [home.join("custom.yml")]});
+    let original = json!({"personalPolicyPaths": [home.join("custom.yml"), root.join("separate/profile/linked.yml")]});
     fs::write(root.join(workers), original.to_string()).unwrap();
     let policy = Policy::new(Some(workers.into()), root);
     assert_eq!(policy.load(), Some(&original));
@@ -544,6 +560,7 @@ fn hook_protects_selected_home_and_loaded_workers_in_shell_commands_and_git_alia
         ("touch ../bundle.json", Check::OneShotState),
         ("touch ../profile/custom.yml", Check::OneShotState),
         ("git protect-test", Check::OneShotState),
+        ("git -C ../separate/linked linked-test", Check::OneShotState),
     ] {
         let result = inspect(command);
         assert!(

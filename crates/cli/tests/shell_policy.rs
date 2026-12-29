@@ -127,7 +127,10 @@ fn agent_policy_import_is_base_only_and_validates_the_selected_layer() {
     write(&team, &base_config(&input));
     write(&input, "rules: {github-polling: off}\n");
     let bundle: Value = serde_json::from_slice(&install::settings::bundle(&home).unwrap()).unwrap();
-    assert_eq!(bundle["base"]["policy"]["agent_policy"]["github-polling"], "off");
+    assert_eq!(
+        bundle["base"]["policy"]["agent_policy"]["github-polling"],
+        "off"
+    );
 
     let fragment = team.with_file_name("config.d/local.yml");
     write(&fragment, &base_config(&input));
@@ -138,7 +141,10 @@ fn agent_policy_import_is_base_only_and_validates_the_selected_layer() {
 
     write(&input, "rules: {github-polling: deny}\n");
     assert!(install::settings::bundle(&home).is_err());
-    write(&input, "agents: {writer: {can: [{action: read, resource: missing}]}}\n");
+    write(
+        &input,
+        "agents: {writer: {can: [{action: read, resource: missing}]}}\n",
+    );
     assert!(install::settings::bundle(&home).is_err());
 }
 

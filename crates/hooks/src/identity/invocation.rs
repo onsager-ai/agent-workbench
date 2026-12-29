@@ -1,6 +1,6 @@
 use super::{live_rules, pretool_event, route, signal, Context, Observations};
 use policy::{
-    builtins::{inherits_model, Check},
+    builtins::{inherits_model, Check, LiveRules},
     compat::{normalize_fact, Fact, Facts, TOOL_INVOKE},
 };
 use serde_json::Value;
@@ -21,19 +21,34 @@ pub(super) fn check(ctx: &Context<'_>, tool: &str, input: &Value, findings: &mut
     let Some(rules) = live_rules(ctx, findings) else {
         return;
     };
-    if !observed(ctx.harness, tool) {
-        signal(findings, Check::ConfiguredRule, "Could not identify the requested tool.");
+    check_observed(ctx.harness, ctx.role(), tool, input, rules, findings);
+}
+
+pub(super) fn check_observed(
+    harness: &str,
+    role: &str,
+    tool: &str,
+    input: &Value,
+    rules: &LiveRules,
+    findings: &mut Observations,
+) {
+    if !observed(harness, tool) {
+        signal(
+            findings,
+            Check::ConfiguredRule,
+            "Could not identify the requested tool.",
+        );
         return;
     }
     let normalized = crate::protocol::normalize_tool(tool).replace('-', "_");
     let tool = route(&normalized);
-    let family = family(ctx.harness, tool, normalized.as_str());
+    let family = family(harness, tool, normalized.as_str());
     let mut facts = Facts::from([
-        ("harness".into(), Fact::Label(ctx.harness.into())),
+        ("harness".into(), Fact::Label(harness.into())),
         ("toolFamily".into(), Fact::Label(family.into())),
     ]);
     insert(&mut facts, "tool", Some(tool));
-    insert(&mut facts, "senderRole", Some(ctx.role()));
+    insert(&mut facts, "senderRole", Some(role));
 
     if tool == "create_threads" {
         if let Some(threads) = input["threads"]
@@ -56,10 +71,10 @@ pub(super) fn check(ctx: &Context<'_>, tool: &str, input: &Value, findings: &mut
         "t3_thread_launch" | "t3_thread_configure" => {
             target(&mut facts, &input["modelSelection"], Some("instanceId"));
         }
-        "Agent" | "Task" if normalized == tool && ctx.harness == "claude" => {
+        "Agent" | "Task" if normalized == tool && harness == "claude" => {
             target(&mut facts, input, None);
         }
-        "spawn_agent" if normalized == tool && ctx.harness == "codex" => {
+        "spawn_agent" if normalized == tool && harness == "codex" => {
             target(&mut facts, input, None);
         }
         _ => {}
@@ -69,7 +84,7 @@ pub(super) fn check(ctx: &Context<'_>, tool: &str, input: &Value, findings: &mut
     } else if tool == "call_mcp_tool" {
         // The adapter resolves T3 wrappers itself. Other MCP calls expose
         // their requested target only, with no evidence about its effects.
-        if let Some(target) = mcp_target(ctx.harness, input) {
+        if let Some(target) = mcp_target(harness, input) {
             insert(&mut facts, "tool", Some(&target));
             if let Some(reason) = rules.denial(TOOL_INVOKE, &facts) {
                 signal(findings, Check::ConfiguredRule, reason);
@@ -81,7 +96,7 @@ pub(super) fn check(ctx: &Context<'_>, tool: &str, input: &Value, findings: &mut
 fn mcp_target(harness: &str, input: &Value) -> Option<String> {
     let server = input.get("ServerName")?.as_str()?;
     let tool = input.get("ToolName")?.as_str()?;
-    if matches!(server, "t3-code" | "t3_code" | "t3-code-direct" | "t3_code_direct")
+    if crate::protocol::is_t3_server(server)
         || !observed(harness, server)
         || !observed(harness, tool)
         || server.contains("__")
@@ -110,7 +125,8 @@ fn target(facts: &mut Facts, selection: &Value, provider_key: Option<&str>) {
 }
 
 fn insert(facts: &mut Facts, name: &str, value: Option<&str>) {
-    if let Some(fact) = value.and_then(|value| normalize_fact(TOOL_INVOKE, name, &Value::from(value)))
+    if let Some(fact) =
+        value.and_then(|value| normalize_fact(TOOL_INVOKE, name, &Value::from(value)))
     {
         facts.insert(name.into(), fact);
     }
@@ -136,7 +152,8 @@ fn family(harness: &str, tool: &str, normalized: &str) -> &'static str {
         | ("antigravity", "run_command") => "shell",
         (
             _,
-            "Read" | "Glob" | "Grep" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "apply_patch",
+            "Read" | "Glob" | "Grep" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit"
+            | "apply_patch",
         )
         | (
             "antigravity",

@@ -1,8 +1,8 @@
 use super::{field, has, nonblank, receipt_number, rows, signal, Context, Effects, Observations};
 use policy::builtins::{self, messaging, Check, MessageMode};
 use policy::compat::{
-    routine_intake, valid_fact_identifier, valid_inbox_footer_kind, Fact, Facts, CHIEF_FAILOVER_PREFIX,
-    ROUTINE_INTAKE_ADVICE,
+    routine_intake, valid_fact_identifier, valid_inbox_footer_kind, Fact, Facts,
+    CHIEF_FAILOVER_PREFIX, ROUTINE_INTAKE_ADVICE,
 };
 use serde_json::{json, Value};
 use std::{
@@ -246,8 +246,10 @@ impl Delivery {
             Self::Attachments => Some("auto"),
             Self::EditQueued => Some("queue"),
             Self::PromoteQueued => Some("steer"),
-            Self::Text if !has(input, "mode") => Some("auto"),
-            Self::Text => input["mode"].as_str(),
+            Self::Text if input["mode"].is_null() => Some("auto"),
+            Self::Text => input["mode"]
+                .as_str()
+                .filter(|mode| matches!(*mode, "auto" | "queue" | "steer" | "restart")),
         }
     }
 }
@@ -264,19 +266,52 @@ pub(super) fn check(
     let live = ctx.live_policy_error || mode.is_some_and(|mode| mode != "preview");
     let text_send = delivery == Delivery::Text;
     let rewrite = rewrite && text_send;
-    if !live && (!text_send || !input.is_object()) {
+    let address_error = "Could not verify the inbox delivery address.";
+    let Some(mode) = delivery.mode(input) else {
+        signal(
+            findings,
+            Check::ConfiguredRule,
+            "Could not verify the inbox delivery mode.",
+        );
+        return;
+    };
+    // Attachment sends always use the local environment and auto delivery.
+    let local = ctx.environment.as_deref();
+    let explicit = if delivery == Delivery::Attachments || input["environmentId"].is_null() {
+        None
+    } else {
+        let Some(environment) = input["environmentId"]
+            .as_str()
+            .filter(|id| valid_fact_identifier(id))
+        else {
+            signal(findings, Check::ConfiguredRule, address_error);
+            return;
+        };
+        Some(environment)
+    };
+    let environment = explicit.or(local);
+    let target = if !text_send && input.is_object() && input["threadId"].is_null() {
+        ctx.caller
+            .get()
+            .filter(|row| {
+                (!ctx.native_worker || row.child())
+                    && environment.is_some()
+                    && environment == local
+                    && ctx
+                        .paths
+                        .ambient
+                        .as_deref()
+                        .is_none_or(|ambient| ambient == row.id.as_str())
+            })
+            .map(|row| row.id.as_str())
+    } else {
+        input["threadId"].as_str()
+    }
+    .filter(|id| valid_fact_identifier(id));
+    if target.is_none() || (!text_send && !environment.is_some_and(valid_fact_identifier)) {
+        signal(findings, Check::ConfiguredRule, address_error);
         return;
     }
-    let default_target = ctx
-        .caller
-        .get()
-        .filter(|row| !text_send && !has(input, "threadId") && (!ctx.native_worker || row.child()))
-        .map(|row| row.id.as_str());
-    let target = field(input, "threadId").or(default_target);
-    let explicit = (delivery != Delivery::Attachments)
-        .then(|| field(input, "environmentId"))
-        .flatten();
-    let environment = explicit.or(ctx.environment.as_deref());
     let ambient;
     let caller = if let Some(row) = ctx.caller.get() {
         (!ctx.native_worker || row.child()).then_some(row)
@@ -324,8 +359,12 @@ pub(super) fn check(
         });
     let enrolled = !sending_worker
         && (ctx.harness != "claude" || caller.is_some_and(super::state::Thread::top));
-    let message = input[if delivery == Delivery::EditQueued { "text" } else { "message" }]
-        .as_str().unwrap_or("");
+    let message = match delivery {
+        Delivery::Text | Delivery::Attachments => input["message"].as_str(),
+        Delivery::EditQueued => input["text"].as_str(),
+        Delivery::PromoteQueued => None,
+    }
+    .unwrap_or("");
     let raw_footer = footer(message, enrolled);
     let malformed = enrolled && !raw_footer.as_ref().is_some_and(|footer| footer.valid);
     if malformed && text_send {
@@ -365,7 +404,7 @@ pub(super) fn check(
     }
     let queue = match builtins::message_mode(
         target.is_some(),
-        delivery.mode(input) == Some("queue"),
+        mode == "queue",
         inbox.queue,
         manager_target,
         sending_worker,
@@ -374,10 +413,15 @@ pub(super) fn check(
         MessageMode::Keep => false,
         MessageMode::Queue => true,
         MessageMode::Reject(check) => {
-            let reason = if check == Check::WorkerSendMode {
-                builtins::WORKER_QUEUE_REASON
-            } else {
-                check.rule().description
+            let reason = match delivery {
+                Delivery::Attachments => {
+                    "This destination requires queue mode. Attachment sends use auto mode."
+                }
+                Delivery::PromoteQueued => {
+                    "This destination requires queue mode. Keep the message queued."
+                }
+                _ if check == Check::WorkerSendMode => builtins::WORKER_QUEUE_REASON,
+                _ => check.rule().description,
             };
             signal(findings, check, reason);
             return;
@@ -388,7 +432,7 @@ pub(super) fn check(
     let (eta, eta_issue) = parsed.map_or((None, false), |footer| {
         self::eta(footer, !worker_without_sender)
     });
-    if eta_issue {
+    if eta_issue && text_send {
         signal(
             findings,
             Check::WbMsgFooter,
@@ -437,40 +481,33 @@ pub(super) fn check(
     if findings.iter().any(|(check, _)| check.denies()) {
         return;
     }
-    if live && queue && !can_stamp {
-        signal(findings, Check::ChiefInbox, Check::ChiefInbox.rule().description);
+    if queue && !can_stamp {
+        signal(
+            findings,
+            Check::ChiefInbox,
+            Check::ChiefInbox.rule().description,
+        );
         return;
     }
     let rules = super::live_rules(ctx, findings);
-    let recipient_thread = super::exact_field(input, "threadId").or(default_target);
-    let recipient_environment = if delivery == Delivery::Attachments || !has(input, "environmentId") {
-        ctx.environment.as_deref()
-    } else {
-        super::exact_field(input, "environmentId")
-    };
-    let facts = rules.as_ref().map(|_| {
-        let mut facts = inbox_facts(
-            ctx,
-            (recipient_thread, recipient_environment),
-            delivery.mode(input),
-        );
+    let facts = rules.map(|_| {
+        let mut facts = inbox_facts(ctx, (target, environment), mode);
         if sending_worker && ctx.manager {
             facts.insert("senderRole".into(), Fact::Label("worker".into()));
         }
         // Promotion takes a queued run ID. The request carries no message facts.
         if delivery != Delivery::PromoteQueued {
-            message_facts(&mut facts, raw_footer.as_ref(), address(chief), eta.is_some());
+            message_facts(
+                &mut facts,
+                raw_footer.as_ref(),
+                address(chief),
+                eta.is_some(),
+            );
         }
         facts
     });
-    if let Some((rules, facts)) = rules.as_ref().zip(facts.as_ref()) {
+    if let Some((rules, facts)) = rules.zip(facts.as_ref()) {
         if check_live(rules, facts, findings) {
-            return;
-        }
-        if !text_send
-            && !(facts.contains_key("recipientThread") && facts.contains_key("recipientEnvironment"))
-        {
-            signal(findings, Check::ConfiguredRule, "Could not verify the inbox delivery address.");
             return;
         }
     }
@@ -523,12 +560,16 @@ pub(super) fn check(
             changed = true;
         }
         if updated["message"] != input["message"] {
-            let stamped = updated["message"].as_str().and_then(|message| footer(message, enrolled));
-            let eta = stamped.as_ref().and_then(|footer| self::eta(footer, false).0);
+            let stamped = updated["message"]
+                .as_str()
+                .and_then(|message| footer(message, enrolled));
+            let eta = stamped
+                .as_ref()
+                .and_then(|footer| self::eta(footer, false).0);
             message_facts(&mut facts, stamped.as_ref(), address(chief), eta.is_some());
             changed = true;
         }
-        if changed && check_live(&rules, &facts, findings) {
+        if changed && check_live(rules, &facts, findings) {
             return;
         }
     }
@@ -546,7 +587,7 @@ fn check_live(rules: &builtins::LiveRules, facts: &Facts, findings: &mut Observa
 fn inbox_facts(
     ctx: &Context<'_>,
     (thread, environment): (Option<&str>, Option<&str>),
-    mode: Option<&str>,
+    mode: &str,
 ) -> Facts {
     let mut facts = super::sender_facts(ctx);
     super::identifier_fact(&mut facts, "recipientThread", thread);
@@ -554,7 +595,10 @@ fn inbox_facts(
     if let Some(recipient) = thread
         .filter(|thread| valid_fact_identifier(thread))
         .zip(environment.filter(|environment| valid_fact_identifier(environment)))
-        .map(|(thread, environment)| messaging::Address { thread, environment })
+        .map(|(thread, environment)| messaging::Address {
+            thread,
+            environment,
+        })
     {
         let policy = &ctx.base()["policy"];
         let coordinator = &policy["inbox_intake"]["coordinator"];
@@ -575,10 +619,14 @@ fn inbox_facts(
             Some("coordinator")
         } else if parent {
             Some("parent")
-        } else if super::contains(&ctx.checkout_policy()["manager_threads"], recipient.thread) {
+        } else if super::contains(&ctx.policy()["manager_threads"], recipient.thread) {
             Some("manager")
-        } else if ctx.manager || ctx.caller.get().is_some()
-            || ctx.environment.as_deref().is_some_and(|local| recipient.environment != local)
+        } else if ctx.manager
+            || ctx.caller.get().is_some()
+            || ctx
+                .environment
+                .as_deref()
+                .is_some_and(|local| recipient.environment != local)
         {
             Some("other")
         } else {
@@ -590,9 +638,7 @@ fn inbox_facts(
         facts.insert("toChief".into(), Fact::Flag(inbox.chief));
         facts.insert("intakeEnabled".into(), Fact::Flag(inbox.queue));
     }
-    if let Some(mode @ ("auto" | "queue" | "steer" | "restart")) = mode {
-        facts.insert("sendMode".into(), Fact::Label(mode.into()));
-    }
+    facts.insert("sendMode".into(), Fact::Label(mode.into()));
     facts
 }
 
@@ -607,9 +653,9 @@ fn message_facts(
         .and_then(|footer| footer.kind)
         .filter(|kind| valid_inbox_footer_kind(kind))
         .unwrap_or("other");
-    let chief_reference = footer.zip(chief).is_some_and(|(footer, chief)| {
-        messaging::references_thread(footer, chief.thread)
-    });
+    let chief_reference = footer
+        .zip(chief)
+        .is_some_and(|(footer, chief)| messaging::references_thread(footer, chief.thread));
     facts.insert("messageKind".into(), Fact::Label(kind.into()));
     facts.insert("hasFinalFooter".into(), Fact::Flag(footer.is_some()));
     facts.insert("hasChiefReference".into(), Fact::Flag(chief_reference));

@@ -29,10 +29,16 @@ the effect can establish that the operation ran.
    with the same ID, action and conditions. Ordered effects are `allow`,
    `ask`, `deny` from least to most restrictive. Equal decisions retain the
    original source. An operator opts into live checks with
-   `policy.rule_mode: enforce`. Absent or `preview` preserves old behavior.
+   `policy.rule_mode: enforce`. Absent or `preview` leaves typed rules inactive.
    A repository may tighten an existing decision or add a denial in the
    modern format. It cannot enable enforcement, add grants, select the
-   caller's role or replace an existing predicate. A writable checkout is
+   caller's role or replace an existing predicate. The harness checkout
+   selects the caller policy, including identity and observation limits.
+   A supported tool working directory can add a second set of restrictions.
+   Each repository tightens its own profile. Both sets of findings enter
+   the same resolver, even when local rule IDs coincide. Read-only status
+   from either profile still applies. This cannot identify arbitrary targets
+   inside a script or follow a shell's later directory changes. A writable checkout is
    suitable for local conventions. Keep mandatory protections upstream.
 4. **Agents and assignments.** A pinned agent policy describes resources,
    role grants, defaults, denials and evidence. A category default applies
@@ -188,11 +194,16 @@ select the caller or its role. Local harness and T3 evidence supplies those
 facts, with the limits in §3.3. A matching Chief, Coordinator, parent or
 configured Manager address describes a route. It cannot authenticate the
 recipient's process. A queue rewrite must be supported by the adapter, and
-typed checks cover both the requested and rewritten delivery. An attachment
+typed checks cover both the requested and rewritten delivery. Built-in
+sender routing and queue requirements also apply to attachments, queue edits
+and promotions in preview mode. This closes an alternate path around the
+same inbox restrictions. Only text sends support stamping and queue rewrites.
+An attachment
 send has automatic delivery. Editing a queued message supplies new text,
 while promotion to steer supplies no message text. Rules that require missing
 facts can therefore block a promotion. Read, reorder and cancel are outside
-`inbox.send`. T3 owns queue state, final delivery and downstream effects.
+`inbox.send`. An interrupted install blocks queue mutations while leaving
+list and read available. T3 owns queue state, final delivery and downstream effects.
 
 Use [typed conditions](../website/docs/repository-config.md#rule-contract)
 for additional restrictions on the sender, recipient, message kind, footer
@@ -273,7 +284,9 @@ question and routing guidance. There is no active prose-question Stop classifier
 ### Shared decisions and retained checks
 
 - [Protected roots](../crates/resources/src/protected.rs) are shared. Native
-  edits and shell writes draw on the same protected files. Shell operands
+  edits and shell writes draw on the same protected files, lexical path
+  normalization and symlink resolution. Git shell aliases resolve from
+  the current worktree root, including in linked worktrees. Shell operands
   and globs, patch targets, transfer sources and destinations, and the Linux
   writer require different resolution steps. A lexical match cannot replace
   an open-file identity check or descriptor-relative containment. See §3.1.
@@ -393,8 +406,9 @@ host's result.
    The [upgrade guide](../website/docs/upgrade-rollback.md) covers recovery.
 
 An enforced hook blocks unreadable event input, unidentified tool requests
-and invalid live policy on covered paths. Without an enforcement mode,
-the ordinary malformed-input path retains its prior error receipt. Guard
+and invalid live policy on covered paths. A corrupt bundle or invalid mode
+also blocks unidentifiable requests. With a valid preview configuration or
+no installed bundle, the ordinary malformed-input path retains its prior error receipt. Guard
 and Copilot use their own refusal protocols. A missing registration, absent
 bundle or failed hook process requires native controls. The invocation
 record identifies the compiled bundle revision when available. A block
@@ -408,7 +422,9 @@ Its query returns only the parent relationship, parent ID, provider instance,
 model and a deletion flag. It omits the project ID and other lineage fields.
 It refuses an ambiguous, deleted, malformed or self-parented thread and an
 unsafe database or journal path. An ambient thread ID remains local evidence.
-Existing registration and execution checks still apply.
+Existing registration and execution checks still apply. After admission,
+the hook evaluates the registered Worker shell request under the active
+typed rules before execution. The hook cannot consume a job claim.
 
 An optional logger installed by the old setup script can be removed explicitly
 with `awb ops thermal uninstall` when the unit is unchanged. Installation refuses

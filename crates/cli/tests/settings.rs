@@ -103,7 +103,10 @@ fn inventory_reads_selected_compiled_policy_and_returns_real_metadata() {
         .output()
         .unwrap();
     let inventory: Vec<Value> = serde_json::from_str(&success(listed)).unwrap();
-    for (id, mode) in [("configured-rule", "preview"), ("github-polling", "advisory")] {
+    for (id, mode) in [
+        ("configured-rule", "preview"),
+        ("github-polling", "advisory"),
+    ] {
         let item = inventory.iter().find(|rule| rule["id"] == id).unwrap();
         assert_eq!(item["checks"][0]["effectiveMode"], mode);
         assert_eq!(item["actualOutcome"], "unknown");
@@ -259,10 +262,8 @@ fn rule_mode_is_a_trusted_base_setting() {
         &fixture.repo.join(".awb/config.yml"),
         "version: 3\npolicy: {rule_mode: enforce}\n",
     );
-    assert!(
-        rejected(fixture.rules("schedule.write").output().unwrap())
-            .contains("policy is not allowed in this scope")
-    );
+    assert!(rejected(fixture.rules("schedule.write").output().unwrap())
+        .contains("policy is not allowed in this scope"));
 }
 
 #[test]

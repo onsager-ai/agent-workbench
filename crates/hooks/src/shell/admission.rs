@@ -276,7 +276,9 @@ pub(crate) fn share_paths(
                 Check::OneShotState => {
                     "Share downloads cannot change the installed one-shot job policy or claims."
                 }
-                Check::ProtectedConfigWrite => "Share downloads cannot change trusted configuration.",
+                Check::ProtectedConfigWrite => {
+                    "Share downloads cannot change trusted configuration."
+                }
                 _ => reason,
             };
             findings.push((rule, reason));

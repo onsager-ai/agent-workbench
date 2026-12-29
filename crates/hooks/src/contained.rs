@@ -229,7 +229,7 @@ mod linux {
         output: &mut Vec<Effect>,
     ) -> Result<(), WorkspaceDenial> {
         match request
-            .children(harness)
+            .children()
             .map_err(|_| WorkspaceDenial::MalformedRequest)?
         {
             Children::Batch { requests, .. } => {

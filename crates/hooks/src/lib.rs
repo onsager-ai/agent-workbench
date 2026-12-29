@@ -20,7 +20,7 @@ use policy::{
     builtins::{self, AuditKind, Check},
     engine::{self, Effect, Finding},
 };
-use protocol::{additional_context, Children, Harness, Request};
+use protocol::{additional_context, route as t3_route, Children, Harness, Request};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use shell::admission;
@@ -114,7 +114,7 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
                 "Could not read the declarative guard PreToolUse event.",
             );
         }
-        if policy.enforcing() {
+        if policy.requires_verified_event() {
             audit.rule(Check::ConfiguredRule.rule().id, "hard", "block", None);
             audit.finish(&state, "block", policy.revision());
             return emit(&harness.deny("Could not read the event for enforced configured policy."));
@@ -165,14 +165,15 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
                 audit.capture(
                     &event,
                     &home,
-                    request
-                        .as_ref()
-                        .is_some_and(|request| request.t3_wrapper(harness)),
+                    request.as_ref().is_some_and(Request::t3_wrapper),
                 );
                 let mut decision = HookEffects::default();
                 let has_request = request.is_some();
-                if !has_request && policy.enforcing() {
-                    decision.observe(Check::ConfiguredRule, "Could not identify the requested tool.");
+                if !has_request && policy.requires_verified_event() {
+                    decision.observe(
+                        Check::ConfiguredRule,
+                        "Could not identify the requested tool.",
+                    );
                 }
                 let updated = request.as_ref().and_then(|request| {
                     inspect_request(
@@ -388,9 +389,19 @@ impl Policy {
             .map(|(value, _)| value)
     }
 
-    fn enforcing(&self) -> bool {
-        self.load()
-            .is_some_and(|bundle| bundle["base"]["policy"]["rule_mode"] == "enforce")
+    fn requires_verified_event(&self) -> bool {
+        let Some(file) = &self.file else {
+            return false;
+        };
+        let Some(bundle) = self.load() else {
+            // Only a genuinely absent bundle has the unconfigured default.
+            return !matches!(file.symlink_metadata(), Err(err) if err.kind() == io::ErrorKind::NotFound);
+        };
+        let policy = &bundle["base"]["policy"];
+        !policy.is_object()
+            || policy
+                .get("rule_mode")
+                .is_some_and(|mode| mode != "preview")
     }
 
     fn revision(&self) -> Option<&str> {
@@ -606,14 +617,14 @@ fn inspect_request(
     let commands = request.commands(context.harness);
     let edit = edit_tool(context.harness, &request.tool);
     let patch = context.harness == Harness::Codex && request.tool == "apply_patch";
-    let children = match request.children(context.harness) {
+    let children = match request.children() {
         Ok(children) => children,
         Err(()) => return ambiguous(result, audit),
     };
     if (!commands.is_empty()
         || edit
         || patch
-        || builtins::protected_operation(t3_route(&request.tool)))
+        || builtins::protected_operation(t3_route(&request.tool), &request.input))
         && interrupted(context)
     {
         result.observe(Check::WorkerConfig, JOURNAL_REASON);
@@ -692,19 +703,20 @@ fn inspect_request(
             foreground,
             literal_command,
         );
-        let _ = context.policy.load();
-        if eligible
-            && id
-                .zip(context.admit)
-                .zip(context.policy.file.as_deref())
-                .is_some_and(|((id, admit), workers)| admit(id, context.home, workers))
-        {
-            let findings = identity::inspect_invocation(
+        if let Some(bundle) = context.policy.load().filter(|_| {
+            eligible
+                && id
+                    .zip(context.admit)
+                    .zip(context.policy.file.as_deref())
+                    .is_some_and(|((id, admit), workers)| admit(id, context.home, workers))
+        }) {
+            let findings = identity::inspect_admitted_job(
                 context.harness.name(),
                 context.event,
                 &request.tool,
                 &request.input,
                 location(),
+                bundle,
             );
             result.record(&findings, audit);
             return None;
@@ -1018,13 +1030,6 @@ fn ambiguous(result: &mut HookEffects, audit: &mut Audit) -> Option<Value> {
         "Could not verify this protected action.",
     );
     None
-}
-
-fn t3_route(tool: &str) -> &str {
-    ["mcp__t3_code__", "mcp__t3_code_direct__"]
-        .into_iter()
-        .find_map(|prefix| tool.strip_prefix(prefix))
-        .unwrap_or(tool)
 }
 
 fn interrupted(context: &Context<'_>) -> bool {
@@ -1488,8 +1493,8 @@ fn credential_paths(home: &Path) -> Vec<PathBuf> {
     ] {
         let name = Path::new(file).file_name().unwrap();
         paths.push(home.join(file));
-        if let Some(root) = env::var_os(key) {
-            paths.push(PathBuf::from(root).join(name));
+        if let Some(root) = env_path(key) {
+            paths.push(root.join(name));
         }
     }
     if let Some(config) = env_path("XDG_CONFIG_HOME").filter(|path| path.is_absolute()) {
@@ -1507,17 +1512,6 @@ pub fn share_config_path(home: &Path) -> PathBuf {
 fn download_roots(home: &Path) -> Vec<PathBuf> {
     use resources::protected::*;
 
-    let configured = |key: &str, relative: &str| {
-        env::var_os(key)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(relative))
-    };
-    let state = env::var_os("AGENT_WORKBENCH_STATE_HOME")
-        .or_else(|| env::var_os("XDG_STATE_HOME"))
-        .map_or_else(
-            || home.join(AWB_STATE),
-            |base| PathBuf::from(base).join("agent-workbench"),
-        );
     let mut roots = vec![
         home.join(AGENTS),
         home.join(SSH),
@@ -1525,13 +1519,13 @@ fn download_roots(home: &Path) -> Vec<PathBuf> {
         home.join(AWB_CONFIG),
         home.join(AWB_STATE),
         home.join(AWB_SETTINGS),
-        state,
-        configured("CODEX_HOME", CODEX),
-        configured("CLAUDE_CONFIG_DIR", CLAUDE),
-        configured("T3CODE_HOME", T3).join("userdata"),
+        state_directory(home),
+        configured_dir(home, CODEX, "CODEX_HOME"),
+        configured_dir(home, CLAUDE, "CLAUDE_CONFIG_DIR"),
+        configured_dir(home, T3, "T3CODE_HOME").join("userdata"),
     ];
-    if let Some(config) = env::var_os("XDG_CONFIG_HOME") {
-        roots.push(PathBuf::from(config).join("agent-workbench"));
+    if let Some(config) = env_path("XDG_CONFIG_HOME") {
+        roots.push(config.join("agent-workbench"));
     }
     if let Some(awb) = env_path("AWB_HOME").filter(|dir| dir.is_absolute()) {
         roots.push(awb.join(Path::new(AWB_SETTINGS).file_name().unwrap()));
@@ -1579,9 +1573,7 @@ pub fn share_upload_is_protected(
                 .map(|name| cwd.join(name)),
         );
     }
-    credential_alias(stat, &paths)
-        || listed_path(filename, &paths)
-        || listed_path(resolved, &paths)
+    credential_alias(stat, &paths) || listed_path(filename, &paths) || listed_path(resolved, &paths)
 }
 
 /// Check the requested destination and the destination under the validated parent.
@@ -1592,7 +1584,13 @@ pub fn share_download_is_protected(
     target: &Path,
 ) -> bool {
     let policy = Policy::new(Some(state_directory(home).join(WORKERS_FILE)), cwd);
-    let mut files = ProtectedFiles::new(Some(home), None, None, policy.file.as_deref(), policy.load());
+    let mut files = ProtectedFiles::new(
+        Some(home),
+        None,
+        None,
+        policy.file.as_deref(),
+        policy.load(),
+    );
     files.add_workspace(cwd);
     files.add(PathClass::Trusted, download_roots(home));
     WRITE_PROTECTIONS.into_iter().any(|(kind, _, _)| {

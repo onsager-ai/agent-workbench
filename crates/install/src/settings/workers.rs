@@ -439,7 +439,9 @@ fn worker_layer(
         }
         if let Some(path) = config["policy"].get("agent_policy") {
             if syntax != Syntax::Modern || !matches!(scope, Scope::User | Scope::Team) {
-                return Err("policy.agent_policy belongs in the user or team base config.yml".into());
+                return Err(
+                    "policy.agent_policy belongs in the user or team base config.yml".into(),
+                );
             }
             if text(path).is_none_or(|path| path.contains('\0') || !Path::new(path).is_absolute()) {
                 return Err("policy.agent_policy must be an absolute path".into());

@@ -269,8 +269,10 @@ pub fn routine_intake<'a>(rules: &'a Value, intake: bool, kind: Option<&str>) ->
     }
     const ACTION: &str = "inbox.send";
     let kind = match kind {
-        Some(kind @ ("decision-request" | "blocked" | "alert" | "result" | "status"
-            | "eta" | "progress" | "ack")) => kind,
+        Some(
+            kind @ ("decision-request" | "blocked" | "alert" | "result" | "status" | "eta"
+            | "progress" | "ack"),
+        ) => kind,
         _ => "other",
     };
     let rule = rules.as_array().into_iter().flatten().find(|rule| {
@@ -428,7 +430,11 @@ fn evaluate_rules<'a, O>(
     let missing_rule = possible
         .compare(decision)
         .is_gt()
-        .then(|| incomplete_rules.into_iter().find(|rule| rule.decision == possible))
+        .then(|| {
+            incomplete_rules
+                .into_iter()
+                .find(|rule| rule.decision == possible)
+        })
         .flatten();
     matching.retain(|rule| rule.decision == decision);
     ConfiguredDecision {
@@ -566,15 +572,31 @@ mod tests {
             normalize_fact("inbox.send", "recipientThread", &json!(id)),
             Some(Fact::Label(id.into()))
         );
-        for value in [json!(""), json!("thread:*"), json!("env?"), json!(" id"),
-            json!("x".repeat(257)), json!(12)] {
-            assert_eq!(normalize_fact("inbox.send", "recipientThread", &value), None);
+        for value in [
+            json!(""),
+            json!("thread:*"),
+            json!("env?"),
+            json!(" id"),
+            json!("x".repeat(257)),
+            json!(12),
+        ] {
+            assert_eq!(
+                normalize_fact("inbox.send", "recipientThread", &value),
+                None
+            );
         }
-        assert_eq!(normalize_fact("schedule.write", "recipientThread", &json!(id)), None);
-        assert_eq!(normalize_fact("schedule.write", "scheduleOperation", &json!("delete")),
-            Some(Fact::Label("delete".into())));
-        assert_eq!(normalize_fact("inbox.send", "recipientRole", &json!("parent")),
-            Some(Fact::Label("parent".into())));
+        assert_eq!(
+            normalize_fact("schedule.write", "recipientThread", &json!(id)),
+            None
+        );
+        assert_eq!(
+            normalize_fact("schedule.write", "scheduleOperation", &json!("delete")),
+            Some(Fact::Label("delete".into()))
+        );
+        assert_eq!(
+            normalize_fact("inbox.send", "recipientRole", &json!("parent")),
+            Some(Fact::Label("parent".into()))
+        );
     }
 
     #[test]

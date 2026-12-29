@@ -940,7 +940,10 @@ fn live_inbox_uses_exact_identity_and_evaluates_both_delivery_modes() {
     fixture.thread("child", "codex", "worker-sol", json!("manager-fixture1"));
     fixture.map("native", "manager-fixture1", "codex", None);
     fixture.map("worker", "child", "codex", None);
-    fixture.write("codex-managers.json", &json!({"threads": ["manager-fixture1"]}));
+    fixture.write(
+        "codex-managers.json",
+        &json!({"threads": ["manager-fixture1"]}),
+    );
     let send = |session, tool, recipient, environment, mode| {
         fixture.live_pretool(json!({"session_id": session}), tool, json!({
             "threadId": recipient, "environmentId": environment, "mode": mode,
@@ -948,15 +951,26 @@ fn live_inbox_uses_exact_identity_and_evaluates_both_delivery_modes() {
         }))
     };
     for (mode, id) in [("steer", "original-steer"), ("queue", "rewritten-queue")] {
-        let rule = live_rule(id, "inbox.send", "deny", json!({
-            "senderRole": "manager", "senderThread": "manager-fixture1", "senderEnvironment": "env",
-            "recipientRole": "coordinator", "recipientThread": "inbox", "recipientEnvironment": "env",
-            "messageKind": "review", "hasFinalFooter": true, "sendMode": mode
-        }));
+        let rule = live_rule(
+            id,
+            "inbox.send",
+            "deny",
+            json!({
+                "senderRole": "manager", "senderThread": "manager-fixture1", "senderEnvironment": "env",
+                "recipientRole": "coordinator", "recipientThread": "inbox", "recipientEnvironment": "env",
+                "messageKind": "review", "hasFinalFooter": true, "sendMode": mode
+            }),
+        );
         let mut policy = json!({"rule_mode": "preview", "rules": [rule],
             "inbox_intake": {"coordinator": {"environment": "env", "thread": "inbox"}}});
         let call = |session, environment, mode| {
-            send(session, "mcp__t3-code_direct__t3_thread_send", "inbox", environment, mode)
+            send(
+                session,
+                "mcp__t3-code_direct__t3_thread_send",
+                "inbox",
+                environment,
+                mode,
+            )
         };
         fixture.config(policy.clone());
         let preview = call("native", "env", "steer");
@@ -991,14 +1005,28 @@ fn live_attachments_use_native_address_and_cannot_claim_queue_mode() {
         })),
         live_rule("irrelevant-allow", "inbox.send", "allow", json!({"senderRole": "worker"}))
     ]}));
-    let send = |session, input| fixture.live_pretool(json!({"session_id": session}),
-        "mcp_t3-code_t3_thread_send_attachments", input);
-    let own = send("native", json!({"attachments": []}));
-    blocked(&own.findings, "configured-rule");
+    let send = |session, input| {
+        fixture.live_pretool(
+            json!({"session_id": session}),
+            "mcp_t3-code_t3_thread_send_attachments",
+            input,
+        )
+    };
+    for input in [
+        json!({"attachments": []}),
+        json!({"threadId": null, "attachments": []}),
+    ] {
+        let own = send("native", input);
+        blocked(&own.findings, "configured-rule");
+        assert!(format!("{:?}", own.findings).contains("no-self-send"));
+    }
     let other = send("native", json!({"threadId": "other", "attachments": []}));
     allowed(&other.findings);
     assert!(other.updated_input.is_none());
-    let parent = send("worker", json!({"threadId": "manager", "mode": "queue", "attachments": []}));
+    let parent = send(
+        "worker",
+        json!({"threadId": "manager", "mode": "queue", "attachments": []}),
+    );
     blocked(&parent.findings, "worker-send-mode");
 }
 
@@ -1013,9 +1041,13 @@ fn live_inbox_checks_the_footer_produced_by_stamping() {
             "senderRole": "worker", "messageKind": "decision", "hasFinalFooter": true
         })
     )]}));
-    let result = fixture.live_pretool(event(), "t3_thread_send", json!({
-        "threadId": "peer", "message": "Update.\n-- WB_MSG kind= re=none", "mode": "queue"
-    }));
+    let result = fixture.live_pretool(
+        event(),
+        "t3_thread_send",
+        json!({
+            "threadId": "peer", "message": "Update.\n-- WB_MSG kind= re=none", "mode": "queue"
+        }),
+    );
     blocked(&result.findings, "configured-rule");
     assert!(result.updated_input.is_none());
 }
@@ -1028,15 +1060,168 @@ fn live_queue_edit_and_promotion_use_actual_modes_and_available_facts() {
             "recipientThread": "restricted", "messageKind": "progress", "sendMode": ["queue", "steer"]
         }))
     ]}));
-    let queue = |action, text| fixture.live_pretool(event(), "mcp__t3_code__t3_queue", json!({
-        "action": action, "threadId": "restricted", "queuedRunId": "run", "text": text
-    }));
-    blocked(&queue("edit", "Update.\n-- WB_MSG kind=progress re=none").findings, "configured-rule");
+    let queue = |action, text| {
+        fixture.live_pretool(
+            event(),
+            "mcp__t3_code__t3_queue",
+            json!({
+                "action": action, "threadId": "restricted", "queuedRunId": "run", "text": text
+            }),
+        )
+    };
+    blocked(
+        &queue("edit", "Update.\n-- WB_MSG kind=progress re=none").findings,
+        "configured-rule",
+    );
     allowed(&queue("edit", "Result.\n-- WB_MSG kind=result re=none").findings);
     let promotion = queue("promote_to_steer", "Attempt to supply a result.");
     blocked(&promotion.findings, "configured-rule");
     assert!(format!("{:?}", promotion.findings).contains("required facts"));
     allowed(&queue("cancel", "").findings);
+}
+
+#[test]
+fn built_in_inbox_guards_cover_non_text_delivery_in_default_and_preview_modes() {
+    let fixture = Fixture::new();
+    fixture.thread("manager", "codex", "worker-sol", Value::Null);
+    fixture.thread("parent", "codex", "worker-sol", Value::Null);
+    fixture.thread("child", "codex", "worker-sol", json!("parent"));
+    fixture.map("native", "manager", "codex", None);
+    fixture.map("worker", "child", "codex", None);
+    fixture.write("codex-managers.json", &json!({"threads": ["manager"]}));
+    let mut policy = json!({
+        "chief_pm": {"environment": "env", "thread": "chief"},
+        "inbox_intake": {"coordinator": {"environment": "env", "thread": "manager"}},
+        "rules": [live_rule("deny-edit", "inbox.send", "deny", json!({"sendMode": "queue"}))]
+    });
+    let call =
+        |session, tool, input| fixture.live_pretool(json!({"session_id": session}), tool, input);
+    for rule_mode in [None, Some("preview")] {
+        if let Some(mode) = rule_mode {
+            policy["rule_mode"] = json!(mode);
+        }
+        fixture.config(policy.clone());
+        let mut config = fixture.paths.json("workers.json", 65536).unwrap();
+        config["base"]["routing"] =
+            json!({"chief": {"allowed_senders": []}, "failover": {"audit": true}});
+        fixture.write("workers.json", &config);
+
+        let attachments = "t3_thread_send_attachments";
+        let manager_attachment = call(
+            "native",
+            attachments,
+            json!({
+                "threadId": null, "environmentId": "remote", "mode": "queue", "attachments": []
+            }),
+        );
+        blocked(&manager_attachment.findings, "chief-inbox");
+        assert!(manager_attachment.updated_input.is_none());
+        let worker_attachment = call(
+            "worker",
+            attachments,
+            json!({
+                "threadId": "parent", "attachments": []
+            }),
+        );
+        blocked(&worker_attachment.findings, "worker-send-mode");
+
+        for (session, thread, rule) in [
+            ("native", Value::Null, "chief-inbox"),
+            ("worker", json!("parent"), "worker-send-mode"),
+        ] {
+            let promotion = call(
+                session,
+                "t3_queue",
+                json!({
+                    "action": "promote_to_steer", "threadId": thread, "environmentId": null,
+                    "queuedRunId": "run", "targetRunId": "active", "mode": "queue"
+                }),
+            );
+            blocked(&promotion.findings, rule);
+            assert!(promotion.updated_input.is_none());
+        }
+        let queued_edit = call(
+            "native",
+            "t3_queue",
+            json!({
+                "action": "edit", "environmentId": null, "queuedRunId": "run", "mode": "steer",
+                "text": "Corrected fixture message."
+            }),
+        );
+        allowed(&queued_edit.findings);
+        assert!(!outcome(&queued_edit.findings, "wb-msg-footer", "advisory"));
+        assert!(queued_edit.updated_input.is_none());
+
+        let failover_edit = call(
+            "native",
+            "t3_queue",
+            json!({
+                "action": "edit", "environmentId": null, "threadId": "chief", "queuedRunId": "run",
+                "text": "AWB Chief failover: Coordinator unavailable\nFixture.\n-- WB_MSG kind=alert re=none"
+            }),
+        );
+        blocked(&failover_edit.findings, "chief-routing-failover");
+        assert!(failover_edit.required_failover.is_none());
+    }
+}
+
+#[test]
+fn inbox_defaults_distinguish_null_from_malformed_or_ambiguous_routing() {
+    let mut fixture = Fixture::new();
+    fixture.thread("manager", "codex", "worker-sol", Value::Null);
+    fixture.map("native", "manager", "codex", None);
+    fixture.config(json!({"rule_mode": "enforce", "rules": [live_rule(
+        "auto-here", "inbox.send", "deny", json!({
+            "recipientThread": "peer", "recipientEnvironment": "env", "sendMode": "auto"
+        })
+    )]}));
+    for input in [
+        json!({"threadId": "peer", "message": "Fixture."}),
+        json!({"threadId": "peer", "environmentId": null, "mode": null, "message": "Fixture."}),
+    ] {
+        let result = fixture.live_pretool(event(), "t3_thread_send", input);
+        blocked(&result.findings, "configured-rule");
+        assert!(format!("{:?}", result.findings).contains("auto-here"));
+    }
+    fixture.config(json!({"rule_mode": "preview"}));
+    for (tool, input) in [
+        (
+            "t3_thread_send",
+            json!({"threadId": "peer", "mode": false, "message": "Fixture."}),
+        ),
+        (
+            "t3_thread_send",
+            json!({"threadId": null, "message": "Fixture."}),
+        ),
+        (
+            "t3_queue",
+            json!({"action": "edit", "threadId": null, "environmentId": "remote",
+            "queuedRunId": "run", "text": "Fixture."}),
+        ),
+        (
+            "t3_queue",
+            json!({"action": "edit", "threadId": "peer", "environmentId": " env ",
+            "queuedRunId": "run", "text": "Fixture."}),
+        ),
+        (
+            "t3_thread_send_attachments",
+            json!({"threadId": 42, "attachments": []}),
+        ),
+    ] {
+        blocked(
+            &fixture.live_pretool(event(), tool, input).findings,
+            "configured-rule",
+        );
+    }
+    fixture.paths.ambient = Some("other-thread".into());
+    let ambiguous = fixture.live_pretool(
+        event(),
+        "t3_thread_send_attachments",
+        json!({
+            "attachments": []
+        }),
+    );
+    blocked(&ambiguous.findings, "configured-rule");
 }
 
 #[test]
@@ -1048,8 +1233,14 @@ fn live_inbox_keeps_legacy_advice_and_fails_closed_when_facts_are_missing() {
             "intakeEnabled": true, "messageKind": "status"
         }))]
     });
-    let send = || fixture.live_pretool(event(), "t3_thread_send", json!({"threadId": "inbox",
-        "mode": "queue", "message": "private-message\n-- WB_MSG kind=status re=none"}));
+    let send = || {
+        fixture.live_pretool(
+            event(),
+            "t3_thread_send",
+            json!({"threadId": "inbox",
+        "mode": "queue", "message": "private-message\n-- WB_MSG kind=status re=none"}),
+        )
+    };
 
     fixture.config(policy.clone());
     let result = send();
@@ -1057,9 +1248,14 @@ fn live_inbox_keeps_legacy_advice_and_fails_closed_when_facts_are_missing() {
     assert!(outcome(&result.findings, "chief-inbox", "advisory"));
     assert!(!format!("{:?}", result.findings).contains("private-"));
 
-    policy["rules"].as_array_mut().unwrap().push(live_rule("sender-check", "inbox.send", "ask", json!({
-        "senderThread": "missing-sender", "recipientThread": "inbox"
-    })));
+    policy["rules"].as_array_mut().unwrap().push(live_rule(
+        "sender-check",
+        "inbox.send",
+        "ask",
+        json!({
+            "senderThread": "missing-sender", "recipientThread": "inbox"
+        }),
+    ));
     fixture.config(policy.clone());
     let result = send();
     blocked(&result.findings, "configured-rule");
@@ -1083,17 +1279,48 @@ fn live_schedule_rules_cover_writes_and_keep_maintenance_and_authority_checks() 
     fixture.thread("manager", "codex", "worker-sol", Value::Null);
     fixture.map("native", "manager", "codex", None);
     fixture.write("codex-managers.json", &json!({"threads": ["manager"]}));
-    fixture.database().query(
-        "INSERT INTO scheduled_tasks VALUES ('task', 'project', 'manager', 'Fixture prompt',
+    fixture
+        .database()
+        .query(
+            "INSERT INTO scheduled_tasks VALUES ('task', 'project', 'manager', 'Fixture prompt',
         '{\"type\":\"interval\",\"everyMs\":60000}', 1, 'current_thread', NULL, NULL)",
-        &[], 0,
-    ).unwrap();
+            &[],
+            0,
+        )
+        .unwrap();
     for (operation, tool, input) in [
-        ("create", "schedule_task", json!({"prompt": "new prompt", "schedule": {"type": "interval", "everyMs": 60_000}})),
-        ("update", "schedule_task", json!({"scheduledTaskId": "task", "title": "update"})),
-        ("pause", "schedule_task", json!({"scheduledTaskId": "task", "enabled": false})),
-        ("run", "mcp__t3_code_direct__run_scheduled_task_now", json!({"taskId": "task"})),
-        ("delete", "delete_scheduled_task", json!({"scheduledTaskId": "task"})),
+        (
+            "create",
+            "schedule_task",
+            json!({"prompt": "new prompt", "schedule": {"type": "interval", "everyMs": 60_000}}),
+        ),
+        (
+            "create",
+            "schedule_task",
+            json!({"scheduledTaskId": null, "environmentId": null,
+            "projectId": null, "bindToCurrentThread": null, "prompt": "new prompt",
+            "schedule": {"type": "interval", "everyMs": 60_000}}),
+        ),
+        (
+            "update",
+            "schedule_task",
+            json!({"scheduledTaskId": "task", "title": "update"}),
+        ),
+        (
+            "pause",
+            "schedule_task",
+            json!({"scheduledTaskId": "task", "enabled": false}),
+        ),
+        (
+            "run",
+            "mcp__t3_code_direct__run_scheduled_task_now",
+            json!({"taskId": "task"}),
+        ),
+        (
+            "delete",
+            "delete_scheduled_task",
+            json!({"scheduledTaskId": "task"}),
+        ),
         ("delete", "CronDelete", json!({"id": "task"})),
     ] {
         let mut policy = json!({"rule_mode": "enforce", "rules": [
@@ -1117,9 +1344,43 @@ fn live_schedule_rules_cover_writes_and_keep_maintenance_and_authority_checks() 
     ]}));
     let create = fixture.live_pretool(json!({"session_id": "worker"}), "schedule_task", json!({}));
     blocked(&create.findings, "worker-automation");
-    let pause = fixture.live_pretool(json!({"session_id": "worker"}), "schedule_task",
-        json!({"scheduledTaskId": "task", "enabled": false}));
+    let pause = fixture.live_pretool(
+        json!({"session_id": "worker"}),
+        "schedule_task",
+        json!({"scheduledTaskId": "task", "enabled": false}),
+    );
     allowed(&pause.findings);
+}
+
+#[test]
+fn schedule_rejects_invalid_and_conflicting_ids_even_in_preview() {
+    let fixture = Fixture::new();
+    fixture.thread("manager", "codex", "worker-sol", Value::Null);
+    fixture.map("native", "manager", "codex", None);
+    fixture.write("codex-managers.json", &json!({"threads": ["manager"]}));
+    fixture.config(json!({"rule_mode": "preview"}));
+    for (tool, input) in [
+        ("schedule_task", json!({"scheduledTaskId": " task "})),
+        (
+            "schedule_task",
+            json!({"scheduledTaskId": "task", "taskId": "other"}),
+        ),
+        (
+            "schedule_task",
+            json!({"scheduledTaskId": "task", "enabled": false, "environmentId": true}),
+        ),
+        ("schedule_task", json!({"bindToCurrentThread": "true"})),
+        ("run_scheduled_task_now", json!({"taskId": null})),
+        ("delete_scheduled_task", json!({"scheduledTaskId": null})),
+        (
+            "delete_scheduled_task",
+            json!({"scheduledTaskId": "task", "taskId": "other"}),
+        ),
+    ] {
+        let result = fixture.live_pretool(event(), tool, input);
+        blocked(&result.findings, "schedule-scope");
+        assert!(result.updated_input.is_none());
+    }
 }
 
 #[test]

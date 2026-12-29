@@ -1,5 +1,6 @@
 use super::sqlite::Database;
 use super::{exact_field, field, has, nonblank, session_id, sha256};
+use policy::builtins::{LiveRules, LIVE_POLICY_UNAVAILABLE};
 use serde_json::{Map, Value};
 use std::{
     env, fs,
@@ -395,8 +396,9 @@ pub(super) fn enrolled(
 pub(super) struct Profiles {
     document: Value,
     profile: Option<String>,
+    checkout: Option<String>,
     effective_policy: Option<Value>,
-    pub(super) live_policy_error: bool,
+    pub(super) live_rules: Result<Option<LiveRules>, &'static str>,
 }
 
 impl Profiles {
@@ -413,49 +415,107 @@ impl Profiles {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
+        Self::from_document(document, &paths.home, event, cwd, live_scope).map(Some)
+    }
+
+    pub(super) fn from_document(
+        document: Value,
+        home: &Path,
+        event: &Map<String, Value>,
+        cwd: Option<&Path>,
+        live_scope: bool,
+    ) -> io::Result<Self> {
         let base_policy = document["base"].get("policy");
         let enforce =
             live_scope && base_policy.is_some_and(|policy| policy["rule_mode"] == "enforce");
         if enforce
-            && document.get("profile").is_some_and(|value| !value.is_null())
+            && document
+                .get("profile")
+                .is_some_and(|value| !value.is_null())
             && exact_field(&document, "profile").is_none()
         {
             return Err(invalid());
         }
-        // Keep native tier selection tied to the tool workdir. A requested
-        // workdir cannot select the checkout's rules or observation limits.
+        // Native tier selection follows the tool directory. Caller policy
+        // and observation limits stay anchored to the harness checkout.
         let cwd = cwd
             .map(Path::to_owned)
             .or_else(|| event.get("cwd").and_then(Value::as_str).map(PathBuf::from))
             .or_else(|| env::current_dir().ok())
             .map(|path| canonical_prefix(&path));
         let profile = profile_name(&document, cwd.as_deref())?.map(str::to_owned);
+        let directory = if live_scope {
+            match harness_directory(event) {
+                Ok(path) => Some(path),
+                Err(_) if enforce => return Err(invalid()),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let checkout =
+            profile_name(&document, directory.as_deref().or(cwd.as_deref()))?.map(str::to_owned);
         let mut result = Self {
-            live_policy_error: live_scope && base_policy.is_some_and(|policy| !policy.is_object()),
+            live_rules: Ok(None),
             document,
             profile,
+            checkout,
             effective_policy: None,
         };
-        if !valid_profile(result.selected()) || !result.base().is_object() {
+        if !valid_profile(result.selected())
+            || !valid_profile(result.caller())
+            || !result.base().is_object()
+        {
             return Err(invalid());
         }
-        if enforce {
-            let checkout = harness_directory(event).and_then(|directory| {
-                let mut policy = result.for_directory(&directory)?["policy"].clone();
-                install::settings::apply_repository_policy(&mut policy, &directory, &paths.home)
-                    .map_err(|_| invalid())?;
-                Ok(policy)
-            });
-            match checkout {
-                Ok(policy) => result.effective_policy = Some(policy),
-                Err(_) => result.live_policy_error = true,
+        result.live_rules = result.compose_rules(home, directory.as_deref(), cwd.as_deref());
+        Ok(result)
+    }
+
+    fn compose_rules(
+        &mut self,
+        home: &Path,
+        directory: Option<&Path>,
+        cwd: Option<&Path>,
+    ) -> Result<Option<LiveRules>, &'static str> {
+        let base = &self.base()["policy"];
+        if !base.is_object() {
+            return Err(LIVE_POLICY_UNAVAILABLE);
+        }
+        let mode = base.get("rule_mode");
+        let Some(checkout) = directory.filter(|_| mode.is_some_and(|mode| mode == "enforce"))
+        else {
+            return LiveRules::load(mode, self.policy().get("rules"));
+        };
+        let mut policy = self.caller()["policy"].clone();
+        install::settings::apply_repository_policy(&mut policy, checkout, home)
+            .map_err(|_| LIVE_POLICY_UNAVAILABLE)?;
+        let mut rules =
+            LiveRules::load(mode, policy.get("rules"))?.ok_or(LIVE_POLICY_UNAVAILABLE)?;
+        if let Some(target) = cwd.filter(|path| *path != checkout) {
+            let mut target_policy = self.selected()["policy"].clone();
+            install::settings::apply_repository_policy(&mut target_policy, target, home)
+                .map_err(|_| LIVE_POLICY_UNAVAILABLE)?;
+            if target_policy.get("rules") != policy.get("rules") {
+                rules.restrict_with(
+                    LiveRules::load(mode, target_policy.get("rules"))?
+                        .ok_or(LIVE_POLICY_UNAVAILABLE)?,
+                );
             }
         }
-        Ok(Some(result))
+        self.effective_policy = Some(policy);
+        Ok(Some(rules))
     }
 
     pub(super) fn selected(&self) -> &Value {
         match &self.profile {
+            Some(id) => &self.document["profiles"][id],
+            None => self.base(),
+        }
+    }
+
+    pub(super) fn caller(&self) -> &Value {
+        match &self.checkout {
             Some(id) => &self.document["profiles"][id],
             None => self.base(),
         }
@@ -468,7 +528,7 @@ impl Profiles {
     pub(super) fn policy(&self) -> &Value {
         self.effective_policy
             .as_ref()
-            .unwrap_or_else(|| &self.selected()["policy"])
+            .unwrap_or_else(|| &self.caller()["policy"])
     }
 
     pub(super) fn for_directory(&self, cwd: &Path) -> io::Result<&Value> {
@@ -483,7 +543,7 @@ impl Profiles {
 
 fn harness_directory(event: &Map<String, Value>) -> io::Result<PathBuf> {
     let path = match event.get("cwd") {
-        None => env::current_dir()?,
+        None | Some(Value::Null) => env::current_dir()?,
         Some(Value::String(path)) if !path.is_empty() => PathBuf::from(path),
         Some(_) => return Err(invalid()),
     };

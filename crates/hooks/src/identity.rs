@@ -1,6 +1,7 @@
 //! Native identity-sensitive AWB policy. Identity comes from harness-owned
 //! fields, local enrollment, and the T3 projection, never from dispatch text.
 
+use crate::protocol::route;
 use policy::builtins::{self, Check, LiveRules};
 use policy::compat::{valid_fact_identifier, Fact, Facts};
 
@@ -231,27 +232,39 @@ fn inspect_pretool_as(
     inspect_with_context(&ctx, tool, input, (commands, default_shell, location.cwd))
 }
 
-/// Check an observed invocation at a native admission path that consumes the
-/// request before ordinary identity checks run.
-pub(crate) fn inspect_invocation(
+/// Admission already verified the registered Worker. Check the same policy
+/// snapshot without resolving the caller again or consuming a job claim.
+pub(crate) fn inspect_admitted_job(
     harness: &str,
     event: &Map<String, Value>,
     tool: &str,
     input: &Value,
     location: Location<'_>,
+    bundle: &Value,
 ) -> Observations {
     let mut findings = Vec::new();
-    if invocation::observed(harness, tool) && pretool_event(event) {
-        let paths = Paths::local(location.home, location.state);
-        let ctx = Context::load(
-            harness,
-            event,
-            &paths,
-            location.workers,
-            Some(location.cwd),
-            true,
-        );
-        invocation::check(&ctx, tool, input, &mut findings);
+    let mode = bundle["base"]["policy"].get("rule_mode");
+    if mode.is_none_or(|mode| mode == "preview") {
+        return findings;
+    }
+    let profiles = Profiles::from_document(
+        bundle.clone(),
+        location.home,
+        event,
+        Some(location.cwd),
+        true,
+    );
+    match profiles {
+        Ok(profiles) => {
+            if let Some(rules) = profile_rules(&profiles, &mut findings) {
+                invocation::check_observed(harness, "worker", tool, input, rules, &mut findings);
+            }
+        }
+        Err(_) => signal(
+            &mut findings,
+            Check::ConfiguredRule,
+            builtins::LIVE_POLICY_UNAVAILABLE,
+        ),
     }
     findings
 }
@@ -289,14 +302,7 @@ fn inspect_at(
     paths: &Paths,
 ) -> Observations {
     evaluate(
-        &Context::load(
-            harness,
-            event,
-            paths,
-            None,
-            None,
-            pretool_event(event),
-        ),
+        &Context::load(harness, event, paths, None, None, pretool_event(event)),
         tool,
         input,
         None,
@@ -468,19 +474,23 @@ fn evaluate(
     findings
 }
 
-fn live_rules(ctx: &Context<'_>, findings: &mut Observations) -> Option<LiveRules> {
-    let result = if ctx.live_policy_error {
-        Err(builtins::LIVE_POLICY_UNAVAILABLE)
-    } else {
-        LiveRules::load(
-            ctx.base()["policy"].get("rule_mode"),
-            ctx.checkout_policy().get("rules"),
-        )
-    };
-    match result {
-        Ok(rules) => rules,
+fn live_rules<'a>(ctx: &'a Context<'_>, findings: &mut Observations) -> Option<&'a LiveRules> {
+    if ctx.profiles_error {
+        signal(
+            findings,
+            Check::ConfiguredRule,
+            builtins::LIVE_POLICY_UNAVAILABLE,
+        );
+        return None;
+    }
+    profile_rules(ctx.profiles.as_ref()?, findings)
+}
+
+fn profile_rules<'a>(profiles: &'a Profiles, findings: &mut Observations) -> Option<&'a LiveRules> {
+    match &profiles.live_rules {
+        Ok(rules) => rules.as_ref(),
         Err(reason) => {
-            signal(findings, Check::ConfiguredRule, reason);
+            signal(findings, Check::ConfiguredRule, *reason);
             None
         }
     }
@@ -507,13 +517,6 @@ fn identifier_fact(facts: &mut Facts, name: &str, value: Option<&str>) {
     if let Some(value) = value.filter(|value| valid_fact_identifier(value)) {
         facts.insert(name.into(), Fact::Label(value.into()));
     }
-}
-
-fn route(tool: &str) -> &str {
-    ["mcp__t3_code_direct__", "mcp__t3_code__", "mcp_t3_code_"]
-        .into_iter()
-        .find_map(|prefix| tool.strip_prefix(prefix))
-        .unwrap_or(tool)
 }
 
 fn is_edit(harness: &str, tool: &str, input: &Value) -> bool {
@@ -550,8 +553,7 @@ fn is_edit(harness: &str, tool: &str, input: &Value) -> bool {
 }
 
 fn observe_thread(ctx: &Context<'_>, tool: &str, input: &Value, findings: &mut Observations) {
-    if let Some(reason) =
-        builtins::thread_observation(&ctx.checkout_policy()["thread_limits"], tool, input)
+    if let Some(reason) = builtins::thread_observation(&ctx.policy()["thread_limits"], tool, input)
     {
         signal(findings, Check::ThreadObservation, reason);
     }
@@ -700,7 +702,9 @@ impl<'a> Context<'a> {
         let profiles_error = profiles.is_err();
         let profiles = profiles.ok().flatten();
         let live_policy_error = profiles_error
-            || profiles.as_ref().is_some_and(|profiles| profiles.live_policy_error);
+            || profiles
+                .as_ref()
+                .is_some_and(|profiles| profiles.live_rules.is_err());
         Self {
             harness,
             event,
@@ -788,11 +792,9 @@ impl<'a> Context<'a> {
     }
 
     fn policy(&self) -> &Value {
-        &self.config()["policy"]
-    }
-
-    fn checkout_policy(&self) -> &Value {
-        self.profiles.as_ref().map_or(&Value::Null, Profiles::policy)
+        self.profiles
+            .as_ref()
+            .map_or(&Value::Null, Profiles::policy)
     }
 
     fn base(&self) -> &Value {
@@ -827,9 +829,18 @@ impl<'a> Context<'a> {
         if self.harness == "antigravity" && self.manager {
             return false;
         }
-        let mapped_tier = self.caller.get().filter(|row| row.child()).and_then(|row| {
-            dispatch::match_tier(self.config(), row.model(), row.provider(), None).tier
-        });
+        self.read_only_in(self.config())
+            || self.profiles.as_ref().is_some_and(|profiles| {
+                !std::ptr::eq(profiles.selected(), profiles.caller())
+                    && self.read_only_in(profiles.caller())
+            })
+    }
+
+    fn read_only_in(&self, config: &Value) -> bool {
+        let mapped_tier =
+            self.caller.get().filter(|row| row.child()).and_then(|row| {
+                dispatch::match_tier(config, row.model(), row.provider(), None).tier
+            });
         if let Some((_, tier)) = mapped_tier {
             return tier["access"] == "read-only";
         }
@@ -837,7 +848,7 @@ impl<'a> Context<'a> {
             return true;
         }
         if let Some(name) = self.event.get("agent_type").and_then(Value::as_str) {
-            let tier = &self.config()["tiers"][name];
+            let tier = &config["tiers"][name];
             return tier["provider"].is_null() && tier["access"] == "read-only";
         }
         false

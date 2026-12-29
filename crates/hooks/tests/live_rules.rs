@@ -26,9 +26,18 @@ fn invoke(home: &Path, event: Value) -> Value {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(event.to_string().as_bytes()).unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(event.to_string().as_bytes())
+        .unwrap();
     let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     String::from_utf8(output.stdout)
         .unwrap()
         .lines()
@@ -52,38 +61,51 @@ fn wrapped_and_batched_writes_use_the_live_rule_gate() {
         {"id": "retain-schedules", "action": "schedule.write", "decide": "ask",
             "when": {"scheduleOperation": "delete"}, "reason": "private-rationale"}
     ]);
-    let save = |mode| fs::write(state.join("workers.json"), json!({
-        "select": [], "base": {
-            "tiers": {"sol": {"harness": "codex", "model": "fixture-model"}},
-            "ladder": [{"level": "L2", "tiers": ["sol"]}],
-            "policy": {"rule_mode": mode, "rules": rules}
-        }
-    }).to_string()).unwrap();
+    let save = |mode| {
+        fs::write(
+            state.join("workers.json"),
+            json!({
+                "select": [], "base": {
+                    "tiers": {"sol": {"harness": "codex", "model": "fixture-model"}},
+                    "ladder": [{"level": "L2", "tiers": ["sol"]}],
+                    "policy": {"rule_mode": mode, "rules": rules}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap()
+    };
     let attachments = json!({"threadId": "restricted", "message": "private-message",
         "attachments": [{"id":"upload", "type":"file", "name":"artifact.pdf",
             "mimeType":"application/pdf", "sizeBytes":12}]});
     let wrapped = json!({"cwd": home, "hook_event_name": "PreToolUse",
-        "tool_name": "mcp__t3_code_direct__tool_call", "tool_input": {
-            "name": "t3_thread_send_attachments", "arguments": attachments
-        }});
+    "tool_name": "mcp__t3_code_direct__tool_call", "tool_input": {
+        "name": "t3_thread_send_attachments", "arguments": attachments
+    }});
     let batch = json!({"cwd": home, "hook_event_name": "PreToolUse",
-        "tool_name": "multi_tool_use.parallel", "tool_input": {"tool_uses": [
-            {"recipient_name":"functions.mcp__t3-code__t3_thread_send_attachments",
-                "parameters":{"threadId":"unrestricted", "attachments": attachments["attachments"]}},
-            {"recipient_name":"functions.mcp__t3_code__delete_scheduled_task",
-                "parameters":{"scheduledTaskId":"task"}}
-        ]}});
+    "tool_name": "multi_tool_use.parallel", "tool_input": {"tool_uses": [
+        {"recipient_name":"functions.mcp__t3-code__t3_thread_send_attachments",
+            "parameters":{"threadId":"unrestricted", "attachments": attachments["attachments"]}},
+        {"recipient_name":"functions.mcp__t3_code__delete_scheduled_task",
+            "parameters":{"scheduledTaskId":"task"}}
+    ]}});
 
     save("preview");
     assert!(invoke(&home, wrapped.clone()).is_null());
     assert!(invoke(&home, batch.clone()).is_null());
 
     save("enforce");
-    for (event, id) in [(wrapped, "restricted-attachment"), (batch, "retain-schedules")] {
+    for (event, id) in [
+        (wrapped, "restricted-attachment"),
+        (batch, "retain-schedules"),
+    ] {
         let result = invoke(&home, event);
         let output = &result["hookSpecificOutput"];
         assert_eq!(output["permissionDecision"], "deny", "{result}");
-        assert!(output["permissionDecisionReason"].as_str().unwrap().contains(id));
+        assert!(output["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains(id));
         assert!(output.get("updatedInput").is_none());
         assert!(!result.to_string().contains("private-"));
     }

@@ -165,6 +165,18 @@ impl Git {
         .ok()
     }
 
+    // Git starts shell aliases at the current worktree's top level. The
+    // common metadata directory may belong to a different worktree.
+    fn worktree(&self) -> Option<PathBuf> {
+        let output = self.read(&["rev-parse", "--show-toplevel"])?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        let root = Path::new(text.trim_end_matches(['\r', '\n']));
+        root.is_absolute().then(|| root.to_path_buf())
+    }
+
     fn config(&self) -> Option<Config> {
         let result = self.read(&["config", "--null", "--includes", "--get-regexp",
             "^(alias\\..*|branch\\..*\\.(remote|pushremote|merge)|remotes?\\..*|push\\.(default|autosetupremote)|includeif\\.onbranch:.*\\.path)$"])?;
@@ -1040,9 +1052,7 @@ impl State {
             let config = git.and_then(Git::config)?;
             if let Some(alias) = config.value(&format!("alias.{operation}")) {
                 if let Some(body) = alias.strip_prefix('!') {
-                    let directory = repository
-                        .or_else(|| git.and_then(Git::repository))
-                        .and_then(|path| path.parent().map(Path::to_owned));
+                    let directory = git.and_then(Git::worktree);
                     *self.changes.entry(None).or_default() |= CONFIG | REFS | UPSTREAM;
                     return Some((body.to_owned(), directory));
                 } else {
@@ -1057,7 +1067,8 @@ impl State {
                         if !argv.is_empty() {
                             let operation = argv.remove(0).text;
                             argv.extend_from_slice(words);
-                            return self.operation(&operation, &argv, git, uncertain, findings, false);
+                            return self
+                                .operation(&operation, &argv, git, uncertain, findings, false);
                         }
                     }
                 }

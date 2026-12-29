@@ -99,6 +99,8 @@ The table describes checks before a tool runs. A hook block can stop a covered c
 
 Typed rules can add restrictions to an ordinary hook call. The installed [rule mode](./workers-config.md#typed-rule-rollout) controls when they take effect. The workspace guard keeps its own pin until the registration is regenerated. It refuses unrecognized calls, shell commands, MCP calls, and dispatch in a session using that filter.
 
+After upgrading, built-in inbox routing and queue requirements also cover attachments, queue edits and promotions in preview mode. Attachment sends use automatic delivery, so a queue-only destination rejects them. An edit stays queued. Promoting a message requests immediate steering and provides no message text to inspect. Only text sends support a rewritten input. An interrupted installation blocks queue changes while allowing list and read requests.
+
 ## Set a default for an assigned role {#role-defaults}
 
 A documentation writer needs to read source files to check examples. The host already limits the assignment to one project. To let the writer read files throughout that assignment, edit only documentation, and leave private notes alone, use this base policy.

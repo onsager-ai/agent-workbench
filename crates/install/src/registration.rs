@@ -11,7 +11,8 @@ const CODEX_COMBINED: &str = "^mcp__t3_code_direct__(delegate_task|t3_thread_(li
 const CODEX_SEND_V060: &str = "mcp__t3_code__t3_thread_send";
 const CODEX_DIRECT_SEND_V060: &str = "^mcp__t3_code_direct__t3_thread_send$";
 const CODEX_DELIVERY: &str = "^mcp__t3_code__t3_(thread_send(?:_attachments)?|queue)$";
-const CODEX_DIRECT_DELIVERY: &str = "^mcp__t3_code_direct__t3_(thread_send(?:_attachments)?|queue)$";
+const CODEX_DIRECT_DELIVERY: &str =
+    "^mcp__t3_code_direct__t3_(thread_send(?:_attachments)?|queue)$";
 const CODEX_MATCHERS: &[&str] = &[
     "Agent|spawn_agent",
     "Bash",
@@ -273,7 +274,8 @@ pub(super) fn validate_state(scope: &Scope, state: &State) -> Result<()> {
         use_v060_matchers(&mut canonical);
         if state.hooks != canonical {
             return Err(
-                "installed hook ownership does not match the canonical release registrations".into(),
+                "installed hook ownership does not match the canonical release registrations"
+                    .into(),
             );
         }
     }
@@ -1525,7 +1527,15 @@ mod tests {
             &json!({"type":"command","command":"foreign"}),
         );
         let registrations = |client| {
-            plan_client(&scope, client, &json!({}), &[], &state.hooks, &state.executable).unwrap()
+            plan_client(
+                &scope,
+                client,
+                &json!({}),
+                &[],
+                &state.hooks,
+                &state.executable,
+            )
+            .unwrap()
         };
         let mut codex = registrations(Client::Codex);
         let pretool = codex["hooks"]["PreToolUse"].as_array_mut().unwrap();
@@ -1540,7 +1550,8 @@ mod tests {
             "{}:pre_tool_use:4:0",
             path_text(&scope.home.join(CODEX)).unwrap()
         );
-        let foreign_hash = codex_hash("PreToolUse", Some("^Foreign$"), &foreign["hooks"][0]).unwrap();
+        let foreign_hash =
+            codex_hash("PreToolUse", Some("^Foreign$"), &foreign["hooks"][0]).unwrap();
         let foreign_trust = trust_chunk(&foreign_key, &foreign_hash);
         publish(
             &scope.path(CODEX_TOML).unwrap(),
@@ -1603,7 +1614,10 @@ mod tests {
         assert!(trust.values().all(|status| status == "trusted"));
         assert_eq!(state.trust.len(), old_trust.len());
         assert_eq!(
-            old_trust.iter().filter(|old| !state.trust.contains(old)).count(),
+            old_trust
+                .iter()
+                .filter(|old| !state.trust.contains(old))
+                .count(),
             2
         );
         let after = document(&scope.snapshot(CODEX).unwrap(), CODEX).unwrap();
@@ -1619,8 +1633,15 @@ mod tests {
             desired_antigravity(&scope, &state.executable).unwrap()
         );
         assert_eq!(after["foreign"], workspace_doc["foreign"]);
-        let config = scope.snapshot(CODEX_TOML).unwrap().bytes().unwrap().unwrap();
-        assert!(String::from_utf8(config).unwrap().starts_with(&foreign_trust));
+        let config = scope
+            .snapshot(CODEX_TOML)
+            .unwrap()
+            .bytes()
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8(config)
+            .unwrap()
+            .starts_with(&foreign_trust));
     }
 
     #[test]

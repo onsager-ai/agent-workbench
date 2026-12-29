@@ -388,13 +388,13 @@ test("permission decisions, file digests, and audit receipts", async (t) => {
   const beforeFiles = digests();
   const beforeAudit = [auditBytes("invocations"), auditBytes("denials")];
   const list = JSON.parse(successful(awb("rules", "list", "--json")));
-  // Check every ID against the pinned hook, accounting for the native workspace guard.
+  // Keep the pinned inventory and account for the two Rust-only checks.
   const hook = fs.readFileSync(native ? path.join(reference, "skills/orchestrate-harnesses/scripts/policy-hook.mjs")
     : path.join(hookScripts, "policy-hook.mjs"), "utf8");
   const ruleTable = /const RULE = \{([\s\S]*?)\n\};/.exec(hook)[1];
   const hookIds = Array.from(ruleTable.matchAll(/:\s*"([^"]+)"/g), ([, id]) => id).sort();
   const expectedIds = native
-    ? [...hookIds.filter((id) => !retiredIds.has(id)), "declarative-guard"].sort()
+    ? [...hookIds.filter((id) => !retiredIds.has(id)), "declarative-guard", "configured-rule"].sort()
     : hookIds;
   assert.deepEqual(list.map(({ id }) => id).sort(), expectedIds, "inventory lists the hook's declared rule IDs");
   const installedCli = (...args) => native

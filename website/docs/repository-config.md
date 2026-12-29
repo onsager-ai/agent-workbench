@@ -3,7 +3,9 @@ title: Repository configuration
 description: Tighten policy for a Git worktree and inspect the result before enabling enforcement.
 ---
 
-Put repository restrictions in `.awb/config.yml` at the Git worktree root. For covered calls in enforce mode, the hook starts at the working directory reported by the harness and uses the nearest Git worktree. It applies one repository layer over the selected installed profile.
+Put repository restrictions in `.awb/config.yml` at the Git worktree root. In enforce mode, AWB checks the nearest worktree of the harness session. For a supported tool with an explicit working directory, AWB also checks that directory's worktree. Either can block the call. The session still determines the caller's policy and thread limits.
+
+For example, a shell started in project A can request a working directory in project B. AWB applies each project's restrictions over its own installed profile. A matching denial in A still applies in B, even if both projects use the same local rule ID. The hook cannot infer every directory a script visits after it starts. Use native isolation for that boundary.
 
 ## File location and schema {#schema}
 

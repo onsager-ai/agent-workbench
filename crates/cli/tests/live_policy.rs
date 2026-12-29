@@ -111,8 +111,31 @@ policy:
         let command = registration["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
             .as_str()
             .unwrap();
-        let mut child = Command::new("sh")
-            .args(["-c", command])
+        let mut command_line = Command::new("sh");
+        command_line.args(["-c", command]);
+        self.hook_event(
+            command_line,
+            json!({
+                "hook_event_name": "PreToolUse",
+                "cwd": self.checkout,
+                "tool_name": tool,
+                "tool_input": input,
+            }),
+        )["hookSpecificOutput"]
+            .clone()
+    }
+
+    fn antigravity_hook(&self, tool: &str, args: Value) -> Value {
+        let mut command = self.awb();
+        command.args(["hook", "antigravity"]);
+        self.hook_event(
+            command,
+            json!({"cwd": self.checkout, "toolCall": {"name": tool, "args": args}}),
+        )
+    }
+
+    fn hook_event(&self, mut command: Command, event: Value) -> Value {
+        let mut child = command
             .current_dir(&self.elsewhere)
             .env_clear()
             .env("HOME", &self.home)
@@ -121,12 +144,6 @@ policy:
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let event = json!({
-            "hook_event_name": "PreToolUse",
-            "cwd": self.checkout,
-            "tool_name": tool,
-            "tool_input": input,
-        });
         child
             .stdin
             .take()
@@ -137,8 +154,7 @@ policy:
         if output.is_empty() {
             Value::Null
         } else {
-            let reply: Value = serde_json::from_str(&output).unwrap();
-            reply["hookSpecificOutput"].clone()
+            serde_json::from_str(&output).unwrap()
         }
     }
 
@@ -258,7 +274,10 @@ fn installed_policy_composes_user_rules_and_checkout_restrictions_in_memory() {
     let reply = fixture.send("fixture-repository");
     let reason = denied(&reply);
     assert!(reason.contains("inbox.send"), "{reply}");
-    assert!(!reason.contains("fixture-private-repository-text"), "{reply}");
+    assert!(
+        !reason.contains("fixture-private-repository-text"),
+        "{reply}"
+    );
     assert!(!reason.contains("fixture-repository-recipient"), "{reply}");
     allowed(&fixture.send("fixture-other"));
 
@@ -284,7 +303,12 @@ fn installed_policy_composes_user_rules_and_checkout_restrictions_in_memory() {
 #[test]
 fn repository_rules_reach_native_tools_and_tightened_approval_requirements() {
     let fixture = Fixture::new(Some("enforce"));
-    let shell = || fixture.hook("exec_command", json!({"cmd": "pwd", "workdir": fixture.elsewhere}));
+    let shell = || {
+        fixture.hook(
+            "exec_command",
+            json!({"cmd": "pwd", "workdir": fixture.elsewhere}),
+        )
+    };
     allowed(&shell());
     fixture.repo_policy(
         r#"version: 3
@@ -304,11 +328,110 @@ policy:
 }
 
 #[test]
+fn requested_workdir_can_add_restrictions_but_cannot_remove_checkout_restrictions() {
+    let fixture = Fixture::new(Some("enforce"));
+    fs::create_dir(fixture.elsewhere.join(".git")).unwrap();
+    let shell = || {
+        fixture.hook(
+            "exec_command",
+            json!({"cmd":"pwd","workdir":fixture.elsewhere}),
+        )
+    };
+    let local = |tool: &str| {
+        format!("version: 3\npolicy:\n  rules:\n    - id: local-only\n      action: agent.tool.invoke\n      when: {{tool: {tool}}}\n      decide: deny\n      reason: local fixture\n")
+    };
+    let other = fixture.elsewhere.join(".awb/config.yml");
+    fixture.repo_policy(&local("Bash"));
+    write(&other, local("exec_command"));
+    assert!(denied(&shell()).contains("agent.tool.invoke"));
+    allowed(&fixture.hook("exec_command", json!({"cmd":"pwd"})));
+    fixture.repo_policy(&local("exec_command"));
+    write(&other, local("Bash"));
+    assert!(denied(&shell()).contains("agent.tool.invoke"));
+    write(&other, "policy: [");
+    assert!(denied(&shell()).contains(UNAVAILABLE));
+}
+
+#[test]
+fn t3_aliases_reach_the_same_live_policy_through_all_envelopes() {
+    let fixture = Fixture::new(Some("enforce"));
+    fixture.repo_policy(
+        r#"version: 3
+policy:
+  rules:
+    - id: fixture-t3-observation
+      action: agent.tool.invoke
+      when: {tool: t3_environment_links}
+      decide: deny
+      reason: restrict environment discovery
+"#,
+    );
+    let args = json!({"workdir": fixture.elsewhere, "Cwd": fixture.elsewhere});
+    for server in ["t3-code", "t3_code", "t3-code-direct", "t3_code_direct"] {
+        let direct = format!("mcp__{server}__t3_environment_links");
+        let wrapper = format!("mcp__{server}__tool_call");
+        let wrapped = json!({"name": "t3_environment_links", "arguments": args,
+            "workdir": fixture.elsewhere});
+        let nested = fixture.hook(
+            "multi_tool_use.parallel",
+            json!({"tool_uses": [{"recipient_name": wrapper, "parameters": wrapped}],
+                "Cwd": fixture.elsewhere}),
+        );
+        for reply in [
+            fixture.hook(&direct, args.clone()),
+            fixture.hook(&wrapper, wrapped.clone()),
+            nested,
+        ] {
+            assert!(
+                denied(&reply).contains("agent.tool.invoke"),
+                "{server}: {reply}"
+            );
+        }
+        for (tool, arguments) in [
+            ("t3_environment_links", args.clone()),
+            ("tool_call", wrapped),
+        ] {
+            let reply = fixture.antigravity_hook(
+                "call_mcp_tool",
+                json!({"ServerName": server, "ToolName": tool, "Arguments": arguments}),
+            );
+            assert_eq!(reply["decision"], "deny", "{server}: {reply}");
+            assert!(
+                reply["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("agent.tool.invoke"),
+                "{server}: {reply}"
+            );
+        }
+        for tool in ["t3_environment_links", "tool_call"] {
+            let malformed = fixture.antigravity_hook(
+                "call_mcp_tool",
+                json!({"ServerName": server, "ToolName": tool, "Arguments": "fixture-malformed"}),
+            );
+            assert_eq!(malformed["decision"], "deny", "{server}: {malformed}");
+            assert_eq!(
+                malformed["reason"],
+                "Could not verify this protected action."
+            );
+        }
+    }
+    let foreign = fixture.antigravity_hook(
+        "call_mcp_tool",
+        json!({"ServerName": "foreign-mcp", "ToolName": "t3_environment_links", "Arguments": args}),
+    );
+    assert_eq!(foreign["decision"], "allow", "{foreign}");
+}
+
+#[test]
 fn preview_and_absent_modes_keep_the_installed_hook_defaults() {
     let fixture = Fixture::new(Some("preview"));
     fixture.repo_policy(REPOSITORY_POLICY);
     let dry_run = fixture.dry_run("inbox.send", send_facts("fixture-repository"));
-    assert!(dry_run.contains("Decision: deny\nEffect: deny"), "{dry_run}");
+    assert!(
+        dry_run.contains("Decision: deny\nEffect: deny"),
+        "{dry_run}"
+    );
     for mode in [Some("preview"), None] {
         if mode.is_none() {
             fixture.install("install", mode);
