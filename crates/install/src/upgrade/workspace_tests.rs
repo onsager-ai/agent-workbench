@@ -65,7 +65,10 @@ fn enrollment_requires_exact_legacy_trust_and_rollback_restores_original_ownersh
     let text = format!("[hooks.state.{key:?}]\ntrusted_hash = {hash:?}\n");
     fs::write(home.join(crate::CODEX_TOML), &text).unwrap();
     assert!(fixture.try_plan().is_err());
-    fixture.request.legacy_trust.insert(key.clone(), "modified".into());
+    fixture
+        .request
+        .legacy_trust
+        .insert(key.clone(), "modified".into());
     assert!(fixture.try_plan().is_err());
     fixture.request.legacy_trust.insert(key, hash);
     let plan = fixture.plan();
@@ -73,21 +76,41 @@ fn enrollment_requires_exact_legacy_trust_and_rollback_restores_original_ownersh
     let work = Work::new(home).unwrap();
     let entries = journal::prepare(home, &work, &plan.binding, &plan.outputs).unwrap();
     journal::activate(
-        home, &work, plan.binding.clone(), "a".repeat(64), entries,
-        || plan.verify_inputs(home), |_| plan.verify_installed(home),
-    ).unwrap();
-    assert_eq!(fs::read(home.join(crate::LEGACY_ARCHIVE)).unwrap(), original);
-    assert_ne!(fs::read_to_string(home.join(crate::CODEX_TOML)).unwrap(), text);
+        home,
+        &work,
+        plan.binding.clone(),
+        "a".repeat(64),
+        entries,
+        || plan.verify_inputs(home),
+        |_| plan.verify_installed(home),
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(home.join(crate::LEGACY_ARCHIVE)).unwrap(),
+        original
+    );
+    assert_ne!(
+        fs::read_to_string(home.join(crate::CODEX_TOML)).unwrap(),
+        text
+    );
     let rollback = Work::new(home).unwrap();
     let (binding, entries) = journal::rollback_plan(home, &host(home), &rollback).unwrap();
     let observations = plan::rollback_observations(home, &binding).unwrap();
     journal::activate(
-        home, &rollback, binding, "b".repeat(64), entries,
+        home,
+        &rollback,
+        binding,
+        "b".repeat(64),
+        entries,
         || observations.verify(home),
         |entries| observations.verify_retained(home, entries),
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(fs::read(home.join(crate::LEGACY)).unwrap(), original);
-    assert_eq!(fs::read_to_string(home.join(crate::CODEX_TOML)).unwrap(), text);
+    assert_eq!(
+        fs::read_to_string(home.join(crate::CODEX_TOML)).unwrap(),
+        text
+    );
 }
 
 struct Registration {

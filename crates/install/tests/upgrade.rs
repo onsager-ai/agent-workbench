@@ -9,7 +9,10 @@ fn unattended_child() {
         return;
     };
     let home = home.into_string().unwrap();
-    assert_eq!(install::run(&["upgrade".into(), "--apply-stable".into()]), 1);
+    assert_eq!(
+        install::run(&["upgrade".into(), "--apply-stable".into()]),
+        1
+    );
     assert_eq!(
         install::run(&["upgrade".into(), "--home".into(), home, "--recover".into()]),
         1

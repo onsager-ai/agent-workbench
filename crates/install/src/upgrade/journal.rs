@@ -980,6 +980,22 @@ pub(super) fn activate(
     Ok(())
 }
 
+pub(super) fn recover_service_failure(
+    home: &Path,
+    host: &super::Host,
+    work: &Work,
+) -> Result<bool> {
+    let Some(record) = read_journal(home, PENDING)? else {
+        return Ok(false);
+    };
+    if record.work != work.name() || !record.binding.can_rollback() {
+        return Err(Error::message(
+            "pending journal is not this service's upgrade",
+        ));
+    }
+    recover(home, host)
+}
+
 pub(super) fn recover(home: &Path, host: &super::Host) -> Result<bool> {
     let Some(journal) = read_journal(home, PENDING)? else {
         return Ok(false);

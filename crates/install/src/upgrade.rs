@@ -475,7 +475,8 @@ mod operator {
     }
 
     pub(super) fn run(args: &[String]) -> Result<()> {
-        let (home, operation, authority) = if matches!(&args[1..], [flag] if flag == "--apply-stable") {
+        let (home, operation, authority) = if matches!(&args[1..], [flag] if flag == "--apply-stable")
+        {
             let permit = enrolled::Permit::load()?;
             let request = permit.request()?;
             (
@@ -539,7 +540,8 @@ mod operator {
             }
             None
         };
-        if (matches!(&operation, Operation::Rollback) || matches!(&authority, Authority::Service(_)))
+        if (matches!(&operation, Operation::Rollback)
+            || matches!(&authority, Authority::Service(_)))
             && journal::present(home, journal::PENDING)?
         {
             return Err(Error::message(
@@ -587,16 +589,23 @@ mod operator {
                         println!("Approve Codex registration {key:?} {hash}");
                     }
                 }
-                let approval = accept_review(&plan.binding, &entries, &plan.observations, |id| {
-                    match &authority {
-                        Authority::Terminal(terminal) => approved(terminal, "apply", id),
-                        Authority::Service(permit) => {
-                            permit.verify(&plan.binding)?;
-                            println!("Enrolled stable upgrade {id} to {} ({})", plan.binding.version, plan.binding.artifact);
-                            Ok(())
-                        }
-                    }
-                })?;
+                let approval =
+                    accept_review(
+                        &plan.binding,
+                        &entries,
+                        &plan.observations,
+                        |id| match &authority {
+                            Authority::Terminal(terminal) => approved(terminal, "apply", id),
+                            Authority::Service(permit) => {
+                                permit.verify(&plan.binding)?;
+                                println!(
+                                    "Enrolled stable upgrade {id} to {} ({})",
+                                    plan.binding.version, plan.binding.artifact
+                                );
+                                Ok(())
+                            }
+                        },
+                    )?;
                 let verify = || {
                     authority.verify(&plan.binding)?;
                     if Host::current(home.to_owned())? != host {
@@ -650,6 +659,15 @@ mod operator {
                 .map(|()| println!("Rolled back the last completed native AWB upgrade."))
             }
         };
+        if result.is_err() && matches!(authority, Authority::Service(_)) {
+            match journal::recover_service_failure(home, &host, &work) {
+                Ok(true) => eprintln!("Restored the prior installation after the failed stable upgrade."),
+                Ok(false) => {}
+                Err(recovery) => return result.map_err(|error| Error::message(format!(
+                    "{error}\nRecovery failed: {recovery}. Keep sessions stopped and retain the journal."
+                ))),
+            }
+        }
         if result.is_err() && journal::present(home, journal::PENDING).unwrap_or(true) {
             return result.map_err(|error| Error::message(format!("{error}\nUpgrade incomplete. Run the verified bootstrap's awb upgrade --recover.")));
         }

@@ -189,11 +189,21 @@ fn stable_selection_requires_matching_npm_binary_and_public_revision() {
     let (bytes, executable) = archive("0.0.1", &pin);
     fs::write(&platform, &bytes).unwrap();
     let select = |commit: &str| {
-        super::enrolled::stage(root, &platform, &universal, "0.0.1", commit, &digest(&bytes))
+        super::enrolled::stage(
+            root,
+            &platform,
+            &universal,
+            "0.0.1",
+            commit,
+            &digest(&bytes),
+        )
     };
     let mut files = universal_files();
-    files.get_mut(Path::new(artifact::universal_executable().unwrap()))
-        .unwrap().bytes.push(1);
+    files
+        .get_mut(Path::new(artifact::universal_executable().unwrap()))
+        .unwrap()
+        .bytes
+        .push(1);
     write_archive(&universal, &files);
     assert!(select(&pin).is_err());
     assert!(!root.join("stable").exists());
@@ -510,6 +520,36 @@ fn interrupted_activation_recovers_published_files_and_preserves_drift() {
     assert!(journal::recover(home, &host(home)).unwrap());
     assert_eq!(fs::read(home.join(crate::CODEX_TOML)).unwrap(), original);
     assert!(!journal::recover(home, &host(home)).unwrap());
+}
+
+#[test]
+fn failed_service_probe_restores_only_its_own_transaction() {
+    let fixture = Fixture::new();
+    let home = &fixture.home;
+    let _lock = journal::lock(home).unwrap();
+    let work = Work::new(home).unwrap();
+    let plan = fixture.plan();
+    let entries = journal::prepare(home, &work, &plan.binding, &plan.outputs).unwrap();
+    let error = journal::activate(
+        home,
+        &work,
+        plan.binding.clone(),
+        "a".repeat(64),
+        entries,
+        || plan.verify_inputs(home),
+        |_| Err(Error::message("failed post-install probe")),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("failed post-install probe"));
+    let unrelated = Work::new(home).unwrap();
+    assert!(journal::recover_service_failure(home, &host(home), &unrelated).is_err());
+    assert!(home.join(journal::PENDING).exists());
+    assert!(journal::recover_service_failure(home, &host(home), &work).unwrap());
+    assert_eq!(
+        fs::read(home.join(crate::BINARY)).unwrap(),
+        b"prior native fixture"
+    );
+    assert!(!home.join(journal::PENDING).exists());
 }
 
 #[test]

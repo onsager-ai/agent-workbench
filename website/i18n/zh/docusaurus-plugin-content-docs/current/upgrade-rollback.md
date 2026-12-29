@@ -5,6 +5,12 @@ description: 刷新托管配置，在 Linux 上按固定版本升级，或恢复
 
 你可以刷新当前版本，在 Linux 上用经校验的平台包升级，或卸载 AWB 并保留个人指令。
 
+## 在已登记的 Linux 主机上申请稳定版升级 {#request-upgrade}
+
+运行 `awb request-upgrade`，即可申请在下一个维护窗口升级到官方最新稳定版。命令不接受参数。重复提交只保留一条申请，排队期间当前安装保持不变。
+
+管理员需先[登记主机](https://github.com/onsager-ai/agent-workbench/tree/main/docs/examples/enrolled-upgrades)。独立账号会核对 GitHub 发布包和 npm 包，确认其中的 Linux 可执行文件完全相同。待相关会话全部结束后，维护服务会核验主机授权并使用现有升级日志执行升级。只有登记时指定且身份完全匹配的旧钩子才能迁移信任记录。遇到其他信任冲突，升级会停止。维护结束后可运行 `awb status --verbose` 查看结果。
+
 ## 更新启动器和技能 {#upgrade}
 
 :::note[更新或回滚前]

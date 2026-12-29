@@ -5,6 +5,12 @@ description: Refresh managed setup, apply a pinned Linux upgrade, recover, or un
 
 Refresh the installed release, use a verified Linux platform archive to change releases, or uninstall while keeping your personal instructions.
 
+## Request a stable upgrade on an enrolled Linux host {#request-upgrade}
+
+Run `awb request-upgrade` to queue the latest official stable release for the next maintenance window. Repeating the command leaves one pending request. The command accepts no options. A queued request leaves the running installation unchanged.
+
+An administrator must first [enroll the host](https://github.com/onsager-ai/agent-workbench/tree/main/docs/examples/enrolled-upgrades). A separate account checks the GitHub release and npm package, including the Linux executable in both archives. Once sessions are drained, the maintenance service verifies its host authorization and uses the existing upgrade journal. It can reconcile only the exact legacy hook identities recorded at enrollment. Other trust conflicts stop the upgrade. Check `awb status --verbose` after maintenance.
+
 ## Update the launcher and skills {#upgrade}
 
 :::note[Before updating or rolling back]

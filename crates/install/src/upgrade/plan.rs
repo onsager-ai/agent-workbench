@@ -1204,18 +1204,22 @@ pub(super) fn build(
     )?;
     // The original document and its byte snapshot remain the source for archival and rollback.
     let mut reconciled;
-    let registration = if let Some(document) = legacy_document.filter(|_| !request.legacy_trust.is_empty()) {
-        reconciled = document.clone();
-        let exact: BTreeMap<_, _> = crate::registration::reconcile_legacy_trust(&scope, &mut reconciled)?
-            .into_iter()
-            .collect();
-        if exact != request.legacy_trust {
-            return Err(Error::message("legacy Codex trust differs from the enrolled identities"));
-        }
-        Some(&reconciled)
-    } else {
-        legacy_document
-    };
+    let registration =
+        if let Some(document) = legacy_document.filter(|_| !request.legacy_trust.is_empty()) {
+            reconciled = document.clone();
+            let exact: BTreeMap<_, _> =
+                crate::registration::reconcile_legacy_trust(&scope, &mut reconciled)?
+                    .into_iter()
+                    .collect();
+            if exact != request.legacy_trust {
+                return Err(Error::message(
+                    "legacy Codex trust differs from the enrolled identities",
+                ));
+            }
+            Some(&reconciled)
+        } else {
+            legacy_document
+        };
     crate::registration::plan_install(
         &scope,
         &mut state,

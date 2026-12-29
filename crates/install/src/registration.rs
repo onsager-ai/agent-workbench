@@ -889,7 +889,10 @@ pub(super) fn reconcile_legacy_trust(
     let items = trust_items(scope, &current, &old)?;
     let mut owned = BTreeMap::new();
     for item in &items {
-        if owned.insert(item.key.as_str(), item.hash.as_str()).is_some() {
+        if owned
+            .insert(item.key.as_str(), item.hash.as_str())
+            .is_some()
+        {
             return Err("duplicate v0.4.0 Codex hook ownership".into());
         }
     }

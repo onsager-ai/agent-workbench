@@ -176,7 +176,9 @@ fn github_asset<'a>(
     if release["draft"].as_bool() != Some(false) || release["prerelease"].as_bool() != Some(false) {
         return Err("GitHub release is not marked as published and stable".into());
     }
-    let assets = release["assets"].as_array().ok_or("missing GitHub assets")?;
+    let assets = release["assets"]
+        .as_array()
+        .ok_or("missing GitHub assets")?;
     let mut matches = assets
         .iter()
         .filter(|asset| asset["name"].as_str() == Some(platform_name));
@@ -271,7 +273,9 @@ fn tag_commit(agent: &Agent, tag: &str) -> Result<String, String> {
 }
 
 fn git_object(object: &Value) -> Result<(&str, &str), String> {
-    let kind = object["type"].as_str().ok_or("missing GitHub object type")?;
+    let kind = object["type"]
+        .as_str()
+        .ok_or("missing GitHub object type")?;
     let sha = object["sha"]
         .as_str()
         .filter(|sha| canonical_hex(sha, 40))
@@ -438,7 +442,9 @@ mod tests {
         let mut package = npm();
         package["dist"]["tarball"] = json!("https://example.org/awb-1.2.3.tgz");
         assert!(npm_asset(&package, "1.2.3").is_err());
-        assert!(github_redirect("https://release-assets.githubusercontent.com/asset?sig=ok").is_ok());
+        assert!(
+            github_redirect("https://release-assets.githubusercontent.com/asset?sig=ok").is_ok()
+        );
         for url in [
             "http://release-assets.githubusercontent.com/asset",
             "https://release-assets.githubusercontent.com.example.org/asset",
@@ -458,14 +464,20 @@ mod tests {
         copy_verified::<Sha256>(archive, &mut output, size, &Sha256::digest(archive)).unwrap();
         assert_eq!(output, archive);
 
-        assert!(copy_verified::<Sha256>(archive, Vec::new(), size, &Sha256::digest(b"wrong"))
-            .unwrap_err()
-            .contains("digest mismatch"));
-        assert!(copy_verified::<Sha512>(archive, Vec::new(), size, &Sha512::digest(b"wrong"))
-            .unwrap_err()
-            .contains("digest mismatch"));
-        assert!(copy_verified::<Sha512>(archive, Vec::new(), size - 1, &Sha512::digest(archive))
-            .unwrap_err()
-            .contains("byte limit"));
+        assert!(
+            copy_verified::<Sha256>(archive, Vec::new(), size, &Sha256::digest(b"wrong"))
+                .unwrap_err()
+                .contains("digest mismatch")
+        );
+        assert!(
+            copy_verified::<Sha512>(archive, Vec::new(), size, &Sha512::digest(b"wrong"))
+                .unwrap_err()
+                .contains("digest mismatch")
+        );
+        assert!(
+            copy_verified::<Sha512>(archive, Vec::new(), size - 1, &Sha512::digest(archive))
+                .unwrap_err()
+                .contains("byte limit")
+        );
     }
 }
