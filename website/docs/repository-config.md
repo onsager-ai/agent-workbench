@@ -11,7 +11,7 @@ For example, a shell started in project A can request a working directory in pro
 
 If a file tool names a working directory it will create, AWB looks for the worktree from the nearest existing parent. In enforce mode, an ambiguous path such as a dangling link blocks the call.
 
-If you keep your home directory in Git, AWB treats your personal `.awb/config.yml` as user settings only. The live hook skips the same file even through a hard link. Use a separate file in the project worktree for project restrictions.
+If you keep your home directory in Git, AWB skips your personal `.awb/config.yml` when loading repository policy, including hard links it can identify. If Windows cannot confirm the file identity, AWB validates the file as repository policy. User-only settings can then block the request in enforce mode. Keep project restrictions in a separate worktree file.
 
 The loader reads up to 64 KiB from a regular file, including in a linked worktree. It rejects symlinks at `.awb` and `config.yml`, duplicate keys and rule IDs, YAML aliases, null values, and keys outside the subset below. With no repository file, the upstream policy applies.
 
