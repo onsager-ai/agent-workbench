@@ -207,10 +207,12 @@ fn successful(output: Output) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+#[track_caller]
 fn allowed(reply: &Value) {
     assert_ne!(reply["permissionDecision"], "deny", "{reply}");
 }
 
+#[track_caller]
 fn denied(reply: &Value) -> &str {
     assert_eq!(reply["permissionDecision"], "deny", "{reply}");
     assert!(reply.get("updatedInput").is_none(), "{reply}");
@@ -455,7 +457,12 @@ fn preview_and_absent_modes_keep_the_installed_hook_defaults() {
 
     let path = fixture.compiled();
     let mut legacy: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    legacy["base"].as_object_mut().unwrap().remove("policy");
+    // 0.6.0 kept the shipped policy but omitted user rules from the bundle.
+    let rules = legacy["base"]["policy"]["rules"].as_array_mut().unwrap();
+    rules.retain(|rule| rule["id"] == "chief-inbox");
+    assert_eq!(rules.len(), 1);
+    legacy["profiles"]["fixture-checkout"]["policy"]["rules"] =
+        legacy["base"]["policy"]["rules"].clone();
     write(&path, legacy.to_string());
     allowed(&fixture.send("fixture-personal"));
     allowed(&fixture.delete());
@@ -482,6 +489,13 @@ fn malformed_live_inputs_fail_closed_without_exposing_their_contents() {
 
     let path = fixture.compiled();
     let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    // A missing base policy loses the enforcement setting even if the
+    // selected profile is intact. It cannot be treated as preview.
+    let mut corrupted = original.clone();
+    corrupted["base"].as_object_mut().unwrap().remove("policy");
+    write(&path, corrupted.to_string());
+    expect_invalid();
+
     let mut corrupted = original.clone();
     corrupted["base"]["policy"]["rule_mode"] = json!("fixture-private-invalid");
     write(&path, corrupted.to_string());
