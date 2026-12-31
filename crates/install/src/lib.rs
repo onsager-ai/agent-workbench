@@ -9,6 +9,9 @@ mod status;
 mod upgrade;
 mod workspace;
 
+#[cfg(target_os = "linux")]
+pub use upgrade::enrolled::{publish as publish_stable, queue as queue_upgrade, release_directory};
+
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

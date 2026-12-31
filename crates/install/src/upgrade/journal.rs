@@ -980,6 +980,22 @@ pub(super) fn activate(
     Ok(())
 }
 
+pub(super) fn recover_service_failure(
+    home: &Path,
+    host: &super::Host,
+    work: &Work,
+) -> Result<bool> {
+    let Some(record) = read_journal(home, PENDING)? else {
+        return Ok(false);
+    };
+    if record.work != work.name() || !record.binding.can_rollback() {
+        return Err(Error::message(
+            "pending journal is not this service's upgrade",
+        ));
+    }
+    recover(home, host)
+}
+
 pub(super) fn recover(home: &Path, host: &super::Host) -> Result<bool> {
     let Some(journal) = read_journal(home, PENDING)? else {
         return Ok(false);
@@ -1039,6 +1055,20 @@ pub(super) fn recover(home: &Path, host: &super::Host) -> Result<bool> {
     sync_dir(&home.join(ROOT))?;
     let _ = fs::remove_dir_all(home.join(work));
     Ok(true)
+}
+
+pub(super) fn last_archive(host: &super::Host) -> Result<Option<String>> {
+    let Some(record) = read_journal(&host.home, LAST)? else {
+        return Ok(None);
+    };
+    if record.binding.host != *host {
+        return Err(Error::message("previous upgrade belongs to another host"));
+    }
+    Ok(if record.binding.can_rollback() {
+        Some(record.binding.artifact)
+    } else {
+        record.binding.previous_artifact
+    })
 }
 
 pub(super) fn rollback_plan(

@@ -961,6 +961,78 @@ pub(super) fn legacy_trust(value: &Value) -> Result<Vec<Trust>> {
     serde_json::from_value(entries.clone()).map_err(|_| "invalid v0.4.0 Codex trust records".into())
 }
 
+/// Supplement the temporary ownership document for an authorized legacy upgrade.
+#[cfg(target_os = "linux")]
+pub(super) fn reconcile_legacy_trust(
+    scope: &Scope,
+    legacy: &mut Value,
+) -> Result<Vec<(String, String)>> {
+    let expected = desired(scope, &scope.home.join(BINARY))?;
+    let old = previous_hooks(scope, legacy, &expected)?;
+    // Only the registration shapes written by the legacy installer qualify.
+    if let Some(saved) = legacy["codex_hooks"].as_array() {
+        for entry in saved {
+            let valid_group = match entry.as_object().map(Map::len) {
+                Some(1) => entry.get("hooks").is_some(),
+                Some(2) => entry["matcher"].is_string() || entry["event"] == "UserPromptSubmit",
+                _ => false,
+            };
+            let handler = &entry["hooks"][0];
+            if !valid_group || handler.as_object().map(Map::len) != Some(3) {
+                return Err("unsupported v0.4.0 Codex hook ownership format".into());
+            }
+        }
+    }
+
+    let current = document(&scope.snapshot(CODEX)?, CODEX)?;
+    validate_codex(&current)?;
+    let items = trust_items(scope, &current, &old)?;
+    let mut owned = BTreeMap::new();
+    for item in &items {
+        if owned
+            .insert(item.key.as_str(), item.hash.as_str())
+            .is_some()
+        {
+            return Err("duplicate v0.4.0 Codex hook ownership".into());
+        }
+    }
+    let mut receipts = legacy_trust(legacy)?;
+    for receipt in &receipts {
+        if owned.remove(receipt.key.as_str()) != Some(receipt.hash.as_str())
+            || !valid_chunk(receipt)
+        {
+            return Err("invalid v0.4.0 Codex trust ownership".into());
+        }
+    }
+
+    let bytes = scope.snapshot(CODEX_TOML)?.bytes()?.unwrap_or_default();
+    let text = std::str::from_utf8(&bytes).map_err(|_| "Codex config.toml must be UTF-8")?;
+    let doc = parse_toml(text)?;
+    verify_codex_enabled(&doc)?;
+    let table = trust_table(&doc)?;
+    let mut added = Vec::new();
+    for item in &items {
+        if !owned.contains_key(item.key.as_str()) || state_for(table, item) != "trusted" {
+            continue;
+        }
+        let record = Trust {
+            text: trust_chunk(&item.key, &item.hash),
+            key: item.key.clone(),
+            hash: item.hash.clone(),
+        };
+        if removable(text, &record)?
+            .is_some_and(|range| range.start == 0 || text[..range.start].ends_with('\n'))
+        {
+            added.push((record.key.clone(), record.hash.clone()));
+            receipts.push(record);
+        }
+    }
+    if !added.is_empty() {
+        legacy["codex_trust"] = serde_json::to_value(receipts).map_err(|e| e.to_string())?;
+    }
+    Ok(added)
+}
+
 fn protect_foreign_positions(
     scope: &Scope,
     text: &str,
@@ -1748,5 +1820,168 @@ mod tests {
     #[test]
     fn duplicate_json_is_rejected_even_under_foreign_keys() {
         assert!(checked_json(br#"{"hooks":{"PreToolUse":[],"PreToolUse":[]}}"#, "hooks").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    mod legacy_reconciliation {
+        use super::*;
+
+        struct Fixture {
+            _directory: tempfile::TempDir,
+            scope: Scope,
+            legacy: Value,
+            installed: Value,
+            chunks: [String; 3],
+            pairs: [(String, String); 3],
+        }
+
+        impl Fixture {
+            fn new() -> Self {
+                let directory = tempfile::tempdir().unwrap();
+                let scope = Scope {
+                    home: canonical_dir(directory.path()).unwrap(),
+                    workspace: None,
+                };
+                let command = legacy_test_command(
+                    &scope
+                        .home
+                        .join(".agents/skills/orchestrate-harnesses/scripts/policy-hook"),
+                    &scope.home.join(".local/state/agent-workbench/workers.json"),
+                    true,
+                );
+                let handler = json!({"type":"command","command":command,"timeout":30});
+                let matchers = [CODEX_COMBINED, "Bash", "^apply_patch$"];
+                let [combined, bash, foreign] =
+                    matchers.map(|matcher| entry(Some(matcher), &handler));
+                let installed = json!({"hooks":{"PreToolUse":[combined,bash,foreign]}});
+                let legacy = json!({"codex_hooks":[combined,bash],"fixture":"untouched"});
+                let file = path_text(&scope.home.join(CODEX)).unwrap();
+                let pairs = std::array::from_fn(|index| {
+                    (
+                        format!("{file}:pre_tool_use:{index}:0"),
+                        codex_hash("PreToolUse", Some(matchers[index]), &handler).unwrap(),
+                    )
+                });
+                let chunks =
+                    std::array::from_fn(|index| trust_chunk(&pairs[index].0, &pairs[index].1));
+                let fixture = Self {
+                    _directory: directory,
+                    scope,
+                    legacy,
+                    installed,
+                    chunks,
+                    pairs,
+                };
+                fixture.write(CODEX, &json_bytes(&fixture.installed).unwrap());
+                fixture.write(LEGACY, &json_bytes(&fixture.legacy).unwrap());
+                fixture
+            }
+
+            fn write(&self, target: &str, bytes: &[u8]) {
+                publish(
+                    &self.scope.path(target).unwrap(),
+                    &Snapshot::file(bytes, 0o600),
+                )
+                .unwrap();
+            }
+        }
+
+        #[test]
+        fn supplements_only_verified_legacy_ownership() {
+            let fixture = Fixture::new();
+            let text = fixture.chunks.join("\n");
+            fixture.write(CODEX_TOML, text.as_bytes());
+            let (key, hash) = &fixture.pairs[1];
+            let mut legacy = fixture.legacy.clone();
+            legacy["codex_trust"] =
+                json!([{"key":key,"hash":hash,"text":format!("\n{}", fixture.chunks[1])}]);
+            let mut expected = legacy.clone();
+            let (key, hash) = &fixture.pairs[0];
+            expected["codex_trust"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"key":key,"hash":hash,"text":fixture.chunks[0]}));
+
+            let paths = [CODEX, CODEX_TOML, LEGACY];
+            let before = paths.map(|path| fixture.scope.snapshot(path).unwrap());
+            let added = reconcile_legacy_trust(&fixture.scope, &mut legacy).unwrap();
+            assert_eq!(added, [fixture.pairs[0].clone()]);
+            assert_eq!(legacy, expected);
+            assert!(reconcile_legacy_trust(&fixture.scope, &mut legacy)
+                .unwrap()
+                .is_empty());
+            assert_eq!(legacy, expected);
+            assert_eq!(
+                paths.map(|path| fixture.scope.snapshot(path).unwrap()),
+                before
+            );
+
+            // The downstream removal only consumes the two receipted entries.
+            let mut remaining = text;
+            for receipt in legacy_trust(&legacy).unwrap().iter().rev() {
+                let range = removable(&remaining, receipt).unwrap().unwrap();
+                remaining.replace_range(range, "");
+            }
+            assert_eq!(remaining, format!("\n{}", fixture.chunks[2]));
+        }
+
+        #[test]
+        fn skips_disabled_modified_and_noncanonical_entries() {
+            let fixture = Fixture::new();
+            let (key, hash) = &fixture.pairs[0];
+            let canonical = &fixture.chunks[0];
+            for candidate in [
+                String::new(),
+                trust_chunk(key, "sha256:changed"),
+                format!("{canonical}enabled = false\n"),
+                format!("{canonical}extra = true\n"),
+                format!("  {canonical}"),
+                format!(
+                    "hooks.state.{} = {{ trusted_hash = {} }}\n",
+                    json!(key),
+                    json!(hash)
+                ),
+                format!("{canonical}\n{}", trust_chunk(&format!("{key} "), hash)),
+            ] {
+                let text = format!("{candidate}\n{}", fixture.chunks[1]);
+                fixture.write(CODEX_TOML, text.as_bytes());
+                let mut legacy = fixture.legacy.clone();
+                let added = reconcile_legacy_trust(&fixture.scope, &mut legacy).unwrap();
+                assert_eq!(added, [fixture.pairs[1].clone()], "{candidate}");
+                assert_eq!(legacy_trust(&legacy).unwrap().len(), 1);
+            }
+        }
+
+        #[test]
+        fn rejects_ambiguous_or_disabled_migrations_without_supplementing() {
+            let fixture = Fixture::new();
+            let canonical = fixture.chunks.join("\n");
+            for text in [
+                format!("[features]\nhooks = false\n\n{canonical}"),
+                format!("other = '''\n{}'''\n\n{canonical}", fixture.chunks[1]),
+            ] {
+                fixture.write(CODEX_TOML, text.as_bytes());
+                let mut legacy = fixture.legacy.clone();
+                assert!(reconcile_legacy_trust(&fixture.scope, &mut legacy).is_err());
+                assert_eq!(legacy, fixture.legacy);
+            }
+
+            fixture.write(CODEX_TOML, canonical.as_bytes());
+            let first = &fixture.legacy["codex_hooks"][0];
+            let mut duplicate = fixture.legacy.clone();
+            duplicate["codex_hooks"]
+                .as_array_mut()
+                .unwrap()
+                .push(first.clone());
+            let mut extra_field = fixture.legacy.clone();
+            extra_field["codex_hooks"][0]["hooks"][0]["commandWindows"] = json!("echo foreign");
+            let mut unsupported = fixture.legacy.clone();
+            unsupported["codex_hooks"][0]["matcher"] = json!("unknown");
+            for mut legacy in [duplicate, extra_field, unsupported] {
+                let before = legacy.clone();
+                assert!(reconcile_legacy_trust(&fixture.scope, &mut legacy).is_err());
+                assert_eq!(legacy, before);
+            }
+        }
     }
 }

@@ -10,6 +10,10 @@ fn unattended_child() {
     };
     let home = home.into_string().unwrap();
     assert_eq!(
+        install::run(&["upgrade".into(), "--apply-stable".into()]),
+        1
+    );
+    assert_eq!(
         install::run(&["upgrade".into(), "--home".into(), home, "--recover".into()]),
         1
     );
@@ -35,6 +39,7 @@ fn unattended_recovery_cannot_mutate_a_selected_installation() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stderr).contains("interactive operator terminal"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("enrolled maintenance service"));
     assert_eq!(fs::read(&journal).unwrap(), b"retain pending data");
     assert!(!state.join("rust-install.lock").exists());
     assert!(!state.join("upgrade/lock").exists());
