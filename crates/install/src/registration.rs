@@ -8,11 +8,16 @@ const CLAUDE_T3_SEND: &str = "^mcp__t3[-_]code(?:_direct)?__t3_thread_send$";
 const CODEX_DIRECT_DELEGATION: &str = "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$";
 const CODEX_DIRECT_OBSERVATION: &str = "^mcp__t3_code_direct__t3_thread_(list|read)$";
 const CODEX_COMBINED: &str = "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$";
+const CODEX_SEND_V060: &str = "mcp__t3_code__t3_thread_send";
+const CODEX_DIRECT_SEND_V060: &str = "^mcp__t3_code_direct__t3_thread_send$";
+const CODEX_DELIVERY: &str = "^mcp__t3_code__t3_(thread_send(?:_attachments)?|queue)$";
+const CODEX_DIRECT_DELIVERY: &str =
+    "^mcp__t3_code_direct__t3_(thread_send(?:_attachments)?|queue)$";
 const CODEX_MATCHERS: &[&str] = &[
     "Agent|spawn_agent",
     "Bash",
     "mcp__t3_code__delegate_task",
-    "mcp__t3_code__t3_thread_send",
+    CODEX_DELIVERY,
     "mcp__t3_code__t3_thread_launch",
     "mcp__t3_code__t3_thread_configure",
     "mcp__t3_code__schedule_task",
@@ -25,7 +30,7 @@ const CODEX_MATCHERS: &[&str] = &[
     CODEX_DIRECT_DELEGATION,
     "^mcp__t3_code_direct__watch_pull_request$",
     "^exec_command$",
-    "^mcp__t3_code_direct__t3_thread_send$",
+    CODEX_DIRECT_DELIVERY,
     "^mcp__t3_code__tool_call$",
     "^mcp__t3_code_direct__tool_call$",
     "mcp__t3_code__t3_thread_(list|read)",
@@ -53,13 +58,24 @@ const CODEX_EVENTS: &[&str] = &[
     "SubagentStop",
     "Interrupt",
 ];
-pub(super) const ANTIGRAVITY_MATCHER: &str = concat!(
+pub(super) const ANTIGRAVITY_MATCHER_V060: &str = concat!(
     "^(write_file|edit_file|create_file|delete_file|file_delete|client_edit_file|",
     "schedule|manage_task|manage_subagents|run_command|write_to_file|replace_file_content|",
     "multi_replace_file_content|generate_image|view_file|list_dir|find_by_name|grep_search|read_url_content|",
     "mcp_t3-code_(delegate_task|t3_thread_(list|read|send|launch|configure)|create_threads|schedule_task|",
     "watch_pull_request|(t3_)?preview_.+)|invoke_subagent|define_subagent|swarm|run_workflow|",
     "(?:mcp_t3-code_)?t3_environment_(?:un)?link|t3_thread_send|ask_question|",
+    "(?:mcp_t3-code_)?request_secret|mcp_t3-code_tool_call|call_mcp_tool|",
+    "mcp_t3-code_(?:run_scheduled_task_now|delete_scheduled_task))$",
+);
+const ANTIGRAVITY_MATCHER: &str = concat!(
+    "^(write_file|edit_file|create_file|delete_file|file_delete|client_edit_file|",
+    "schedule|manage_task|manage_subagents|run_command|write_to_file|replace_file_content|",
+    "multi_replace_file_content|generate_image|view_file|list_dir|find_by_name|grep_search|read_url_content|",
+    "mcp_t3-code_(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task|",
+    "watch_pull_request|(t3_)?preview_.+)|invoke_subagent|define_subagent|swarm|run_workflow|",
+    "(?:mcp_t3-code_)?t3_environment_(?:un)?link|",
+    "(?:mcp_t3-code_)?t3_(thread_send(?:_attachments)?|queue)|ask_question|",
     "(?:mcp_t3-code_)?request_secret|mcp_t3-code_tool_call|call_mcp_tool|",
     "mcp_t3-code_(?:run_scheduled_task_now|delete_scheduled_task))$",
 );
@@ -85,6 +101,13 @@ pub(super) struct Trust {
     key: String,
     hash: String,
     text: String,
+}
+
+#[cfg(target_os = "linux")]
+impl Trust {
+    pub(super) fn identity(&self) -> (&str, &str) {
+        (&self.key, &self.hash)
+    }
 }
 
 pub(super) fn shell_quote(text: &str) -> String {
@@ -198,8 +221,73 @@ fn desired(scope: &Scope, executable: &Path) -> Result<Vec<Hook>> {
 }
 
 pub(super) fn desired_antigravity(scope: &Scope, executable: &Path) -> Result<Value> {
+    antigravity_group(scope, executable, ANTIGRAVITY_MATCHER)
+}
+
+fn antigravity_group(scope: &Scope, executable: &Path, matcher: &str) -> Result<Value> {
     let handler = json!({"type":"command","command":command(scope, executable, "antigravity")?});
-    Ok(json!({"enabled":true,"PreToolUse":[entry(Some(ANTIGRAVITY_MATCHER), &handler)]}))
+    Ok(json!({"enabled":true,"PreToolUse":[entry(Some(matcher), &handler)]}))
+}
+
+pub(super) fn implicit_antigravity(
+    scope: &Scope,
+    state: &State,
+    executable: &Path,
+) -> Result<Value> {
+    // Operator-owned workspace roots carry no group in state. The canonical
+    // Codex registrations identify which matcher that installer wrote.
+    let matcher = if has_v060_matchers(state) {
+        ANTIGRAVITY_MATCHER_V060
+    } else {
+        ANTIGRAVITY_MATCHER
+    };
+    antigravity_group(scope, executable, matcher)
+}
+
+fn has_v060_matchers(state: &State) -> bool {
+    state.hooks.iter().any(|hook| {
+        hook.client == Client::Codex
+            && hook.event == "PreToolUse"
+            && hook.entry["matcher"] == CODEX_SEND_V060
+    })
+}
+
+fn v060_delivery_matcher(matcher: Option<&str>) -> Option<&'static str> {
+    match matcher {
+        Some(CODEX_DELIVERY) => Some(CODEX_SEND_V060),
+        Some(CODEX_DIRECT_DELIVERY) => Some(CODEX_DIRECT_SEND_V060),
+        _ => None,
+    }
+}
+
+fn use_v060_matchers(hooks: &mut [Hook]) {
+    for hook in hooks {
+        if let Some(matcher) = v060_delivery_matcher(hook.entry["matcher"].as_str()) {
+            hook.entry["matcher"] = json!(matcher);
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn publish_v060_test_hooks(scope: &Scope, state: &mut State) -> Result<()> {
+    state.hooks = desired(scope, &state.executable)?;
+    use_v060_matchers(&mut state.hooks);
+    for (client, target) in [(Client::Claude, CLAUDE), (Client::Codex, CODEX)] {
+        let hooks = plan_client(
+            scope,
+            client,
+            &json!({}),
+            &[],
+            &state.hooks,
+            &state.executable,
+        )?;
+        publish(
+            &scope.path(target)?,
+            &Snapshot::file(&json_bytes(&hooks)?, 0o600),
+        )?;
+        state.created_registrations.insert(target.into());
+    }
+    Ok(())
 }
 
 fn desired_copilot(scope: &Scope, executable: &Path) -> Result<Value> {
@@ -210,13 +298,18 @@ fn desired_copilot(scope: &Scope, executable: &Path) -> Result<Value> {
 }
 
 pub(super) fn validate_state(scope: &Scope, state: &State) -> Result<()> {
-    if state.hooks != desired(scope, &state.executable)? {
-        return Err(
-            "installed hook ownership does not match the canonical release registrations".into(),
-        );
+    let mut canonical = desired(scope, &state.executable)?;
+    if state.hooks != canonical {
+        use_v060_matchers(&mut canonical);
+        if state.hooks != canonical {
+            return Err(
+                "installed hook ownership does not match the canonical release registrations"
+                    .into(),
+            );
+        }
     }
     if let Some(group) = &state.antigravity {
-        if *group != desired_antigravity(scope, &state.executable)? {
+        if *group != implicit_antigravity(scope, state, &state.executable)? {
             return Err("invalid Antigravity ownership state".into());
         }
     }
@@ -406,7 +499,14 @@ fn groups<'a>(root: &'a Value, event: &str) -> &'a [Value] {
 }
 
 fn same_slot(a: &Hook, b: &Hook) -> bool {
-    a.client == b.client && a.event == b.event && a.entry["matcher"] == b.entry["matcher"]
+    // Locate the full owned entry before replacing it at its Codex trust index.
+    a.client == b.client
+        && a.event == b.event
+        && (a.entry["matcher"] == b.entry["matcher"]
+            || (a.client == Client::Codex
+                && a.event == "PreToolUse"
+                && v060_delivery_matcher(b.entry["matcher"].as_str())
+                    .is_some_and(|matcher| a.entry["matcher"] == matcher)))
 }
 
 fn locate(groups: &[Value], entry: &Value) -> Result<Option<usize>> {
@@ -667,7 +767,7 @@ fn previous_hooks(scope: &Scope, legacy: &Value, expected: &[Hook]) -> Result<Ve
                 _ => false,
             };
             if !legacy_handler(scope, client, &hook.entry)
-                || !obsolete && !expected.iter().any(|other| same_slot(other, &hook))
+                || !obsolete && !expected.iter().any(|other| same_slot(&hook, other))
             {
                 return Err(format!("unsupported v0.4.0 {client:?} hook ownership; leave its existing protection in place"));
             }
@@ -854,7 +954,7 @@ fn removable(text: &str, record: &Trust) -> Result<Option<std::ops::Range<usize>
     Ok(Some(range))
 }
 
-fn legacy_trust(value: &Value) -> Result<Vec<Trust>> {
+pub(super) fn legacy_trust(value: &Value) -> Result<Vec<Trust>> {
     let Some(entries) = value.get("codex_trust") else {
         return Ok(Vec::new());
     };
@@ -1170,6 +1270,19 @@ fn plan_registration(
     }
     let uninstall = action == "uninstall";
     let trust_only = action == "trust";
+    if !operator && !uninstall && !trust_only && has_v060_matchers(state) {
+        if !state.antigravity_workspaces.is_empty() {
+            return Err("updating registered Antigravity workspaces requires awb upgrade".into());
+        }
+        if state.antigravity.is_some()
+            && (!options.antigravity || scope.workspace.as_ref() != state.workspace.as_ref())
+        {
+            return Err(
+                "updating the Antigravity hook requires --antigravity --workspace for its registered workspace"
+                    .into(),
+            );
+        }
+    }
     let context_action = if uninstall {
         context::Action::Uninstall
     } else if let Some(value) = legacy {
@@ -1186,6 +1299,8 @@ fn plan_registration(
     };
     let desired = if uninstall {
         Vec::new()
+    } else if trust_only {
+        state.hooks.clone()
     } else {
         desired(scope, &state.executable)?
     };
@@ -1353,6 +1468,212 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_delivery_matchers_are_scoped_to_pre_tool_use() {
+        let directory = tempfile::tempdir().unwrap();
+        let scope = Scope {
+            home: canonical_dir(directory.path()).unwrap(),
+            workspace: None,
+        };
+        let executable = scope.home.join(BINARY);
+        let hooks = desired(&scope, &executable).unwrap();
+        let codex_delivery: Vec<_> = hooks
+            .iter()
+            .filter(|hook| hook.client == Client::Codex)
+            .filter_map(|hook| {
+                let matcher = hook.entry["matcher"].as_str()?;
+                (matcher.contains("thread_send") || matcher.contains("queue"))
+                    .then_some((hook.event.as_str(), matcher))
+            })
+            .collect();
+        assert_eq!(
+            codex_delivery,
+            [
+                (
+                    "PreToolUse",
+                    "^mcp__t3_code__t3_(thread_send(?:_attachments)?|queue)$",
+                ),
+                (
+                    "PreToolUse",
+                    "^mcp__t3_code_direct__t3_(thread_send(?:_attachments)?|queue)$",
+                ),
+            ]
+        );
+        assert!(hooks.iter().any(|hook| hook.client == Client::Claude
+            && hook.event == "PreToolUse"
+            && hook.entry["matcher"] == ".*"));
+        assert!(hooks.iter().any(|hook| hook.client == Client::Claude
+            && hook.event == "PostToolUse"
+            && hook.entry["matcher"] == "^mcp__t3[-_]code(?:_direct)?__t3_thread_send$"));
+
+        let antigravity = desired_antigravity(&scope, &executable).unwrap();
+        let groups = antigravity["PreToolUse"].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        let expected = ANTIGRAVITY_MATCHER_V060
+            .replace("list|read|send|launch", "list|read|launch")
+            .replace(
+                "|t3_thread_send|",
+                "|(?:mcp_t3-code_)?t3_(thread_send(?:_attachments)?|queue)|",
+            );
+        assert_eq!(groups[0]["matcher"], json!(expected));
+    }
+
+    #[test]
+    fn setup_replaces_exact_v060_registrations_and_rehashes_only_changed_codex_slots() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = canonical_dir(directory.path()).unwrap();
+        let workspace = home.join("project");
+        fs::create_dir(&workspace).unwrap();
+        let scope = Scope {
+            home,
+            workspace: Some(workspace.clone()),
+        };
+        let executable = scope.home.join(BINARY);
+        let mut hooks = desired(&scope, &executable).unwrap();
+        use_v060_matchers(&mut hooks);
+        let antigravity = antigravity_group(&scope, &executable, ANTIGRAVITY_MATCHER_V060).unwrap();
+        let mut state = State {
+            release: "0.6.0".into(),
+            executable,
+            hooks,
+            workspace: Some(workspace.clone()),
+            antigravity: Some(antigravity.clone()),
+            ..Default::default()
+        };
+        let options = Options {
+            antigravity: true,
+            workspace: Some(workspace),
+            ..Default::default()
+        };
+        let write = |target, value: &Value| {
+            publish(
+                &scope.path(target).unwrap(),
+                &Snapshot::file(&json_bytes(value).unwrap(), 0o600),
+            )
+            .unwrap();
+        };
+        let foreign = entry(
+            Some("^Foreign$"),
+            &json!({"type":"command","command":"foreign"}),
+        );
+        let registrations = |client| {
+            plan_client(
+                &scope,
+                client,
+                &json!({}),
+                &[],
+                &state.hooks,
+                &state.executable,
+            )
+            .unwrap()
+        };
+        let mut codex = registrations(Client::Codex);
+        let pretool = codex["hooks"]["PreToolUse"].as_array_mut().unwrap();
+        pretool.insert(4, foreign.clone());
+        let claude = registrations(Client::Claude);
+        let workspace_doc = json!({"agent-workbench":antigravity,"foreign":{"enabled":false}});
+        write(CLAUDE, &claude);
+        write(CODEX, &codex);
+        write(ANTIGRAVITY, &workspace_doc);
+
+        let foreign_key = format!(
+            "{}:pre_tool_use:4:0",
+            path_text(&scope.home.join(CODEX)).unwrap()
+        );
+        let foreign_hash =
+            codex_hash("PreToolUse", Some("^Foreign$"), &foreign["hooks"][0]).unwrap();
+        let foreign_trust = trust_chunk(&foreign_key, &foreign_hash);
+        publish(
+            &scope.path(CODEX_TOML).unwrap(),
+            &Snapshot::file(foreign_trust.as_bytes(), 0o600),
+        )
+        .unwrap();
+        let mut changes = Vec::new();
+        plan(&scope, &mut state, None, &options, "trust", &mut changes).unwrap();
+        transact(&scope, changes).unwrap();
+        validate_state(&scope, &state).unwrap();
+        let old_trust = state.trust.clone();
+
+        let mut drifted_state = state.clone();
+        drifted_state
+            .hooks
+            .iter_mut()
+            .find(|hook| hook.entry["matcher"] == CODEX_SEND_V060)
+            .unwrap()
+            .entry["matcher"] = json!(CODEX_DELIVERY);
+        assert!(validate_state(&scope, &drifted_state).is_err());
+
+        let setup_error = || {
+            plan(
+                &scope,
+                &mut state.clone(),
+                None,
+                &options,
+                "install",
+                &mut Vec::new(),
+            )
+            .unwrap_err()
+        };
+        let mut edited = codex.clone();
+        edited["hooks"]["PreToolUse"][3]["hooks"][0]["timeout"] = json!(31);
+        write(CODEX, &edited);
+        assert!(setup_error().contains("missing or edited"));
+
+        let mut unowned = codex.clone();
+        let mut delivery = codex["hooks"]["PreToolUse"][3].clone();
+        delivery["matcher"] = json!(CODEX_DELIVERY);
+        unowned["hooks"]["PreToolUse"]
+            .as_array_mut()
+            .unwrap()
+            .push(delivery);
+        write(CODEX, &unowned);
+        assert!(setup_error().contains("unowned AWB-like"));
+        write(CODEX, &codex);
+
+        let mut edited = workspace_doc.clone();
+        edited["agent-workbench"]["PreToolUse"][0]["matcher"] = json!(ANTIGRAVITY_MATCHER);
+        write(ANTIGRAVITY, &edited);
+        assert!(setup_error().contains("unowned or edited"));
+        write(ANTIGRAVITY, &workspace_doc);
+
+        let mut changes = Vec::new();
+        plan(&scope, &mut state, None, &options, "install", &mut changes).unwrap();
+        transact(&scope, changes).unwrap();
+        validate_state(&scope, &state).unwrap();
+        let (trust, _) = verify(&scope, &state).unwrap();
+        assert!(trust.values().all(|status| status == "trusted"));
+        assert_eq!(state.trust.len(), old_trust.len());
+        assert_eq!(
+            old_trust
+                .iter()
+                .filter(|old| !state.trust.contains(old))
+                .count(),
+            2
+        );
+        let after = document(&scope.snapshot(CODEX).unwrap(), CODEX).unwrap();
+        assert_eq!(after["hooks"]["PreToolUse"][3]["matcher"], CODEX_DELIVERY);
+        assert_eq!(after["hooks"]["PreToolUse"][4], foreign);
+        assert_eq!(
+            after["hooks"]["PreToolUse"][17]["matcher"],
+            CODEX_DIRECT_DELIVERY
+        );
+        let after = document(&scope.snapshot(ANTIGRAVITY).unwrap(), ANTIGRAVITY).unwrap();
+        assert_eq!(
+            after["agent-workbench"],
+            desired_antigravity(&scope, &state.executable).unwrap()
+        );
+        assert_eq!(after["foreign"], workspace_doc["foreign"]);
+        let config = scope
+            .snapshot(CODEX_TOML)
+            .unwrap()
+            .bytes()
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8(config)
+            .unwrap()
+            .starts_with(&foreign_trust));
+    }
+
+    #[test]
     fn native_codex_hashes_match_the_published_fixtures() {
         let handler = json!({"type":"command","command":"python3 -I -S ${PLUGIN_ROOT}/hooks/pre_tool_use_hook.py"});
         assert_eq!(
@@ -1363,6 +1684,52 @@ mod tests {
             codex_hash("PostToolUse", Some("^Bash$"), &handler).unwrap(),
             "sha256:9eef43ad6f26b1f9b94f318a50445f8bb62c363da08152a2966b73d308bf42ba"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn operator_replaces_only_the_expected_v060_workspace_group() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = canonical_dir(directory.path()).unwrap();
+        let root = home.join("project");
+        let hook_path = root.join(".agents/hooks.json");
+        let scope = Scope {
+            home,
+            workspace: None,
+        };
+        let executable = scope.home.join(BINARY);
+        let mut state = State {
+            executable: executable.clone(),
+            hooks: desired(&scope, &executable).unwrap(),
+            antigravity_workspaces: BTreeSet::from([root.clone()]),
+            ..Default::default()
+        };
+        use_v060_matchers(&mut state.hooks);
+        let previous = antigravity_group(&scope, &executable, ANTIGRAVITY_MATCHER_V060).unwrap();
+        let next = desired_antigravity(&scope, &executable).unwrap();
+        let snapshot = |group: &Value| {
+            let root = json!({"agent-workbench":group,"foreign":{"enabled":false}});
+            Snapshot::file(&json_bytes(&root).unwrap(), 0o600)
+        };
+        publish(&hook_path, &snapshot(&next)).unwrap();
+        assert!(
+            workspace::plan_operator(&scope, &mut state, &executable, None, &mut Vec::new())
+                .unwrap_err()
+                .contains("missing or edited")
+        );
+
+        let before = snapshot(&previous);
+        publish(&hook_path, &before).unwrap();
+        workspace::verify(&scope, &state).unwrap();
+        let mut changes = Vec::new();
+        let targets = workspace::plan_operator(&scope, &mut state, &executable, None, &mut changes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(targets.roots, BTreeSet::from([root]));
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].target, "project/.agents/hooks.json");
+        assert_eq!(changes[0].before, before);
+        assert_eq!(changes[0].after, snapshot(&next));
     }
 
     #[test]

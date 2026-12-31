@@ -91,7 +91,7 @@ fn native_definition(ctx: &Context<'_>, name: &str, expected: &str) -> bool {
         .and_then(Value::as_str)
         .map(Path::new)
         .filter(|cwd| cwd.is_absolute())
-        .map(super::state::canonical_prefix)
+        .map(crate::canonical_prefix)
         .and_then(|cwd| {
             cwd.ancestors()
                 .filter(|path| *path != ctx.paths.home.as_path())

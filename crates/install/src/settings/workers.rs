@@ -1,7 +1,8 @@
 use super::rules::{self, Rule};
 use super::yaml::{self, Syntax};
 use super::{
-    absolute, home, inspect_parents, owned, trusted_text, user_config_file, workbench_state,
+    absolute, home, inspect_parents, owned, same_file, trusted_text, user_config_file,
+    workbench_state,
 };
 use policy::compat::{
     valid_chief_route_id, valid_configured_address, valid_one_shot_host, valid_one_shot_id,
@@ -208,9 +209,6 @@ fn load(
 
     let mut user = user.unwrap_or_else(|| (Value::Mapping(Mapping::new()), Vec::new()));
     rules::compose_personal(&mut rules, user.1)?;
-    if let Some(policy) = user.0.get_mut("policy").and_then(Value::as_mapping_mut) {
-        policy.remove("rules");
-    }
     let mut personal = user
         .0
         .get("personal_skill")
@@ -254,6 +252,8 @@ fn load(
     local.remove("personal_skill");
     local.remove("decide");
     merge(&mut config, &user.0);
+    config["policy"]["rules"] = serde_yaml::to_value(rules::compiled_rules(&rules))
+        .map_err(|_| "could not serialize configured rules")?;
     Ok((resolve_bundle(config, home, personal_policy_paths)?, rules))
 }
 
@@ -262,6 +262,37 @@ fn warn_legacy(file: &Path) {
         "warning: reading legacy configuration at {}",
         file.display()
     );
+}
+
+fn compile_agent_policy(path: &Path, home: &Path) -> Result<Value, String> {
+    let owned_from = if path.starts_with(home) {
+        home
+    } else {
+        path.parent().unwrap_or(home)
+    };
+    inspect_parents(path, owned_from)?;
+    let metadata = fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| meta.is_file() && owned(meta))
+        .ok_or("policy.agent_policy must refer to a user-owned regular file without symlinks")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o022 != 0 {
+            return Err("policy.agent_policy must not be writable by group or others".into());
+        }
+    }
+    let (base, restrictions) = policy::load_layers(path, &[])?;
+    if !fs::symlink_metadata(path).is_ok_and(|current| same_file(&metadata, &current)) {
+        return Err("policy.agent_policy changed while loading".into());
+    }
+    let id = policy::builtins::Check::GithubPolling.rule().id;
+    let setting = base.rules.get(id).map_or("warn", String::as_str).to_owned();
+    let revision = policy::LayeredPolicy::new(base, restrictions)?.digest()?;
+    let mut compiled = Mapping::new();
+    compiled.insert(Value::from(id), Value::from(setting));
+    compiled.insert(Value::from("revision"), Value::from(revision));
+    Ok(Value::Mapping(compiled))
 }
 
 fn skill_name(value: &str) -> bool {
@@ -401,6 +432,21 @@ fn worker_layer(
     };
     let validate = || -> Result<(), String> {
         validate_shape(&config, matches!(scope, Scope::Distributed | Scope::User))?;
+        if config["policy"].get("rule_mode").is_some()
+            && !matches!(scope, Scope::User | Scope::Team)
+        {
+            return Err("policy.rule_mode belongs in the user or team base policy".into());
+        }
+        if let Some(path) = config["policy"].get("agent_policy") {
+            if syntax != Syntax::Modern || !matches!(scope, Scope::User | Scope::Team) {
+                return Err(
+                    "policy.agent_policy belongs in the user or team base config.yml".into(),
+                );
+            }
+            if text(path).is_none_or(|path| path.contains('\0') || !Path::new(path).is_absolute()) {
+                return Err("policy.agent_policy must be an absolute path".into());
+            }
+        }
         validate_profile_shape(&config)?;
         if let Some(name) = config.get("personal_skill") {
             if name.as_str().is_none_or(|name| !skill_name(name)) {
@@ -794,12 +840,20 @@ fn validate_policy(policy: &Value, allow_rules: bool) -> Result<(), String> {
             "inbox_intake",
             "manager_result_checkpoint",
             "rules",
+            "agent_policy",
+            "rule_mode",
         ],
         "policy",
     )?;
     if !allow_rules && policy.get("rules").is_some() {
         return Err("policy.rules is allowed only in the shipped and user layers".into());
     }
+    optional_field(
+        policy,
+        "rule_mode",
+        |value| matches!(value.as_str(), Some("enforce" | "preview")),
+        "enforce or preview",
+    )?;
     optional_field(
         policy,
         "max_auto_rework",
@@ -1108,6 +1162,8 @@ fn validate_profile_shape(config: &Value) -> Result<(), String> {
                 "manager_result_checkpoint",
                 "one_shot_jobs",
                 "one_shot_thermal_hosts",
+                "agent_policy",
+                "rule_mode",
             ] {
                 if profile["policy"].get(key).is_some() {
                     return Err(format!("policy.{key} belongs in the base policy"));
@@ -1166,6 +1222,10 @@ fn resolve_bundle(
             base[*key] = value.clone();
         }
     }
+    let agent_policy = base
+        .get_mut("policy")
+        .and_then(Value::as_mapping_mut)
+        .and_then(|policy| policy.remove("agent_policy"));
     let mut profiles = Mapping::new();
     if let Some(overlays) = config["profiles"].as_mapping() {
         for (name, overlay) in overlays {
@@ -1178,6 +1238,9 @@ fn resolve_bundle(
         }
     }
     resolve(&mut base)?;
+    if let Some(path) = agent_policy.as_ref().and_then(Value::as_str) {
+        base["policy"]["agent_policy"] = compile_agent_policy(Path::new(path), home)?;
+    }
 
     let selected = config["profile"].as_str();
     let mut select = Vec::new();

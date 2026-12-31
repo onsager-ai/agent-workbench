@@ -23,6 +23,8 @@ awb status --json
 
 确认输出为 `Setup: applied`（JSON 中 `setup_state` 为 `"applied"`），且 AWB 管理的 Codex 钩子均显示 `trusted`。如果还有未受信任的钩子，请[检查信任记录](./troubleshooting.md#codex-trust)。新开会话使配置生效。
 
+添加 `policy.rule_mode` 或 `policy.agent_policy` 前，请按[规则模式的启用和回退步骤](./workers-config.md#typed-rule-rollout)核对安装版本和规则目录。支持这些设置的版本默认使用预览模式，直到受信任的用户或团队明确启用强制执行。
+
 ### 排查旧版启动器
 
 在 POSIX 系统上，检查当前终端使用的路径。
@@ -69,7 +71,7 @@ npm install -g --prefix "$bootstrap" --ignore-scripts "$TARGET_ARCHIVE"
   --package "$TARGET_ARCHIVE" --sha256 "$TARGET_SHA256" --public "$PUBLIC_COMMIT"
 ```
 
-核对升级计划和 Codex 审批提示，再输入屏幕上显示的 `apply` 命令。安装内容发生变化时，计划会失效。重复执行已完成的计划时会提示无需操作。新开会话前，请用 `awb status --verbose` 或 `awb status --json` 确认配置已应用，且托管 Codex 钩子均受信任。
+核对升级计划和 Codex 审批提示，再输入屏幕上显示的 `apply` 命令。即使钩子的可执行文件路径没变，也要核对 Codex 钩子注册的信任键或哈希是否发生变化。安装内容发生变化时，计划会失效。重复执行已完成的计划时会提示无需操作。新开会话前，请用 `awb status --verbose` 或 `awb status --json` 确认配置已应用，且托管 Codex 钩子均受信任。
 
 如果操作中断，请从操作者终端使用已校验的临时启动器恢复。下次升级也会先尝试恢复。如果恢复报告文件被修改，请先备份改动，对照记录处理冲突，再重跑恢复命令。
 

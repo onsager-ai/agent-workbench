@@ -1,3 +1,4 @@
+use crate::ProtectedFiles;
 use policy::builtins::{sensitive_jq, Check};
 pub(crate) mod admission;
 mod git;
@@ -69,10 +70,31 @@ pub(crate) fn inspect_with_dialect(
     inspect_with_admission(command, cwd, workers, dialect).0
 }
 
+#[cfg(test)]
 pub(crate) fn inspect_with_admission(
     command: &str,
     cwd: &Path,
     workers: Option<&Path>,
+    dialect: &str,
+) -> (Vec<Observation>, admission::Commands) {
+    let files = std::cell::LazyCell::new(|| {
+        let ambient = home();
+        let policy = crate::Policy::new(workers.map(Path::to_owned), cwd);
+        ProtectedFiles::new(
+            None,
+            ambient.as_deref(),
+            None,
+            policy.file.as_deref(),
+            policy.load(),
+        )
+    });
+    inspect_with_files(command, cwd, &|| &*files, dialect)
+}
+
+pub(super) fn inspect_with_files<'a>(
+    command: &str,
+    cwd: &Path,
+    files: &dyn Fn() -> &'a ProtectedFiles,
     dialect: &str,
 ) -> (Vec<Observation>, admission::Commands) {
     let absolute = if cwd.is_absolute() {
@@ -80,7 +102,7 @@ pub(crate) fn inspect_with_admission(
     } else {
         std::env::current_dir().map_or_else(|_| cwd.to_path_buf(), |here| here.join(cwd))
     };
-    let mut scan = Scan::new(&absolute, workers, true);
+    let mut scan = Scan::new(&absolute, files, true);
     let dialect = Dialect::from_name(dialect);
     scan.script(command, dialect, Location::new(Some(absolute.clone())), 0);
     // Path guards run first, with advisories and errors retained independently.
@@ -93,18 +115,6 @@ pub(crate) fn inspect_with_admission(
         }
     }
     (unique, scan.admission)
-}
-
-fn inspect_nested_git_alias(body: &str, cwd: Option<&Path>) -> Vec<Observation> {
-    let fallback = std::env::current_dir().unwrap_or_default();
-    let mut scan = Scan::new(cwd.unwrap_or(&fallback), None, false);
-    scan.script(
-        body,
-        Dialect::Posix,
-        Location::new(cwd.map(Path::to_owned)),
-        1,
-    );
-    scan.findings
 }
 
 fn executable(word: &str) -> String {
@@ -121,7 +131,7 @@ fn executable(word: &str) -> String {
     basename
 }
 
-fn home() -> Option<PathBuf> {
+pub(super) fn home() -> Option<PathBuf> {
     let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     std::env::var_os(key)
         .filter(|value| !value.is_empty())
@@ -712,20 +722,20 @@ fn github_read_api(args: &[Word]) -> bool {
     path
 }
 
-struct Scan<'a> {
+struct Scan<'a, 'files> {
     base: &'a Path,
-    workers: Option<&'a Path>,
+    files: &'a dyn Fn() -> &'files ProtectedFiles,
     paths: OnceCell<paths::Protected>,
     findings: Vec<Observation>,
     git: git::State,
     admission: admission::Commands,
 }
 
-impl<'a> Scan<'a> {
-    fn new(base: &'a Path, workers: Option<&'a Path>, aliases: bool) -> Self {
+impl<'a, 'files> Scan<'a, 'files> {
+    fn new(base: &'a Path, files: &'a dyn Fn() -> &'files ProtectedFiles, aliases: bool) -> Self {
         Self {
             base,
-            workers,
+            files,
             paths: OnceCell::new(),
             findings: Vec::new(),
             git: git::State::new(aliases),
@@ -815,13 +825,19 @@ impl<'a> Scan<'a> {
                 }
             }
             if name == "git" {
-                self.git.inspect(
+                if let Some((body, cwd)) = self.git.inspect(
                     call.words,
                     call.cwd.clone(),
                     &call.assignments,
                     call.uncertain_git || call.cwd.is_none(),
                     &mut self.findings,
-                );
+                ) {
+                    let fallback = std::env::current_dir().unwrap_or_default();
+                    let mut alias =
+                        Scan::new(cwd.as_deref().unwrap_or(&fallback), self.files, false);
+                    alias.script(&body, Dialect::Posix, Location::new(cwd.clone()), 1);
+                    self.findings.extend(alias.findings);
+                }
             } else if name == "ostrom" && ostrom_connect(args) {
                 self.findings.push(OSTROM);
             }
@@ -857,7 +873,7 @@ impl<'a> Scan<'a> {
             {
                 let paths = self
                     .paths
-                    .get_or_init(|| paths::Protected::new(self.base, self.workers));
+                    .get_or_init(|| paths::Protected::new(self.base, (self.files)()));
                 paths.inspect(
                     &name,
                     args,

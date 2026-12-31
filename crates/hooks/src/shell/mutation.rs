@@ -3,7 +3,7 @@ use std::path::{Component, Path};
 use super::{
     arg, executable, git, github_read_api, home, inline_shell, interpreter, operator,
     parse::{self, Dialect, Parsed, Redirect},
-    paths, shell_input, unwrap, Location, Word,
+    shell_input, unwrap, Location, Word,
 };
 
 /// Classifies a shell tool call using its default shell settings.
@@ -225,7 +225,7 @@ fn memory_redirect(target: &Word) -> bool {
     };
     path.is_absolute()
         && inside_memory(&path)
-        && paths::resolved(&path).is_some_and(|actual| inside_memory(&actual))
+        && crate::resolve_links(&path).is_some_and(|actual| inside_memory(&actual))
 }
 
 fn github_api_prefix(command: &str) -> bool {

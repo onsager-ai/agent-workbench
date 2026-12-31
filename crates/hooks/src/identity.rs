@@ -1,10 +1,13 @@
 //! Native identity-sensitive AWB policy. Identity comes from harness-owned
 //! fields, local enrollment, and the T3 projection, never from dispatch text.
 
-use policy::builtins::{self, Check};
+use crate::protocol::route;
+use policy::builtins::{self, Check, LiveRules};
+use policy::compat::{valid_fact_identifier, Fact, Facts};
 
 pub(crate) mod codex;
 mod dispatch;
+mod invocation;
 mod message;
 mod roster;
 mod schedule;
@@ -161,6 +164,45 @@ pub(crate) fn inspect_pretool_shell(
     commands: &[&codex::Command],
     default_shell: bool,
 ) -> Inspection {
+    inspect_pretool_as(
+        harness,
+        event,
+        (tool, tool),
+        input,
+        location,
+        commands,
+        default_shell,
+    )
+}
+
+/// Apply schedule checks to shell automation, retaining the observed shell route.
+pub(crate) fn inspect_shell_schedule(
+    harness: &str,
+    event: &Map<String, Value>,
+    tool: &str,
+    input: &Value,
+    location: Location<'_>,
+) -> Inspection {
+    inspect_pretool_as(
+        harness,
+        event,
+        ("CronCreate", tool),
+        input,
+        location,
+        &[],
+        false,
+    )
+}
+
+fn inspect_pretool_as(
+    harness: &str,
+    event: &Map<String, Value>,
+    (tool, observed_tool): (&str, &str),
+    input: &Value,
+    location: Location<'_>,
+    commands: &[&codex::Command],
+    default_shell: bool,
+) -> Inspection {
     if harness == "copilot" {
         return Inspection {
             findings: Vec::new(),
@@ -178,8 +220,54 @@ pub(crate) fn inspect_pretool_shell(
         };
     }
     let paths = Paths::local(location.home, location.state);
-    let ctx = Context::new(harness, event, &paths, location.workers, Some(location.cwd));
+    let mut ctx = Context::load(
+        harness,
+        event,
+        &paths,
+        location.workers,
+        Some(location.cwd),
+        pretool_event(event),
+    );
+    ctx.observed_tool = Some(observed_tool);
     inspect_with_context(&ctx, tool, input, (commands, default_shell, location.cwd))
+}
+
+/// Admission already verified the registered Worker. Check the same policy
+/// snapshot without resolving the caller again or consuming a job claim.
+pub(crate) fn inspect_admitted_job(
+    harness: &str,
+    event: &Map<String, Value>,
+    tool: &str,
+    input: &Value,
+    location: Location<'_>,
+    bundle: &Value,
+) -> Observations {
+    let mut findings = Vec::new();
+    let policy = &bundle["base"]["policy"];
+    if policy.is_object() && policy.get("rule_mode").is_none_or(|mode| mode == "preview") {
+        return findings;
+    }
+    let profiles = Profiles::from_document(
+        bundle.clone(),
+        location.home,
+        location.workers.and_then(crate::workers_home),
+        event,
+        Some(location.cwd),
+        true,
+    );
+    match profiles {
+        Ok(profiles) => {
+            if let Some(rules) = profile_rules(&profiles, &mut findings) {
+                invocation::check_observed(harness, "worker", tool, input, rules, &mut findings);
+            }
+        }
+        Err(_) => signal(
+            &mut findings,
+            Check::ConfiguredRule,
+            builtins::LIVE_POLICY_UNAVAILABLE,
+        ),
+    }
+    findings
 }
 
 fn inspect_with_context(
@@ -215,12 +303,17 @@ fn inspect_at(
     paths: &Paths,
 ) -> Observations {
     evaluate(
-        &Context::new(harness, event, paths, None, None),
+        &Context::load(harness, event, paths, None, None, pretool_event(event)),
         tool,
         input,
         None,
         (&[], false, &paths.home),
     )
+}
+
+fn pretool_event(event: &Map<String, Value>) -> bool {
+    matches!(event.get("hook_event_name"), None | Some(Value::Null))
+        || event.get("hook_event_name").and_then(Value::as_str) == Some("PreToolUse")
 }
 
 fn evaluate(
@@ -252,12 +345,14 @@ fn evaluate(
 
     let normalized = tool.replace('-', "_");
     let route = route(&normalized);
+    let observed_tool = ctx.observed_tool.unwrap_or(tool);
     // The outer wrapper has no identity-sensitive action. Its resolved
     // members go through the same admission rules at the adapter boundary.
     if matches!(
         route,
         "tool_call" | "call_mcp_tool" | "batch" | "batch_tools" | "parallel_tool_calls"
     ) {
+        invocation::check(ctx, observed_tool, input, &mut findings);
         return findings;
     }
     roster::observe(ctx, &mut findings);
@@ -334,11 +429,21 @@ fn evaluate(
         "Skill" if input["skill"] == "loop" => {
             schedule::schedule(ctx, route, input, &mut findings);
         }
-        "t3_thread_send" => {
-            message::check(ctx, input, output.is_some(), &mut findings, &mut effects)
-        }
         "watch_pull_request" => watch(ctx, input, &mut findings),
         _ => {}
+    }
+    if let Some(delivery) = message::Delivery::for_tool(route, input) {
+        message::check(
+            ctx,
+            input,
+            delivery,
+            output.is_some(),
+            &mut findings,
+            &mut effects,
+        );
+    }
+    if schedule::is_write(harness, route, input) {
+        schedule::check_live(ctx, route, input, &mut findings);
     }
 
     let edit = is_edit(harness, route, input);
@@ -359,6 +464,7 @@ fn evaluate(
             &mut effects.approvals_used,
         );
     }
+    invocation::check(ctx, observed_tool, input, &mut findings);
     if let Some(output) = output {
         output.codex_shell_read = effects.codex_shell_read;
         if !findings.iter().any(|(check, _)| check.denies()) {
@@ -369,11 +475,49 @@ fn evaluate(
     findings
 }
 
-fn route(tool: &str) -> &str {
-    ["mcp__t3_code_direct__", "mcp__t3_code__", "mcp_t3_code_"]
-        .into_iter()
-        .find_map(|prefix| tool.strip_prefix(prefix))
-        .unwrap_or(tool)
+fn live_rules<'a>(ctx: &'a Context<'_>, findings: &mut Observations) -> Option<&'a LiveRules> {
+    if ctx.profiles_error {
+        signal(
+            findings,
+            Check::ConfiguredRule,
+            builtins::LIVE_POLICY_UNAVAILABLE,
+        );
+        return None;
+    }
+    profile_rules(ctx.profiles.as_ref()?, findings)
+}
+
+fn profile_rules<'a>(profiles: &'a Profiles, findings: &mut Observations) -> Option<&'a LiveRules> {
+    match &profiles.live_rules {
+        Ok(rules) => rules.as_ref(),
+        Err(reason) => {
+            signal(findings, Check::ConfiguredRule, *reason);
+            None
+        }
+    }
+}
+
+fn sender_facts(ctx: &Context<'_>) -> Facts {
+    let mut facts = Facts::new();
+    if let role @ ("manager" | "worker") = ctx.role() {
+        facts.insert("senderRole".into(), Fact::Label(role.into()));
+    }
+    identifier_fact(
+        &mut facts,
+        "senderThread",
+        ctx.caller
+            .get()
+            .filter(|thread| !ctx.native_worker || thread.child())
+            .map(|thread| thread.id.as_str()),
+    );
+    identifier_fact(&mut facts, "senderEnvironment", ctx.environment.as_deref());
+    facts
+}
+
+fn identifier_fact(facts: &mut Facts, name: &str, value: Option<&str>) {
+    if let Some(value) = value.filter(|value| valid_fact_identifier(value)) {
+        facts.insert(name.into(), Fact::Label(value.into()));
+    }
 }
 
 fn is_edit(harness: &str, tool: &str, input: &Value) -> bool {
@@ -472,11 +616,13 @@ fn dispatch_post(ctx: &Context<'_>, tool: &str, findings: &mut Observations) {
 struct Context<'a> {
     harness: &'a str,
     event: &'a Map<String, Value>,
+    observed_tool: Option<&'a str>,
     paths: &'a Paths,
     db: Slot<sqlite::Database>,
     caller: Slot<Thread>,
     profiles: Option<Profiles>,
     profiles_error: bool,
+    live_policy_error: bool,
     environment: Option<String>,
     roster: roster::Shadow,
     session: Option<&'a str>,
@@ -485,12 +631,24 @@ struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
+    #[cfg(test)]
     fn new(
         harness: &'a str,
         event: &'a Map<String, Value>,
         paths: &'a Paths,
-        workers: Option<&std::path::Path>,
+        workers: Option<&'a std::path::Path>,
         cwd: Option<&std::path::Path>,
+    ) -> Self {
+        Self::load(harness, event, paths, workers, cwd, false)
+    }
+
+    fn load(
+        harness: &'a str,
+        event: &'a Map<String, Value>,
+        paths: &'a Paths,
+        workers: Option<&'a std::path::Path>,
+        cwd: Option<&std::path::Path>,
+        live_scope: bool,
     ) -> Self {
         let session = native_session(event);
         let native_worker = native_subagent(event);
@@ -541,16 +699,23 @@ impl<'a> Context<'a> {
                 },
                 _ => false,
             };
-        let profiles = Profiles::load(paths, event, workers, cwd);
+        let profiles = Profiles::load(paths, event, workers, cwd, live_scope);
         let profiles_error = profiles.is_err();
+        let profiles = profiles.ok().flatten();
+        let live_policy_error = profiles_error
+            || profiles
+                .as_ref()
+                .is_some_and(|profiles| profiles.live_rules.is_err());
         Self {
             harness,
             event,
+            observed_tool: None,
             paths,
             db,
             caller,
-            profiles: profiles.ok().flatten(),
+            profiles,
             profiles_error,
+            live_policy_error,
             environment: paths.environment(),
             roster: roster::Shadow::load(paths),
             session,
@@ -628,7 +793,9 @@ impl<'a> Context<'a> {
     }
 
     fn policy(&self) -> &Value {
-        &self.config()["policy"]
+        self.profiles
+            .as_ref()
+            .map_or(&Value::Null, Profiles::policy)
     }
 
     fn base(&self) -> &Value {
@@ -663,9 +830,18 @@ impl<'a> Context<'a> {
         if self.harness == "antigravity" && self.manager {
             return false;
         }
-        let mapped_tier = self.caller.get().filter(|row| row.child()).and_then(|row| {
-            dispatch::match_tier(self.config(), row.model(), row.provider(), None).tier
-        });
+        self.read_only_in(self.config())
+            || self.profiles.as_ref().is_some_and(|profiles| {
+                !std::ptr::eq(profiles.selected(), profiles.caller())
+                    && self.read_only_in(profiles.caller())
+            })
+    }
+
+    fn read_only_in(&self, config: &Value) -> bool {
+        let mapped_tier =
+            self.caller.get().filter(|row| row.child()).and_then(|row| {
+                dispatch::match_tier(config, row.model(), row.provider(), None).tier
+            });
         if let Some((_, tier)) = mapped_tier {
             return tier["access"] == "read-only";
         }
@@ -673,7 +849,7 @@ impl<'a> Context<'a> {
             return true;
         }
         if let Some(name) = self.event.get("agent_type").and_then(Value::as_str) {
-            let tier = &self.config()["tiers"][name];
+            let tier = &config["tiers"][name];
             return tier["provider"].is_null() && tier["access"] == "read-only";
         }
         false

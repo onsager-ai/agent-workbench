@@ -80,6 +80,9 @@ pub type Conditions = BTreeMap<String, BTreeSet<Fact>>;
 enum Domain {
     Flag,
     Labels(&'static [&'static str]),
+    Identifier,
+    ToolRoute,
+    Model,
 }
 
 impl Domain {
@@ -90,12 +93,39 @@ impl Domain {
                 .as_str()
                 .filter(|label| labels.contains(label))
                 .map(|label| Fact::Label(label.into())),
+            Self::Identifier => value
+                .as_str()
+                .filter(|value| valid_fact_identifier(value))
+                .map(|value| Fact::Label(value.into())),
+            Self::ToolRoute => value
+                .as_str()
+                .filter(|value| valid_token(value, b"_."))
+                .map(|value| Fact::Label(value.into())),
+            Self::Model => value
+                .as_str()
+                .filter(|value| valid_token(value, b"_.-:/"))
+                .map(|value| Fact::Label(value.into())),
         }
     }
 }
 
+/// Exact T3 identifiers, including prefixed and percent-encoded thread IDs.
+pub fn valid_fact_identifier(value: &str) -> bool {
+    valid_token(value, b"_:.%-")
+}
+
+fn valid_token(value: &str, punctuation: &[u8]) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || punctuation.contains(&byte))
+}
+
+pub const TOOL_INVOKE: &str = "agent.tool.invoke";
+
 pub fn configured_action(action: &str) -> bool {
-    matches!(action, "inbox.send" | "schedule.write")
+    matches!(action, "inbox.send" | "schedule.write" | TOOL_INVOKE)
 }
 
 const INBOX_KINDS: &[&str] = &[
@@ -107,8 +137,19 @@ const INBOX_KINDS: &[&str] = &[
     "eta",
     "progress",
     "ack",
+    "request",
+    "plan",
+    "task",
+    "review",
+    "decision",
+    "review-request",
+    "handover",
     "other",
 ];
+
+pub fn valid_inbox_footer_kind(kind: &str) -> bool {
+    kind != "other" && INBOX_KINDS.contains(&kind)
+}
 
 fn fact_domain(action: &str, fact: &str) -> Option<Domain> {
     Some(match (action, fact) {
@@ -117,9 +158,25 @@ fn fact_domain(action: &str, fact: &str) -> Option<Domain> {
             "toChief" | "intakeEnabled" | "hasFinalFooter" | "hasChiefReference" | "hasValidEta",
         ) => Domain::Flag,
         ("inbox.send", "messageKind") => Domain::Labels(INBOX_KINDS),
-        ("inbox.send" | "schedule.write", "senderRole") => Domain::Labels(&["manager", "worker"]),
+        ("inbox.send" | "schedule.write" | TOOL_INVOKE, "senderRole") => {
+            Domain::Labels(&["manager", "worker"])
+        }
+        (TOOL_INVOKE, "harness") => Domain::Labels(&["claude", "codex", "antigravity"]),
+        (TOOL_INVOKE, "tool") => Domain::ToolRoute,
+        (TOOL_INVOKE, "toolFamily") => {
+            Domain::Labels(&["file", "shell", "browser", "delegation", "mcp", "other"])
+        }
+        (TOOL_INVOKE, "model") => Domain::Model,
+        (TOOL_INVOKE, "provider") => Domain::Identifier,
+        ("inbox.send" | "schedule.write", "senderThread" | "senderEnvironment")
+        | ("inbox.send", "recipientThread" | "recipientEnvironment") => Domain::Identifier,
+        ("inbox.send", "recipientRole") => {
+            Domain::Labels(&["chief", "coordinator", "manager", "parent", "other"])
+        }
         ("inbox.send", "sendMode") => Domain::Labels(&["auto", "queue", "steer", "restart"]),
-        ("schedule.write", "scheduleOperation") => Domain::Labels(&["create", "update", "pause"]),
+        ("schedule.write", "scheduleOperation") => {
+            Domain::Labels(&["create", "update", "pause", "run", "delete"])
+        }
         _ => return None,
     })
 }
@@ -148,7 +205,7 @@ pub fn normalize_facts(action: &str, facts: &Map<String, Value>) -> Result<Facts
         .collect()
 }
 
-fn compiled_rule(rule: &Value) -> Option<(ConfiguredRule<()>, &str)> {
+pub fn compiled_rule(rule: &Value) -> Option<(ConfiguredRule<()>, &str)> {
     if rule.as_object()?.len() != 5 {
         return None;
     }
@@ -201,23 +258,29 @@ pub fn configured_rule_ids(policy: &Value) -> Option<BTreeSet<&str>> {
     Some(ids)
 }
 
+pub const ROUTINE_INTAKE_ADVICE: &str =
+    "Record routine status, ETAs, progress, and acknowledgments in your Ostrom lane record.";
+
 /// Return the routine inbox advisory from the legacy chief rule. This consumer
-/// knows only the queue-inbox flag and the message kind.
+/// knows only the queue-inbox flag and the legacy message kinds.
 pub fn routine_intake<'a>(rules: &'a Value, intake: bool, kind: Option<&str>) -> Option<&'a str> {
     if !intake {
         return None;
     }
-    const FALLBACK: &str =
-        "Record routine status, ETAs, progress, and acknowledgments in your Ostrom lane record.";
     const ACTION: &str = "inbox.send";
-    let kind = kind
-        .filter(|kind| INBOX_KINDS.contains(kind))
-        .unwrap_or("other");
+    let kind = match kind {
+        Some(
+            kind @ ("decision-request" | "blocked" | "alert" | "result" | "status" | "eta"
+            | "progress" | "ack"),
+        ) => kind,
+        _ => "other",
+    };
     let rule = rules.as_array().into_iter().flatten().find(|rule| {
         rule["id"] == "chief-inbox" && rule["action"] == ACTION && rule["decide"] == "deny"
     });
     let Some((rule, reason)) = rule.and_then(compiled_rule) else {
-        return matches!(kind, "status" | "eta" | "progress" | "ack").then_some(FALLBACK);
+        return matches!(kind, "status" | "eta" | "progress" | "ack")
+            .then_some(ROUTINE_INTAKE_ADVICE);
     };
     let facts = Facts::from([
         ("intakeEnabled".into(), Fact::Flag(true)),
@@ -283,6 +346,7 @@ pub struct ConfiguredDecision<'a, O> {
     pub decision: ConfiguredEffect,
     pub matching: Vec<&'a ConfiguredRule<O>>,
     pub stronger_rule_missing_facts: bool,
+    pub missing_rule: Option<&'a ConfiguredRule<O>>,
 }
 
 impl<O> ConfiguredDecision<'_, O> {
@@ -337,6 +401,7 @@ fn evaluate_rules<'a, O>(
     let mut matching = Vec::new();
     let mut matched = Vec::new();
     let mut incomplete = Vec::new();
+    let mut incomplete_rules = Vec::new();
     for rule in rules.iter().filter(|rule| rule.action == action) {
         if facts.is_some_and(|facts| {
             rule.conditions.iter().any(|(name, choices)| {
@@ -354,6 +419,7 @@ fn evaluate_rules<'a, O>(
         };
         if facts.is_some_and(|facts| rule.conditions.keys().any(|name| !facts.contains_key(name))) {
             incomplete.push(finding);
+            incomplete_rules.push(rule);
         } else {
             matching.push(rule);
             matched.push(finding);
@@ -361,11 +427,21 @@ fn evaluate_rules<'a, O>(
     }
     let decision = ConfiguredEffect::from_effect(resolve(Effect::Allow, &matched).effect);
     let possible = ConfiguredEffect::from_effect(resolve(Effect::Allow, &incomplete).effect);
+    let missing_rule = possible
+        .compare(decision)
+        .is_gt()
+        .then(|| {
+            incomplete_rules
+                .into_iter()
+                .find(|rule| rule.decision == possible)
+        })
+        .flatten();
     matching.retain(|rule| rule.decision == decision);
     ConfiguredDecision {
         decision,
         matching,
-        stronger_rule_missing_facts: possible.compare(decision).is_gt(),
+        stronger_rule_missing_facts: missing_rule.is_some(),
+        missing_rule,
     }
 }
 
@@ -460,6 +536,66 @@ mod tests {
         assert_eq!(
             evaluate_demo_fixture("inbox.send", &rules).unwrap().id,
             "fixture-deny"
+        );
+    }
+
+    #[test]
+    fn tool_invocation_accepts_only_exact_bounded_typed_facts() {
+        assert!(configured_action(TOOL_INVOKE));
+        let facts = json!({"harness": "claude", "senderRole": "manager",
+            "toolFamily": "delegation", "tool": "delegate_task",
+            "model": "vendor/requested-model", "provider": "provider-instance"});
+        assert_eq!(
+            normalize_facts(TOOL_INVOKE, facts.as_object().unwrap())
+                .unwrap()
+                .len(),
+            6
+        );
+        for (name, value) in [
+            ("harness", json!("copilot")),
+            ("senderRole", json!("unknown")),
+            ("toolFamily", json!("git")),
+            ("tool", json!("mcp__github__*")),
+            ("tool", json!("x".repeat(257))),
+            ("model", json!("vendor model")),
+            ("provider", json!(true)),
+            ("command", json!("git status")),
+        ] {
+            assert_eq!(normalize_fact(TOOL_INVOKE, name, &value), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn exact_identifiers_and_delivery_labels_have_bounded_domains() {
+        let id = "thread:delegated-task:command%3Amcp%3AABC";
+        assert_eq!(
+            normalize_fact("inbox.send", "recipientThread", &json!(id)),
+            Some(Fact::Label(id.into()))
+        );
+        for value in [
+            json!(""),
+            json!("thread:*"),
+            json!("env?"),
+            json!(" id"),
+            json!("x".repeat(257)),
+            json!(12),
+        ] {
+            assert_eq!(
+                normalize_fact("inbox.send", "recipientThread", &value),
+                None
+            );
+        }
+        assert_eq!(
+            normalize_fact("schedule.write", "recipientThread", &json!(id)),
+            None
+        );
+        assert_eq!(
+            normalize_fact("schedule.write", "scheduleOperation", &json!("delete")),
+            Some(Fact::Label("delete".into()))
+        );
+        assert_eq!(
+            normalize_fact("inbox.send", "recipientRole", &json!("parent")),
+            Some(Fact::Label("parent".into()))
         );
     }
 

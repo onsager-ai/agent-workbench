@@ -44,15 +44,15 @@ If a registered hook remains untrusted, check `awb status --verbose`. AWB preser
 
 If `CODEX_HOME` points elsewhere, keep that setting and skip `awb trust`. In that session, `/hooks` shows only hooks already registered in the custom home.
 
-## Repository configuration warnings
+## Diagnose repository policy
 
-The rule dry run and dispatch observation hook read `.awb/config.yml` at the Git worktree root. During the one-release transition, AWB warns when using `.awb.yml` by itself or when both files contain equivalent settings. Different settings are a conflict and AWB rejects the repository layer. Reconcile the settings in `.awb/config.yml` and remove the legacy file in a repository commit. See the [repository migration steps](./repository-config.md#runtime).
+Use the [typed rule dry run](./repository-config.md#dry-run) from the affected worktree for detailed configuration diagnostics. It warns when reading a legacy `.awb.yml` by itself or alongside an equivalent `.awb/config.yml`. If the files disagree, reconcile them in `.awb/config.yml` and remove the legacy file in a repository commit. If Git discovery times out, the dry run warns that it skipped the repository layer.
 
-The dry run prints detailed diagnostics in the terminal. The hook records `repository-warning` events in the local policy log with a code and the configuration file's basename when available. The codes are `legacy-only`, `equivalent`, `conflict`, `invalid`, and `timeout`. If Git takes more than ten seconds to locate the worktree root, `awb rules test` reports that it skipped the repository layer. Hook warnings do not affect tool decisions or count as denials.
+For a live `configured-rule` denial, check the hook message and installed mode. The hook can block a covered call when a restriction matches, required facts are missing, or the enforced policy cannot be verified. Inspect the nearest worktree's repository file and the trusted settings used to compile the bundle. Use the [mode rollback steps](./workers-config.md#typed-rule-rollout) if you need to return to preview.
 
 ## Read warnings and defaults
 
-`github-polling` and `manager-work-limit` are monitored advisories. For CI, check status once, then use your harness's PR watch tool or wait for CI's notification. Routine Manager edits and shell writes follow the harness's native permissions. The hook can record when a call departs from the default practice.
+`github-polling` and `manager-work-limit` are advisories. If a GitHub polling advisory is unexpectedly absent, check the compiled [agent policy setting](./workers-config.md#team-policy). For CI, check status once, then use your harness's PR watch tool or wait for CI's notification. Routine Manager edits and shell writes follow the harness's native permissions. The hook can record when a call departs from the default practice.
 
 ## Resolve a denial {#denials}
 
