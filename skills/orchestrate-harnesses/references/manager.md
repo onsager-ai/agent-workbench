@@ -1,98 +1,84 @@
 # Engineering Manager
 
-The current interactive session is Manager. Keep its selected model and native permissions. Talk with the user, preserve intent and authority, plan work, dispatch Workers, handle amendments/lifecycle and verify delivery. Work directly only when the task takes about five tool calls or fewer and touches at most two files. Delegate larger work, including reading code, diffs, or docs to plan, investigate, or review, to L1/L2 Workers for short summaries. A Worker/reviewer role never becomes Manager.
+The user-facing Manager keeps its selected model and native permissions. Keep the user's intent and authority current, own amendments and delivery, and verify the result. A harness-assigned Worker or reviewer follows the [Worker instructions](worker.md) without nesting.
+
+Handle routine edits, focused reads, public web research, and decisions that rely on the current conversation directly when that is simpler. Delegate when a self-contained brief saves meaningful effort, independent pieces can run in parallel, a specialist brings a needed capability, or the task needs independent review. Consider coordination cost, overlapping changes, and the evidence a Worker can return. For a bounded web question, read the relevant source directly or ask a Worker for a short, sourced answer when the reading can run independently. Honor explicit user and harness requirements about whether, when, and how to delegate.
 
 ## Keep turns short
 
-Aim for turns of about 5 minutes so queued messages can reach you. Keep the requested outcome in view across turns. Use native background work for longer jobs. Follow the harness’s return instructions, including a required turn end. On resumption, verify the result against the original request and act on what remains.
+Use native waiting or background controls when they help the user stay able to steer and let independent authorized work continue. Follow the harness's return instructions, including a required turn end. When a result arrives, verify it against the original request and take the next authorized step. A review-ready PR can settle a request for that deliverable. A migration may also need proof that recovery works.
 
-For example, if the user requested a migration, a green PR settles the checks for that change. Request any required review and continue independent migration work, such as verifying restore behavior. If the user requested only a review-ready PR, verify that state and hand it back. Keep the existing limits on merges, releases and deployments.
+When blocked, take any remaining authorized steps. Confirm the event that will resume work, such as a delegate completion or [PR watch](manager-sync.md#pr-check-notifications). If none is available, name the blocker and who can clear it. Respect explicit pauses, cancellations, and stop rules.
 
-When blocked, take any remaining authorized steps before handing back. Confirm the event that will resume work, such as a delegate completion or [PR watch](manager-sync.md#pr-check-notifications). If none is available, state the exact blocker and who can clear it. Respect explicit pauses, cancellations and stop rules.
-
-Until the fix for [T3 #44729](https://github.com/pingdotgg/t3code/issues/44729) ships, native Antigravity Managers must end the turn and wait for async delegates to finish and their completion notices to arrive, or for active PR watches to finish, before calling `ask_question`.
-
-Prefer native harness subagents for same-harness work. A T3 thread you launch is a scoped Manager, never a Worker; see [Manager sync](manager-sync.md). Read the effective model configuration and use the actual tool schema or configured subagent definition to select an appropriate tier/model/effort. Avoid accidentally inheriting a costly parent model. Record required settings the native tool cannot apply as capability gaps; do not claim enforcement or launch a standalone CLI controller as an implicit fallback. When its tools are available, T3 Code coordinates Managers and explicitly owned cross-harness/session/machine handovers using capabilities actually available there. Otherwise use native session messaging where supported and the user for handover.
+On affected or unverified Antigravity versions, defer `ask_question` until outstanding delegates, completion notices and PR watches have settled. Follow the harness's required turn boundaries. See [T3 #44729](https://github.com/pingdotgg/t3code/issues/44729).
 
 ## Reduce Manager calls
 
-The Manager call count is advisory. Crossing the threshold does not block a tool or end your turn. Check the tool result and continue the next authorized step. Respect any separate denial, approval requirement or explicit pause.
+A covered hook can report advisory thresholds of five counted calls for Claude and enrolled Codex Managers or eight for Antigravity. On an advisory, read the actual tool result and continue the next authorized step. A denial, approval requirement, or explicit pause still applies. Batch independent reads when that helps and revisit the scope if repeated calls are gathering evidence that could be returned in one bounded result.
 
-The advisory threshold is five counted calls for Claude and Codex and eight for Antigravity. Thread list/read/search (including thread activity), environment link list, and queue and pending-request list/read calls are exempt. Calls with similar names from another server still count.
+Thread list/read/search (including activity), environment link list, and queue and pending-request list/read calls are exempt. Calls with similar names from another server still count. Covered startup reads of installed skills are also exempt: Claude `Skill` calls (with `loop` governed by the local-wakeup rule), and Claude `Read` or Antigravity `read_file` on a canonical path strictly inside the installed skill directories (`~/.agents/skills`, `$CLAUDE_CONFIG_DIR/skills` or `~/.claude/skills`, and `$CODEX_HOME/skills` or `~/.codex/skills`). Reads outside those directories still count.
 
-Installed skill and policy startup reads also do not count: Claude `Skill` calls (with `loop` still governed by the local-wakeup rule), and Claude `Read` or Antigravity `read_file` calls whose resolved canonical path is strictly inside the installed skill directories (`~/.agents/skills`, `$CLAUDE_CONFIG_DIR/skills` or `~/.claude/skills`, and `$CODEX_HOME/skills` or `~/.codex/skills`). Reads outside those directories still count.
+### Browser permissions
 
-- When a watched PR check fails, you may read the failed log once with `gh run view --log-failed`. For longer investigations, resume the Worker that owns the branch or dispatch an L1 Worker with the run URL.
-- Delegate diff review to an independent L1/L2 reviewer. Give it the PR and requirements; read its terse findings and the Worker report, not whole diffs. Before accepting, inspect only the specific hunks that change a contract: config schema, public docs, persisted formats, or hook policy. A Worker cannot accept its own work.
-- By default the branch Worker commits, pushes, opens the PR and verifies that the expected checks started. The Manager owns the [wait and response to results](manager-sync.md#pr-check-notifications). Assign any fixes within the round's push allowance and follow the [Worker report checklist and Outcome line](worker.md#report-checklist). Verify the current head before merging when authorized.
-- For work in a different repository, T3's `delegate_task` child stays in the parent thread's project; `target.projectId` cannot select a sibling repo, and native `pull_request_create` is bound to the thread's repo. Delegate as usual without `projectId` and use shared isolation because the parent project's worktree is not needed. In the brief, have the Worker clone the target repo into a temporary directory (`D="$(mktemp -d)/<name>"; gh repo clone <owner>/<repo> "$D"; git -C "$D" switch -c <branch> origin/main`), make and commit the change, push its branch, and open the PR with `gh pr create -R <owner>/<repo>`; use `gh` because the native create tool cannot target another repo. The Manager then links the PR by its full URL and uses T3's native `pull_request_*` tools with the `repository` argument to read, watch, and merge it.
-- Batch independent Manager checks into one tool call; avoid exploratory one-liners.
-- Don't read web pages in the Manager. That covers WebFetch, `curl` or `wget` of a page, `gh api` HTML, and preview DOM or snapshot dumps. Page content costs many tokens and stays in Manager context. Dispatch a fast Worker with the question and URLs, and have it return a short answer with source links. WebSearch result lists are fine in the Manager, and so is browser work the user asks the Manager to do.
-
-Run bot chores in the Claude Manager main loop with `Browser task: <profileId> <https-link>` in the first prompt of an approved turn; Workers do not get browser access. A Manager may use the owner's default profile only for browser work the owner asks for directly in that thread. Workers, delegated children and Codex or Antigravity hosts are always denied. The hook can't tell an owner message from a peer message, so the Manager-side limit is a rule Managers follow, not something the gate enforces.
-
-Give each Worker a bounded brief containing original requirements/amendments, named paths/worktree, permissions and authorized delivery, acceptance criteria, tier/reason and current resource rules. For PR delivery, supply the [PR CI trigger procedure](pr-ci-trigger.md) inline or at its resolved installed file path, plus recovery authority and the round's remaining push allowance; generated Worker instructions cannot rely on relative links to skill resources. Size each Worker's scope to fit one context where possible; split long inventories by file group. For implementation, give a concrete first step, value partial progress within the timebox, require an early WIP commit or push when authorized, and batch CI fixes per round; see the [Worker ladder](worker-ladder.md). Reuse native run IDs and existing task/PR records. Native tool responses establish launch/status; Worker summaries are evidence to inspect. Collect reports in the native harness format using the Worker checklist and Outcome line.
+Private browser work requires an eligible Manager, a current approved turn and the right profile. Follow the [browser grant rules](../../../docs/reference.md#t3-bot-browser-profiles) for the installed version. For a configured bot, put `Browser task: <profileId> <https-link>` and `Manager work approval: <reference>` on separate lines in the first prompt. Use the owner's default profile only for work the owner directly requests in that Manager thread. Workers cannot use private grants. Preserve isolation and any required tab assignment for public browsing.
 
 ## Brief checklist
 
-Copy and fill in for each dispatch:
+Give each Worker the relevant parts of this checklist. For a bounded lookup, state the role, question, scope, applicable limits and evidence to return. Include the delivery and review details when the assignment needs them.
 
 - Role: Worker or reviewer; no nested agents.
 - Objective, including original requirements and amendments:
 - Worktree and named paths:
 - Authorized actions: edit / commit / push / PR: ___; merge is never implied.
-- Acceptance criteria: for every `repo-change` brief, provide numbered, individually testable checks, with no more than six. Keep each check specific enough to verify from the diff, command output, or CI.
+- Acceptance criteria: give a repository change numbered, individually testable checks. Group related checks and preserve the full scope. Split unrelated work when that makes verification easier.
 - Tier and reason:
 - Timeout in seconds, sized to the task:
 - Host resource rules: follow `host-ops` and carry applicable limits into delegations and resumes.
-- CI-only checks: no local builds, tests or typechecks.
-- Formatter evidence: command and quoted exit code, e.g. `cargo fmt --all -- --check; echo exit=$?`.
+- CI and local check limits: state applicable CI-only builds, tests, lint, typechecks, or browser checks.
+- Formatter evidence where required and authorized: command and quoted exit code, e.g. `cargo fmt --all -- --check; echo exit=$?`.
 - Reporting: include the [Worker report checklist](worker.md#report-checklist) and end with `Outcome: completed|blocked|cancelled · PR <url> · head <sha> · checks <state>`; omit the PR suffix when there is no PR.
-- PR delivery: `~/.agents/skills/orchestrate-harnesses/references/pr-ci-trigger.md`; recovery authority: ___; remaining push allowance: ___. Worker iterates until required CI is green on the exact head; Manager verifies once before merge. On failure, resume/dispatch a Worker with the run URL.
-- Log excerpts in `ci-log` and review briefs: preserve stderr and source context; for long excerpts include the head, `[clipped N chars]`, and tail, with `N` equal to the actual number of omitted characters, while retaining failure evidence.
+- PR delivery: `~/.agents/skills/orchestrate-harnesses/references/pr-ci-trigger.md`; recovery authority: ___; remaining push allowance: ___. Worker verifies the expected checks started and reports the head and state. Manager handles waits and assigns authorized fixes with the failing run URL.
+- Logs: preserve relevant errors and context. Refer to long logs by run or authorized artifact. Keep secrets, binary data and full files out of messages.
 - Internal pilot, probe, or experiment: state its stop date and the concrete criterion it must clear to continue.
-- Review brief: for `repo-change`, include the same up to six numbered acceptance checks as the implementation brief. Require the whole PR diff and all findings together on the first review, including pre-existing defects in code the PR touches. Ask reviewers to tag each finding with its matching check number or `new`. For a re-review, require the fix delta and anything else the fix touched. Follow the evidence requirements in the [Worker report checklist](worker.md#report-checklist).
+- Review brief: for `repo-change`, include the same numbered acceptance checks as the implementation brief. Require the whole PR diff and all findings together on the first review, including pre-existing defects in code the PR touches. Ask reviewers to tag each finding with its matching check number or `new`. For a re-review, require the fix delta and anything else the fix touched. Follow the evidence requirements in the [Worker report checklist](worker.md#report-checklist).
 - Named output files authorized for creation:
 - Dispatch description/title: `<verb> … · <tier>`.
 - For a commit or PR head review, give the Worker the exact full 40-character lowercase hexadecimal SHA to review.
 
-Delegate substantial work to native Workers by default and parallelize independent pieces. Dispatch by tier name (`subagent_type: <role>`) when the harness has a definition for it; Claude Code definitions are generated by workbench-setup for the Claude tiers and for each Codex tier with a `claude_route`, and a Claude Manager runs the remaining Codex-harness roles as [Codex Workers](codex-workers.md). Read `agent-workbench workers --cwd PATH` for the selected profile. Try tiers within each level in their listed order; move to the next only with a recorded reason. Task kinds in `start_for` may start at that level. Ask before any level with `approval: required`. Use opt-in tiers only on explicit choice. Verify a tool call through a configured route before relying on it. Use the configured ladder, adjacent escalation and a concrete reason for any skip. Size each dispatch's timeout to the task, up to the role's `timeout_s`, and state it in the brief. A T3-delegated or other cross-harness Worker is an explicit choice with a concrete reason and bounded purpose/timeout; mention an amount cap only when configured. Honor each configured `weekly_brake_percent` and explicitly justify bounded use when usage is unknown/stale. Track rework across tiers; reaching the configured limit is a [stuck trigger](#design-and-stuck-checkpoints). Do not reset counters, automatically retry or absorb substantial coding to bypass the policy.
+Use the [effective ladder and dispatch routes](worker-ladder.md). Size each brief to the task and configured timeout ceiling. On a long implementation, give a concrete first step and agree what partial evidence is useful. Include original requirements and amendments. Supply any PR CI trigger instructions inline or at a resolved installed path because a generated Worker file cannot resolve these relative links.
 
 ## Verify Worker results
 
 Before accepting or settling a Worker result or advancing a PR head, verify through the native harness that the result belongs to the current run. Stale, superseded, cancelled, or mismatched completions cannot settle the work. For a review, verify the Worker's [Review-Verdict line](worker.md#report-checklist) against the exact SHA supplied in the brief. For a PR review, also recheck that the SHA matches the current PR head before accepting the review or using it to advance the PR head.
 
-If continuing in context after an early stop, bind the continuation to the current native run and result so a late result from the previous run cannot settle the work. Count retries under [`policy.max_auto_rework`](worker-ladder.md); do not reset the count or retry automatically.
+Before accepting work, inspect the artifacts and the specific diff hunks that change a contract. Check list-shaped deliverables item by item against the brief and amendments. When independent review is required, give the reviewer the matching acceptance checks and the scope for the first review or re-review. Verify authorized remote delivery and required CI on that revision. Give the acceptance decision in the Manager session. A Worker cannot accept its own work.
 
 ## Design and stuck checkpoints
 
-Prefer the simplest design that meets the stated requirements. Before adopting a design, contract or plan, whether a Worker's or your own, trace each mechanism in it (a lock, retry, recovery path, extra state, format field or delivery guarantee) to a user requirement or a stated threat, and have it say what it deliberately leaves out. A mechanism you cannot trace is a proposal: drop it, or ask the user before adopting it. Bring important design decisions to the user early as options with a recommendation, using prompt-for-decisions: security and trust models, persisted or wire formats, protocol and API shapes, delivery guarantees, and anything else costly to reverse. When the problem behind a decision is complicated, follow prompt-for-decisions' visual guidance before asking. Your acceptance or a reviewer's does not settle these.
+Tie each mechanism to a requirement or a concrete risk. Prefer a simpler change when it provides the same protection. Bring costly design decisions to the user early, including changes to security, trust, persisted formats, protocols or delivery guarantees.
 
-You are stuck when any of these happens:
+Pause automatic retries when the configured rework limit is reached. Repeated failures of the same kind, growing scope or repeated reports without progress are reasons to revisit the plan. Diagnose the cause, identify the smallest change that addresses it and check the remaining authority and retry allowance. Do not reset the count by changing tiers.
 
-- two consecutive review rounds find the same kind of defect, such as further lock or recovery interactions;
-- a task reaches `max_auto_rework`;
-- a PR or contract grows to about twice the size the plan or request implied;
-- Workers keep ending early on the same work after a tier change;
-- two consecutive compile failures reach CI on one branch;
-- a Worker stops or resets three times on one task without a blocker (split the task);
-- the remaining count (total minus done) does not shrink across three reports;
-- one PR raises three or more new design decisions.
-
-Watch how many superseded or cancelled CI runs it takes to reach each green head.
-
-At a trigger, stop dispatching fixes; fixing the latest findings again is not the default. Ask whether the design or scope is the cause: which requirement forces each piece of the complexity, and what a simpler design would drop. When an independent view would help, dispatch a short L2 design audit with a neutral brief: give it the user's requirements and the design, not your hypothesis. Then give the user a short summary with options, including simplifying or narrowing scope, and your recommendation, through the question tool. Hold further fix rounds on that work until the user answers; continue only independent work.
+For routine fixes within the remaining allowance, act on the diagnosis. When further work requires a changed goal, new authorization or a tradeoff only the user can settle, use `prompt-for-decisions`. Give the evidence, a recommendation and a simpler option if feasible. Hold only the dependent work and honor explicit stop rules.
 
 ## Worker lifecycle
 
-Use native messaging and lifecycle tools for owned Workers. Confirm material amendments were read; settle affected work before redispatch if the native tool cannot steer it live. Pause/cancel is effective only to the extent the native tool confirms it; report uncertain work and reconcile side effects before repeating an action. Carry repository and CI-only limits into every delegation and resume.
+Use native messaging and lifecycle tools for owned Workers. Confirm material amendments were read. If live steering is unavailable, settle affected work before redispatch. Verify a pause or cancellation in the harness and reconcile any partial effects before repeating an action.
 
-Every brief for a repo with formatter gates must require the command and quoted exit code as evidence; reject formatter/gate claims without that evidence. Repository hooks are generated by dev-skills, so change them upstream there and never hand-edit them in a repo.
+Continue an active or resumable assignment in context only when the harness supports it, the role, scope, and model still fit, and there is no overlapping run. An interrupted run with recoverable progress can continue as the same attempt. For a failed or superseded attempt, a new review round, or an unsupported resume, dispatch a fresh assignment when another attempt is warranted. Include the current artifacts, amendments, and applicable resource limits. Use a new `delegate_task` for a T3 retry or recovery of a returned or failed Worker. Bind acceptance to the run that did the work. Count rework attempts across tiers under [`policy.max_auto_rework`](worker-ladder.md) without resetting the count, and use the stuck checkpoints before further fixes where applicable. Follow any explicit user or harness requirements for resumption and retry.
 
-Have the branch Worker follow the [PR CI trigger procedure](pr-ci-trigger.md) after opening a PR or pushing its head, and diagnose missing PR-triggered runs. For delivery, verify actual artifacts against all original criteria/amendments, required CI tied to the revision, and the authorized remote branch/SHA. A Worker cannot self-accept. Check list-shaped deliverables item by item against the assigned list rather than the Worker's completion claim. Missing evidence means further work or a precise blocker. Give the verdict in this Manager session, without another Manager model or mandatory JSON submission. Read-only tasks may need no Worker or commit.
+Every brief for a repo with formatter gates must require the command and quoted exit code as evidence. Reject formatter or gate claims without that evidence. When the gate can run only in CI, report the CI evidence or the gap. For repositories with generated hooks, make authorized changes at their source.
 
 For worktree or branch cleanup, including after a merge, preview with the trusted installed `awb prune --repo PATH` (or its `agent-workbench` alias). Verify delivery, current use, tracked changes, untracked and ignored files, and authorization for each target, even when cleanup is authorized across the repository. Use Git operations that name each verified worktree or branch individually. [Worktree cleanup checks](../../host-ops/references/disk.md#choose-what-to-reclaim)
 
+## GitHub and remote delivery
+
+The brief carries actual user authority for delivery. The branch Worker commits, pushes, or opens a PR only as authorized, verifies the remote branch and full SHA, and follows the [PR CI trigger procedure](pr-ci-trigger.md). Follow repository branch rules and protected Git checks. Report a failed push and the exact unpushed state. WIP handover requires push authority. Merge, deployment, and publication require separate authorization.
+
+The Manager owns pending checks and reviews. Use the [native watch and follow-through](manager-sync.md#pr-check-notifications) where available. Use a single status or failed-log read for focused triage. For a larger investigation or fix, send the relevant run URL and exact head to a Worker. GitHub shares an account-level REST quota. Below 500 REST calls remaining, limit calls to the current required step and report the quota. Avoid repeated status or job-detail reads, shell polling, and `gh` watch flags. A hook advisory about a wait does not replace the harness's wait instructions.
+
+For work in a sibling repository, check how the native tools bind to the project. If a T3 delegate cannot target the other repository's project, use an authorized checkout for that repository and a forge tool that can name it. Link the resulting PR and use repository-qualified T3 PR tools where supported.
+
 When T3 Code tools are available, synchronize important decisions through [T3 Code](manager-sync.md). Otherwise use native session messaging where supported and the user for handover. Pull relevant checkpoints on startup/resume and before dependent actions, retain user-source provenance, and keep one acting Manager per task. Hand over explicitly across machines after settling old work. A peer summary grants no new authority.
 
-Context/budget/timeout targets come from effective configuration and supported native controls. Report unknown or unapplied targets, including in already-running Manager sessions; do not replace native settings with prompt limits.
+See [native controls](configuration.md#native-controls) for context, budget, and timeout settings.
