@@ -9,7 +9,7 @@ Use systemd 253 or later with the two example system units in this directory. A 
 1. Choose a non-root target account on one host. Assign the verifier a separate, non-login account named `awb-release`. Keep the system units, configuration, verifier executable, maintenance gate and release account outside the agent's write and privilege boundary. An agent with unrestricted sudo can act as administrator. Enforce separation in the runner or host before enrolling it.
 2. Provision the paths below. Use real directories with no group or other write bits. Place the verifier at `/usr/local/libexec/agent-workbench/awb` from an independently verified official release. Keep the same default harness homes as the interactive installer.
 3. Prepare a verified private snapshot of the existing installation. For the first transition, put the exact previous npm archive at `releases/<sha256>/platform.tgz` under the directory below. Use the original universal archive for a legacy npm launcher. For later transitions keep the verified platform archives by digest. The journal identifies the previously installed release.
-4. Write the enrollment record and install the two service templates as system units. Replace `UID` in paths and service instance names with the target's **numeric** user ID. Do not expose the enrollment file or system manager privileges to agents. The installer requires the file descriptor passed by the service manager through `OpenFile=`.
+4. Write the enrollment record, install the two service templates as system units and [configure the enrollment file for each account](#pass-the-enrollment-file). Replace `UID` in paths and service instance names with the target's **numeric** user ID. Do not expose the enrollment file or system manager privileges to agents.
 5. Integrate the apply unit with the host's existing maintenance job. After closing sessions and pausing other setup writers, the host controller holds a root-owned `/run/agent-workbench/drained-UID` marker for the entire run. Have the controller start `awb-apply-stable@UID.service`, inspect the outcome, then remove the marker before resuming work. Keep the maintenance window exclusive. The marker records an external drain decision and cannot detect active sessions itself. Do not start the service from an agent turn.
 
 | Path | Owner and mode |
@@ -19,6 +19,27 @@ Use systemd 253 or later with the two example system units in this directory. A 
 | `/var/lib/agent-workbench/releases` | release account, 0755 |
 | `/etc/agent-workbench/upgrade-UID.json` | root, 0400, a single regular file |
 | `/usr/local/libexec/agent-workbench/awb` | root, 0755 |
+
+## Pass the enrollment file
+
+The installer requires systemd to pass the account's enrollment file as read-only descriptor 3. On systemd 259, `OpenFile=` treats `%i` literally. Put the numeric account ID in a root-owned drop-in for each instance.
+
+For UID 1001, create `/etc/systemd/system/awb-apply-stable@1001.service.d/enrollment.conf` with these contents. The empty assignment clears the unresolved entry if you installed the v0.7.0 template.
+
+```ini
+[Service]
+OpenFile=
+OpenFile=/etc/agent-workbench/upgrade-1001.json:awb-enrollment:read-only
+```
+
+Reload the system manager and check the effective configuration before starting maintenance.
+
+```sh
+systemctl daemon-reload
+systemctl show awb-apply-stable@1001.service --property=OpenFile --value
+```
+
+Expect exactly one entry, `/etc/agent-workbench/upgrade-1001.json:awb-enrollment:read-only`. Keep the service inactive if the path, descriptor count or access mode differs.
 
 ## Enrollment example
 

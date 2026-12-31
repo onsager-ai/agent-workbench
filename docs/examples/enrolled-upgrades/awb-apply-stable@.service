@@ -8,7 +8,7 @@ ConditionPathExists=/run/agent-workbench/drained-%i
 [Service]
 Type=oneshot
 User=%i
-OpenFile=/etc/agent-workbench/upgrade-%i.json:awb-enrollment:read-only
+# Set OpenFile= in the per-account drop-in described in README.md.
 ExecStart=/var/lib/agent-workbench/releases/stable/awb upgrade --apply-stable
 TimeoutStartSec=5min
 UMask=0077
