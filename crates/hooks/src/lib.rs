@@ -20,12 +20,12 @@ use policy::{
     builtins::{self, AuditKind, Check},
     engine::{self, Effect, Finding},
 };
-use protocol::{additional_context, Children, Harness, Request};
+use protocol::{additional_context, route as t3_route, Children, Harness, Request};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use shell::admission;
 use std::{
-    cell::OnceCell,
+    cell::{LazyCell, OnceCell},
     collections::VecDeque,
     env, fs,
     io::{self, Read, Seek, SeekFrom, Write},
@@ -93,6 +93,11 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
         Some(Err(reason)) => return deny_guard(harness, audit, &state, reason),
         None => None,
     };
+    let process_cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let workers = (harness != Harness::Copilot).then(|| {
+        hook_argument(args, "--workers").map_or_else(|| state.join("workers.json"), PathBuf::from)
+    });
+    let policy = Policy::new(workers, &process_cwd);
     let event = io::stdin()
         .lock()
         .take(MAX_INPUT + 1)
@@ -109,6 +114,11 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
                 "Could not read the declarative guard PreToolUse event.",
             );
         }
+        if policy.requires_verified_event() {
+            audit.rule(Check::ConfiguredRule.rule().id, "hard", "block", None);
+            audit.finish(&state, "block", policy.revision());
+            return emit(&harness.deny("Could not read the event for enforced configured policy."));
+        }
         audit.finish(&state, "error", None);
         return if harness == Harness::Copilot {
             copilot_error()
@@ -116,7 +126,6 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
             0
         };
     };
-    let process_cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let workspace = match &guard {
         Some(guard) => match guard.workspace(harness, &event, &process_cwd) {
             Ok(workspace) => Some(workspace),
@@ -133,17 +142,6 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
             .filter(|cwd| !cwd.is_empty())
             .map_or_else(|| process_cwd.clone(), |cwd| process_cwd.join(cwd))
     };
-    let workers = Some(
-        hook_argument(args, "--workers").map_or_else(|| state.join("workers.json"), PathBuf::from),
-    );
-    let policy = Policy::new(
-        if harness == Harness::Copilot {
-            None
-        } else {
-            workers
-        },
-        &process_cwd,
-    );
     let antigravity_event = (harness == Harness::Antigravity).then(|| {
         let mut event = event.clone();
         event.insert("hook_event_name".into(), json!("PreToolUse"));
@@ -167,12 +165,16 @@ fn run_hook(args: &[String], admit: Option<JobAdmission>) -> i32 {
                 audit.capture(
                     &event,
                     &home,
-                    request
-                        .as_ref()
-                        .is_some_and(|request| request.t3_wrapper(harness)),
+                    request.as_ref().is_some_and(Request::t3_wrapper),
                 );
                 let mut decision = HookEffects::default();
                 let has_request = request.is_some();
+                if !has_request && policy.requires_verified_event() {
+                    decision.observe(
+                        Check::ConfiguredRule,
+                        "Could not identify the requested tool.",
+                    );
+                }
                 let updated = request.as_ref().and_then(|request| {
                     inspect_request(
                         &context,
@@ -387,6 +389,21 @@ impl Policy {
             .map(|(value, _)| value)
     }
 
+    fn requires_verified_event(&self) -> bool {
+        let Some(file) = &self.file else {
+            return false;
+        };
+        let Some(bundle) = self.load() else {
+            // Only a genuinely absent bundle has the unconfigured default.
+            return !matches!(file.symlink_metadata(), Err(err) if err.kind() == io::ErrorKind::NotFound);
+        };
+        let policy = &bundle["base"]["policy"];
+        !policy.is_object()
+            || policy
+                .get("rule_mode")
+                .is_some_and(|mode| mode != "preview")
+    }
+
     fn revision(&self) -> Option<&str> {
         self.loaded
             .get()?
@@ -520,6 +537,19 @@ struct Context<'a> {
     admit: Option<JobAdmission>,
 }
 
+impl Context<'_> {
+    fn protected_files(&self) -> ProtectedFiles {
+        let ambient = shell::home();
+        ProtectedFiles::new(
+            Some(self.home),
+            ambient.as_deref(),
+            Some(self.state),
+            self.policy.file.as_deref(),
+            self.policy.load(),
+        )
+    }
+}
+
 #[derive(Default)]
 struct HookEffects {
     findings: Vec<Finding>,
@@ -578,17 +608,23 @@ fn inspect_request(
         return ambiguous(result, audit);
     }
     let cwd = request.cwd(parent_cwd);
+    let location = || identity::Location {
+        home: context.home,
+        state: context.state,
+        cwd: &cwd,
+        workers: context.policy.file.as_deref(),
+    };
     let commands = request.commands(context.harness);
     let edit = edit_tool(context.harness, &request.tool);
     let patch = context.harness == Harness::Codex && request.tool == "apply_patch";
-    let children = match request.children(context.harness) {
+    let children = match request.children() {
         Ok(children) => children,
         Err(()) => return ambiguous(result, audit),
     };
     if (!commands.is_empty()
         || edit
         || patch
-        || builtins::protected_operation(t3_route(&request.tool)))
+        || builtins::protected_operation(t3_route(&request.tool), &request.input))
         && interrupted(context)
     {
         result.observe(Check::WorkerConfig, JOURNAL_REASON);
@@ -598,13 +634,19 @@ fn inspect_request(
     let dialect = shell_dialect(context.harness, request);
     let mut shell_findings = Vec::new();
     let mut parsed_commands = Vec::new();
+    let files = LazyCell::new(|| context.protected_files());
     for command in &commands {
-        let (findings, parsed) =
-            shell::inspect_with_admission(command, &cwd, context.policy.file.as_deref(), dialect);
+        let (findings, parsed) = shell::inspect_with_files(command, &cwd, &|| &*files, dialect);
         shell_findings.extend(findings);
         parsed_commands.push(parsed);
     }
-    shell_findings.retain(|(check, _)| check.enabled_for_shell(context.harness.name()));
+    shell_findings.retain(|(check, _)| {
+        check.enabled_for_shell(context.harness.name())
+            && (*check != Check::GithubPolling
+                || context.policy.load().is_none_or(|bundle| {
+                    builtins::github_polling_enabled(&bundle["base"]["policy"])
+                }))
+    });
 
     // Operator parse failures and mutations precede other checks on this invocation.
     if let Some(&finding) = shell_findings
@@ -661,13 +703,22 @@ fn inspect_request(
             foreground,
             literal_command,
         );
-        let _ = context.policy.load();
-        if eligible
-            && id
-                .zip(context.admit)
-                .zip(context.policy.file.as_deref())
-                .is_some_and(|((id, admit), workers)| admit(id, context.home, workers))
-        {
+        if let Some(bundle) = context.policy.load().filter(|_| {
+            eligible
+                && id
+                    .zip(context.admit)
+                    .zip(context.policy.file.as_deref())
+                    .is_some_and(|((id, admit), workers)| admit(id, context.home, workers))
+        }) {
+            let findings = identity::inspect_admitted_job(
+                context.harness.name(),
+                context.event,
+                &request.tool,
+                &request.input,
+                location(),
+                bundle,
+            );
+            result.record(&findings, audit);
             return None;
         }
         if shell_findings
@@ -710,15 +761,19 @@ fn inspect_request(
             .iter()
             .map(|command| &command.codex)
             .collect();
-        let inspect_identity = |tool: &str| {
+        let inspect_identity = |as_schedule: bool| {
             let input = prepared.as_ref().unwrap_or(&request.input);
-            let location = identity::Location {
-                home: context.home,
-                state: context.state,
-                cwd: &cwd,
-                workers: context.policy.file.as_deref(),
-            };
-            if tool == request.tool.as_str() && !commands.is_empty() {
+            let tool = &request.tool;
+            let location = location();
+            if as_schedule {
+                identity::inspect_shell_schedule(
+                    context.harness.name(),
+                    context.event,
+                    tool,
+                    input,
+                    location,
+                )
+            } else if !commands.is_empty() {
                 identity::inspect_pretool_shell(
                     context.harness.name(),
                     context.event,
@@ -742,17 +797,13 @@ fn inspect_request(
         let host_job = parsed_commands.iter().any(|command| command.host_job)
             && context.policy.load().is_some_and(admission::has_host_job);
         // Shell automation uses the same local schedule authority and T3 run checks as CronCreate.
-        let mut inspection = inspect_identity(if automation {
-            "CronCreate"
-        } else {
-            &request.tool
-        });
+        let mut inspection = inspect_identity(automation);
         if automation && !host_job && !inspection.findings.iter().any(|(check, _)| check.denies()) {
             let schedule = inspection
                 .findings
                 .into_iter()
                 .filter(|(check, _)| *check == Check::ScheduleAuthority);
-            inspection = inspect_identity(&request.tool);
+            inspection = inspect_identity(false);
             inspection.findings.extend(schedule);
         }
         result.role.get_or_insert(inspection.role);
@@ -920,18 +971,14 @@ fn inspect_request(
             local = ProtectedPaths::new(context, &cwd);
             &local
         };
-        for (kind, rule, reason) in [
-                (0, Check::ExceptionState, "Agent tools cannot change the AWB exception configuration or claims."),
-                (1, Check::OneShotState, "Agent tools cannot change the installed one-shot job policy, registry, or claims."),
-                (2, Check::ProtectedConfigWrite, "Agent tools cannot change installed credentials, grants, or trusted harness configuration."),
-            ] {
-                if writes_protected(paths, kind, patch, request, &cwd) {
-                    result.observe(rule, reason);
-                    // A protected edit never reaches the routine Manager write rule.
-                    identity_findings.retain(|(check, _)| *check != Check::ManagerEdit);
-                    break;
-                }
+        for (kind, rule, reason) in WRITE_PROTECTIONS {
+            if writes_protected(paths, kind, patch, request, &cwd) {
+                result.observe(rule, reason);
+                // A protected edit never reaches the routine Manager write rule.
+                identity_findings.retain(|(check, _)| *check != Check::ManagerEdit);
+                break;
             }
+        }
     }
     result.record(&shell_findings, audit);
     result.record(&identity_findings, audit);
@@ -983,13 +1030,6 @@ fn ambiguous(result: &mut HookEffects, audit: &mut Audit) -> Option<Value> {
         "Could not verify this protected action.",
     );
     None
-}
-
-fn t3_route(tool: &str) -> &str {
-    ["mcp__t3_code__", "mcp__t3_code_direct__"]
-        .into_iter()
-        .find_map(|prefix| tool.strip_prefix(prefix))
-        .unwrap_or(tool)
 }
 
 fn interrupted(context: &Context<'_>) -> bool {
@@ -1138,7 +1178,7 @@ fn patch_paths(source: &str) -> Option<Vec<&str>> {
 
 fn writes_protected(
     paths: &ProtectedPaths,
-    kind: usize,
+    kind: PathClass,
     patch: bool,
     request: &Request,
     cwd: &Path,
@@ -1187,122 +1227,152 @@ fn memory_only_edit(request: &Request, patch: bool, home: &Path, cwd: &Path) -> 
         .is_some_and(is_memory)
 }
 
-struct ProtectedPaths {
-    home: PathBuf,
-    paths: [Vec<PathBuf>; 4],
-    #[cfg(unix)]
-    secrets: Vec<PathBuf>,
+const WORKERS_FILE: &str = "workers.json";
+const PERSONAL_FILES: &[&str] = &[
+    "config.yml",
+    "config.d",
+    "workers.yml",
+    "workers.d",
+    "automations.yml",
+    "automations.d",
+];
+
+#[derive(Clone, Copy)]
+enum PathClass {
+    Exceptions,
+    Jobs,
+    Trusted,
+    Credentials,
 }
 
-impl ProtectedPaths {
-    fn new(context: &Context<'_>, cwd: &Path) -> Self {
-        let installed_suffix = Path::new(".local/state/agent-workbench/workers.json");
-        let selected_home = context
-            .policy
-            .file
-            .as_ref()
-            .filter(|file| file.ends_with(installed_suffix))
-            .and_then(|file| file.ancestors().nth(4))
-            .unwrap_or(context.home);
-        let installed = selected_home.join(".local/state/agent-workbench");
-        let skills = selected_home.join(".agents/skills");
-        let config = selected_home.join(".config/agent-workbench");
-        let xdg = env_path("XDG_CONFIG_HOME")
+const WRITE_PROTECTIONS: [(PathClass, Check, &str); 3] = [
+    (
+        PathClass::Exceptions,
+        Check::ExceptionState,
+        "Agent tools cannot change the AWB exception configuration or claims.",
+    ),
+    (
+        PathClass::Jobs,
+        Check::OneShotState,
+        "Agent tools cannot change the installed one-shot job policy, registry, or claims.",
+    ),
+    (
+        PathClass::Trusted,
+        Check::ProtectedConfigWrite,
+        "Agent tools cannot change installed credentials, grants, or trusted harness configuration.",
+    ),
+];
+
+#[derive(Default)]
+struct ProtectedFiles([Vec<PathBuf>; 4]);
+
+fn workers_home(file: &Path) -> Option<&Path> {
+    if file.file_name()? != WORKERS_FILE {
+        return None;
+    }
+    file.parent()
+        .filter(|state| state.ends_with(resources::protected::AWB_STATE))
+        .and_then(|state| state.ancestors().nth(3))
+}
+
+impl ProtectedFiles {
+    fn new(
+        home: Option<&Path>,
+        ambient: Option<&Path>,
+        state: Option<&Path>,
+        workers: Option<&Path>,
+        personal: Option<&Value>,
+    ) -> Self {
+        use resources::protected::*;
+
+        let policy_home = workers.and_then(workers_home).or(home).or(ambient);
+        let mut profiles: Vec<_> = policy_home.into_iter().collect();
+        for profile in [home, ambient].into_iter().flatten() {
+            if !profiles.contains(&profile) {
+                profiles.push(profile);
+            }
+        }
+        let mut files = Self::default();
+        files.add(PathClass::Trusted, runtime_paths::protected(policy_home));
+        for &profile in &profiles {
+            if Some(profile) != policy_home {
+                files.add(PathClass::Trusted, runtime_paths::protected(Some(profile)));
+            }
+            let skills = profile.join(AGENTS).join("skills");
+            let config = profile.join(AWB_CONFIG);
+            files.add(PathClass::Credentials, credential_paths(profile));
+            files.add(
+                PathClass::Trusted,
+                AGENT_SETTINGS.iter().map(|name| profile.join(name)),
+            );
+            for (settings, relative, key) in [
+                (CODEX_SETTINGS, CODEX, "CODEX_HOME"),
+                (CLAUDE_SETTINGS, CLAUDE, "CLAUDE_CONFIG_DIR"),
+            ] {
+                let root = configured_dir(profile, relative, key);
+                files.add(
+                    PathClass::Trusted,
+                    settings.iter().flat_map(|name| {
+                        [
+                            profile.join(name),
+                            root.join(Path::new(name).strip_prefix(relative).unwrap()),
+                        ]
+                    }),
+                );
+            }
+            let t3 = configured_dir(profile, T3, "T3CODE_HOME");
+            let awb = configured_dir(profile, AWB_HOME, "AWB_HOME");
+            files.add(
+                PathClass::Trusted,
+                [
+                    t3.join("userdata/statev2.sqlite"),
+                    t3.join("userdata/statev2.sqlite-wal"),
+                    t3.join("userdata/statev2.sqlite-shm"),
+                    t3.join("userdata/statev2.sqlite-journal"),
+                    t3.join("userdata/environment-id"),
+                    profile.join(AWB_SETTINGS),
+                    awb.join(Path::new(AWB_SETTINGS).file_name().unwrap()),
+                    skills.join("orchestrate-harnesses/scripts"),
+                    skills.join("workbench-setup/scripts"),
+                ],
+            );
+            files.add(
+                PathClass::Jobs,
+                [
+                    skills.join("orchestrate-harnesses/config.yml"),
+                    skills.join("orchestrate-harnesses/workers.yml"),
+                    config.join("operator.json"),
+                    config.join("workers.yml"),
+                ],
+            );
+            files.add(PathClass::Exceptions, [config.join("exceptions.yml")]);
+            files.add_state(&profile.join(AWB_STATE));
+        }
+        if let Some(state) = state {
+            files.add_state(state);
+        }
+        for home in [home, ambient].into_iter().flatten() {
+            files.add_state(&state_directory(home));
+        }
+        for base in ["XDG_STATE_HOME", "AGENT_WORKBENCH_STATE_HOME"]
+            .into_iter()
+            .filter_map(env_path)
             .filter(|path| path.is_absolute())
-            .map(|root| root.join("agent-workbench"));
-        let codex = env_path("CODEX_HOME").unwrap_or_else(|| selected_home.join(".codex"));
-        let claude = env_path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| selected_home.join(".claude"));
-        let github = env_path("GH_CONFIG_DIR").unwrap_or_else(|| selected_home.join(".config/gh"));
-        let t3 = env_path("T3CODE_HOME").unwrap_or_else(|| selected_home.join(".t3"));
-        let awb = env_path("AWB_HOME").unwrap_or_else(|| selected_home.join(".awb"));
-        let mut exceptions = vec![
-            config.join("exceptions.yml"),
-            installed.join("exception-claims"),
-            context.state.join("exception-claims"),
-        ];
-        for key in ["XDG_STATE_HOME", "AGENT_WORKBENCH_STATE_HOME"] {
-            if let Some(base) = env_path(key).filter(|workspace| workspace.is_absolute()) {
-                exceptions.push(base.join("agent-workbench/exception-claims"));
+        {
+            files.add(
+                PathClass::Exceptions,
+                [base.join("agent-workbench/exception-claims")],
+            );
+        }
+        if let Some(config) = env_path("XDG_CONFIG_HOME").filter(|path| path.is_absolute()) {
+            let config = config.join("agent-workbench");
+            files.add(PathClass::Exceptions, [config.join("exceptions.yml")]);
+            if policy_home == home || policy_home == ambient {
+                files.add(PathClass::Jobs, [config.join("workers.yml")]);
             }
         }
-        let mut jobs = vec![
-            installed.join("workers.json"),
-            installed.join("one-shot-claims"),
-            skills.join("orchestrate-harnesses/config.yml"),
-            skills.join("orchestrate-harnesses/workers.yml"),
-            config.join("operator.json"),
-            config.join("workers.yml"),
-        ];
-        if let Some(workers) = &context.policy.file {
-            jobs.push(workers.clone());
-        }
-        let mut secrets = vec![
-            installed.join("upgrade"),
-            config.join("share.json"),
-            github.join("hosts.yml"),
-            codex.join("auth.json"),
-            claude.join(".credentials.json"),
-            selected_home.join(".ssh"),
-            selected_home.join(".aws/credentials"),
-        ];
-        secrets.extend(decision_credentials(selected_home));
-        let mut trusted = vec![
-            codex.join("hooks.json"),
-            codex.join("config.toml"),
-            claude.join("settings.json"),
-            claude.join("agents"),
-            t3.join("userdata/statev2.sqlite"),
-            t3.join("userdata/statev2.sqlite-wal"),
-            t3.join("userdata/statev2.sqlite-shm"),
-            t3.join("userdata/statev2.sqlite-journal"),
-            t3.join("userdata/environment-id"),
-            awb.join("config.yml"),
-            selected_home.join(".agents/.skill-lock.json"),
-            skills.join("orchestrate-harnesses/scripts"),
-            skills.join("workbench-setup/scripts"),
-        ];
-        trusted.extend(runtime_paths::protected(Some(selected_home)));
-        trusted.extend(WORKSPACE_CONFIG.iter().map(|name| cwd.join(name)));
-        if cwd != context.cwd {
-            trusted.extend(WORKSPACE_CONFIG.iter().map(|name| context.cwd.join(name)));
-        }
-        if let Some(xdg) = xdg {
-            exceptions.push(xdg.join("exceptions.yml"));
-            secrets.push(xdg.join("share.json"));
-            if selected_home == context.home {
-                jobs.push(xdg.join("workers.yml"));
-            }
-        }
-        for name in [
-            "codex-managers.json",
-            "antigravity-managers.json",
-            "manager-turns",
-            "wbmsg",
-            "workers.json",
-            "one-shot-claims",
-            "identity-mode.json",
-            "upgrade",
-            "rust-install.json",
-            "rust-install.pending.json",
-            "rust-install.lock",
-            "state.json",
-            "state.pre-native.json",
-            "roster-shadow.jsonl",
-            "roster-shadow.jsonl.lock",
-        ] {
-            trusted.extend([installed.join(name), context.state.join(name)]);
-        }
-        let personal_names = [
-            "config.yml",
-            "config.d",
-            "workers.yml",
-            "workers.d",
-            "automations.yml",
-            "automations.d",
-        ];
-        if let Some(personal) = context
-            .policy
-            .load()
+        files.add(PathClass::Jobs, workers.map(Path::to_owned));
+        if let Some(paths) = personal
             .and_then(|value| value.get("personalPolicyPaths"))
             .and_then(Value::as_array)
             .filter(|paths| {
@@ -1311,52 +1381,262 @@ impl ProtectedPaths {
                     .all(|p| p.as_str().is_some_and(|p| Path::new(p).is_absolute()))
             })
         {
-            for entry in personal.iter().filter_map(Value::as_str).map(Path::new) {
-                jobs.push(entry.to_path_buf());
+            for entry in paths.iter().filter_map(Value::as_str).map(Path::new) {
+                files.add(PathClass::Jobs, [entry.to_owned()]);
                 if let Some(root) = entry.parent().filter(|_| {
                     entry
                         .file_name()
-                        .and_then(|f| f.to_str())
-                        .is_some_and(|f| personal_names.contains(&f))
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| PERSONAL_FILES.contains(&name))
                 }) {
-                    jobs.extend(personal_names.iter().map(|name| root.join(name)));
+                    files.add(
+                        PathClass::Jobs,
+                        PERSONAL_FILES.iter().map(|name| root.join(name)),
+                    );
                 }
             }
-        } else if let Ok(dirs) = fs::read_dir(skills) {
-            for entry in dirs.flatten() {
-                if entry
-                    .file_type()
-                    .is_ok_and(|kind| kind.is_dir() || kind.is_symlink())
-                {
-                    jobs.extend(personal_names.iter().map(|name| entry.path().join(name)));
+        } else {
+            for profile in profiles {
+                let skills = profile.join(AGENTS).join("skills");
+                for entry in fs::read_dir(skills).into_iter().flatten().flatten() {
+                    if entry
+                        .file_type()
+                        .is_ok_and(|kind| kind.is_dir() || kind.is_symlink())
+                    {
+                        let root = entry.path();
+                        files.add(
+                            PathClass::Jobs,
+                            PERSONAL_FILES.iter().map(|name| root.join(name)),
+                        );
+                    }
                 }
             }
         }
-        trusted.extend(secrets.iter().cloned());
-        let paths = [exceptions, jobs, trusted, secrets.clone()].map(|entries| {
-            let mut all: Vec<_> = entries
-                .into_iter()
-                .flat_map(|path| path_variants(&path))
-                .collect();
-            all.sort_unstable();
-            all.dedup();
-            all
-        });
+        let credentials = files.get(PathClass::Credentials).to_vec();
+        files.add(PathClass::Trusted, credentials);
+        for entries in &mut files.0 {
+            entries.sort_unstable();
+            entries.dedup();
+        }
+        files
+    }
+
+    fn add_state(&mut self, state: &Path) {
+        self.add(PathClass::Exceptions, [state.join("exception-claims")]);
+        self.add(
+            PathClass::Jobs,
+            [state.join(WORKERS_FILE), state.join("one-shot-claims")],
+        );
+        self.add(
+            PathClass::Trusted,
+            [
+                "codex-managers.json",
+                "antigravity-managers.json",
+                "manager-turns",
+                "wbmsg",
+                "identity-mode.json",
+                "rust-install.json",
+                "rust-install.lock",
+                "state.json",
+                "state.pre-native.json",
+                "roster-shadow.jsonl",
+                "roster-shadow.jsonl.lock",
+            ]
+            .map(|name| state.join(name)),
+        );
+        self.add(PathClass::Credentials, state_credentials(state));
+    }
+
+    fn add(&mut self, class: PathClass, entries: impl IntoIterator<Item = PathBuf>) {
+        self.0[class as usize].extend(entries);
+    }
+
+    fn get(&self, class: PathClass) -> &[PathBuf] {
+        &self.0[class as usize]
+    }
+
+    fn add_workspace(&mut self, cwd: &Path) {
+        self.add(
+            PathClass::Trusted,
+            resources::protected::workspace_paths().map(|name| cwd.join(name)),
+        );
+        self.add(
+            PathClass::Credentials,
+            resources::protected::WORKSPACE_CREDENTIALS
+                .iter()
+                .map(|name| cwd.join(name)),
+        );
+    }
+}
+
+fn configured_dir(home: &Path, relative: &str, key: &str) -> PathBuf {
+    env_path(key).unwrap_or_else(|| home.join(relative))
+}
+
+fn state_credentials(state: &Path) -> [PathBuf; 2] {
+    [
+        state.join("upgrade"),
+        state.join("rust-install.pending.json"),
+    ]
+}
+
+fn credential_paths(home: &Path) -> Vec<PathBuf> {
+    use resources::protected::*;
+
+    let mut paths = decision_credentials(home);
+    paths.extend([
+        share_config_path(home),
+        home.join(SSH),
+        home.join(AWS_CREDENTIALS),
+    ]);
+    for (file, key) in [
+        (CODEX_AUTH, "CODEX_HOME"),
+        (CLAUDE_AUTH, "CLAUDE_CONFIG_DIR"),
+        (GITHUB_AUTH, "GH_CONFIG_DIR"),
+    ] {
+        let name = Path::new(file).file_name().unwrap();
+        paths.push(home.join(file));
+        if let Some(root) = env_path(key) {
+            paths.push(root.join(name));
+        }
+    }
+    if let Some(config) = env_path("XDG_CONFIG_HOME").filter(|path| path.is_absolute()) {
+        paths.push(config.join("agent-workbench").join(SHARE_CONFIG));
+    }
+    paths
+}
+
+/// The native share command reads its transfer credentials from this location.
+pub fn share_config_path(home: &Path) -> PathBuf {
+    use resources::protected::{AWB_CONFIG, SHARE_CONFIG};
+    home.join(AWB_CONFIG).join(SHARE_CONFIG)
+}
+
+fn download_roots(home: &Path) -> Vec<PathBuf> {
+    use resources::protected::*;
+
+    let mut roots = vec![
+        home.join(AGENTS),
+        home.join(SSH),
+        home.join(AWS),
+        home.join(AWB_CONFIG),
+        home.join(AWB_STATE),
+        home.join(AWB_SETTINGS),
+        state_directory(home),
+        configured_dir(home, CODEX, "CODEX_HOME"),
+        configured_dir(home, CLAUDE, "CLAUDE_CONFIG_DIR"),
+        configured_dir(home, T3, "T3CODE_HOME").join("userdata"),
+    ];
+    if let Some(config) = env_path("XDG_CONFIG_HOME") {
+        roots.push(config.join("agent-workbench"));
+    }
+    if let Some(awb) = env_path("AWB_HOME").filter(|dir| dir.is_absolute()) {
+        roots.push(awb.join(Path::new(AWB_SETTINGS).file_name().unwrap()));
+    }
+    roots
+}
+
+fn listed_path(path: &Path, entries: &[PathBuf]) -> bool {
+    let target: Vec<_> = path_variants(path).collect();
+    entries.iter().any(|entry| {
+        path_variants(entry).any(|entry| target.iter().any(|path| path.starts_with(&entry)))
+    })
+}
+
+#[cfg(unix)]
+fn credential_alias(stat: &fs::Metadata, entries: &[PathBuf]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    entries
+        .iter()
+        .filter_map(|path| fs::metadata(path).ok())
+        .any(|entry| (entry.dev(), entry.ino()) == (stat.dev(), stat.ino()))
+}
+
+#[cfg(not(unix))]
+fn credential_alias(_: &fs::Metadata, _: &[PathBuf]) -> bool {
+    false
+}
+
+/// Check a transfer source's literal path and the identity of its open file.
+pub fn share_upload_is_protected(
+    home: &Path,
+    filename: &Path,
+    resolved: &Path,
+    stat: &fs::Metadata,
+) -> bool {
+    let mut paths = credential_paths(home);
+    paths.extend(state_credentials(
+        &home.join(resources::protected::AWB_STATE),
+    ));
+    paths.extend(state_credentials(&state_directory(home)));
+    if let Ok(cwd) = env::current_dir() {
+        paths.extend(
+            resources::protected::WORKSPACE_CREDENTIALS
+                .iter()
+                .map(|name| cwd.join(name)),
+        );
+    }
+    credential_alias(stat, &paths) || listed_path(filename, &paths) || listed_path(resolved, &paths)
+}
+
+/// Check the requested destination and the destination under the validated parent.
+pub fn share_download_is_protected(
+    home: &Path,
+    cwd: &Path,
+    filename: &Path,
+    target: &Path,
+) -> bool {
+    let policy = Policy::new(Some(state_directory(home).join(WORKERS_FILE)), cwd);
+    let mut files = ProtectedFiles::new(
+        Some(home),
+        None,
+        None,
+        policy.file.as_deref(),
+        policy.load(),
+    );
+    files.add_workspace(cwd);
+    files.add(PathClass::Trusted, download_roots(home));
+    WRITE_PROTECTIONS.into_iter().any(|(kind, _, _)| {
+        let entries = files.get(kind);
+        listed_path(filename, entries) || listed_path(target, entries)
+    })
+}
+
+struct ProtectedPaths {
+    home: PathBuf,
+    paths: ProtectedFiles,
+    secrets: Vec<PathBuf>,
+}
+
+impl ProtectedPaths {
+    fn new(context: &Context<'_>, cwd: &Path) -> Self {
+        let mut files = context.protected_files();
+        files.add_workspace(cwd);
+        if cwd != context.cwd {
+            files.add_workspace(context.cwd);
+        }
         Self {
             home: context.home.to_owned(),
-            paths,
-            #[cfg(unix)]
-            secrets,
+            secrets: files.get(PathClass::Credentials).to_vec(),
+            paths: ProtectedFiles(files.0.map(|entries| {
+                let mut all: Vec<_> = entries
+                    .into_iter()
+                    .flat_map(|path| path_variants(&path))
+                    .collect();
+                all.sort_unstable();
+                all.dedup();
+                all
+            })),
         }
     }
 
-    fn matches(&self, kind: usize, raw: &str, cwd: &Path, ancestor: bool) -> bool {
+    fn matches(&self, kind: PathClass, raw: &str, cwd: &Path, ancestor: bool) -> bool {
         if raw.is_empty() || raw.contains('\0') {
             return false;
         }
         let path = self.path(raw, cwd);
         path_variants(&path).any(|target| {
-            self.paths[kind].iter().any(|entry| {
+            self.paths.get(kind).iter().any(|entry| {
                 target.starts_with(entry)
                     || (ancestor && entry.starts_with(&target))
                     || target
@@ -1414,13 +1694,42 @@ pub(crate) fn lexical(path: &Path) -> PathBuf {
     resolved
 }
 
+// Resolve the longest existing prefix without requiring the write target
+// or its immediate parent to exist.
+fn canonical_prefix(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(canonical) = fs::canonicalize(ancestor) {
+            if let Ok(rest) = path.strip_prefix(ancestor) {
+                return canonical.join(rest);
+            }
+        }
+    }
+    path.to_owned()
+}
+
 fn path_variants(path: &Path) -> impl Iterator<Item = PathBuf> {
     let initial = lexical(path);
     let resolution = resolve_links(path);
-    [Some(initial), resolution]
-        .into_iter()
-        .flatten()
-        .map(|path| runtime_paths::path_key(&path))
+    // On Windows a tool such as Git may report the long spelling of a
+    // checkout under an 8.3 path. Include that spelling for every adapter.
+    #[cfg(windows)]
+    let canonical = canonical_prefix(&initial);
+    #[cfg(windows)]
+    let canonical_resolution = resolution
+        .as_deref()
+        .filter(|resolved| *resolved != initial.as_path())
+        .map(canonical_prefix);
+    [
+        Some(initial),
+        resolution,
+        #[cfg(windows)]
+        Some(canonical),
+        #[cfg(windows)]
+        canonical_resolution,
+    ]
+    .into_iter()
+    .flatten()
+    .map(|path| runtime_paths::path_key(&path))
 }
 
 // Preserve the kernel's ordering of symlink resolution and "..", including

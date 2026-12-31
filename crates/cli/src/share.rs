@@ -151,7 +151,7 @@ fn signed_headers(
 }
 
 fn config(home: &Path) -> Result<Config, &'static str> {
-    let filename = home.join(".config/agent-workbench/share.json");
+    let filename = hooks::share_config_path(home);
     let parent = fs::symlink_metadata(filename.parent().unwrap()).map_err(|_| "config")?;
     if !parent.file_type().is_dir() || mode(&parent) != 0o700 || !owned_by_current_user(&parent) {
         return Err("config");
@@ -339,54 +339,6 @@ fn download_root(home: &Path, allow_missing: bool) -> Result<PathBuf, &'static s
     Ok(path)
 }
 
-fn trusted_roots(home: &Path) -> Vec<PathBuf> {
-    let workspace = env::current_dir().unwrap_or_default();
-    let config_root = env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
-    let state_root = env::var_os("AGENT_WORKBENCH_STATE_HOME")
-        .or_else(|| env::var_os("XDG_STATE_HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".local/state"));
-    let mut roots = vec![
-        home.join(".agents"),
-        home.join(".ssh"),
-        home.join(".aws"),
-        home.join(".config/agent-workbench"),
-        config_root.join("agent-workbench"),
-        home.join(".local/state/agent-workbench"),
-        state_root.join("agent-workbench"),
-        env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".codex")),
-        env::var_os("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".claude")),
-        env::var_os("T3CODE_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".t3"))
-            .join("userdata"),
-        home.join(".awb/config.yml"),
-    ];
-    if let Some(dir) = env::var_os("AWB_HOME")
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-    {
-        roots.push(dir.join("config.yml"));
-    }
-    roots.extend(
-        hooks::WORKSPACE_CONFIG
-            .iter()
-            .map(|name| workspace.join(name)),
-    );
-    roots.extend(hooks::decision_credentials(home));
-    roots
-}
-
-fn under(path: &Path, root: &Path) -> bool {
-    path == root || path.starts_with(root)
-}
-
 fn save_download(
     filename: &Path,
     content: &[u8],
@@ -400,16 +352,9 @@ fn save_download(
     let parent = fs::canonicalize(parent).map_err(|_| "save")?;
     let target = parent.join(filename.file_name().ok_or("save")?);
     if explicit {
-        for root in trusted_roots(home) {
-            let canonical = fs::canonicalize(&root).unwrap_or_else(|_| {
-                let parent = root.parent().unwrap_or(Path::new("."));
-                fs::canonicalize(parent)
-                    .unwrap_or_else(|_| parent.to_path_buf())
-                    .join(root.file_name().unwrap_or_default())
-            });
-            if under(filename, &root) || under(&target, &canonical) {
-                return Err("download destination is trusted configuration or state");
-            }
+        let cwd = env::current_dir().map_err(|_| "save")?;
+        if hooks::share_download_is_protected(home, &cwd, filename, &target) {
+            return Err("download destination is trusted configuration or state");
         }
     }
     let tempdir = tempfile::Builder::new()
@@ -457,38 +402,7 @@ fn read_upload(filename: &Path, home: &Path, config: &Config) -> Result<Vec<u8>,
             return Err("upload source is a credential file");
         }
     }
-    for candidate in [
-        env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".codex"))
-            .join("auth.json"),
-        env::var_os("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".claude"))
-            .join(".credentials.json"),
-        env::var_os("GH_CONFIG_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config/gh"))
-            .join("hosts.yml"),
-        home.join(".aws/credentials"),
-    ]
-    .into_iter()
-    .chain(hooks::decision_credentials(home))
-    {
-        if let Ok(m) = fs::metadata(candidate) {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if (meta.dev(), meta.ino()) == (m.dev(), m.ino()) {
-                    return Err("upload source is a credential file");
-                }
-            }
-        }
-    }
-    let ssh = home.join(".ssh");
-    if resolved.starts_with(&ssh)
-        || fs::canonicalize(&ssh).is_ok_and(|root| resolved.starts_with(root))
-    {
+    if hooks::share_upload_is_protected(home, filename, &resolved, &meta) {
         return Err("upload source is a credential file");
     }
     if meta.len() > MAX_BYTES {
@@ -829,8 +743,10 @@ mod tests {
             ".awb/decide.key",
             ".awb/custom.key",
             ".config/agent-workbench/decide.json",
+            ".local/state/agent-workbench/rust-install.pending.json",
         ] {
             let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, "fixture").unwrap();
             let alias = root.join(format!(
                 "alias-{}",
@@ -844,6 +760,28 @@ mod tests {
         }
         fixture_config(home.path(), "https://example.org");
         assert!(read_config(home.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_download_checks_config_paths_and_parent_aliases() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let github = home.join(".config/gh");
+        fs::create_dir_all(&github).unwrap();
+        symlink(&github, home.join("alias")).unwrap();
+        for target in [github.join("hosts.yml"), home.join("alias/hosts.yml")] {
+            assert_eq!(
+                save_download(&target, b"fixture", &home, true),
+                Err("download destination is trusted configuration or state")
+            );
+            assert!(!target.exists());
+        }
+        let ordinary = home.join("alias/README");
+        save_download(&ordinary, b"fixture", &home, true).unwrap();
+        assert_eq!(fs::read(ordinary).unwrap(), b"fixture");
     }
 
     #[cfg(unix)]

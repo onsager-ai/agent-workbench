@@ -333,7 +333,7 @@ fn collect_targets(
         return Err(WorkspaceDenial::MalformedRequest);
     }
     match request
-        .children(harness)
+        .children()
         .map_err(|_| WorkspaceDenial::MalformedRequest)?
     {
         Children::None if allow_reads && harness == Harness::Claude && request.tool == "Read" => {

@@ -4,7 +4,7 @@ use serde_json::json;
 
 const KEY: &str = "agent-workbench";
 const HOOKS: &str = ".agents/hooks.json";
-// The v0.3.5 installer used the current native matcher, including read tools.
+// The v0.3.5 installer used the v0.6.0 native matcher, including read tools.
 // The last JavaScript installer omitted those tools.
 pub(super) const LEGACY_MATCHER: &str = concat!(
     "^(write_file|edit_file|create_file|delete_file|file_delete|client_edit_file|",
@@ -108,7 +108,10 @@ fn legacy_record(scope: &Scope, relative: &Path) -> Result<(PathBuf, Value, Snap
     // and shell quoting emitted by the legacy installer.
     if !workspace.is_absolute()
         || owner_path(&workspace)? != relative
-        || !matches!(matcher, LEGACY_MATCHER | registration::ANTIGRAVITY_MATCHER)
+        || !matches!(
+            matcher,
+            LEGACY_MATCHER | registration::ANTIGRAVITY_MATCHER_V060
+        )
         || !Path::new(&executable).is_absolute()
         || executable.contains('\0')
         || quote(&executable) != node
@@ -176,7 +179,7 @@ fn owned_group(before: &Snapshot, path: &Path, expected: &Value) -> Result<Value
 }
 
 pub(super) fn verify(scope: &Scope, state: &State) -> Result<()> {
-    let expected = registration::desired_antigravity(scope, &state.executable)?;
+    let expected = registration::implicit_antigravity(scope, state, &state.executable)?;
     for root in &state.antigravity_workspaces {
         let path = scope.home.join(hook_path(&scope.home, root)?);
         owned_group(&read_snapshot(&path, FILE_LIMIT)?, &path, &expected)?;
@@ -193,7 +196,7 @@ pub(super) fn plan_selected(
     let root = scope.workspace.as_ref().ok_or("select a workspace")?;
     let path = scope.home.join(hook_path(&scope.home, root)?);
     let before = read_snapshot(&path, FILE_LIMIT)?;
-    let expected = registration::desired_antigravity(scope, &state.executable)?;
+    let expected = registration::implicit_antigravity(scope, state, &state.executable)?;
     let mut current = owned_group(&before, &path, &expected)?;
     if uninstall {
         current.as_object_mut().unwrap().remove(KEY);
@@ -219,7 +222,7 @@ pub(super) fn report(scope: &Scope, state: &State) -> BTreeMap<PathBuf, &'static
             registration_status(workspace.snapshot(ANTIGRAVITY), expected),
         );
     }
-    if let Ok(expected) = registration::desired_antigravity(scope, &state.executable) {
+    if let Ok(expected) = registration::implicit_antigravity(scope, state, &state.executable) {
         for root in &state.antigravity_workspaces {
             let snapshot = hook_path(&scope.home, root)
                 .and_then(|path| read_snapshot(&scope.home.join(path), FILE_LIMIT));
@@ -293,7 +296,7 @@ pub(super) fn plan_operator(
         state.antigravity_workspaces = roots.clone();
     } else {
         if !state.antigravity_workspaces.is_empty() {
-            let expected = registration::desired_antigravity(scope, prior_executable)?;
+            let expected = registration::implicit_antigravity(scope, state, prior_executable)?;
             for root in &state.antigravity_workspaces {
                 replace_owned(scope, root, &expected, &next, changes)?;
             }

@@ -232,6 +232,10 @@ impl Fixture {
     }
 
     fn with_universal(universal: bool) -> Self {
+        Self::with_release(universal, "0.0.1")
+    }
+
+    fn with_release(universal: bool, release: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
         make_state_root(&home);
@@ -242,7 +246,7 @@ impl Fixture {
         };
         let mut state = crate::State {
             schema: 2,
-            release: "0.0.1".into(),
+            release: release.into(),
             ..Default::default()
         };
         let mut changes = Vec::new();
@@ -293,7 +297,13 @@ impl Fixture {
             trust: true,
             ..Default::default()
         };
-        crate::registration::plan(&scope, &mut state, None, &options, "install", &mut changes)
+        let action = if release == "0.6.0" {
+            crate::registration::publish_v060_test_hooks(&scope, &mut state).unwrap();
+            "trust"
+        } else {
+            "install"
+        };
+        crate::registration::plan(&scope, &mut state, None, &options, action, &mut changes)
             .unwrap();
         changes.push(
             scope
@@ -378,6 +388,7 @@ fn accepted_native_plan_updates_release_and_preserves_foreign_files() {
     let _lock = journal::lock(home).unwrap();
     let work = Work::new(home).unwrap();
     let plan = fixture.plan();
+    assert!(plan.approvals.is_empty());
     let entries = journal::prepare(home, &work, &plan.binding, &plan.outputs).unwrap();
     let approval = accept_review(&plan.binding, &entries, &plan.observations, |id| {
         assert_eq!(id.len(), 64);
@@ -421,6 +432,129 @@ fn accepted_native_plan_updates_release_and_preserves_foreign_files() {
     )
     .unwrap()
     .is_empty());
+}
+
+#[test]
+fn same_path_v060_upgrade_reviews_changed_trust_and_rolls_back_registrations() {
+    let fixture = Fixture::with_release(false, "0.6.0");
+    let home = &fixture.home;
+    let scope = crate::Scope {
+        home: home.clone(),
+        workspace: None,
+    };
+    let mut prior = crate::load_state(&scope).unwrap().unwrap();
+    let root = home.join("project");
+    prior.antigravity_workspaces.insert(root.clone());
+    let workspace_hooks = root.join(".agents/hooks.json");
+    let previous_group =
+        crate::registration::implicit_antigravity(&scope, &prior, &prior.executable).unwrap();
+    let next_group = crate::registration::desired_antigravity(&scope, &prior.executable).unwrap();
+    assert_ne!(previous_group, next_group);
+    let foreign = json!({"enabled":false});
+    crate::publish(
+        &workspace_hooks,
+        &crate::Snapshot::file(
+            &crate::json_bytes(&json!({"agent-workbench":previous_group,"foreign":foreign}))
+                .unwrap(),
+            0o600,
+        ),
+    )
+    .unwrap();
+    let state_file = home.join(crate::STATE);
+    fs::write(&state_file, crate::json_bytes(&prior).unwrap()).unwrap();
+    let paths = [
+        home.join(crate::CODEX),
+        home.join(crate::CODEX_TOML),
+        workspace_hooks.clone(),
+        state_file,
+    ];
+    let original = paths.each_ref().map(|path| fs::read(path).unwrap());
+
+    let _lock = journal::lock(home).unwrap();
+    let work = Work::new(home).unwrap();
+    let plan = fixture.plan();
+    assert_eq!(plan.binding.prior, "0.6.0");
+    let codex_path = home.join(crate::CODEX);
+    let delivery_keys =
+        [3, 16].map(|index| format!("{}:pre_tool_use:{index}:0", codex_path.display()));
+    assert_eq!(
+        plan.approvals
+            .iter()
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>(),
+        delivery_keys.iter().collect::<Vec<_>>()
+    );
+    let entries = journal::prepare(home, &work, &plan.binding, &plan.outputs).unwrap();
+    journal::activate(
+        home,
+        &work,
+        plan.binding.clone(),
+        "a".repeat(64),
+        entries,
+        || plan.verify_inputs(home),
+        |entries| {
+            plan.observations.verify_retained(home, entries)?;
+            plan.verify_installed(home)
+        },
+    )
+    .unwrap();
+
+    let installed = crate::load_state(&scope).unwrap().unwrap();
+    assert_eq!(installed.executable, prior.executable);
+    assert_eq!(installed.trust.len(), prior.trust.len());
+    let installed_trust: BTreeMap<_, _> = installed
+        .trust
+        .iter()
+        .map(|trust| trust.identity())
+        .collect();
+    let approvals: BTreeMap<_, _> = plan
+        .approvals
+        .iter()
+        .map(|(key, hash)| (key.as_str(), hash.as_str()))
+        .collect();
+    for (key, old_hash) in prior.trust.iter().map(|trust| trust.identity()) {
+        let installed_hash = installed_trust[key];
+        if let Some(&approved_hash) = approvals.get(key) {
+            assert_ne!(approved_hash, old_hash);
+            assert_eq!(installed_hash, approved_hash);
+        } else {
+            assert_eq!(installed_hash, old_hash);
+        }
+    }
+    let hooks: Value = serde_json::from_slice(&fs::read(&workspace_hooks).unwrap()).unwrap();
+    assert_eq!(
+        hooks,
+        json!({"agent-workbench":next_group,"foreign":foreign})
+    );
+    let next = fixture.plan();
+    assert!(next.approvals.is_empty());
+    assert!(journal::prepare(
+        home,
+        &Work::new(home).unwrap(),
+        &next.binding,
+        &next.outputs
+    )
+    .unwrap()
+    .is_empty());
+
+    let rollback = Work::new(home).unwrap();
+    let (binding, entries) = journal::rollback_plan(home, &host(home), &rollback).unwrap();
+    let observations = plan::rollback_observations(home, &binding).unwrap();
+    journal::activate(
+        home,
+        &rollback,
+        binding,
+        "b".repeat(64),
+        entries,
+        || observations.verify(home),
+        |entries| observations.verify_retained(home, entries),
+    )
+    .unwrap();
+    for (path, bytes) in paths.iter().zip(original) {
+        assert_eq!(fs::read(path).unwrap(), bytes, "{}", path.display());
+    }
+    let restored = crate::load_state(&scope).unwrap().unwrap();
+    crate::status::verify(&scope, &restored).unwrap();
 }
 
 #[test]

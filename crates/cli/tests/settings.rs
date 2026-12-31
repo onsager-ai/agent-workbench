@@ -103,6 +103,14 @@ fn inventory_reads_selected_compiled_policy_and_returns_real_metadata() {
         .output()
         .unwrap();
     let inventory: Vec<Value> = serde_json::from_str(&success(listed)).unwrap();
+    for (id, mode) in [
+        ("configured-rule", "preview"),
+        ("github-polling", "advisory"),
+    ] {
+        let item = inventory.iter().find(|rule| rule["id"] == id).unwrap();
+        assert_eq!(item["checks"][0]["effectiveMode"], mode);
+        assert_eq!(item["actualOutcome"], "unknown");
+    }
     let inbox = inventory
         .iter()
         .find(|rule| rule["id"] == "chief-inbox")
@@ -182,7 +190,7 @@ profiles:
     );
     write(
         &selected.join(".agents/skills/shared-team/config.yml"),
-        "version: 3\ndefaults: {timeout_s: 500}\n",
+        "version: 3\ndefaults: {timeout_s: 500}\npolicy: {rule_mode: enforce}\n",
     );
     write(
         &selected.join(".agents/skills/shared-team/config.d/02.yml"),
@@ -208,6 +216,7 @@ profiles:
     assert_eq!(config["tiers"]["haiku"]["timeout_s"], 420);
     assert_eq!(config["tiers"]["haiku"]["effort"], "low");
     assert_eq!(config["policy"]["thread_limits"]["read_limit"], 3);
+    assert_eq!(config["policy"]["rule_mode"], "enforce");
     assert_eq!(
         config["policy"]["manager_threads"],
         json!(["first", "second"])
@@ -232,6 +241,29 @@ profiles:
         .output()
         .unwrap();
     assert!(rejected(invalid).contains("requires a policy.chief_pm address"));
+}
+
+#[test]
+fn rule_mode_is_a_trusted_base_setting() {
+    let fixture = Fixture::new();
+    let user = fixture.home.join(".awb/config.yml");
+    let workers = || fixture.awb().arg("workers").output().unwrap();
+    write(&user, "policy: {rule_mode: preview}\n");
+    let config: Value = serde_json::from_str(&success(workers())).unwrap();
+    assert_eq!(config["policy"]["rule_mode"], "preview");
+
+    write(&user, "policy: {rule_mode: invalid}\n");
+    assert!(rejected(workers()).contains("rule_mode must be enforce or preview"));
+    write(&user, "profiles: {codex: {policy: {rule_mode: enforce}}}\n");
+    assert!(rejected(workers()).contains("policy.rule_mode belongs in the base policy"));
+
+    fs::remove_file(user).unwrap();
+    write(
+        &fixture.repo.join(".awb/config.yml"),
+        "version: 3\npolicy: {rule_mode: enforce}\n",
+    );
+    assert!(rejected(fixture.rules("schedule.write").output().unwrap())
+        .contains("policy is not allowed in this scope"));
 }
 
 #[test]

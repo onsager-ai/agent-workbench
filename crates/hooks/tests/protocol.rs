@@ -306,7 +306,13 @@ fn registered_job_admission() {
     let selected = fixture.home.with_file_name("one-shot-home");
     let state = selected.join(".local/state/agent-workbench");
     fs::create_dir_all(&state).unwrap();
-    fs::write(state.join("workers.json"), b"{}").unwrap();
+    let mut compiled = json!({"select": [], "base": {
+        "tiers": {"worker": {"model": "worker-model"}},
+        "ladder": [{"level": "L1", "tiers": ["worker"]}],
+        "policy": {}
+    }});
+    let workers = state.join("workers.json");
+    fs::write(&workers, compiled.to_string()).unwrap();
     let run = |harness, event| {
         fixture.invoke_in_environment(
             harness,
@@ -371,6 +377,51 @@ fn registered_job_admission() {
     assert_eq!(rules[rules.len() - 2]["rule"], "github-polling");
     assert_eq!(rules[rules.len() - 2]["group"], "monitored");
     assert_eq!(rules[rules.len() - 1]["rule"], "one-shot-job");
+    assert!(!state.join("one-shot-claims").exists());
+
+    compiled["base"]["policy"] = json!({"rule_mode": "enforce", "rules": [{
+        "id": "hold-shell", "action": "agent.tool.invoke",
+        "when": {"toolFamily": "shell", "senderRole": "worker"},
+        "decide": "deny", "reason": "Hold Worker shell jobs"
+    }]});
+    fs::write(&workers, compiled.to_string()).unwrap();
+    for harness in ["codex", "antigravity"] {
+        let blocked = denied(harness, run(harness, fixture.shell(harness, job)));
+        assert!(blocked.to_string().contains("hold-shell"), "{blocked}");
+        assert_eq!(
+            receipts(&state, "denials").last().unwrap()["rule"],
+            "configured-rule"
+        );
+    }
+    compiled["base"]["policy"]["rule_mode"] = json!("preview");
+    fs::write(&workers, compiled.to_string()).unwrap();
+    assert!(reply(run("codex", fixture.shell("codex", job))).is_null());
+
+    // The stub accepts the job even if the hook's policy snapshot is invalid.
+    compiled["base"].as_object_mut().unwrap().remove("policy");
+    for policy in [
+        None,
+        Some(Value::Null),
+        Some(json!([])),
+        Some(json!({"rule_mode": null})),
+        Some(json!({"rule_mode": "enforce", "rules": false})),
+    ] {
+        if let Some(policy) = policy {
+            compiled["base"]["policy"] = policy;
+        }
+        fs::write(&workers, compiled.to_string()).unwrap();
+        let blocked = denied("codex", run("codex", fixture.shell("codex", job)));
+        assert!(
+            blocked
+                .to_string()
+                .contains("Could not verify enforced configured policy."),
+            "{compiled}: {blocked}"
+        );
+        assert_eq!(
+            receipts(&state, "denials").last().unwrap()["rule"],
+            "configured-rule"
+        );
+    }
     assert!(!state.join("one-shot-claims").exists());
 }
 
@@ -438,6 +489,21 @@ fn share_and_automation_admission() {
         );
     }
     assert!(reply(fixture.invoke("codex", fixture.shell("codex", &get))).is_null());
+    let explicit = format!("{get} --out '{}'", fixture.workspace.join("copy").display());
+    let result = reply(fixture.invoke_in_environment(
+        "codex",
+        &[],
+        &serde_json::to_vec(&fixture.shell("codex", &explicit)).unwrap(),
+        &[
+            ("CODEX_HOME", ""),
+            ("CLAUDE_CONFIG_DIR", ""),
+            ("T3CODE_HOME", ""),
+        ],
+    ));
+    assert_eq!(
+        result["hookSpecificOutput"]["additionalContext"],
+        "Prefer the private share staging directory for transfers."
+    );
     fs::write(stages.join(id), "existing fixture").unwrap();
     denied(
         "codex",
@@ -825,6 +891,26 @@ fn selected_home_and_rewrite() {
             .as_str()
             .unwrap()
             .contains("interrupted installation"));
+        for action in [
+            "edit",
+            "promote_to_steer",
+            "cancel",
+            "reorder",
+            "list",
+            "read",
+        ] {
+            let queue = json!({"tool_name": "mcp__t3_code_direct__t3_queue",
+                "tool_input": {"action": action, "threadId": "fixture"}});
+            let output =
+                fixture.invoke_raw("codex", &arguments, &serde_json::to_vec(&queue).unwrap());
+            if matches!(action, "list" | "read") {
+                assert!(reply(output).is_null());
+            } else {
+                assert!(denied("codex", output)
+                    .to_string()
+                    .contains("interrupted installation"));
+            }
+        }
         fs::remove_file(state.join(marker)).unwrap();
         assert!(reply(fixture.invoke_raw("codex", &arguments, &input)).is_null());
     }
@@ -864,6 +950,38 @@ fn non_pretool_and_malformed() {
     );
     assert!(rows[0]["tool"].is_null());
     assert!(rows[4]["hook_event"].is_null());
+
+    let policy = json!({
+        "select": [], "base": {
+            "tiers": {"fixture": {"model": "fixture-model"}}, "ladder": [{"tiers": ["fixture"]}],
+            "policy": {"rule_mode": "enforce", "rules": []}
+        }
+    });
+    let path = fixture.state().join("workers.json");
+    for bundle in [
+        policy.to_string(),
+        "{malformed".into(),
+        json!({"base":{"policy":{"rule_mode":null}}}).to_string(),
+        json!({"base":{"policy":{"rule_mode":"invalid"}}}).to_string(),
+    ] {
+        fs::write(&path, bundle).unwrap();
+        for input in [
+            b"{malformed".as_slice(),
+            b"{}",
+            br#"{"tool_name":"bad name"}"#,
+        ] {
+            denied("codex", fixture.invoke_raw("codex", &[], input));
+        }
+    }
+    fs::write(
+        &path,
+        json!({"base":{"policy":{"rule_mode":"preview"}}}).to_string(),
+    )
+    .unwrap();
+    assert!(reply(fixture.invoke_raw("codex", &[], b"{malformed")).is_null());
+    assert!(receipts(&fixture.state(), "denials")
+        .iter()
+        .any(|row| row["rule"] == "configured-rule" && row["outcome"] == "block"));
 }
 
 fn claude_prompt_triage() {

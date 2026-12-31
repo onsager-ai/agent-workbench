@@ -23,7 +23,7 @@ description: Look up awb commands, status fields, and exit codes.
 | `awb ops run-once JOB` | Runs a configured operation once on Linux with user systemd and a cgroup v2 CPU quota. |
 | `awb rules list [--json]` | Lists shipped policy checks and their local modes. |
 | `awb rules show ID [--json]` | Describes the checks for one rule. |
-| `awb rules test` | Evaluates repository policy rules as a dry run. |
+| [`awb rules test`](./repository-config.md#dry-run) | Evaluates typed rules and their source precedence as a dry run. |
 | `awb policy schema` | Prints the JSON Schema for agent policies. |
 | `awb policy check [FILE [RESTRICTION...]]` | Checks a draft and reports roles, configured runs, targets and the policy digest. Defaults to `$AWB_HOME/agents.yml` or `~/.awb/agents.yml`. |
 | [`awb policy guard [--t3-run RUN_ID] HARNESS ROLE WORKSPACE FILE [RESTRICTION...]`](./policy-hooks.md#declarative-guard) | Prints a Unix file filter. Optionally restrict it to [one T3 Worker run](./policy-hooks.md#t3-run-guard) in Claude or Codex. |

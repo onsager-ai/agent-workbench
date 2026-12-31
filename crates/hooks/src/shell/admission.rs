@@ -213,12 +213,12 @@ pub(crate) fn share_paths(
     if matches!(share, Share::Put(_)) {
         let file = paths.path(source, cwd);
         let stat = metadata(&file, |path| fs::metadata(path));
-        if paths.matches(3, source, cwd, false)
+        if paths.matches(crate::PathClass::Credentials, source, cwd, false)
             || stat
                 .as_ref()
                 .ok()
                 .and_then(Option::as_ref)
-                .is_some_and(|stat| credential_alias(stat, paths))
+                .is_some_and(|stat| crate::credential_alias(stat, &paths.secrets))
         {
             findings.push((
                 Check::ShareSafety,
@@ -270,27 +270,27 @@ pub(crate) fn share_paths(
         findings.push(UNVERIFIED);
         return findings;
     };
-    for (kind, rule, reason) in [
-        (
-            0,
-            Check::ExceptionState,
-            "Agent tools cannot change the AWB exception configuration or claims.",
-        ),
-        (
-            1,
-            Check::OneShotState,
-            "Share downloads cannot change the installed one-shot job policy or claims.",
-        ),
-        (
-            2,
-            Check::ProtectedConfigWrite,
-            "Share downloads cannot change trusted configuration.",
-        ),
-    ] {
+    for (kind, rule, reason) in crate::WRITE_PROTECTIONS {
         if paths.matches(kind, target, cwd, false) {
+            let reason = match rule {
+                Check::OneShotState => {
+                    "Share downloads cannot change the installed one-shot job policy or claims."
+                }
+                Check::ProtectedConfigWrite => {
+                    "Share downloads cannot change trusted configuration."
+                }
+                _ => reason,
+            };
             findings.push((rule, reason));
             return findings;
         }
+    }
+    if destination.is_some() && crate::listed_path(&file, &crate::download_roots(&paths.home)) {
+        findings.push((
+            Check::ProtectedConfigWrite,
+            "Share downloads cannot change trusted configuration.",
+        ));
+        return findings;
     }
     match metadata(&file, |path| fs::symlink_metadata(path)) {
         Ok(Some(_)) => findings.push(OVERWRITE),
@@ -314,21 +314,6 @@ fn metadata(
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
-}
-
-#[cfg(unix)]
-fn credential_alias(stat: &fs::Metadata, paths: &ProtectedPaths) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    paths
-        .secrets
-        .iter()
-        .filter_map(|path| fs::metadata(path).ok())
-        .any(|entry| (entry.dev(), entry.ino()) == (stat.dev(), stat.ino()))
-}
-
-#[cfg(not(unix))]
-fn credential_alias(_: &fs::Metadata, _: &ProtectedPaths) -> bool {
-    false
 }
 
 pub(crate) fn has_host_job(bundle: &Value) -> bool {

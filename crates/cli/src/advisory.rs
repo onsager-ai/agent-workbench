@@ -237,15 +237,23 @@ fn command(args: &[&str], history: &mut Vec<Entry>) -> Result<Value> {
 }
 
 fn run_local(dir: &Path, args: &[&str]) -> Result<Value> {
-    fs::create_dir_all(dir)?;
-    // Lock a stable sibling because publishing a revision replaces the journal.
-    let lock = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("policy.lock"))?;
-    lock.try_lock()?;
+    // A single open of the atomically published journal observes one revision.
+    // Only writers need to serialize their read-modify-replace sequence.
+    let writer = match args {
+        ["history"] | ["inspect", _] => None,
+        [operation, _, _] if policy::builtins::mutates_policy_journal(operation) => {
+            fs::create_dir_all(dir)?;
+            let lock = File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(dir.join("policy.lock"))?;
+            lock.try_lock()?;
+            Some(lock)
+        }
+        _ => return Err(USAGE.into()),
+    };
     let file = dir.join("history.json");
     let mut history: Vec<Entry> = match File::open(&file) {
         Ok(f) => serde_json::from_reader(f)?,
@@ -253,7 +261,7 @@ fn run_local(dir: &Path, args: &[&str]) -> Result<Value> {
         Err(e) => return Err(e.into()),
     };
     let result = command(args, &mut history)?;
-    if !matches!(args, ["inspect", _] | ["history"]) {
+    if writer.is_some() {
         let mut pending = NamedTempFile::new_in(dir)?;
         serde_json::to_writer(&mut pending, &history)?;
         pending.as_file().sync_all()?;

@@ -408,7 +408,7 @@ fn help(word: &str) -> bool {
 }
 
 fn protected(word: &str) -> bool {
-    matches!(word, "rules" | "mode" | "upgrade") || SETUP.contains(&word)
+    matches!(word, "rules" | "mode" | "upgrade" | "sync") || SETUP.contains(&word)
 }
 
 pub(super) fn thermal_args(args: &[Word]) -> Option<&[Word]> {
@@ -513,6 +513,23 @@ fn rules(args: &[Word]) -> Kind {
     }
 }
 
+fn advisory_journal(args: &[Word]) -> Option<Kind> {
+    // The native dispatcher extracts these options before forwarding to policy.
+    let mut index = 0;
+    while index < args.len() {
+        let word = &args[index];
+        let (flag, inline) = option(&word.text);
+        if word.dynamic {
+            return Some(Kind::Invalid);
+        }
+        if !matches!(flag, "--home" | "--skills-cmd") {
+            return policy::builtins::mutates_policy_journal(&word.text).then_some(Kind::Mutation);
+        }
+        index += 1 + usize::from(inline.is_none());
+    }
+    None
+}
+
 pub(super) fn classify(args: &[Word]) -> Option<Kind> {
     let mut index = 0;
     let mut command = "";
@@ -579,6 +596,12 @@ pub(super) fn classify(args: &[Word]) -> Option<Kind> {
             } else {
                 rules(&args[index + 1..])
             });
+        } else if word.text == "policy" {
+            return if wants_help {
+                None
+            } else {
+                advisory_journal(&args[index + 1..])
+            };
         } else if word.text == "upgrade" {
             let rest = &args[index + 1..];
             return Some(

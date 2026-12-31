@@ -392,6 +392,7 @@ name = "hooks"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "install",
  "libc",
  "policy",
  "resources",
@@ -556,6 +557,7 @@ dependencies = [
  "toml_edit",
  "unsafe-libyaml",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -29,6 +29,8 @@ awb status --json
 
 Confirm `Setup: applied` (`setup_state: "applied"` in JSON) and `trusted` for each managed Codex hook. [Check the trust records](./troubleshooting.md#codex-trust) if any still need attention. Open a new session to pick up the changes.
 
+Follow the [rule mode rollout and rollback steps](./workers-config.md#typed-rule-rollout) to check your installed version and rule catalog before adding `policy.rule_mode` or `policy.agent_policy`. On a supported release, the installed mode stays in preview until a trusted user or team explicitly enables enforcement.
+
 ### Check for older launchers
 
 On POSIX, check the paths your shell selects.
@@ -75,7 +77,7 @@ npm install -g --prefix "$bootstrap" --ignore-scripts "$TARGET_ARCHIVE"
   --package "$TARGET_ARCHIVE" --sha256 "$TARGET_SHA256" --public "$PUBLIC_COMMIT"
 ```
 
-Review the plan and any Codex approval prompts before typing the displayed `apply` command. Drift invalidates the plan. Repeating an already applied plan reports a no-op. Use `awb status --verbose` or `awb status --json` to confirm setup is applied and managed Codex hooks are trusted before starting new sessions.
+Review the plan and any Codex approval prompts before typing the displayed `apply` command. A change to a Codex hook registration's trust key or hash requires review even when the hook executable path stays the same. Drift invalidates the plan. Repeating an already applied plan reports a no-op. Use `awb status --verbose` or `awb status --json` to confirm setup is applied and managed Codex hooks are trusted before starting new sessions.
 
 After an interruption, recover from the operator terminal using the verified bootstrap. The next upgrade also recovers first. If recovery reports an edited file, keep a copy of the edit, reconcile it against the recorded versions, and rerun recovery.
 

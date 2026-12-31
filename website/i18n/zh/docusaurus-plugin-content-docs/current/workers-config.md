@@ -126,6 +126,8 @@ awb install
 
 这些设置适用于在 T3 中使用 AWB 策略钩子的团队。安装和信任要求见[钩子的适用范围](./policy-hooks.md#coverage)。
 
+添加 `policy.rule_mode` 或 `policy.agent_policy` 前，请先[核对安装版本](#typed-rule-rollout)。
+
 | 字段 | 作用 |
 | --- | --- |
 | `policy.manager_models` | 列出 Manager 经本次任务批准后可用于创建 T3 会话的完整模型 ID。默认为空列表。 |
@@ -133,5 +135,17 @@ awb install
 | `policy.schedules` | 可选的 T3 调度偏好，按 `name`、`thread` 和 `schedule` 配置。可用 `task_id` 匹配已有任务的更新。钩子记录与首选调度或 `fresh_session` 设置不一致的调用，供排查时参考。 |
 | `policy.browser.profiles` | 为专用浏览器档案配置 `urls`，列出其可访问的 HTTPS 地址前缀。默认未启用任何专用档案。 |
 | `policy.one_shot_jobs`、`policy.one_shot_thermal_hosts` | 为符合条件的 Worker 登记可在前台执行的一次性任务，并指定执行前须通过温度检查的主机。 |
+| `policy.rule_mode` | 在受信任的用户或团队基础 `config.yml` 中设置 `preview` 或 `enforce`。省略时，钩子按 `preview` 处理。 |
+| `policy.agent_policy` | 在受信任的用户或团队基础 `config.yml` 中填写运维人员提供的 `agents.yml` 的绝对路径。文件必须是用户所有的普通文件，路径不得经过符号链接。在 Unix 上，所属组和其他用户都必须没有文件写权限。普通 shell 钩子只使用其中的 `rules.github-polling` 设置。默认值为 `warn`，设为 `off` 可关闭能识别的 GitHub 等待命令所触发的提醒。这项设置不授予工具、角色或工作区权限。 |
 
-用户文件也可以声明结构化的 `policy.rules`，用来校验和试算规则。规则优先级和生效范围见[仓库策略](./repository-config.md)。
+## 启用或回退类型化规则 {#typed-rule-rollout}
+
+AWB 0.6.0 不支持 `policy.rule_mode`、`policy.agent_policy` 或类型化规则的强制执行。先运行 `awb --version` 确认已安装的版本，再用 `awb rules show configured-rule` 查询这条规则。如果查不到，就先不加这两个配置项，用当前版本的 `awb rules test --help` 查看可用的试算选项。
+
+按当前版本的[安装和更新流程](./upgrade-rollback.md#upgrade)应用配置。安装时，AWB 会把有效的用户 `policy.rules` 保留在生成的 `workers.json` 中。已有规则默认仍处于预览模式，只有受信任的用户或团队基础配置明确指定 `enforce`，钩子才会强制执行。
+
+1. 核对[规则来源和优先级](./repository-config.md#dry-run)。用 `awb rules test --show-origin` 指定操作、工作树和典型条件值，查看最终决定和预期效果。
+2. 在受信任的用户或团队基础配置中设置 `policy.rule_mode: enforce`，再运行 `awb install` 重新编译。确认生成文件中的 `base.policy.rule_mode` 为 `enforce`，再核对[安装状态和钩子信任状态](./troubleshooting.md#status)。钩子使用编译后的模式。
+3. 回退时，在当前生效的基础配置中设置 `policy.rule_mode: preview`，再运行一次 `awb install`。用户设置优先于团队的基础设置。重新编译后，核对生成文件中的模式和钩子信任状态。如需回退已升级的版本，请使用[升级回退流程](./upgrade-rollback.md#operator-upgrade)。
+
+修改运维人员提供的 `agents.yml` 中的提醒设置后，也要重新编译。工作区钩子有独立的[检查和重新生成流程](./policy-hooks.md#declarative-guard)。

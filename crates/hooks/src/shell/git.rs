@@ -165,6 +165,18 @@ impl Git {
         .ok()
     }
 
+    // Git starts shell aliases at the current worktree's top level. The
+    // common metadata directory may belong to a different worktree.
+    fn worktree(&self) -> Option<PathBuf> {
+        let output = self.read(&["rev-parse", "--show-toplevel"])?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        let root = Path::new(text.trim_end_matches(['\r', '\n']));
+        root.is_absolute().then(|| root.to_path_buf())
+    }
+
     fn config(&self) -> Option<Config> {
         let result = self.read(&["config", "--null", "--includes", "--get-regexp",
             "^(alias\\..*|branch\\..*\\.(remote|pushremote|merge)|remotes?\\..*|push\\.(default|autosetupremote)|includeif\\.onbranch:.*\\.path)$"])?;
@@ -901,11 +913,9 @@ impl State {
         assignments: &[&Word],
         uncertain: bool,
         findings: &mut Vec<Observation>,
-    ) {
+    ) -> Option<(String, Option<PathBuf>)> {
         let Invocation { args, git } = invocation(words, directory, assignments, uncertain);
-        let Some((operation, rest)) = args.split_first() else {
-            return;
-        };
+        let (operation, rest) = args.split_first()?;
         self.operation(
             &operation.text,
             rest,
@@ -913,7 +923,7 @@ impl State {
             uncertain,
             findings,
             self.aliases,
-        );
+        )
     }
 
     fn operation(
@@ -924,7 +934,7 @@ impl State {
         uncertain: bool,
         findings: &mut Vec<Observation>,
         aliases: bool,
-    ) {
+    ) -> Option<(String, Option<PathBuf>)> {
         let args: Vec<_> = words.iter().map(|word| word.text.as_str()).collect();
         let resets = operation == "reset" && (!args.contains(&"--") || args.last() == Some(&"--"));
         let writing = matches!(
@@ -1039,16 +1049,12 @@ impl State {
                     | "symbolic-ref"
             )
         {
-            let Some(config) = git.and_then(Git::config) else {
-                return;
-            };
+            let config = git.and_then(Git::config)?;
             if let Some(alias) = config.value(&format!("alias.{operation}")) {
                 if let Some(body) = alias.strip_prefix('!') {
-                    let directory = repository
-                        .or_else(|| git.and_then(Git::repository))
-                        .and_then(|path| path.parent().map(Path::to_owned));
+                    let directory = git.and_then(Git::worktree);
                     *self.changes.entry(None).or_default() |= CONFIG | REFS | UPSTREAM;
-                    findings.extend(super::inspect_nested_git_alias(body, directory.as_deref()));
+                    return Some((body.to_owned(), directory));
                 } else {
                     let parsed = super::parse::parse(alias, super::Dialect::Posix);
                     if !parsed.incomplete && parsed.statements.len() == 1 {
@@ -1061,11 +1067,13 @@ impl State {
                         if !argv.is_empty() {
                             let operation = argv.remove(0).text;
                             argv.extend_from_slice(words);
-                            self.operation(&operation, &argv, git, uncertain, findings, false);
+                            return self
+                                .operation(&operation, &argv, git, uncertain, findings, false);
                         }
                     }
                 }
             }
         }
+        None
     }
 }

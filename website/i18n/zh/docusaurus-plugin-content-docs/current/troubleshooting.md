@@ -41,15 +41,15 @@ Codex CLI 0.141 及以上版本支持 AWB 钩子。AWB 会在默认目录 `~/.co
 
 如果 `CODEX_HOME` 指向其他位置，请保留当前设置，跳过 `awb trust`。在该会话中，`/hooks` 只能查看已在此目录注册的钩子。
 
-## 仓库配置警告
+## 排查仓库策略
 
-规则试算和记录委派观察结果的钩子都读取 Git 工作树根目录下的 `.awb/config.yml`。在一个版本的过渡期内，如果只有旧文件 `.awb.yml`，或者两个文件的设置一致，AWB 都会发出警告。设置不同就视为冲突，AWB 会拒绝加载这一层仓库配置。请在 `.awb/config.yml` 中保留正确的设置，并提交删除旧文件的变更。具体步骤见[仓库配置迁移](./repository-config.md#runtime)。
+请在受影响的工作树中运行[类型化规则试算](./repository-config.md#dry-run)，查看详细的配置诊断。试算发现单独使用旧文件 `.awb.yml`，或者旧文件与 `.awb/config.yml` 的设置一致时，都会提示迁移。如果两个文件有冲突，请在 `.awb/config.yml` 中保留正确的设置，并提交删除旧文件的变更。如果 Git 查找工作树超时，试算会提示跳过了仓库配置层。
 
-试算会在终端输出详细的诊断信息。钩子会在本地策略日志中写入 `repository-warning` 事件，其中包含警告代码，以及能确定时的配置文件名。警告代码有 `legacy-only`、`equivalent`、`conflict`、`invalid` 和 `timeout`。如果 Git 在十秒内未能找到工作树根目录，`awb rules test` 会提示已跳过仓库配置层。钩子警告不影响工具调用的决定，也不会计入拒绝次数。
+实际调用因 `configured-rule` 被拦截时，先查看钩子提示和已安装的模式。命中限制、缺少必须核实的信息，或无法验证强制执行的策略，都可能导致钩子拦截覆盖范围内的调用。请检查最近的工作树中的仓库配置，以及用于生成已安装策略的受信任配置。如需恢复预览模式，请按[模式回退步骤](./workers-config.md#typed-rule-rollout)操作。
 
 ## 查看提醒和默认做法
 
-`github-polling` 和 `manager-work-limit` 属于监控提醒。查一次 CI 状态后，可用客户端的 PR 监听工具，或等 CI 通知。Manager 的常规编辑和 shell 写入按客户端的原生权限执行。偏离默认做法时，钩子可以留下记录。
+`github-polling` 和 `manager-work-limit` 都是提醒。如果预期会出现 GitHub 轮询提醒却没看到，请核对编译后的[提醒设置](./workers-config.md#team-policy)。查一次 CI 状态后，可用客户端的 PR 监听工具，或等 CI 通知。Manager 的常规编辑和 shell 写入按客户端的原生权限执行。偏离默认做法时，钩子可以留下记录。
 
 ## 处理常见拒绝 {#denials}
 

@@ -1,6 +1,6 @@
 use super::*;
 use crate::protocol::{Harness, Request};
-use crate::{shell, writes_protected, Context, Policy, ProtectedPaths};
+use crate::{shell, writes_protected, Context, PathClass, Policy, ProtectedPaths};
 use serde_json::{json, Map};
 use std::cell::OnceCell;
 
@@ -55,6 +55,10 @@ impl Fixture {
     }
 
     fn direct_blocks(&self, path: &str, patch: bool) -> bool {
+        self.direct_blocks_class(path, patch, PathClass::Trusted)
+    }
+
+    fn direct_blocks_class(&self, path: &str, patch: bool, class: PathClass) -> bool {
         let policy = Policy::new(Some(self.workers.clone()), self.cwd());
         let state = self.workers.parent().unwrap();
         let context = Context {
@@ -81,7 +85,7 @@ impl Fixture {
                 input: json!({"file_path": path}),
             }
         };
-        writes_protected(&paths, 2, patch, &request, self.cwd())
+        writes_protected(&paths, class, patch, &request, self.cwd())
     }
 
     fn assert_write(&self, path: &str, blocked: bool) {
@@ -93,6 +97,74 @@ impl Fixture {
         assert_eq!(self.direct_blocks(path, false), blocked, "edit: {path}");
         assert_eq!(self.direct_blocks(path, true), blocked, "patch: {path}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn native_routes_agree_on_workspace_metadata_and_installed_policy() {
+    use resources::workspace::{PathError, Workspace};
+
+    let fixture = Fixture::new();
+    let cwd = fixture.cwd().canonicalize().unwrap();
+    let workspace = Workspace::open(&cwd, &cwd).unwrap();
+    for name in [
+        ".agents/hooks.json",
+        ".claude/settings.local.json",
+        ".codex/hooks.json",
+        ".codex/auth.json",
+        ".github/hooks/agent-workbench.json",
+        "profile/.claude/settings.local.json",
+    ] {
+        fixture.assert_write(name, true);
+        let path = cwd.join(name);
+        assert!(crate::share_download_is_protected(
+            &fixture.home,
+            &cwd,
+            &path,
+            &path
+        ));
+        assert!(matches!(workspace.file(name), Err(PathError::UnsafePath)));
+    }
+    for (name, class, rule) in [
+        (
+            "profile/.local/state/agent-workbench/exception-claims/new.json",
+            PathClass::Exceptions,
+            "exception-state",
+        ),
+        (
+            "profile/.local/state/agent-workbench/one-shot-claims/new.json",
+            PathClass::Jobs,
+            "one-shot-state",
+        ),
+    ] {
+        assert!(fixture.direct_blocks_class(name, false, class));
+        assert!(fixture.direct_blocks_class(name, true, class));
+        assert!(shell::inspect_with_dialect(
+            &format!("touch '{name}'"),
+            &cwd,
+            Some(&fixture.workers),
+            "posix"
+        )
+        .iter()
+        .any(|finding| finding.0.rule().id == rule && finding.0.denies()));
+        let path = cwd.join(name);
+        assert!(crate::share_download_is_protected(
+            &fixture.home,
+            &cwd,
+            &path,
+            &path
+        ));
+    }
+    let ordinary = "notes/settings.local.json";
+    fixture.assert_write(ordinary, false);
+    assert!(workspace.file(ordinary).is_ok());
+    let path = cwd.join(ordinary);
+    assert!(!crate::share_download_is_protected(
+        &fixture.home,
+        &cwd,
+        &path,
+        &path
+    ));
 }
 
 #[test]

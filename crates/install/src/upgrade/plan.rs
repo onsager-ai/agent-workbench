@@ -738,19 +738,6 @@ fn adopt_verified_skills(
     Ok(())
 }
 
-fn record_approvals(state: &crate::State) -> Result<Vec<(String, String)>> {
-    let mut approvals = Vec::new();
-    for trust in &state.trust {
-        let value = serde_json::to_value(trust)?;
-        let key = value["key"]
-            .as_str()
-            .ok_or("missing Codex trust identity")?;
-        let hash = value["hash"].as_str().ok_or("missing Codex trust hash")?;
-        approvals.push((key.to_owned(), hash.to_owned()));
-    }
-    Ok(approvals)
-}
-
 fn bind_archive_data(artifact: &Artifact) -> Result<()> {
     let root = Path::new(PUBLIC_DATA);
     let selected = artifact
@@ -1202,6 +1189,10 @@ pub(super) fn build(
         legacy_document.and(observations.legacy_workspace_records.as_ref()),
         &mut changes,
     )?;
+    let prior_trust = match legacy_document {
+        Some(document) => crate::registration::legacy_trust(document)?,
+        None => state.trust.clone(),
+    };
     // The original document and its byte snapshot remain the source for archival and rollback.
     let mut reconciled;
     let registration =
@@ -1242,11 +1233,14 @@ pub(super) fn build(
             after: crate::Snapshot::Missing,
         });
     }
-    let approvals = if state.executable != prior_executable {
-        record_approvals(&state)?
-    } else {
-        Vec::new()
-    };
+    let prior_identities: BTreeSet<_> = prior_trust.iter().map(|trust| trust.identity()).collect();
+    let approvals = state
+        .trust
+        .iter()
+        .map(|trust| trust.identity())
+        .filter(|identity| !prior_identities.contains(identity))
+        .map(|(key, hash)| (key.to_owned(), hash.to_owned()))
+        .collect();
     let prior_state = scope.snapshot(crate::STATE)?;
     changes.push(crate::Change {
         target: crate::STATE.to_owned(),

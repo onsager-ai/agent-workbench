@@ -19,6 +19,18 @@ pub fn bundle(home: &Path) -> Result<Vec<u8>, String> {
     workers::bundle(home)
 }
 
+/// Compose the nearest repository layer into a fresh effective compiled policy.
+/// The caller checks the trusted base `rule_mode` before calling. Errors leave
+/// the policy untouched and are safe to report in hook diagnostics.
+pub fn apply_repository_policy(
+    policy: &mut serde_json::Value,
+    cwd: &Path,
+    home: &Path,
+    workers_home: Option<&Path>,
+) -> Result<(), String> {
+    rules::apply_repository_policy(policy, cwd, home, workers_home)
+}
+
 pub fn run(args: &[String]) -> i32 {
     let Some((command, args)) = args.split_first() else {
         return 2;
@@ -85,14 +97,72 @@ fn workbench_state(home: &Path) -> PathBuf {
 fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        left.dev() == right.dev() && left.ino() == right.ino()
+        metadata_identity(left) == metadata_identity(right)
     }
     #[cfg(not(unix))]
     {
         left.len() == right.len()
             && left.created().ok() == right.created().ok()
             && left.modified().ok() == right.modified().ok()
+    }
+}
+
+type FileIdentity = (u64, u128);
+
+#[cfg(unix)]
+fn metadata_identity(metadata: &fs::Metadata) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino().into())
+}
+
+#[cfg(windows)]
+fn windows_file_identity(file: &fs::File) -> Option<FileIdentity> {
+    use std::{mem, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
+
+    let mut info = mem::MaybeUninit::<FILE_ID_INFO>::uninit();
+    // SAFETY: the file handle is live and the output buffer has the required size.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            info.as_mut_ptr().cast(),
+            mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: a successful FileIdInfo query initialized the output struct.
+    let info = unsafe { info.assume_init() };
+    Some((
+        info.VolumeSerialNumber,
+        u128::from_ne_bytes(info.FileId.Identifier),
+    ))
+}
+
+fn personal_file_identity(path: &Path) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        fs::metadata(path).ok().map(|meta| metadata_identity(&meta))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+        let file = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .open(path)
+            .ok()?;
+        windows_file_identity(&file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -133,23 +203,10 @@ fn trusted_text(file: &Path, home: &Path, limit: usize) -> Result<Option<String>
 }
 
 fn read_bounded(file: &Path, limit: usize, require_owner: bool) -> Result<Option<String>, String> {
-    let error = |message: &str| format!("{}: {message}", file.display());
-    let initial = match fs::symlink_metadata(file) {
-        Ok(meta) if meta.is_file() && (!require_owner || owned(&meta)) => meta,
-        Ok(_) => return Err(error("must be a regular file without symlinks")),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(error("could not inspect file")),
-    };
-    let too_large = || {
-        error(if require_owner {
-            "file exceeds the size limit"
-        } else {
-            "repository config exceeds 64 KiB"
-        })
-    };
-    if initial.len() > limit as u64 {
-        return Err(too_large());
-    }
+    read_bounded_from(file, limit, require_owner, &[], open_regular)
+}
+
+fn open_regular(file: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -157,14 +214,54 @@ fn read_bounded(file: &Path, limit: usize, require_owner: bool) -> Result<Option
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let descriptor = options
-        .open(file)
-        .map_err(|_| error("could not open file safely"))?;
+    options.open(file)
+}
+
+fn read_bounded_from(
+    file: &Path,
+    limit: usize,
+    require_owner: bool,
+    excluded: &[FileIdentity],
+    open: impl FnOnce(&Path) -> io::Result<fs::File>,
+) -> Result<Option<String>, String> {
+    let error = |message: &str| format!("{}: {message}", file.display());
+    let initial = match fs::symlink_metadata(file) {
+        Ok(meta) if meta.is_file() && (!require_owner || owned(&meta)) => meta,
+        Ok(_) => return Err(error("must be a regular file without symlinks")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(error("could not inspect file")),
+    };
+    #[cfg(unix)]
+    if excluded.contains(&metadata_identity(&initial)) {
+        return Ok(None);
+    }
+    let too_large = || {
+        error(if require_owner {
+            "file exceeds the size limit"
+        } else {
+            "repository config exceeds 64 KiB"
+        })
+    };
+    let oversized = initial.len() > limit as u64;
+    // On Windows, an open handle is needed to identify an excluded file.
+    if oversized && (!cfg!(windows) || excluded.is_empty()) {
+        return Err(too_large());
+    }
+    let descriptor = open(file).map_err(|_| error("could not open file safely"))?;
     let actual = descriptor
         .metadata()
         .map_err(|_| error("could not inspect open file"))?;
     if !actual.is_file() || !same_file(&initial, &actual) {
         return Err(error("file changed while opening"));
+    }
+    #[cfg(windows)]
+    if !excluded.is_empty() {
+        if windows_file_identity(&descriptor).is_some_and(|id| excluded.contains(&id)) {
+            return Ok(None);
+        }
+        if oversized {
+            return Err(too_large());
+        }
     }
     let mut bytes = Vec::new();
     descriptor
@@ -295,11 +392,77 @@ policy:
             home.join("code").to_str().unwrap()
         );
         let rules = compiled["base"]["policy"]["rules"].as_array().unwrap();
-        assert_eq!(rules.len(), 1);
+        assert_eq!(rules.len(), 2);
         assert_eq!(rules[0]["id"], "chief-inbox");
+        assert_eq!(
+            rules[0]["when"]["messageKind"],
+            serde_json::json!(["ack", "eta", "progress", "status"])
+        );
+        assert_eq!(
+            rules[1],
+            serde_json::json!({
+                "id": "personal",
+                "action": "schedule.write",
+                "when": {"senderRole": "worker"},
+                "decide": "deny",
+                "reason": "Local settings"
+            })
+        );
+        assert_eq!(
+            compiled["profiles"]["review"]["policy"]["rules"],
+            compiled["base"]["policy"]["rules"]
+        );
+        assert!(compiled["base"]["policy"].get("rule_mode").is_none());
         assert!(compiled["personalPolicyPaths"]
             .as_array()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn migration_compiles_staged_rules_and_mode() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        let file = home.join(".awb/config.yml");
+        let source = "version: 3
+policy:
+  rule_mode: enforce
+  rules:
+    - id: staged
+      action: schedule.write
+      when: {senderRole: [worker, worker]}
+      decide: deny
+      reason: Staged settings
+";
+        let compiled: serde_json::Value =
+            serde_json::from_slice(&migration_bundle(&home, &file, Some(source)).unwrap()).unwrap();
+        let policy = &compiled["base"]["policy"];
+        assert_eq!(policy["rule_mode"], "enforce");
+        assert_eq!(policy["rules"][1]["id"], "staged");
+        assert_eq!(policy["rules"][1]["when"]["senderRole"], "worker");
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn bundle_rejects_a_personal_rule_that_weakens_the_shipped_decision() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        let file = home.join(".awb/config.yml");
+        fs::create_dir(file.parent().unwrap()).unwrap();
+        fs::write(
+            file,
+            "policy:
+  rules:
+    - id: chief-inbox
+      action: inbox.send
+      when: {messageKind: [ack, status, progress, eta], intakeEnabled: true}
+      decide: ask
+      reason: Weaker local override
+",
+        )
+        .unwrap();
+        assert!(bundle(&home)
+            .unwrap_err()
+            .contains("decision weaker than the upstream rule"));
     }
 }

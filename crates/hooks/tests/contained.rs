@@ -427,6 +427,20 @@ fn links_never_receive_file_effects() {
 }
 
 #[test]
+fn protected_metadata_refuses_the_entire_contained_batch() {
+    let host = Host::new(batch(&[
+        write("docs/old.md", "changed"),
+        write("docs/.codex/auth.json", "fixture"),
+    ]));
+    assert!(matches!(
+        host.execute(),
+        Err(WorkspaceDenial::InvalidPath(PathError::UnsafePath))
+    ));
+    assert_eq!(host.read("docs/old.md"), "original text\n");
+    assert!(!host.root.join("docs/.codex").exists());
+}
+
+#[test]
 fn missing_isolation_and_stale_or_revoked_assignments_refuse_effects() {
     let mut host = Host::new(write("docs/old.md", "changed"));
     host.event["contained"] = json!(true);

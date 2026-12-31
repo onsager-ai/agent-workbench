@@ -173,12 +173,31 @@ function installedCli(tmp, tarball, env) {
   const guard = inventory.find(({ id }) => id === "declarative-guard");
   assert.equal(guard.checks.length, 1);
   assert.equal(guard.checks[0].effectiveMode, "deny");
-  const nativeRules = inventory.filter((rule) => rule !== guard);
+  const configured = inventory.find(({ id }) => id === "configured-rule");
+  const missingBundle = {
+    modeSource: "workers.json (base.policy)", effectiveMode: "unknown", cause: "Compiled workers.json is missing.",
+  };
+  assert.deepEqual(configured.checks, [{
+    scope: "Observed tool calls, inbox sends and schedule writes",
+    supportedMode: "deny", ...missingBundle,
+    expectedEffect: "Blocks actions restricted by enforced configured policy.",
+  }]);
+  const inboxDelivery = inventory.find(({ id }) => id === "inbox-delivery");
+  assert.deepEqual(inboxDelivery.checks, [{
+    scope: "Inbox sends and queued-message delivery changes",
+    supportedMode: "deny", effectiveMode: "deny",
+    expectedEffect: "Blocks inbox delivery when the destination address or delivery mode cannot be verified.",
+  }]);
+  const nativeRules = inventory.filter((rule) => rule !== guard && rule !== configured && rule !== inboxDelivery);
   const inbox = nativeRules.find(({ id }) => id === "chief-inbox");
   assert.equal(inbox.checks.length, 2);
   assert.equal(inbox.checks[1].scope, "Inbox queue mode");
   assert.equal(inbox.checks[1].effectiveMode, "deny");
-  // Preserve the order, descriptions, modes and evidence fields of every retained check.
+  // Polling advice now has an operator setting. This fresh home has no bundle yet.
+  const polling = retained.find(({ id }) => id === "github-polling");
+  assert.equal(polling.checks[0].effectiveMode, "advisory");
+  Object.assign(polling.checks[0], missingBundle);
+  // Preserve the order, descriptions and evidence fields of every retained check.
   assert.deepEqual(nativeRules.map((rule) => ({
     ...rule, origin: "policy-hook.mjs", checks: rule === inbox ? rule.checks.slice(0, 1) : rule.checks,
   })), retained, "native rule inventory differs from the reference");
@@ -641,6 +660,9 @@ if (check === "tests") {
     } else if (check === "operator-upgrade-managed-pair") {
       const { managedPairUpgradeFixture } = await import("./operator-upgrade-fixture.mjs");
       managedPairUpgradeFixture(tmp, env, skills, run, ...process.argv.slice(3));
+    } else if (check === "native-npm-upgrade") {
+      const { nativeNpmUpgrade } = await import("./native-smoke.mjs");
+      nativeNpmUpgrade(tmp, env, ...process.argv.slice(3), { run, npm });
     } else if (check === "pack") {
       const destination = path.resolve(process.argv[3]);
       const directory = path.dirname(destination);
